@@ -1,0 +1,12 @@
+# Build from the repo root:
+#   docker build -f images/Dockerfile.claude -t exeat-claude:local .
+FROM node:22-bookworm-slim
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates git curl \
+  && rm -rf /var/lib/apt/lists/*
+# Install the Claude Code CLI when you are ready to use a real account.
+# RUN npm install -g @anthropic-ai/claude-code
+COPY demo/entrypoint.sh /entrypoint.sh
+RUN chmod 755 /entrypoint.sh
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["claude"]

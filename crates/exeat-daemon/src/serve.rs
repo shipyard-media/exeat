@@ -1,0 +1,194 @@
+use crate::api::{api_tcp_loop, api_unix_loop, Surface};
+use crate::backend::apple::AppleBackend;
+use crate::backend::docker::DockerBackend;
+use crate::backend::Backend;
+use crate::dns;
+use crate::firewall::Firewall;
+use crate::harness::assemble;
+use crate::proxy::proxy_loop;
+use crate::secrets::SecretStore;
+use crate::state::LiveNetwork;
+use anyhow::{anyhow, Context, Result};
+use exeat_core::{load_policy_file, NAME};
+use serde_json::json;
+use std::fs;
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendChoice {
+    Docker,
+    Podman,
+    Apple,
+}
+
+pub struct ServeConfig {
+    pub policy_path: PathBuf,
+    pub secrets_path: Option<PathBuf>,
+    pub state_dir: PathBuf,
+    pub api_addr: SocketAddr,
+    pub backend: BackendChoice,
+    pub prepare_network: bool,
+    pub approval_timeout: Duration,
+}
+
+pub fn serve(config: ServeConfig) -> Result<()> {
+    let policy = load_policy_file(&config.policy_path)?;
+    let secrets = SecretStore::load(&policy, config.secrets_path.as_deref())?;
+    fs::create_dir_all(&config.state_dir)?;
+    let ctx = assemble(
+        policy,
+        secrets,
+        config.state_dir.clone(),
+        config.approval_timeout,
+    )?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let backend: Arc<dyn Backend> = match config.backend {
+        BackendChoice::Apple => Arc::new(AppleBackend::new()),
+        BackendChoice::Docker | BackendChoice::Podman => Arc::new(DockerBackend::detect()),
+    };
+    if config.backend == BackendChoice::Apple {
+        return Err(anyhow!(
+            "the Apple container backend is implemented but untested; see docs/APPLE_CONTAINER.md. Refusing to prepare a network with it on this host."
+        ));
+    }
+
+    let mut firewall = None;
+    let mut network_name = None;
+    if config.prepare_network {
+        let net_name = format!("{NAME}-{}", ctx.session.id.replace('_', "-"));
+        let info = backend.ensure_network(&net_name)?;
+        let proxy_listener = std::net::TcpListener::bind(format!("{}:0", info.gateway))
+            .with_context(|| format!("bind proxy on {}", info.gateway))?;
+        let control_listener = std::net::TcpListener::bind(format!("{}:0", info.gateway))
+            .with_context(|| format!("bind control on {}", info.gateway))?;
+        let proxy_port = proxy_listener.local_addr()?.port();
+        let control_port = control_listener.local_addr()?.port();
+        let (dns_addr, redirect_dns) = match dns::spawn(
+            &format!("{}:53", info.gateway),
+            Arc::clone(&ctx.audit),
+            ctx.session.id.clone(),
+        ) {
+            Ok(addr) => (addr, false),
+            Err(err) => {
+                eprintln!("{NAME}: dns port 53 unavailable ({err}); using a high port");
+                (
+                    dns::spawn("0.0.0.0:0", Arc::clone(&ctx.audit), ctx.session.id.clone())?,
+                    true,
+                )
+            }
+        };
+        firewall = Some(
+            Firewall::install(
+                &info.subnet,
+                &info.gateway,
+                proxy_port,
+                control_port,
+                dns_addr.port(),
+                redirect_dns,
+                &net_name,
+            )
+            .map_err(|err| anyhow!("{err:#}"))?,
+        );
+        *ctx.network.lock().expect("network") = Some(LiveNetwork {
+            name: info.name.clone(),
+            subnet: info.subnet.clone(),
+            gateway: info.gateway.clone(),
+            proxy_port,
+            control_port,
+        });
+        network_name = Some(info.name);
+        {
+            let ctx = Arc::clone(&ctx);
+            let shutdown = Arc::clone(&shutdown);
+            std::thread::spawn(move || proxy_loop(proxy_listener, ctx, shutdown));
+        }
+        {
+            let ctx = Arc::clone(&ctx);
+            let shutdown = Arc::clone(&shutdown);
+            std::thread::spawn(move || {
+                api_tcp_loop(control_listener, ctx, Surface::Sandbox, None, shutdown)
+            });
+        }
+        let gateway = ctx
+            .network
+            .lock()
+            .expect("net")
+            .as_ref()
+            .unwrap()
+            .gateway
+            .clone();
+        eprintln!(
+            "{NAME}: sandbox proxy http://{gateway}:{proxy_port} (control {control_port}, dns {})",
+            dns_addr
+        );
+    }
+
+    let api_listener = std::net::TcpListener::bind(config.api_addr).context("bind host api")?;
+    let api_addr = api_listener.local_addr()?;
+    let socket_path = config.state_dir.join(exeat_core::brand::socket_file_name());
+    let _ = fs::remove_file(&socket_path);
+    let unix_listener = UnixListener::bind(&socket_path).context("bind unix socket")?;
+    let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
+    let endpoint = json!({
+        "name": NAME,
+        "api": format!("http://{api_addr}"),
+        "socket": socket_path,
+        "audit": ctx.audit.path(),
+        "ca_cert": config.state_dir.join("ca.crt"),
+        "session": ctx.session.id,
+        "network": ctx.network.lock().expect("net").clone(),
+    });
+    fs::write(
+        config.state_dir.join("endpoint.json"),
+        serde_json::to_vec_pretty(&endpoint)?,
+    )?;
+    // The daemon often runs as root so it can install firewall rules. The
+    // human CLI, running as the user, still needs to read this file.
+    let _ = fs::set_permissions(&config.state_dir, fs::Permissions::from_mode(0o755));
+    let _ = fs::set_permissions(
+        config.state_dir.join("endpoint.json"),
+        fs::Permissions::from_mode(0o644),
+    );
+    let _ = fs::set_permissions(ctx.audit.path(), fs::Permissions::from_mode(0o644));
+    let _ = fs::set_permissions(config.state_dir.join("ca.crt"), fs::Permissions::from_mode(0o644));
+    eprintln!("{NAME}: api http://{api_addr}");
+    eprintln!("{NAME}: socket {}", socket_path.display());
+
+    {
+        let ctx = Arc::clone(&ctx);
+        let backend = Arc::clone(&backend);
+        let shutdown = Arc::clone(&shutdown);
+        std::thread::spawn(move || {
+            api_tcp_loop(api_listener, ctx, Surface::Host, Some(backend), shutdown)
+        });
+    }
+    {
+        let ctx = Arc::clone(&ctx);
+        let backend = Arc::clone(&backend);
+        let shutdown = Arc::clone(&shutdown);
+        std::thread::spawn(move || api_unix_loop(unix_listener, ctx, Some(backend), shutdown));
+    }
+
+    let (tx, rx) = mpsc::channel();
+    ctrlc::set_handler(move || {
+        let _ = tx.send(());
+    })
+    .context("install ctrl-c handler")?;
+    let _ = rx.recv();
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(fw) = firewall.take() {
+        fw.remove();
+    }
+    if let Some(name) = network_name {
+        let _ = backend.remove_network(&name);
+    }
+    eprintln!("{NAME}: stopped");
+    Ok(())
+}

@@ -1,0 +1,145 @@
+#!/bin/sh
+# Scripted demo. After the image is cached, the sandbox part is about a minute.
+# Docker and passwordless sudo are required so the daemon can install firewall rules.
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+STATE=${TMPDIR:-/tmp}/exeat-demo-$$
+REAL_KEY=demo-real-key-not-in-sandbox
+BIN="$ROOT/target/debug/exeat"
+mkdir -p "$STATE"
+cleanup() {
+  if [ -f "$STATE/daemon.pid" ]; then
+    kill "$(cat "$STATE/daemon.pid")" 2>/dev/null || true
+    wait "$(cat "$STATE/daemon.pid")" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT INT TERM
+
+echo "Building exeat and the demo image"
+cargo build -p exeat-cli --manifest-path "$ROOT/Cargo.toml"
+sudo docker build -t exeat-demo:local -f "$ROOT/demo/Dockerfile" "$ROOT/demo"
+
+printf 'DEMO_API_KEY=%s\n' "$REAL_KEY" > "$STATE/secrets.env"
+chmod 600 "$STATE/secrets.env"
+
+echo "Starting the daemon (proxy, audit log, approval API, mock API, local git)"
+sudo -n "$BIN" --state "$STATE" daemon \
+  --policy "$ROOT/policies/demo.yaml" \
+  --secrets "$STATE/secrets.env" \
+  --api 127.0.0.1:17331 \
+  --backend docker \
+  > "$STATE/daemon.log" 2>&1 &
+echo $! > "$STATE/daemon.pid"
+
+ready=0
+i=0
+while [ "$i" -lt 50 ]; do
+  if [ -f "$STATE/endpoint.json" ]; then
+    sudo chmod a+rX "$STATE" 2>/dev/null || true
+    sudo chmod a+r "$STATE/endpoint.json" "$STATE/audit.jsonl" "$STATE/ca.crt" 2>/dev/null || true
+  fi
+  if "$BIN" --state "$STATE" health >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  i=$((i + 1))
+  sleep 0.2
+done
+if [ "$ready" -ne 1 ]; then
+  echo "daemon did not become ready"
+  cat "$STATE/daemon.log" || true
+  exit 1
+fi
+
+START=$(date +%s)
+echo "Running the sandbox"
+"$BIN" --state "$STATE" run \
+  --image exeat-demo:local \
+  --mount "$ROOT/demo/inside.sh:/demo/inside.sh:ro" \
+  -- sh /demo/inside.sh > "$STATE/sandbox.log" 2>&1 &
+RUN_PID=$!
+
+inspected=0
+i=0
+while [ "$i" -lt 50 ]; do
+  CID=$(sudo docker ps -q --filter name=exeat | head -n 1 || true)
+  if [ -n "$CID" ]; then
+    sudo docker inspect "$CID" > "$STATE/inspect.json"
+    inspected=1
+    break
+  fi
+  i=$((i + 1))
+  sleep 0.2
+done
+
+approve_one() {
+  decision=$1
+  i=0
+  while [ "$i" -lt 80 ]; do
+    line=$("$BIN" --state "$STATE" approvals | awk -F '\t' '/git push/ { print $1; exit }')
+    if [ -n "$line" ]; then
+      "$BIN" --state "$STATE" "$decision" "$line"
+      return 0
+    fi
+    i=$((i + 1))
+    sleep 0.25
+  done
+  echo "timed out waiting to $decision a git push"
+  cat "$STATE/sandbox.log" || true
+  echo "---- daemon ----"
+  cat "$STATE/daemon.log" || true
+  return 1
+}
+
+approve_one approve
+approve_one deny
+set +e
+wait "$RUN_PID"
+run_code=$?
+set -e
+if [ "$run_code" -ne 0 ]; then
+  echo "sandbox command failed ($run_code)"
+  cat "$STATE/sandbox.log" || true
+  echo "---- daemon ----"
+  cat "$STATE/daemon.log" || true
+  exit "$run_code"
+fi
+
+echo "Checking the sandbox output and the audit log"
+grep -q "EXEAT_DEMO_DIRECT_BLOCKED" "$STATE/sandbox.log"
+grep -q "EXEAT_DEMO_EXAMPLE_BLOCKED" "$STATE/sandbox.log"
+grep -q '"auth":"accepted"' "$STATE/sandbox.log"
+grep -q "EXEAT_DEMO_PUSH1_OK" "$STATE/sandbox.log"
+grep -q "EXEAT_DEMO_PUSH2_DENIED" "$STATE/sandbox.log"
+grep -q "exeat-placeholder-demo" "$STATE/sandbox.log"
+if grep -q "$REAL_KEY" "$STATE/sandbox.log"; then
+  echo "real key leaked into the sandbox log"
+  exit 1
+fi
+if [ "$inspected" -eq 1 ] && grep -q "$REAL_KEY" "$STATE/inspect.json"; then
+  echo "real key leaked into docker inspect"
+  exit 1
+fi
+
+AUDIT=$(python3 - "$STATE/endpoint.json" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1]))["audit"])
+PY
+)
+python3 - "$AUDIT" "$REAL_KEY" <<'PY'
+import json, sys
+path, real = sys.argv[1], sys.argv[2]
+text = open(path).read()
+events = [json.loads(line) for line in text.splitlines() if line.strip()]
+assert real not in text, "real key leaked into the audit log"
+assert any(e.get("decision") == "deny" and e.get("host") == "example.com" for e in events)
+assert any(e.get("decision") == "allow" and e.get("secret_injected") is True for e in events)
+assert any(e.get("decision") == "ask" and e.get("command") == "git push" for e in events)
+assert any(e.get("decision") == "approve" for e in events)
+assert any(e.get("decision") == "deny" and e.get("command") == "git push" for e in events)
+print(f"audit ok ({len(events)} events)")
+PY
+
+END=$(date +%s)
+echo "Demo passed in $((END - START)) seconds. Log: $STATE/sandbox.log"

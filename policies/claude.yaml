@@ -1,0 +1,51 @@
+# Policy for Claude Code. The real ANTHROPIC_API_KEY stays on the host.
+# Inside the sandbox that variable holds a generated exeat placeholder.
+version: 1
+default: deny
+agents:
+  claude:
+    image: exeat-claude:local
+    command: ["claude"]
+    secrets: ["anthropic"]
+    description: Claude Code CLI
+secrets:
+  - id: anthropic
+    env: ANTHROPIC_API_KEY
+    header: x-api-key
+    hosts: ["api.anthropic.com"]
+hosts:
+  - host: api.anthropic.com
+    action: allow
+    secret: anthropic
+    methods: ["GET", "POST", "HEAD"]
+  - host: registry.npmjs.org
+    action: allow
+    methods: ["GET", "HEAD"]
+  - host: registry.yarnpkg.com
+    action: allow
+    methods: ["GET", "HEAD"]
+  - host: pypi.org
+    action: allow
+    methods: ["GET", "HEAD"]
+  - host: files.pythonhosted.org
+    action: allow
+    methods: ["GET", "HEAD"]
+  - host: github.com
+    action: allow
+    mitm: true
+    routes:
+      - suffix: /git-receive-pack
+        action: ask
+        label: git push
+  - host: "*.githubusercontent.com"
+    action: allow
+    methods: ["GET", "HEAD"]
+commands:
+  - argv0: git
+    args_prefix: ["push"]
+    action: ask
+    label: git push
+  - argv0: git
+    args_prefix: ["push", "--force"]
+    action: deny
+    label: git push --force

@@ -1,0 +1,5 @@
+/target
+/state
+**/*.log
+.DS_Store
+demo/work/

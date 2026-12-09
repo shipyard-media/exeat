@@ -1,0 +1,10 @@
+# Strict default: nothing leaves the sandbox until a host is listed.
+version: 1
+default: deny
+secrets: []
+hosts: []
+commands:
+  - argv0: git
+    args_prefix: ["push"]
+    action: ask
+    label: git push

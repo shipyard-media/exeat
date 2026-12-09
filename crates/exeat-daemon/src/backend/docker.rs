@@ -1,0 +1,277 @@
+use super::{Backend, Mount, NetworkInfo, SandboxSpec};
+use anyhow::{anyhow, Context, Result};
+use serde_json::Value;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+pub struct DockerBackend {
+    bin: String,
+    sudo: bool,
+}
+
+impl DockerBackend {
+    pub fn detect() -> Self {
+        if command_ok("docker", &["info"]) {
+            Self { bin: "docker".into(), sudo: false }
+        } else if command_ok("sudo", &["-n", "docker", "info"]) {
+            Self { bin: "docker".into(), sudo: true }
+        } else if command_ok("podman", &["info"]) {
+            Self { bin: "podman".into(), sudo: false }
+        } else {
+            Self { bin: "docker".into(), sudo: true }
+        }
+    }
+
+    fn command(&self) -> Command {
+        if self.sudo {
+            let mut cmd = Command::new("sudo");
+            cmd.arg("-n").arg(&self.bin);
+            cmd
+        } else {
+            Command::new(&self.bin)
+        }
+    }
+}
+
+impl Backend for DockerBackend {
+    fn name(&self) -> &str {
+        &self.bin
+    }
+
+    fn tested(&self) -> bool {
+        self.bin == "docker"
+    }
+
+    fn ensure_network(&self, name: &str) -> Result<NetworkInfo> {
+        let _ = self.command().args(["network", "rm", name]).output();
+        let create = self
+            .command()
+            .args(["network", "create", "--ipv6=false", name])
+            .output()
+            .context("create network")?;
+        if !create.status.success() {
+            return Err(anyhow!(
+                "network create failed: {}",
+                String::from_utf8_lossy(&create.stderr)
+            ));
+        }
+        let inspect = self
+            .command()
+            .args(["network", "inspect", name, "-f", "{{json .IPAM.Config}}"])
+            .output()
+            .context("inspect network")?;
+        if !inspect.status.success() {
+            return Err(anyhow!(
+                "network inspect failed: {}",
+                String::from_utf8_lossy(&inspect.stderr)
+            ));
+        }
+        let value: Value = serde_json::from_str(String::from_utf8_lossy(&inspect.stdout).trim())
+            .context("parse network inspect")?;
+        let config = value
+            .as_array()
+            .and_then(|items| items.first())
+            .ok_or_else(|| anyhow!("network has no IPAM config"))?;
+        Ok(NetworkInfo {
+            name: name.into(),
+            subnet: config
+                .get("Subnet")
+                .and_then(|item| item.as_str())
+                .ok_or_else(|| anyhow!("network subnet missing"))?
+                .to_string(),
+            gateway: config
+                .get("Gateway")
+                .and_then(|item| item.as_str())
+                .ok_or_else(|| anyhow!("network gateway missing"))?
+                .to_string(),
+        })
+    }
+
+    fn remove_network(&self, name: &str) -> Result<()> {
+        let _ = self.command().args(["network", "rm", name]).output();
+        Ok(())
+    }
+
+    fn run(&self, spec: &SandboxSpec) -> Result<String> {
+        validate_spec(spec)?;
+        let mut args = run_args(spec);
+        let output = self.command().args(&args).output().context("container run")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            if stderr.contains("sysctl") || stderr.contains("disable_ipv6") {
+                if let Some(pos) = args.iter().position(|arg| arg == "--sysctl") {
+                    args.drain(pos..pos + 2);
+                }
+                let output = self.command().args(&args).output().context("container run retry")?;
+                if !output.status.success() {
+                    return Err(anyhow!(
+                        "container run failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    ));
+                }
+                return parse_id(&output.stdout);
+            }
+            return Err(anyhow!("container run failed: {stderr}"));
+        }
+        parse_id(&output.stdout)
+    }
+
+    fn logs_to_file(&self, container_id: &str, log_path: &Path) -> Result<std::process::Child> {
+        if let Some(parent) = log_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::File::create(log_path)?;
+        let err = file.try_clone()?;
+        self.command()
+            .args(["logs", "-f", container_id])
+            .stdout(Stdio::from(file))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .context("container logs")
+    }
+
+    fn wait(&self, container_id: &str) -> Result<i32> {
+        let output = self
+            .command()
+            .args(["wait", container_id])
+            .output()
+            .context("container wait")?;
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<i32>()
+            .context("parse container wait status")
+    }
+
+    fn remove(&self, container_id: &str) -> Result<()> {
+        let _ = self.command().args(["rm", "-f", container_id]).output();
+        Ok(())
+    }
+}
+
+pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
+    let mut args = vec![
+        "run".into(),
+        "-d".into(),
+        "--name".into(),
+        spec.name.clone(),
+        "--network".into(),
+        spec.network.clone(),
+        "--cap-drop".into(),
+        "ALL".into(),
+        "--security-opt".into(),
+        "no-new-privileges:true".into(),
+        "--pids-limit".into(),
+        "256".into(),
+        "--memory".into(),
+        "512m".into(),
+        "--read-only".into(),
+        "--tmpfs".into(),
+        "/tmp:rw,nosuid,mode=1777,size=64m".into(),
+        "--tmpfs".into(),
+        "/work:rw,nosuid,mode=1777,size=128m".into(),
+        "--user".into(),
+        "65534:65534".into(),
+        "-w".into(),
+        "/work".into(),
+        "--sysctl".into(),
+        "net.ipv6.conf.all.disable_ipv6=1".into(),
+    ];
+    if let Some(dns) = &spec.dns {
+        args.push("--dns".into());
+        args.push(dns.clone());
+    }
+    for (key, value) in &spec.env {
+        args.push("-e".into());
+        args.push(format!("{key}={value}"));
+    }
+    for mount in &spec.mounts {
+        let mode = if mount.readonly { "ro" } else { "rw" };
+        args.push("-v".into());
+        args.push(format!("{}:{}:{mode}", mount.source.display(), mount.target));
+    }
+    args.push(spec.image.clone());
+    args.extend(spec.command.iter().cloned());
+    args
+}
+
+pub fn validate_spec(spec: &SandboxSpec) -> Result<()> {
+    for (key, value) in &spec.env {
+        ensure_clean(key, &spec.forbidden_substrings)?;
+        ensure_clean(value, &spec.forbidden_substrings)?;
+    }
+    for mount in &spec.mounts {
+        validate_mount(mount, &spec.forbidden_substrings)?;
+    }
+    for arg in &spec.command {
+        ensure_clean(arg, &spec.forbidden_substrings)?;
+    }
+    Ok(())
+}
+
+fn validate_mount(mount: &Mount, forbidden: &[String]) -> Result<()> {
+    let source = mount.source.display().to_string();
+    if source.contains("docker.sock") || source.contains("podman.sock") {
+        return Err(anyhow!("refusing to mount a container engine socket"));
+    }
+    if mount.target.ends_with("/ca.key") || mount.target.ends_with("/secrets.env") {
+        return Err(anyhow!("refusing to mount host secret material into the sandbox"));
+    }
+    ensure_clean(&source, forbidden)
+}
+
+fn ensure_clean(value: &str, forbidden: &[String]) -> Result<()> {
+    for needle in forbidden {
+        if !needle.is_empty() && value.contains(needle) {
+            return Err(anyhow!(
+                "refusing to pass a real secret into the sandbox environment or mounts"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_id(stdout: &[u8]) -> Result<String> {
+    let id = String::from_utf8_lossy(stdout).trim().to_string();
+    if id.is_empty() {
+        Err(anyhow!("container runtime returned an empty id"))
+    } else {
+        Ok(id)
+    }
+}
+
+fn command_ok(bin: &str, args: &[&str]) -> bool {
+    Command::new(bin)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_secret_in_the_sandbox_env() {
+        let spec = SandboxSpec {
+            name: "exeat-sbx".into(),
+            image: "alpine:3.20".into(),
+            network: "exeat-net".into(),
+            dns: None,
+            env: vec![("DEMO_API_KEY".into(), "demo-real-key-not-in-sandbox".into())],
+            mounts: vec![],
+            command: vec!["true".into()],
+            forbidden_substrings: vec!["demo-real-key-not-in-sandbox".into()],
+        };
+        assert!(validate_spec(&spec).is_err());
+        let args = run_args(&SandboxSpec {
+            env: vec![("DEMO_API_KEY".into(), "exeat-placeholder-demo".into())],
+            ..spec
+        });
+        let joined = args.join(" ");
+        assert!(joined.contains("exeat-placeholder-demo"));
+        assert!(!joined.contains("demo-real-key-not-in-sandbox"));
+    }
+}

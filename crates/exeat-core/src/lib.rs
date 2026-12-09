@@ -1,0 +1,44 @@
+//! Core library for the sandbox.
+//!
+//! This crate is the stable boundary a future Mac app can link. It parses
+//! policy, decides allow / deny / ask, plans credential injection, and defines
+//! the audit and approval records. It does not open sockets, talk to a
+//! container runtime, or hold real secret values except when a caller passes
+//! them into [`rewrite_headers`] for one planned injection.
+//!
+//! A later `exeat-ffi` crate can wrap [`load_policy_str`], [`decide_network`],
+//! and [`decide_command`] in a C ABI (JSON in, JSON out) without pulling the
+//! daemon into the app process. See `docs/ARCHITECTURE.md`.
+
+#![forbid(unsafe_code)]
+
+pub mod approval;
+pub mod audit;
+pub mod brand;
+pub mod decide;
+pub mod error;
+pub mod guest;
+pub mod policy;
+pub mod redact;
+
+pub use approval::{Approval, ApprovalState, Inbox, InboxError};
+pub use audit::AuditEvent;
+pub use brand::NAME;
+pub use decide::{
+    decide_command, decide_network, expected_presented, outgoing_credential, rewrite_headers,
+    CommandRequest, Decision, NetworkRequest, PlannedInjection,
+};
+pub use error::{Error, Result};
+pub use guest::{environment_contains_secret, guest_environment, GuestEndpoints};
+pub use policy::{load_policy_str, Action, Policy, SecretRule, Session};
+pub use redact::redact;
+
+use std::fs;
+use std::path::Path;
+
+pub fn load_policy_file(path: &Path) -> Result<Policy> {
+    let text = fs::read_to_string(path).map_err(|e| Error::new(format!("read {}: {e}", path.display())))?;
+    let mut policy = load_policy_str(&text)?;
+    policy.source = Some(path.display().to_string());
+    Ok(policy)
+}

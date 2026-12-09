@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/exeat-core",
+    "crates/exeat-daemon",
+    "crates/exeat-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+authors = ["a software engineer"]

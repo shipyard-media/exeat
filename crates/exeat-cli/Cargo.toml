@@ -1,0 +1,18 @@
+[package]
+name = "exeat-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "Command line for the exeat sandbox"
+
+[[bin]]
+name = "exeat"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+exeat-core = { path = "../exeat-core" }
+exeat-daemon = { path = "../exeat-daemon" }
+serde_json = "1"

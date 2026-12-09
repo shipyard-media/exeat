@@ -1,0 +1,626 @@
+use crate::ca::install_crypto;
+use crate::httpx::{
+    encode_request, hop_by_hop, host_header_name, read_http_response, redact_http_response,
+    response_bytes, split_absolute_url, split_host_port, text_response, write_response, HttpRequest,
+    IoBuf, MAX_BODY_BYTES,
+};
+use crate::state::{Shared, Upstream};
+use anyhow::{anyhow, Context, Result};
+use exeat_core::{
+    decide_network, rewrite_headers, Approval, ApprovalState, AuditEvent, Decision, NetworkRequest,
+    NAME,
+};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConnection, StreamOwned};
+use std::io::Write;
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+static CLIENT: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+
+pub fn proxy_loop(listener: TcpListener, ctx: Arc<Shared>, shutdown: Arc<AtomicBool>) {
+    listener.set_nonblocking(true).ok();
+    while !shutdown.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let ctx = Arc::clone(&ctx);
+                thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                    if let Err(err) = handle_client(stream, ctx) {
+                        eprintln!("{NAME} proxy: {err:#}");
+                    }
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => thread::sleep(Duration::from_millis(40)),
+        }
+    }
+}
+
+fn handle_client(mut stream: TcpStream, ctx: Arc<Shared>) -> Result<()> {
+    let mut io = IoBuf::new(stream.try_clone()?);
+    let request = io.read_request()?;
+    stream.set_read_timeout(None).ok();
+    if request.method.eq_ignore_ascii_case("CONNECT") {
+        handle_connect(stream, &request, &ctx)
+    } else {
+        stream.write_all(&dispatch_absolute(&ctx, &request))?;
+        stream.flush()?;
+        let _ = stream.shutdown(Shutdown::Both);
+        Ok(())
+    }
+}
+
+fn handle_connect(mut stream: TcpStream, request: &HttpRequest, ctx: &Shared) -> Result<()> {
+    let (host, port) = split_host_port(&request.target, 443)?;
+    let empty = Vec::new();
+    let decision = decide_network(
+        &ctx.policy,
+        &ctx.session,
+        &NetworkRequest {
+            destination_host: &host,
+            destination_port: port,
+            method: "CONNECT",
+            path: "",
+            host_header: None,
+            headers: &empty,
+        },
+    );
+    let opened = match &decision {
+        Decision::Deny { reason } => {
+            record(ctx, "deny", &host, "", "CONNECT", reason, false, None, None);
+            write_response(&mut stream, &text_response(403, "Forbidden", reason))?;
+            return Ok(());
+        }
+        Decision::Ask {
+            label,
+            reason,
+            mitm,
+            upstream,
+        } => match wait_approval(ctx, label, reason, &host, "", "CONNECT") {
+            Ok(id) => Some((id, *mitm, upstream.clone())),
+            Err(response) => {
+                write_response(&mut stream, &response)?;
+                return Ok(());
+            }
+        },
+        Decision::Allow { mitm, upstream, .. } => Some((None, *mitm, upstream.clone())),
+    };
+    let Some((approval_id, mitm, _upstream)) = opened else {
+        return Ok(());
+    };
+    stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+    stream.flush()?;
+    if !mitm {
+        match connect_public(&host, port) {
+            Ok(remote) => {
+                record(ctx, "allow", &host, "", "CONNECT", "tunnel", false, approval_id, None);
+                tunnel(stream, remote);
+            }
+            Err(err) => record(
+                ctx,
+                "deny",
+                &host,
+                "",
+                "CONNECT",
+                &format!("upstream dial failed: {err}"),
+                false,
+                approval_id,
+                None,
+            ),
+        }
+        return Ok(());
+    }
+    let config = ctx.ca.server_config(&host)?;
+    let connection = ServerConnection::new(config).map_err(|err| anyhow!("tls server: {err}"))?;
+    let mut tls = StreamOwned::new(connection, stream);
+    let mut io = IoBuf::new(&mut tls);
+    let inner = match io.read_request() {
+        Ok(inner) => inner,
+        Err(err) => {
+            record(
+                ctx,
+                "deny",
+                &host,
+                "",
+                "CONNECT",
+                &format!("mitm read failed: {err}"),
+                false,
+                approval_id,
+                None,
+            );
+            return Ok(());
+        }
+    };
+    let bytes = dispatch_origin(ctx, &host, port, &inner);
+    io.stream.write_all(&bytes)?;
+    io.stream.flush()?;
+    Ok(())
+}
+
+fn dispatch_absolute(ctx: &Shared, request: &HttpRequest) -> Vec<u8> {
+    let (host, port, path, query, https) = match split_absolute_url(&request.target) {
+        Ok(parts) => parts,
+        Err(err) => return response_bytes(&text_response(400, "Bad Request", &err.to_string())),
+    };
+    let header_name = request.header("host").map(host_header_name);
+    let headers = request.lower_headers();
+    let decision = decide_network(
+        &ctx.policy,
+        &ctx.session,
+        &NetworkRequest {
+            destination_host: &host,
+            destination_port: port,
+            method: &request.method,
+            path: &path,
+            host_header: header_name.as_deref(),
+            headers: &headers,
+        },
+    );
+    finish(
+        ctx,
+        decision,
+        &host,
+        port,
+        &path,
+        &query,
+        https,
+        &request.method,
+        headers,
+        &request.body,
+    )
+}
+
+fn dispatch_origin(ctx: &Shared, host: &str, port: u16, request: &HttpRequest) -> Vec<u8> {
+    let (path, query) = match request.target.split_once('?') {
+        Some((path, query)) => (path.to_string(), query.to_string()),
+        None => (request.target.clone(), String::new()),
+    };
+    let header_name = request.header("host").map(host_header_name);
+    let headers = request.lower_headers();
+    let decision = decide_network(
+        &ctx.policy,
+        &ctx.session,
+        &NetworkRequest {
+            destination_host: host,
+            destination_port: port,
+            method: &request.method,
+            path: &path,
+            host_header: header_name.as_deref(),
+            headers: &headers,
+        },
+    );
+    finish(
+        ctx,
+        decision,
+        host,
+        port,
+        &path,
+        &query,
+        true,
+        &request.method,
+        headers,
+        &request.body,
+    )
+}
+
+fn finish(
+    ctx: &Shared,
+    decision: Decision,
+    host: &str,
+    port: u16,
+    path: &str,
+    query: &str,
+    https: bool,
+    method: &str,
+    headers: Vec<(String, String)>,
+    body: &[u8],
+) -> Vec<u8> {
+    match decision {
+        Decision::Deny { reason } => {
+            record(ctx, "deny", host, path, method, &reason, false, None, None);
+            response_bytes(&text_response(403, "Forbidden", &reason))
+        }
+        Decision::Ask {
+            label,
+            reason,
+            upstream,
+            ..
+        } => match wait_approval(ctx, &label, &reason, host, path, method) {
+            Ok(id) => forward_and_audit(
+                ctx, host, port, path, query, https, method, headers, body, upstream, false, id,
+                Some(label),
+            ),
+            Err(response) => response_bytes(&response),
+        },
+        Decision::Allow {
+            injections,
+            upstream,
+            label,
+            ..
+        } => {
+            let injected = !injections.is_empty();
+            let headers = if injections.is_empty() {
+                headers
+            } else {
+                let lookup = |id: &str| ctx.secrets.get(id);
+                match rewrite_headers(&headers, &injections, &lookup) {
+                    Ok(headers) => headers,
+                    Err(err) => {
+                        record(
+                            ctx,
+                            "deny",
+                            host,
+                            path,
+                            method,
+                            &err.to_string(),
+                            false,
+                            None,
+                            label.clone(),
+                        );
+                        return response_bytes(&text_response(
+                            502,
+                            "Bad Gateway",
+                            "credential injection failed",
+                        ));
+                    }
+                }
+            };
+            forward_and_audit(
+                ctx, host, port, path, query, https, method, headers, body, upstream, injected,
+                None, label,
+            )
+        }
+    }
+}
+
+fn forward_and_audit(
+    ctx: &Shared,
+    host: &str,
+    port: u16,
+    path: &str,
+    query: &str,
+    https: bool,
+    method: &str,
+    headers: Vec<(String, String)>,
+    body: &[u8],
+    upstream: Option<String>,
+    injected: bool,
+    approval_id: Option<String>,
+    label: Option<String>,
+) -> Vec<u8> {
+    match forward(
+        ctx,
+        host,
+        port,
+        path,
+        query,
+        https,
+        method,
+        &headers,
+        body,
+        upstream.as_deref(),
+    ) {
+        Ok(bytes) => {
+            record(
+                ctx,
+                "allow",
+                host,
+                path,
+                method,
+                if injected {
+                    "credential injected"
+                } else {
+                    "forwarded"
+                },
+                injected,
+                approval_id,
+                label,
+            );
+            redact_http_response(&bytes, &ctx.secrets.needles())
+        }
+        Err(err) => {
+            record(
+                ctx,
+                "deny",
+                host,
+                path,
+                method,
+                &format!("forward failed: {err}"),
+                false,
+                approval_id,
+                label,
+            );
+            response_bytes(&text_response(502, "Bad Gateway", "upstream request failed"))
+        }
+    }
+}
+
+fn wait_approval(
+    ctx: &Shared,
+    label: &str,
+    reason: &str,
+    host: &str,
+    path: &str,
+    method: &str,
+) -> std::result::Result<Option<String>, crate::httpx::HttpResponse> {
+    let id = rid("ap");
+    let approval = Approval {
+        id: id.clone(),
+        session_id: ctx.session.id.clone(),
+        label: label.to_string(),
+        detail: format!("{method} {path} host={host}"),
+        created: chrono::Utc::now().to_rfc3339(),
+        state: ApprovalState::Pending,
+    };
+    ctx.broker.submit(approval.clone());
+    record(
+        ctx,
+        "ask",
+        host,
+        path,
+        method,
+        reason,
+        false,
+        Some(id.clone()),
+        Some(label.to_string()),
+    );
+    ctx.events.publish(&approval);
+    eprintln!("{NAME}: approval {id} pending ({label})");
+    match ctx.broker.wait(&id, ctx.approval_timeout) {
+        Ok(ApprovalState::Approved) => {
+            if let Some(resolved) = ctx.broker.get(&id) {
+                ctx.audit_approval(&resolved, "approve", "human approved");
+            }
+            Ok(Some(id))
+        }
+        Ok(ApprovalState::Denied) => {
+            if let Some(resolved) = ctx.broker.get(&id) {
+                ctx.audit_approval(&resolved, "deny", "human denied");
+            }
+            record(
+                ctx,
+                "deny",
+                host,
+                path,
+                method,
+                "approval denied",
+                false,
+                Some(id),
+                Some(label.to_string()),
+            );
+            Err(text_response(403, "Forbidden", "approval denied"))
+        }
+        Ok(ApprovalState::Pending) | Err(_) => {
+            record(
+                ctx,
+                "deny",
+                host,
+                path,
+                method,
+                "approval timed out",
+                false,
+                Some(id),
+                Some(label.to_string()),
+            );
+            Err(text_response(403, "Forbidden", "approval timed out"))
+        }
+    }
+}
+
+fn forward(
+    ctx: &Shared,
+    host: &str,
+    port: u16,
+    path: &str,
+    query: &str,
+    https: bool,
+    method: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    hint: Option<&str>,
+) -> Result<Vec<u8>> {
+    let path_and_query = if query.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{query}")
+    };
+    let mut headers = headers.to_vec();
+    headers.retain(|(name, _)| !hop_by_hop(name) && !name.eq_ignore_ascii_case("content-length"));
+    if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("host")) {
+        let host_value = if port == 80 || port == 443 {
+            host.to_string()
+        } else {
+            format!("{host}:{port}")
+        };
+        headers.insert(0, ("host".into(), host_value));
+    }
+    let payload = encode_request(method, &path_and_query, &headers, body);
+    match upstream_for(ctx, host, hint)? {
+        Upstream::Git => {
+            let content_type = headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default();
+            crate::git::handle(&ctx.git_root, method, path, query, &content_type, body)
+        }
+        Upstream::Mock(addr) | Upstream::Loopback(addr) => exchange_clear(&payload, addr),
+        Upstream::Dial => {
+            if https {
+                exchange_tls(host, port, &payload)
+            } else {
+                exchange_clear(&payload, public_addr(host, port)?)
+            }
+        }
+    }
+}
+
+fn upstream_for(ctx: &Shared, host: &str, hint: Option<&str>) -> Result<Upstream> {
+    if let Some(hint) = hint {
+        if hint == "mock" {
+            return ctx
+                .upstreams
+                .get(host)
+                .cloned()
+                .ok_or_else(|| anyhow!("mock upstream is not running"));
+        }
+        if hint == "git" {
+            return Ok(Upstream::Git);
+        }
+        if let Some(addr) = loopback_hint(hint) {
+            return Ok(Upstream::Loopback(addr));
+        }
+        return Err(anyhow!("refusing upstream hint that is not loopback"));
+    }
+    if let Some(existing) = ctx.upstreams.get(host) {
+        return Ok(existing.clone());
+    }
+    Ok(Upstream::Dial)
+}
+
+fn loopback_hint(hint: &str) -> Option<SocketAddr> {
+    let rest = hint.strip_prefix("http://")?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (host, port) = split_host_port(authority, 80).ok()?;
+    if host != "127.0.0.1" && host != "localhost" {
+        return None;
+    }
+    Some(SocketAddr::new("127.0.0.1".parse().ok()?, port))
+}
+
+fn exchange_clear(payload: &[u8], addr: SocketAddr) -> Result<Vec<u8>> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+        .with_context(|| format!("connect {addr}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.write_all(payload)?;
+    stream.flush()?;
+    let _ = stream.shutdown(Shutdown::Write);
+    read_http_response(&mut stream, MAX_BODY_BYTES)
+}
+
+fn exchange_tls(host: &str, port: u16, payload: &[u8]) -> Result<Vec<u8>> {
+    let stream = TcpStream::connect_timeout(&public_addr(host, port)?, Duration::from_secs(10))?;
+    install_crypto();
+    let name = ServerName::try_from(host.to_string()).map_err(|_| anyhow!("bad server name"))?;
+    let conn = ClientConnection::new(client_config(), name).map_err(|err| anyhow!("tls client: {err}"))?;
+    let mut tls = StreamOwned::new(conn, stream);
+    tls.write_all(payload)?;
+    tls.flush()?;
+    read_http_response(&mut tls, MAX_BODY_BYTES)
+}
+
+fn connect_public(host: &str, port: u16) -> Result<TcpStream> {
+    TcpStream::connect_timeout(&public_addr(host, port)?, Duration::from_secs(10)).map_err(Into::into)
+}
+
+fn public_addr(host: &str, port: u16) -> Result<SocketAddr> {
+    let mut rejected = Vec::new();
+    for addr in (host, port)
+        .to_socket_addrs()
+        .with_context(|| format!("resolve {host}"))?
+    {
+        if !is_public(addr.ip()) {
+            rejected.push(addr.ip().to_string());
+            continue;
+        }
+        return Ok(addr);
+    }
+    Err(anyhow!(
+        "no public address for {host} (rejected {})",
+        rejected.join(",")
+    ))
+}
+
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let o = ip.octets();
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || ip.is_link_local()
+                || o[0] == 10
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || o[0] == 0)
+        }
+        IpAddr::V6(ip) => {
+            let o = ip.octets();
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (o[0] & 0xfe) == 0xfc
+                || (o[0] == 0xfe && (o[1] & 0xc0) == 0x80))
+        }
+    }
+}
+
+fn tunnel(mut client: TcpStream, mut remote: TcpStream) {
+    let Ok(mut from_client) = client.try_clone() else {
+        return;
+    };
+    let Ok(mut to_remote) = remote.try_clone() else {
+        return;
+    };
+    thread::spawn(move || {
+        let _ = std::io::copy(&mut from_client, &mut to_remote);
+        let _ = to_remote.shutdown(Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut remote, &mut client);
+    let _ = client.shutdown(Shutdown::Both);
+}
+
+fn record(
+    ctx: &Shared,
+    decision: &str,
+    host: &str,
+    path: &str,
+    method: &str,
+    reason: &str,
+    injected: bool,
+    approval_id: Option<String>,
+    command: Option<String>,
+) {
+    let mut event = AuditEvent::new(&ctx.session.id, decision, reason, "proxy");
+    event.host = Some(host.to_string());
+    if !path.is_empty() {
+        event.path = Some(path.to_string());
+    }
+    if !method.is_empty() {
+        event.method = Some(method.to_string());
+    }
+    event.secret_injected = injected;
+    event.approval_id = approval_id;
+    event.command = command;
+    ctx.audit.record(&event);
+    ctx.events.publish(&event);
+    eprintln!("{NAME}: {decision} host={host} method={method} path={path} injected={injected}");
+}
+
+fn rid(prefix: &str) -> String {
+    let token = exeat_core::policy::random_token(6).unwrap_or_else(|_| "x".repeat(12));
+    format!("{prefix}_{token}")
+}
+
+fn client_config() -> Arc<ClientConfig> {
+    CLIENT
+        .get_or_init(|| {
+            install_crypto();
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            Arc::new(
+                ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            )
+        })
+        .clone()
+}

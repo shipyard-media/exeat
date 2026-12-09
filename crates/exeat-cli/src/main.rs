@@ -1,0 +1,337 @@
+use anyhow::{anyhow, Context, Result};
+use exeat_core::NAME;
+use exeat_daemon::{serve, BackendChoice, ServeConfig};
+use serde_json::Value;
+use std::env;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::time::Duration;
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("{NAME}: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        print_usage();
+        return Ok(());
+    }
+    let state = take_state(&mut args);
+    match args.first().map(String::as_str) {
+        Some("version") => {
+            println!("{NAME} 0.1.0");
+            Ok(())
+        }
+        Some("daemon") => cmd_daemon(&args[1..], state),
+        Some("health") => {
+            println!("{}", api(&state, "GET", "/v1/health", None)?);
+            Ok(())
+        }
+        Some("approvals") => cmd_approvals(state),
+        Some("approve") => cmd_decision(state, args.get(1).map(String::as_str), true),
+        Some("deny") => cmd_decision(state, args.get(1).map(String::as_str), false),
+        Some("inbox") => cmd_inbox(state, args.iter().any(|arg| arg == "--once")),
+        Some("run") => cmd_run(state, &args[1..]),
+        Some("help") | Some("--help") | Some("-h") => {
+            print_usage();
+            Ok(())
+        }
+        Some(other) => Err(anyhow!("unknown command '{other}'")),
+        None => Ok(()),
+    }
+}
+
+fn print_usage() {
+    println!(
+        "\
+{NAME} — a sandbox for coding agents
+
+  {NAME} daemon --policy policies/claude.yaml --secrets ~/.{NAME}/secrets.env
+  {NAME} run claude
+  {NAME} run codex
+  {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
+  {NAME} inbox
+  {NAME} approvals
+  {NAME} approve <id>
+  {NAME} deny <id>
+  {NAME} health
+
+The product name is the constant exeat_core::NAME."
+    );
+}
+
+fn default_state() -> PathBuf {
+    env::var_os(format!("{}_STATE", exeat_core::brand::env_prefix()))
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(format!(".{NAME}"))))
+        .unwrap_or_else(|| PathBuf::from(format!(".{NAME}")))
+}
+
+fn take_state(args: &mut Vec<String>) -> PathBuf {
+    let mut state = default_state();
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--state" {
+            if let Some(value) = args.get(index + 1) {
+                state = PathBuf::from(value);
+                args.drain(index..index + 2);
+                continue;
+            }
+        }
+        index += 1;
+    }
+    state
+}
+
+fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
+    let mut policy = None;
+    let mut secrets = None;
+    let mut api_addr = "127.0.0.1:17331".to_string();
+    let mut backend = "docker".to_string();
+    let mut index = 0;
+    while index < args.len() {
+        let value = args.get(index + 1).map(String::as_str);
+        match args[index].as_str() {
+            "--policy" => policy = value.map(PathBuf::from),
+            "--secrets" => secrets = value.map(PathBuf::from),
+            "--api" => {
+                if let Some(value) = value {
+                    api_addr = value.to_string();
+                }
+            }
+            "--backend" => {
+                if let Some(value) = value {
+                    backend = value.to_string();
+                }
+            }
+            "--state" => {
+                if let Some(value) = value {
+                    state = PathBuf::from(value);
+                }
+            }
+            other => return Err(anyhow!("unknown daemon flag {other}")),
+        }
+        index += 2;
+    }
+    let backend = match backend.as_str() {
+        "docker" => BackendChoice::Docker,
+        "podman" => BackendChoice::Podman,
+        "apple" => BackendChoice::Apple,
+        other => return Err(anyhow!("unknown backend {other}")),
+    };
+    serve(ServeConfig {
+        policy_path: policy.ok_or_else(|| anyhow!("--policy is required"))?,
+        secrets_path: secrets,
+        state_dir: state,
+        api_addr: api_addr.parse().context("parse --api")?,
+        backend,
+        prepare_network: true,
+        approval_timeout: Duration::from_secs(120),
+    })
+}
+
+fn cmd_approvals(state: PathBuf) -> Result<()> {
+    let value = api(&state, "GET", "/v1/approvals", None)?;
+    let parsed: Value = serde_json::from_str(&value).unwrap_or(Value::Null);
+    let Some(items) = parsed.get("approvals").and_then(|item| item.as_array()) else {
+        println!("{value}");
+        return Ok(());
+    };
+    if items.is_empty() {
+        println!("no pending approvals");
+        return Ok(());
+    }
+    for item in items {
+        println!(
+            "{}\t{}\t{}",
+            item.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+            item.get("label").and_then(|v| v.as_str()).unwrap_or(""),
+            item.get("detail").and_then(|v| v.as_str()).unwrap_or("")
+        );
+    }
+    Ok(())
+}
+
+fn cmd_decision(state: PathBuf, id: Option<&str>, approve: bool) -> Result<()> {
+    let id = id.ok_or_else(|| anyhow!("missing approval id"))?;
+    let path = if approve {
+        format!("/v1/approvals/{id}/approve")
+    } else {
+        format!("/v1/approvals/{id}/deny")
+    };
+    println!("{}", api(&state, "POST", &path, Some("{}"))?);
+    Ok(())
+}
+
+fn cmd_inbox(state: PathBuf, once: bool) -> Result<()> {
+    loop {
+        let value = api(&state, "GET", "/v1/approvals", None)?;
+        let parsed: Value = serde_json::from_str(&value).unwrap_or(Value::Null);
+        let items = parsed
+            .get("approvals")
+            .and_then(|item| item.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if items.is_empty() {
+            println!("no pending approvals");
+        } else {
+            println!("pending approvals:");
+            for (index, item) in items.iter().enumerate() {
+                println!(
+                    "  [{}] {}  {}  {}",
+                    index + 1,
+                    item.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                    item.get("label").and_then(|v| v.as_str()).unwrap_or(""),
+                    item.get("detail").and_then(|v| v.as_str()).unwrap_or("")
+                );
+            }
+        }
+        if once {
+            return Ok(());
+        }
+        print!("[a]pprove first  [d]eny first  [r]efresh  [q]uit > ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        match line.trim() {
+            "q" => return Ok(()),
+            "a" | "d" if !items.is_empty() => {
+                let id = items[0].get("id").and_then(|v| v.as_str()).unwrap_or("");
+                cmd_decision(state.clone(), Some(id), line.trim() == "a")?;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn cmd_run(state: PathBuf, args: &[String]) -> Result<()> {
+    let mut image = None;
+    let mut agent = None;
+    let mut mounts = Vec::new();
+    let mut command = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--image" => {
+                image = args.get(index + 1).cloned();
+                index += 2;
+            }
+            "--mount" => {
+                if let Some(value) = args.get(index + 1) {
+                    mounts.push(value.clone());
+                }
+                index += 2;
+            }
+            "--" => {
+                command.extend(args[index + 1..].iter().cloned());
+                break;
+            }
+            other if other.starts_with('-') => return Err(anyhow!("unknown run flag {other}")),
+            other => {
+                agent = Some(other.to_string());
+                command.extend(args[index + 1..].iter().cloned());
+                break;
+            }
+        }
+    }
+    let mut mount_json = Vec::new();
+    for mount in mounts {
+        let mut parts = mount.split(':');
+        let source = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+        let mode = parts.next().unwrap_or("ro");
+        mount_json.push(serde_json::json!({
+            "source": source,
+            "target": target,
+            "readonly": mode != "rw",
+        }));
+    }
+    let body = if let Some(agent) = agent {
+        serde_json::json!({"agent": agent, "command": command, "mounts": mount_json})
+    } else {
+        let image = image.ok_or_else(|| anyhow!("--image or an agent name is required"))?;
+        if command.is_empty() {
+            return Err(anyhow!("command is required after --"));
+        }
+        serde_json::json!({"image": image, "command": command, "mounts": mount_json})
+    };
+    let value = api(&state, "POST", "/v1/sessions", Some(&body.to_string()))?;
+    let parsed: Value = serde_json::from_str(&value)?;
+    if parsed.get("error").is_some() {
+        return Err(anyhow!("{value}"));
+    }
+    let id = parsed
+        .get("id")
+        .and_then(|item| item.as_str())
+        .ok_or_else(|| anyhow!("session response missing id: {value}"))?;
+    let log_path = parsed
+        .get("log_path")
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .to_string();
+    println!("{NAME}: session {id}");
+    let mut offset = 0usize;
+    loop {
+        if !log_path.is_empty() {
+            if let Ok(bytes) = fs::read(&log_path) {
+                if bytes.len() > offset {
+                    let _ = std::io::stdout().write_all(&bytes[offset..]);
+                    let _ = std::io::stdout().flush();
+                    offset = bytes.len();
+                }
+            }
+        }
+        let status: Value = serde_json::from_str(&api(
+            &state,
+            "GET",
+            &format!("/v1/sessions/{id}"),
+            None,
+        )?)
+        .unwrap_or(Value::Null);
+        if status.get("status").and_then(|item| item.as_str()) == Some("exited") {
+            let code = status.get("exit_code").and_then(|item| item.as_i64()).unwrap_or(1);
+            if code != 0 {
+                return Err(anyhow!("sandbox exited {code}"));
+            }
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn api(state: &std::path::Path, method: &str, path: &str, body: Option<&str>) -> Result<String> {
+    let endpoint = fs::read_to_string(state.join("endpoint.json")).with_context(|| {
+        format!(
+            "read {} (is `{NAME} daemon` running?)",
+            state.join("endpoint.json").display()
+        )
+    })?;
+    let endpoint: Value = serde_json::from_str(&endpoint)?;
+    let api = endpoint
+        .get("api")
+        .and_then(|item| item.as_str())
+        .ok_or_else(|| anyhow!("endpoint.json has no api"))?;
+    let addr = api.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(addr).with_context(|| format!("connect {addr}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(150)))?;
+    let body = body.unwrap_or("");
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response)?;
+    let text = String::from_utf8_lossy(&response);
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    if !text.starts_with("HTTP/1.1 2") {
+        return Err(anyhow!("{body}"));
+    }
+    Ok(body)
+}

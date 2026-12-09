@@ -1,0 +1,709 @@
+use crate::error::{Error, Result};
+use crate::policy::{basename, host_matches, is_ip_host, Action, Policy, Session};
+use serde::Serialize;
+
+/// What the proxy should do with one network request.
+///
+/// Serialized JSON from this enum is the future C ABI payload. It never
+/// carries a real secret. [`PlannedInjection`] names the secret id; the daemon
+/// looks up the value and passes it to [`rewrite_headers`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+pub enum Decision {
+    Allow {
+        mitm: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        injections: Vec<PlannedInjection>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        upstream: Option<String>,
+        reason: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    Deny {
+        reason: String,
+    },
+    Ask {
+        label: String,
+        reason: String,
+        mitm: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        upstream: Option<String>,
+    },
+}
+
+impl Decision {
+    pub fn reason(&self) -> &str {
+        match self {
+            Decision::Allow { reason, .. } => reason,
+            Decision::Deny { reason } => reason,
+            Decision::Ask { reason, .. } => reason,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlannedInjection {
+    pub secret_id: String,
+    pub header: String,
+    pub prefix: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NetworkRequest<'a> {
+    pub destination_host: &'a str,
+    pub destination_port: u16,
+    pub method: &'a str,
+    pub path: &'a str,
+    pub host_header: Option<&'a str>,
+    /// Header names must already be lowercased.
+    pub headers: &'a [(String, String)],
+}
+
+#[derive(Debug, Clone)]
+pub struct CommandRequest<'a> {
+    pub argv0: &'a str,
+    pub args: &'a [String],
+}
+
+pub fn expected_presented(prefix: &str, placeholder: &str) -> String {
+    format!("{prefix}{placeholder}")
+}
+
+pub fn outgoing_credential(prefix: &str, secret: &str) -> String {
+    format!("{prefix}{secret}")
+}
+
+/// Replace planned headers with real credentials.
+///
+/// `lookup` returns the real secret for an id. A missing secret fails closed.
+pub fn rewrite_headers(
+    headers: &[(String, String)],
+    injections: &[PlannedInjection],
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    let mut applied = vec![false; injections.len()];
+    for (name, value) in headers {
+        if let Some((idx, plan)) = injections
+            .iter()
+            .enumerate()
+            .find(|(_, plan)| plan.header.eq_ignore_ascii_case(name))
+        {
+            let real = lookup(&plan.secret_id).ok_or_else(|| {
+                Error::new(format!(
+                    "secret '{}' is not available on the host",
+                    plan.secret_id
+                ))
+            })?;
+            out.push((plan.header.clone(), outgoing_credential(&plan.prefix, &real)));
+            applied[idx] = true;
+            let _ = value;
+        } else {
+            out.push((name.clone(), value.clone()));
+        }
+    }
+    for (idx, plan) in injections.iter().enumerate() {
+        if applied[idx] {
+            continue;
+        }
+        let real = lookup(&plan.secret_id).ok_or_else(|| {
+            Error::new(format!(
+                "secret '{}' is not available on the host",
+                plan.secret_id
+            ))
+        })?;
+        out.push((plan.header.clone(), outgoing_credential(&plan.prefix, &real)));
+    }
+    Ok(out)
+}
+
+pub fn decide_network(policy: &Policy, session: &Session, req: &NetworkRequest<'_>) -> Decision {
+    let host = req
+        .destination_host
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let method = req.method.to_ascii_uppercase();
+
+    if let Some(header_host) = req.host_header {
+        let header_host = header_host
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !header_host.is_empty() && header_host != host {
+            return Decision::Deny {
+                reason: format!("host header '{header_host}' does not match destination '{host}'"),
+            };
+        }
+    }
+
+    if is_ip_host(&host) {
+        return match policy.hosts.iter().find(|rule| rule.host == host) {
+            Some(rule) if rule.action == Action::Allow => Decision::Allow {
+                mitm: rule.mitm,
+                injections: Vec::new(),
+                upstream: rule.upstream.clone(),
+                reason: format!("allow listed ip {host}"),
+                label: None,
+            },
+            Some(rule) if rule.action == Action::Ask => Decision::Ask {
+                label: format!("connect {host}"),
+                reason: "ip literal requires approval".into(),
+                mitm: rule.mitm,
+                upstream: rule.upstream.clone(),
+            },
+            _ => Decision::Deny {
+                reason: format!("ip literal '{host}' is not allow-listed"),
+            },
+        };
+    }
+
+    let Some(rule) = best_host_rule(policy, &host) else {
+        return fallback_decision(policy, &host);
+    };
+
+    if rule.secret.is_some() && req.destination_port != 443 {
+        return Decision::Deny {
+            reason: format!(
+                "credential host '{host}' is only reachable on port 443 (got {})",
+                req.destination_port
+            ),
+        };
+    }
+
+    if !rule.methods.is_empty()
+        && !method.is_empty()
+        && method != "CONNECT"
+        && !rule.methods.iter().any(|item| item == &method)
+    {
+        return Decision::Deny {
+            reason: format!("method {method} is not allowed for {host}"),
+        };
+    }
+
+    let (action, label) = match best_route(rule, req.path, &method) {
+        Some(route) => (route.action, route.label.clone()),
+        None => (rule.action, String::new()),
+    };
+
+    if let Some(reason) =
+        placeholder_misuse(policy, session, rule.secret.as_deref(), &host, req.headers)
+    {
+        return Decision::Deny { reason };
+    }
+
+    // CONNECT has no application headers yet. Decide the host, then check
+    // credentials on the decrypted request.
+    if method == "CONNECT" {
+        return match action {
+            Action::Deny => Decision::Deny {
+                reason: format!("{host} is denied by policy"),
+            },
+            Action::Ask => Decision::Ask {
+                label: if label.is_empty() {
+                    format!("connect {host}")
+                } else {
+                    label
+                },
+                reason: format!("policy asks before contacting {host}"),
+                mitm: rule.mitm || rule.secret.is_some(),
+                upstream: rule.upstream.clone(),
+            },
+            Action::Allow => Decision::Allow {
+                mitm: rule.mitm || rule.secret.is_some(),
+                injections: Vec::new(),
+                upstream: rule.upstream.clone(),
+                reason: format!("intercept {host}"),
+                label: None,
+            },
+        };
+    }
+
+    match action {
+        Action::Deny => Decision::Deny {
+            reason: format!("{host} is denied by policy"),
+        },
+        Action::Ask => Decision::Ask {
+            label: if label.is_empty() {
+                format!("connect {host}")
+            } else {
+                label
+            },
+            reason: format!("policy asks before contacting {host}"),
+            mitm: rule.mitm || rule.secret.is_some(),
+            upstream: rule.upstream.clone(),
+        },
+        Action::Allow => {
+            if let Some(secret_id) = &rule.secret {
+                let Some(secret) = policy.secret(secret_id) else {
+                    return Decision::Deny {
+                        reason: format!("unknown secret '{secret_id}'"),
+                    };
+                };
+                let Some(placeholder) = session.placeholder(secret_id) else {
+                    return Decision::Deny {
+                        reason: format!("no placeholder for secret '{secret_id}'"),
+                    };
+                };
+                let expected = expected_presented(&secret.prefix, placeholder);
+                match header_value(req.headers, &secret.header) {
+                    Some(value) if value == expected => Decision::Allow {
+                        mitm: true,
+                        injections: vec![PlannedInjection {
+                            secret_id: secret_id.clone(),
+                            header: secret.header.clone(),
+                            prefix: secret.prefix.clone(),
+                        }],
+                        upstream: rule.upstream.clone(),
+                        reason: format!("allow {host} with credential injection"),
+                        label: None,
+                    },
+                    Some(_) => Decision::Deny {
+                        reason: format!("credential placeholder mismatch for secret '{secret_id}'"),
+                    },
+                    None => Decision::Deny {
+                        reason: format!("credential placeholder missing for secret '{secret_id}'"),
+                    },
+                }
+            } else {
+                Decision::Allow {
+                    mitm: rule.mitm,
+                    injections: Vec::new(),
+                    upstream: rule.upstream.clone(),
+                    reason: format!("allow {host}"),
+                    label: if label.is_empty() { None } else { Some(label) },
+                }
+            }
+        }
+    }
+}
+
+pub fn decide_command(policy: &Policy, req: &CommandRequest<'_>) -> Decision {
+    let argv0 = basename(req.argv0).to_ascii_lowercase();
+    let mut best: Option<&crate::policy::CommandRule> = None;
+    for rule in &policy.commands {
+        if rule.argv0 != argv0 || rule.args_prefix.len() > req.args.len() {
+            continue;
+        }
+        if rule
+            .args_prefix
+            .iter()
+            .zip(req.args.iter())
+            .all(|(want, got)| want == got)
+        {
+            let replace = match best {
+                None => true,
+                Some(current) => rule.args_prefix.len() >= current.args_prefix.len(),
+            };
+            if replace {
+                best = Some(rule);
+            }
+        }
+    }
+    match best {
+        None => Decision::Allow {
+            mitm: false,
+            injections: Vec::new(),
+            upstream: None,
+            reason: format!("no command rule for {argv0}"),
+            label: None,
+        },
+        Some(rule) => match rule.action {
+            Action::Allow => Decision::Allow {
+                mitm: false,
+                injections: Vec::new(),
+                upstream: None,
+                reason: format!("command {} allowed", rule.label),
+                label: Some(rule.label.clone()),
+            },
+            Action::Deny => Decision::Deny {
+                reason: format!("command {} is denied", rule.label),
+            },
+            Action::Ask => Decision::Ask {
+                label: rule.label.clone(),
+                reason: format!("policy asks before {}", rule.label),
+                mitm: false,
+                upstream: None,
+            },
+        },
+    }
+}
+
+fn fallback_decision(policy: &Policy, host: &str) -> Decision {
+    match policy.fallback {
+        Action::Allow => Decision::Allow {
+            mitm: false,
+            injections: Vec::new(),
+            upstream: None,
+            reason: format!("default allow for {host}"),
+            label: None,
+        },
+        Action::Ask => Decision::Ask {
+            label: format!("connect {host}"),
+            reason: format!("default ask for {host}"),
+            mitm: false,
+            upstream: None,
+        },
+        Action::Deny => Decision::Deny {
+            reason: format!("{host} is not on the allow list"),
+        },
+    }
+}
+
+fn best_host_rule<'a>(policy: &'a Policy, host: &str) -> Option<&'a crate::policy::HostRule> {
+    policy.hosts.iter().find(|rule| rule.host == host).or_else(|| {
+        policy
+            .hosts
+            .iter()
+            .filter(|rule| rule.host.starts_with("*.") && host_matches(&rule.host, host))
+            .min_by_key(|rule| std::cmp::Reverse(rule.host.len()))
+    })
+}
+
+fn best_route<'a>(
+    rule: &'a crate::policy::HostRule,
+    path: &str,
+    method: &str,
+) -> Option<&'a crate::policy::RouteRule> {
+    let mut best = None;
+    let mut best_score = -1isize;
+    for route in &rule.routes {
+        if !route.methods.is_empty()
+            && !method.is_empty()
+            && method != "CONNECT"
+            && !route.methods.iter().any(|item| item == method)
+        {
+            continue;
+        }
+        let score = if !route.suffix.is_empty() && path.ends_with(&route.suffix) {
+            route.suffix.len() as isize
+        } else if !route.prefix_path.is_empty() && path.starts_with(&route.prefix_path) {
+            route.prefix_path.len() as isize
+        } else {
+            -1
+        };
+        if score > best_score {
+            best = Some(route);
+            best_score = score;
+        }
+    }
+    best
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+fn placeholder_misuse(
+    policy: &Policy,
+    session: &Session,
+    bound_secret: Option<&str>,
+    host: &str,
+    headers: &[(String, String)],
+) -> Option<String> {
+    for secret in &policy.secrets {
+        let Some(placeholder) = session.placeholder(&secret.id) else {
+            continue;
+        };
+        if placeholder.is_empty() {
+            continue;
+        }
+        let expected = expected_presented(&secret.prefix, placeholder);
+        let bound = bound_secret == Some(secret.id.as_str())
+            && secret.hosts.iter().any(|pattern| host_matches(pattern, host));
+        for (name, value) in headers {
+            if !value_carries_placeholder(value, placeholder, &expected) {
+                continue;
+            }
+            if bound && name.eq_ignore_ascii_case(&secret.header) && value == &expected {
+                continue;
+            }
+            return Some(format!(
+                "credential placeholder for '{}' was presented to {host} in a header that is not the bound credential",
+                secret.id
+            ));
+        }
+    }
+    None
+}
+
+fn value_carries_placeholder(value: &str, placeholder: &str, expected: &str) -> bool {
+    value == expected || value == placeholder || value.contains(placeholder)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::load_policy_str;
+
+    fn policy() -> (Policy, Session) {
+        let yaml = r#"
+version: 1
+default: deny
+secrets:
+  - id: demo
+    env: DEMO_API_KEY
+    header: authorization
+    prefix: "Bearer "
+    placeholder: exeat-placeholder-demo
+    hosts: ["api.demo.exeat.test"]
+  - id: anthropic
+    env: ANTHROPIC_API_KEY
+    header: x-api-key
+    placeholder: exeat-placeholder-anthropic
+    hosts: ["api.anthropic.com"]
+hosts:
+  - host: api.demo.exeat.test
+    action: allow
+    secret: demo
+    upstream: mock
+  - host: api.anthropic.com
+    action: allow
+    secret: anthropic
+  - host: registry.npmjs.org
+    action: allow
+    methods: ["GET", "HEAD"]
+  - host: github.com
+    action: allow
+    mitm: true
+    routes:
+      - suffix: /git-receive-pack
+        action: ask
+        label: git push
+  - host: "*.githubusercontent.com"
+    action: allow
+  - host: git.demo.exeat.test
+    action: allow
+    upstream: git
+    routes:
+      - suffix: /git-receive-pack
+        action: ask
+        label: git push
+commands:
+  - argv0: git
+    args_prefix: ["push"]
+    action: ask
+    label: git push
+  - argv0: git
+    args_prefix: ["push", "--force"]
+    action: deny
+    label: git push --force
+"#;
+        let policy = load_policy_str(yaml).unwrap();
+        let session = Session::materialize(&policy, "ses_test").unwrap();
+        (policy, session)
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_ascii_lowercase(), (*v).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn denies_unknown_host_and_ip_literals() {
+        let (policy, session) = policy();
+        let empty = Vec::new();
+        let denied = decide_network(
+            &policy,
+            &session,
+            &NetworkRequest {
+                destination_host: "example.com",
+                destination_port: 443,
+                method: "CONNECT",
+                path: "",
+                host_header: None,
+                headers: &empty,
+            },
+        );
+        assert!(matches!(denied, Decision::Deny { .. }));
+        assert!(denied.reason().contains("not on the allow list"));
+        let ip = decide_network(
+            &policy,
+            &session,
+            &NetworkRequest {
+                destination_host: "1.2.3.4",
+                destination_port: 443,
+                method: "CONNECT",
+                path: "",
+                host_header: None,
+                headers: &empty,
+            },
+        );
+        assert!(matches!(ip, Decision::Deny { .. }));
+    }
+
+    #[test]
+    fn injects_only_when_placeholder_matches_bound_host() {
+        let (policy, session) = policy();
+        let good = headers(&[("authorization", "Bearer exeat-placeholder-demo")]);
+        let allow = decide_network(
+            &policy,
+            &session,
+            &NetworkRequest {
+                destination_host: "api.demo.exeat.test",
+                destination_port: 443,
+                method: "GET",
+                path: "/v1/ping",
+                host_header: Some("api.demo.exeat.test"),
+                headers: &good,
+            },
+        );
+        match allow {
+            Decision::Allow { injections, .. } => {
+                assert_eq!(injections.len(), 1);
+                assert_eq!(injections[0].secret_id, "demo");
+            }
+            other => panic!("expected allow, got {other:?}"),
+        }
+        let npm = headers(&[("authorization", "Bearer exeat-placeholder-demo")]);
+        let leaked = decide_network(
+            &policy,
+            &session,
+            &NetworkRequest {
+                destination_host: "registry.npmjs.org",
+                destination_port: 443,
+                method: "GET",
+                path: "/left-pad",
+                host_header: None,
+                headers: &npm,
+            },
+        );
+        assert!(matches!(leaked, Decision::Deny { .. }), "{leaked:?}");
+    }
+
+    #[test]
+    fn rewrite_swaps_only_the_planned_header() {
+        let headers = headers(&[
+            ("authorization", "Bearer exeat-placeholder-demo"),
+            ("accept", "application/json"),
+        ]);
+        let plan = vec![PlannedInjection {
+            secret_id: "demo".into(),
+            header: "authorization".into(),
+            prefix: "Bearer ".into(),
+        }];
+        let lookup = |id: &str| (id == "demo").then(|| "demo-real-key".to_string());
+        let out = rewrite_headers(&headers, &plan, &lookup).unwrap();
+        assert_eq!(out[0].1, "Bearer demo-real-key");
+        assert_eq!(out[1].1, "application/json");
+        let wrong = rewrite_headers(&headers, &[], &lookup).unwrap();
+        assert!(wrong.iter().all(|(_, value)| value != "Bearer demo-real-key"));
+    }
+
+    #[test]
+    fn git_push_path_asks_and_fetch_is_allowed() {
+        let (policy, session) = policy();
+        let empty = Vec::new();
+        let push = decide_network(
+            &policy,
+            &session,
+            &NetworkRequest {
+                destination_host: "git.demo.exeat.test",
+                destination_port: 80,
+                method: "POST",
+                path: "/repo.git/git-receive-pack",
+                host_header: Some("git.demo.exeat.test"),
+                headers: &empty,
+            },
+        );
+        match push {
+            Decision::Ask { label, .. } => assert_eq!(label, "git push"),
+            other => panic!("expected ask, got {other:?}"),
+        }
+        let fetch = decide_network(
+            &policy,
+            &session,
+            &NetworkRequest {
+                destination_host: "git.demo.exeat.test",
+                destination_port: 80,
+                method: "POST",
+                path: "/repo.git/git-upload-pack",
+                host_header: None,
+                headers: &empty,
+            },
+        );
+        assert!(matches!(fetch, Decision::Allow { .. }), "{fetch:?}");
+    }
+
+    #[test]
+    fn command_rules_distinguish_force_push() {
+        let (policy, _) = policy();
+        let push_args = vec!["push".into(), "origin".into(), "main".into()];
+        let push = decide_command(
+            &policy,
+            &CommandRequest {
+                argv0: "/usr/bin/git",
+                args: &push_args,
+            },
+        );
+        assert!(matches!(push, Decision::Ask { .. }));
+        let force_args = vec!["push".into(), "--force".into()];
+        let force = decide_command(
+            &policy,
+            &CommandRequest {
+                argv0: "git",
+                args: &force_args,
+            },
+        );
+        assert!(matches!(force, Decision::Deny { .. }), "{force:?}");
+    }
+
+    #[test]
+    fn host_header_mismatch_and_wrong_port_fail_closed() {
+        let (policy, session) = policy();
+        let good = headers(&[("authorization", "Bearer exeat-placeholder-demo")]);
+        let mismatch = decide_network(
+            &policy,
+            &session,
+            &NetworkRequest {
+                destination_host: "api.demo.exeat.test",
+                destination_port: 443,
+                method: "GET",
+                path: "/",
+                host_header: Some("evil.test"),
+                headers: &good,
+            },
+        );
+        assert!(matches!(mismatch, Decision::Deny { .. }));
+        let port = decide_network(
+            &policy,
+            &session,
+            &NetworkRequest {
+                destination_host: "api.demo.exeat.test",
+                destination_port: 80,
+                method: "GET",
+                path: "/",
+                host_header: None,
+                headers: &good,
+            },
+        );
+        assert!(matches!(port, Decision::Deny { .. }));
+    }
+
+    #[test]
+    fn decision_json_has_no_secret_value() {
+        let (policy, session) = policy();
+        let good = headers(&[("x-api-key", "exeat-placeholder-anthropic")]);
+        let decision = decide_network(
+            &policy,
+            &session,
+            &NetworkRequest {
+                destination_host: "api.anthropic.com",
+                destination_port: 443,
+                method: "POST",
+                path: "/v1/messages",
+                host_header: None,
+                headers: &good,
+            },
+        );
+        let json = serde_json::to_string(&decision).unwrap();
+        assert!(json.contains("anthropic"));
+        assert!(!json.contains("demo-real"));
+    }
+}

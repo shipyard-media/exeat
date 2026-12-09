@@ -1,0 +1,353 @@
+use crate::brand::placeholder_prefix;
+use crate::error::{Error, Result};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    Allow,
+    Deny,
+    Ask,
+}
+
+fn action_deny() -> Action {
+    Action::Deny
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretRule {
+    pub id: String,
+    /// Host environment variable that holds the real secret. The sandbox
+    /// receives a placeholder under this same name.
+    pub env: String,
+    /// Header the proxy rewrites, matched case-insensitively.
+    pub header: String,
+    /// Prepended to both the placeholder check and the outgoing value.
+    /// Use `"Bearer "` for Authorization bearer tokens.
+    #[serde(default)]
+    pub prefix: String,
+    /// When empty, a per-session placeholder is generated.
+    #[serde(default)]
+    pub placeholder: String,
+    pub hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteRule {
+    #[serde(default)]
+    pub suffix: String,
+    #[serde(default)]
+    pub prefix_path: String,
+    pub action: Action,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub methods: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostRule {
+    pub host: String,
+    pub action: Action,
+    /// When true, HTTPS is intercepted so the proxy can see the request.
+    /// Forced on when `secret` is set.
+    #[serde(default)]
+    pub mitm: bool,
+    #[serde(default)]
+    pub secret: Option<String>,
+    #[serde(default)]
+    pub methods: Vec<String>,
+    #[serde(default)]
+    pub routes: Vec<RouteRule>,
+    /// Daemon-interpreted upstream hint: `mock`, `git`, or `http://127.0.0.1:port`.
+    #[serde(default)]
+    pub upstream: Option<String>,
+    #[serde(default)]
+    pub allow_private: bool,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandRule {
+    pub argv0: String,
+    #[serde(default)]
+    pub args_prefix: Vec<String>,
+    pub action: Action,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentProfile {
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    #[serde(default = "one")]
+    pub version: u32,
+    #[serde(rename = "default", default = "action_deny")]
+    pub fallback: Action,
+    #[serde(default)]
+    pub agents: BTreeMap<String, AgentProfile>,
+    #[serde(default)]
+    pub secrets: Vec<SecretRule>,
+    #[serde(default)]
+    pub hosts: Vec<HostRule>,
+    #[serde(default)]
+    pub commands: Vec<CommandRule>,
+    #[serde(skip)]
+    pub source: Option<String>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+impl Policy {
+    pub fn secret(&self, id: &str) -> Option<&SecretRule> {
+        self.secrets.iter().find(|s| s.id == id)
+    }
+
+    pub fn agent(&self, name: &str) -> Option<&AgentProfile> {
+        self.agents.get(name).or_else(|| match name {
+            "claude-code" => self.agents.get("claude"),
+            "codex-cli" => self.agents.get("codex"),
+            _ => None,
+        })
+    }
+
+    pub fn normalize_and_validate(&mut self) -> Result<()> {
+        if self.version != 1 {
+            return Err(Error::new(format!(
+                "unsupported policy version {} (want 1)",
+                self.version
+            )));
+        }
+        let mut ids = BTreeSet::new();
+        for secret in &mut self.secrets {
+            if secret.id.is_empty() || !ids.insert(secret.id.clone()) {
+                return Err(Error::new(format!(
+                    "duplicate or empty secret id '{}'",
+                    secret.id
+                )));
+            }
+            if secret.env.is_empty() || secret.header.is_empty() {
+                return Err(Error::new(format!(
+                    "secret '{}' needs env and header",
+                    secret.id
+                )));
+            }
+            if secret.hosts.is_empty() {
+                return Err(Error::new(format!(
+                    "secret '{}' must list at least one host",
+                    secret.id
+                )));
+            }
+            secret.header = secret.header.to_ascii_lowercase();
+            for host in &mut secret.hosts {
+                *host = normalize_host(host)?;
+            }
+        }
+        let secret_hosts: Vec<(String, Vec<String>)> = self
+            .secrets
+            .iter()
+            .map(|secret| (secret.id.clone(), secret.hosts.clone()))
+            .collect();
+        let mut exact_hosts = BTreeSet::new();
+        for host in &mut self.hosts {
+            host.host = normalize_host(&host.host)?;
+            if host.secret.is_some() {
+                host.mitm = true;
+            }
+            if !host.host.starts_with("*.") && !exact_hosts.insert(host.host.clone()) {
+                return Err(Error::new(format!("duplicate host rule '{}'", host.host)));
+            }
+            if let Some(id) = &host.secret {
+                let Some((_, hosts)) = secret_hosts.iter().find(|(secret_id, _)| secret_id == id)
+                else {
+                    return Err(Error::new(format!(
+                        "host '{}' references unknown secret '{id}'",
+                        host.host
+                    )));
+                };
+                if !hosts.iter().any(|pattern| pattern == &host.host) {
+                    return Err(Error::new(format!(
+                        "secret '{id}' does not list host '{}'",
+                        host.host
+                    )));
+                }
+            }
+            for method in &mut host.methods {
+                *method = method.to_ascii_uppercase();
+            }
+            for route in &mut host.routes {
+                if route.suffix.is_empty() && route.prefix_path.is_empty() {
+                    return Err(Error::new(format!(
+                        "route on '{}' needs suffix or prefix_path",
+                        host.host
+                    )));
+                }
+                for method in &mut route.methods {
+                    *method = method.to_ascii_uppercase();
+                }
+                if route.label.is_empty() && route.action == Action::Ask {
+                    route.label = "approval required".to_string();
+                }
+            }
+        }
+        let mut commands = BTreeSet::new();
+        for command in &mut self.commands {
+            command.argv0 = basename(&command.argv0).to_ascii_lowercase();
+            if command.argv0.is_empty() {
+                return Err(Error::new("command rule missing argv0"));
+            }
+            if command.label.is_empty() {
+                command.label = format!("{} {}", command.argv0, command.args_prefix.join(" "));
+                command.label = command.label.trim().to_string();
+            }
+            let key = format!("{}:{:?}", command.argv0, command.args_prefix);
+            if !commands.insert(key) {
+                return Err(Error::new(format!(
+                    "duplicate command rule for {}",
+                    command.argv0
+                )));
+            }
+        }
+        for (name, agent) in &self.agents {
+            for id in &agent.secrets {
+                if self.secret(id).is_none() {
+                    return Err(Error::new(format!(
+                        "agent '{name}' references unknown secret '{id}'"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn load_policy_str(text: &str) -> Result<Policy> {
+    let mut policy: Policy =
+        serde_yaml::from_str(text).map_err(|e| Error::new(format!("policy YAML: {e}")))?;
+    policy.normalize_and_validate()?;
+    Ok(policy)
+}
+
+/// Per-session placeholder material. Real secrets are not stored here.
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub id: String,
+    /// secret id -> placeholder token (without prefix)
+    pub placeholders: BTreeMap<String, String>,
+}
+
+impl Session {
+    pub fn materialize(policy: &Policy, id: impl Into<String>) -> Result<Self> {
+        let mut placeholders = BTreeMap::new();
+        for secret in &policy.secrets {
+            let placeholder = if secret.placeholder.is_empty() {
+                format!("{}{}", placeholder_prefix(), random_token(16)?)
+            } else {
+                secret.placeholder.clone()
+            };
+            if placeholder.contains('\n') || placeholder.contains('\r') {
+                return Err(Error::new(format!(
+                    "placeholder for '{}' contains a newline",
+                    secret.id
+                )));
+            }
+            placeholders.insert(secret.id.clone(), placeholder);
+        }
+        Ok(Self {
+            id: id.into(),
+            placeholders,
+        })
+    }
+
+    pub fn placeholder(&self, secret_id: &str) -> Option<&str> {
+        self.placeholders.get(secret_id).map(String::as_str)
+    }
+}
+
+pub fn normalize_host(host: &str) -> Result<String> {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(Error::new("empty host"));
+    }
+    if let Some(rest) = host.strip_prefix("*.") {
+        if rest.is_empty() || rest.contains('*') || rest.starts_with('.') || rest.ends_with('.') {
+            return Err(Error::new(format!("bad wildcard host '{host}'")));
+        }
+    } else if host.contains('*') {
+        return Err(Error::new(format!(
+            "only a leading '*.' wildcard is supported, got '{host}'"
+        )));
+    }
+    Ok(host)
+}
+
+pub fn host_matches(pattern: &str, host: &str) -> bool {
+    let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if let Some(rest) = pattern.strip_prefix("*.") {
+        host.len() > rest.len() + 1 && host.ends_with(&format!(".{rest}"))
+    } else {
+        pattern == host
+    }
+}
+
+pub fn is_ip_host(host: &str) -> bool {
+    let trimmed = host.trim_matches(|c| c == '[' || c == ']');
+    trimmed.parse::<std::net::IpAddr>().is_ok()
+}
+
+pub fn basename(argv0: &str) -> &str {
+    argv0.rsplit(['/', '\\']).next().unwrap_or(argv0)
+}
+
+pub fn random_token(nbytes: usize) -> Result<String> {
+    let mut buf = vec![0u8; nbytes];
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|e| Error::new(format!("open urandom: {e}")))?;
+    std::io::Read::read_exact(&mut file, &mut buf)
+        .map_err(|e| Error::new(format!("read urandom: {e}")))?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_does_not_match_apex_or_sibling() {
+        assert!(host_matches(
+            "*.githubusercontent.com",
+            "raw.githubusercontent.com"
+        ));
+        assert!(!host_matches(
+            "*.githubusercontent.com",
+            "githubusercontent.com"
+        ));
+        assert!(!host_matches(
+            "*.githubusercontent.com",
+            "raw.githubusercontent.com.evil.test"
+        ));
+        assert!(!host_matches("github.com", "notgithub.com"));
+    }
+}
