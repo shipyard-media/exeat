@@ -66,6 +66,10 @@ Codex is the same shape with `policies/codex.yaml`, `OPENAI_API_KEY`, and `exeat
 
 The default policies allow the model API, package registries, and read-only GitHub content. `git push` to `github.com` over HTTPS is `ask`. Telemetry hosts are not listed, so they are denied. Extend the YAML when a real session needs another host. Unknown keys in the file are rejected.
 
+## Mac app
+
+`apps/mac` is a SwiftUI menu-bar client (MIT license, separate from the Apache-2.0 core). It talks to the daemon over `~/.exeat/exeat.sock` and links `exeat-ffi` only to validate a policy file. The popover shows sessions, the decision feed, and approval cards (Approve, Deny, Always allow for this session). `docs/MAC_APP.md` is the build and the checklist to run on a Mac. `docs/API.md` is the socket API. On Linux, `cd apps/mac && swift test` covers the JSON models. The SwiftUI target itself has not been compiled here.
+
 ## Apple container backend
 
 `exeat daemon --backend apple` is implemented against the documented `container` CLI for macOS 26 on Apple silicon. It has not been executed here. The commands it would run are covered by a unit test, and `docs/APPLE_CONTAINER.md` says how to try them on a Mac.

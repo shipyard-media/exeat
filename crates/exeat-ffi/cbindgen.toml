@@ -1,0 +1,9 @@
+language = "C"
+include_guard = "EXEAT_H"
+usize_is_size_t = true
+style = "both"
+cpp_compat = true
+documentation = true
+pragma_once = true
+tab_width = 4
+line_length = 100

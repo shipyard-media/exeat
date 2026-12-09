@@ -1,0 +1,5 @@
+module CExeat {
+    header "exeat.h"
+    link "exeat_ffi"
+    export *
+}

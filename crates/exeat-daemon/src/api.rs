@@ -104,14 +104,16 @@ fn route(
         ("POST", path, Surface::Host)
             if path.starts_with("/v1/approvals/") && path.ends_with("/approve") =>
         {
-            decide(ctx, path, true)
+            decide(ctx, request, path, true)
         }
         ("POST", path, Surface::Host)
             if path.starts_with("/v1/approvals/") && path.ends_with("/deny") =>
         {
-            decide(ctx, path, false)
+            decide(ctx, request, path, false)
         }
         ("GET", "/v1/audit", Surface::Host) => audit_body(ctx),
+        ("GET", "/v1/decisions", Surface::Host) => recent_decisions(ctx, request),
+        ("GET", "/v1/sessions", Surface::Host) => list_sessions(ctx),
         ("POST", "/v1/sessions", Surface::Host) => start_session(ctx, request, backend),
         ("GET", path, Surface::Host) if path.starts_with("/v1/sessions/") => session_status(ctx, path),
         ("POST", "/v1/sandbox/approvals", Surface::Sandbox) => sandbox_submit(ctx, request),
@@ -137,23 +139,55 @@ fn health(ctx: &Shared) -> crate::httpx::HttpResponse {
             "session": ctx.session.id,
             "proxy": proxy,
             "audit": ctx.audit.path(),
+            "policy": ctx.policy.source,
+            "socket": ctx.state_dir.join(exeat_core::brand::socket_file_name()),
         })
         .to_string(),
     )
 }
 
-fn decide(ctx: &Shared, path: &str, approve: bool) -> crate::httpx::HttpResponse {
+#[derive(Deserialize, Default)]
+struct DecisionBody {
+    #[serde(default)]
+    always: bool,
+}
+
+fn decide(
+    ctx: &Shared,
+    request: &HttpRequest,
+    path: &str,
+    approve: bool,
+) -> crate::httpx::HttpResponse {
     let id = path
         .trim_start_matches("/v1/approvals/")
         .trim_end_matches("/approve")
         .trim_end_matches("/deny")
         .trim_matches('/');
+    let always = if request.body.is_empty() {
+        false
+    } else {
+        serde_json::from_slice::<DecisionBody>(&request.body)
+            .map(|body| body.always)
+            .unwrap_or(false)
+    };
     match ctx.broker.resolve(id, approve) {
         Ok(approval) => {
+            if approve && always {
+                if let Some(host) = &approval.host {
+                    ctx.allow_host(host);
+                }
+            }
+            let reason = if approve && always {
+                "human approved; host allowed for this session"
+            } else if approve {
+                "human approved"
+            } else {
+                "human denied"
+            };
             ctx.audit_approval(
                 &approval,
                 if approve { "approve" } else { "deny" },
-                if approve { "human approved" } else { "human denied" },
+                reason,
             );
             json_response(
                 200,
@@ -162,6 +196,44 @@ fn decide(ctx: &Shared, path: &str, approve: bool) -> crate::httpx::HttpResponse
         }
         Err(err) => json_response(409, &json!({"error": err}).to_string()),
     }
+}
+
+fn list_sessions(ctx: &Shared) -> crate::httpx::HttpResponse {
+    let sessions: Vec<_> = ctx
+        .sandboxes
+        .lock()
+        .expect("sandboxes")
+        .values()
+        .cloned()
+        .collect();
+    json_response(200, &json!({"sessions": sessions}).to_string())
+}
+
+fn recent_decisions(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpResponse {
+    let limit = query_value(&request.target, "limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 200);
+    let text = std::fs::read_to_string(ctx.audit.path()).unwrap_or_default();
+    let mut events = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(event) = serde_json::from_str::<exeat_core::AuditEvent>(line) {
+            events.push(event);
+        }
+    }
+    let start = events.len().saturating_sub(limit);
+    json_response(200, &json!({"decisions": &events[start..]}).to_string())
+}
+
+fn query_value<'a>(target: &'a str, key: &str) -> Option<&'a str> {
+    let query = target.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then_some(value)
+    })
 }
 
 fn audit_body(ctx: &Shared) -> crate::httpx::HttpResponse {
@@ -199,9 +271,10 @@ fn sandbox_submit(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpResp
         detail: ask.detail,
         created: chrono::Utc::now().to_rfc3339(),
         state: exeat_core::ApprovalState::Pending,
+        host: None,
     };
     ctx.broker.submit(approval.clone());
-    ctx.events.publish(&approval);
+    ctx.publish_approval(&approval);
     json_response(200, &json!({"id": id, "state": "pending"}).to_string())
 }
 
@@ -334,6 +407,11 @@ fn start_session(
         status: "running".into(),
         exit_code: None,
         log_path: log_path.display().to_string(),
+        agent: if body.agent.is_empty() {
+            None
+        } else {
+            Some(body.agent.clone())
+        },
     };
     ctx.sandboxes
         .lock()

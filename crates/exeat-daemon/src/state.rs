@@ -3,8 +3,9 @@ use crate::broker::Broker;
 use crate::ca::CertificateAuthority;
 use crate::secrets::SecretStore;
 use exeat_core::{Approval, Policy, Session};
+use exeat_core::AuditEvent;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
@@ -26,6 +27,16 @@ pub struct SandboxRecord {
     pub status: String,
     pub exit_code: Option<i32>,
     pub log_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+/// Tagged payload on `GET /v1/events`. The `type` field is `audit` or `approval`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireEvent {
+    Audit { event: AuditEvent },
+    Approval { approval: exeat_core::Approval },
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -77,14 +88,43 @@ pub struct Shared {
     pub sandboxes: Mutex<BTreeMap<String, SandboxRecord>>,
     pub network: Mutex<Option<LiveNetwork>>,
     pub state_dir: PathBuf,
+    /// Hosts the human marked "always allow" for this daemon process.
+    pub session_allows: Mutex<BTreeSet<String>>,
 }
 
 impl Shared {
+    pub fn allows_host(&self, host: &str) -> bool {
+        self.session_allows
+            .lock()
+            .expect("allows")
+            .contains(&host.to_ascii_lowercase())
+    }
+
+    pub fn allow_host(&self, host: &str) {
+        self.session_allows
+            .lock()
+            .expect("allows")
+            .insert(host.to_ascii_lowercase());
+    }
+
+    pub fn publish_audit(&self, event: &AuditEvent) {
+        self.audit.record(event);
+        self.events.publish(&WireEvent::Audit {
+            event: event.clone(),
+        });
+    }
+
+    pub fn publish_approval(&self, approval: &Approval) {
+        self.events.publish(&WireEvent::Approval {
+            approval: approval.clone(),
+        });
+    }
+
     pub fn audit_approval(&self, approval: &Approval, decision: &str, reason: &str) {
-        let mut event = exeat_core::AuditEvent::new(&approval.session_id, decision, reason, "approval");
+        let mut event = AuditEvent::new(&approval.session_id, decision, reason, "approval");
         event.approval_id = Some(approval.id.clone());
         event.command = Some(approval.label.clone());
-        self.audit.record(&event);
-        self.events.publish(&event);
+        event.host = approval.host.clone();
+        self.publish_audit(&event);
     }
 }

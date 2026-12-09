@@ -231,13 +231,21 @@ fn finish(
             reason,
             upstream,
             ..
-        } => match wait_approval(ctx, &label, &reason, host, path, method) {
+        } => {
+            if ctx.allows_host(host) {
+                return forward_and_audit(
+                    ctx, host, port, path, query, https, method, headers, body, upstream, false,
+                    None, Some(label),
+                );
+            }
+            match wait_approval(ctx, &label, &reason, host, path, method) {
             Ok(id) => forward_and_audit(
                 ctx, host, port, path, query, https, method, headers, body, upstream, false, id,
                 Some(label),
             ),
             Err(response) => response_bytes(&response),
-        },
+            }
+        }
         Decision::Allow {
             injections,
             upstream,
@@ -357,6 +365,7 @@ fn wait_approval(
         detail: format!("{method} {path} host={host}"),
         created: chrono::Utc::now().to_rfc3339(),
         state: ApprovalState::Pending,
+        host: Some(host.to_string()),
     };
     ctx.broker.submit(approval.clone());
     record(
@@ -370,7 +379,7 @@ fn wait_approval(
         Some(id.clone()),
         Some(label.to_string()),
     );
-    ctx.events.publish(&approval);
+    ctx.publish_approval(&approval);
     eprintln!("{NAME}: approval {id} pending ({label})");
     match ctx.broker.wait(&id, ctx.approval_timeout) {
         Ok(ApprovalState::Approved) => {
@@ -600,8 +609,7 @@ fn record(
     event.secret_injected = injected;
     event.approval_id = approval_id;
     event.command = command;
-    ctx.audit.record(&event);
-    ctx.events.publish(&event);
+    ctx.publish_audit(&event);
     eprintln!("{NAME}: {decision} host={host} method={method} path={path} injected={injected}");
 }
 

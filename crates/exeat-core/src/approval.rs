@@ -17,6 +17,9 @@ pub struct Approval {
     pub detail: String,
     pub created: String,
     pub state: ApprovalState,
+    /// Host this approval is about, when the ask came from the proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 #[derive(Debug)]
@@ -86,6 +89,7 @@ mod tests {
             detail: "POST /repo.git/git-receive-pack".into(),
             created: "2026-12-09T00:00:00Z".into(),
             state: ApprovalState::Pending,
+            host: Some("github.com".into()),
         });
         assert_eq!(inbox.pending().len(), 1);
         inbox.resolve("ap_1", true).unwrap();

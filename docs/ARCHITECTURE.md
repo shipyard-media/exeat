@@ -23,22 +23,14 @@ The same routes are on `127.0.0.1`. The socket file is mode `0600`.
 
 A second listener, bound only to the sandbox bridge address, accepts approval *requests* from inside the container. It does not expose approve or deny.
 
-## Future C ABI
+## C ABI
 
-No C bindings are built in this milestone. The intended shape, matching the way Ghostty publishes `libghostty`, is a later `exeat-ffi` crate with `crate-type = ["staticlib", "cdylib"]` and a small `extern "C"` surface over the core:
+`exeat-ffi` is a static library. cbindgen writes `crates/exeat-ffi/include/exeat.h`. The calls are `exeat_policy_parse`, `exeat_policy_summary`, `exeat_decide_network`, and `exeat_policy_free`. Decisions are JSON and do not contain secrets. `scripts/build-xcframework.sh` builds a universal static library and an xcframework on macOS.
 
-```c
-/* JSON in, JSON out. err is a caller buffer. Returns 0 on success. */
-int exeat_policy_parse(const char *yaml, size_t len, char *err, size_t err_len);
-int exeat_decide_network(const char *request_json, char *out, size_t out_len);
-int exeat_decide_command(const char *request_json, char *out, size_t out_len);
-```
+The menu-bar app links that library only for policy validation. The inbox and the event stream stay on the Unix socket. See `docs/API.md` and `docs/MAC_APP.md`.
 
-`decide_network` already serializes to JSON and the payload has no secret field. A SwiftUI app would link the static library to validate a policy offline, and would use the Unix socket for the live inbox. The daemon stays a separate process. Rust is the implementation language because an `extern "C"` boundary on this core crate links into Swift as a static library, and the CLI and daemon still ship as one static binary.
+## Still open, in agent time
 
-## What is left, in agent time
-
-- The `exeat-ffi` crate and a Swift package that parses a policy: a few hours.
-- A SwiftUI inbox on the Unix socket, plus the launchd plist wired into an app bundle: on the order of a day.
-- Running the Apple `container` backend on a Mac and fixing whatever vmnet does with the bridge address: a few hours once the machine is available, longer if the host proxy is not reachable from an `--internal` network.
-- Transparent redirect so connections that skip the proxy are logged, not only dropped.
+- Compiling the SwiftUI target and the xcframework on a Mac, then fixing whatever the socket layer or the linker reports: a few hours.
+- Running the Apple `container` backend on a Mac: a few hours once the machine is available, longer if an internal network cannot reach a host proxy.
+- Transparent redirect so connections that skip the proxy are logged as well as dropped.

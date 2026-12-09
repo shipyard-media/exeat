@@ -1,5 +1,8 @@
 /target
 /state
+/dist
 **/*.log
 .DS_Store
 demo/work/
+apps/mac/.build
+

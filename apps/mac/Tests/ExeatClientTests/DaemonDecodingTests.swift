@@ -1,0 +1,67 @@
+import ExeatClient
+import XCTest
+
+final class DaemonDecodingTests: XCTestCase {
+    func testHealthApprovalsSessionsAndDecisions() throws {
+        let health = try DaemonDecoding.health(Data(ExeatFixtures.health.utf8))
+        XCTAssertEqual(health.name, "exeat")
+        XCTAssertEqual(health.policy, "/tmp/exeat/claude.yaml")
+        XCTAssertNil(health.proxy)
+
+        let approvals = try DaemonDecoding.approvals(Data(ExeatFixtures.approvals.utf8))
+        XCTAssertEqual(approvals.count, 1)
+        XCTAssertEqual(approvals[0].id, "ap_1")
+        XCTAssertEqual(approvals[0].sessionId, "sbx_claude")
+        XCTAssertEqual(approvals[0].host, "github.com")
+        XCTAssertEqual(approvals[0].label, "git push")
+
+        let sessions = try DaemonDecoding.sessions(Data(ExeatFixtures.sessions.utf8))
+        XCTAssertEqual(sessions[0].title, "claude")
+        XCTAssertEqual(sessions[0].status, "running")
+        XCTAssertNil(sessions[0].exitCode)
+
+        let decisions = try DaemonDecoding.decisions(Data(ExeatFixtures.decisions.utf8))
+        XCTAssertEqual(decisions.map(\.decision), ["deny", "allow", "ask"])
+        XCTAssertFalse(decisions[0].keyWasInjected)
+        XCTAssertTrue(decisions[1].keyWasInjected)
+        XCTAssertEqual(decisions[1].host, "api.anthropic.com")
+        XCTAssertEqual(decisions[2].command, "git push")
+    }
+
+    func testSSEFeed() throws {
+        let items = try DaemonDecoding.feedItems(fromSSE: ExeatFixtures.sse)
+        XCTAssertEqual(items.count, 2)
+        guard case .audit(let event) = items[0] else {
+            return XCTFail("expected an audit event")
+        }
+        XCTAssertEqual(event.decision, "allow")
+        XCTAssertTrue(event.keyWasInjected)
+        guard case .approval(let approval) = items[1] else {
+            return XCTFail("expected an approval")
+        }
+        XCTAssertEqual(approval.id, "ap_1")
+    }
+
+    func testHTTPRequestAndResponseSplit() throws {
+        let body = try JSONEncoder().encode(DecisionBody(always: true))
+        let raw = DaemonHTTP.request(method: "POST", path: "/v1/approvals/ap_1/approve", body: body)
+        let text = String(decoding: raw, as: UTF8.self)
+        XCTAssertTrue(text.hasPrefix("POST /v1/approvals/ap_1/approve HTTP/1.1\r\n"))
+        XCTAssertTrue(text.contains("Content-Length: \(body.count)\r\n"))
+        XCTAssertTrue(text.contains("\"always\":true"))
+
+        let response = Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".utf8)
+        let split = DaemonHTTP.splitResponse(response)
+        XCTAssertEqual(split.status, 200)
+        XCTAssertEqual(split.body, Data("{}".utf8))
+    }
+
+    func testMissingSecretInjectedDefaultsToFalse() throws {
+        let json = """
+        {"decisions":[{"ts":"t","session":"s","decision":"deny","reason":"no","channel":"proxy"}]}
+        """
+        let decisions = try DaemonDecoding.decisions(Data(json.utf8))
+        XCTAssertFalse(decisions[0].keyWasInjected)
+        XCTAssertNil(decisions[0].host)
+    }
+}

@@ -8,7 +8,7 @@ use crate::secrets::SecretStore;
 use crate::state::{Events, Shared, Upstream};
 use anyhow::{anyhow, Context, Result};
 use exeat_core::{outgoing_credential, Policy, Session, NAME};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -130,6 +130,7 @@ pub fn assemble(
         sandboxes: Mutex::new(BTreeMap::new()),
         network: Mutex::new(None),
         state_dir: state,
+        session_allows: Mutex::new(BTreeSet::new()),
     }))
 }
 

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Copy of contrib/launchd/com.exeat.daemon.plist bundled with the app. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.exeat.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/exeat</string>
+    <string>daemon</string>
+    <string>--policy</string>
+    <string>/Users/SHARED/.exeat/policy.yaml</string>
+    <string>--secrets</string>
+    <string>/Users/SHARED/.exeat/secrets.env</string>
+    <string>--backend</string>
+    <string>apple</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>

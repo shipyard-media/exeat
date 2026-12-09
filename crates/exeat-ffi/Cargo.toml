@@ -1,0 +1,20 @@
+[package]
+name = "exeat-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "Stable C ABI for exeat policy validation and network decisions"
+
+[lib]
+name = "exeat_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+exeat-core = { path = "../exeat-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[build-dependencies]
+cbindgen = "0.28"

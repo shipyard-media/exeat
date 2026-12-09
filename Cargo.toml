@@ -4,6 +4,7 @@ members = [
     "crates/exeat-core",
     "crates/exeat-daemon",
     "crates/exeat-cli",
+    "crates/exeat-ffi",
 ]
 
 [workspace.package]
