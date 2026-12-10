@@ -59,7 +59,7 @@ fn print_usage() {
 
   {NAME} init
   {NAME} doctor
-  {NAME} daemon [--policy ~/.{NAME}/policies/claude.yaml] [--secrets ~/.{NAME}/secrets.env] [--approval-timeout 600]
+  {NAME} daemon [--policy ~/.{NAME}/policies/claude.yaml] [--secrets ~/.{NAME}/secrets.env] [--backend apple|docker] [--approval-timeout 600]
   {NAME} run claude
   {NAME} run codex
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
@@ -101,7 +101,7 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
     let mut policy = None;
     let mut secrets = None;
     let mut api_addr = "127.0.0.1:17331".to_string();
-    let mut backend = "docker".to_string();
+    let mut backend = std::env::var("EXEAT_BACKEND").ok();
     let mut net_mode = std::env::var("EXEAT_NET_MODE").ok();
     let mut approval_timeout = None;
     let mut index = 0;
@@ -116,9 +116,7 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
                 }
             }
             "--backend" => {
-                if let Some(value) = value {
-                    backend = value.to_string();
-                }
+                backend = value.map(str::to_string);
             }
             "--state" => {
                 if let Some(value) = value {
@@ -148,11 +146,12 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
         ensure_initialized(&state)?;
     }
     let policy_path = resolve_policy(policy.as_deref(), &state).map_err(|err| anyhow!(err))?;
-    let backend = match backend.as_str() {
-        "docker" => BackendChoice::Docker,
-        "podman" => BackendChoice::Podman,
-        "apple" => BackendChoice::Apple,
-        other => return Err(anyhow!("unknown backend {other}")),
+    let backend = match backend.as_deref() {
+        None => BackendChoice::Auto,
+        Some("docker") => BackendChoice::Docker,
+        Some("podman") => BackendChoice::Podman,
+        Some("apple") | Some("container") => BackendChoice::Apple,
+        Some(other) => return Err(anyhow!("unknown backend {other}")),
     };
     serve(ServeConfig {
         policy_path,

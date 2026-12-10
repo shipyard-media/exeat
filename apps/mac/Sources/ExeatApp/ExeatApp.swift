@@ -91,7 +91,7 @@ final class AppModel: ObservableObject {
         do {
             let health = try await socket.get("/v1/health", as: DaemonHealth.self)
             connected = health.ok
-            statusLine = health.name
+            statusLine = health.backend.map { "\($0) · \(health.name)" } ?? health.name
             sessions = try await socket.get("/v1/sessions", as: SessionsDocument.self).sessions
             approvals = try await socket.get("/v1/approvals", as: ApprovalsDocument.self).approvals
             feed = try await socket.get("/v1/decisions?limit=40", as: DecisionsDocument.self).decisions.reversed()

@@ -139,6 +139,7 @@ pub fn assemble(
         state_dir: state,
         session_allows: Mutex::new(BTreeSet::new()),
         net_mode: Mutex::new("host-bridge".into()),
+        backend_name: Mutex::new("docker".into()),
     }))
 }
 

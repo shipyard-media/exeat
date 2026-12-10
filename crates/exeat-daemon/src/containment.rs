@@ -539,7 +539,12 @@ fn start_forwarder_tcp(
     Ok(id)
 }
 
-fn channel_loop(listener: TcpListener, ctx: Arc<Shared>, token: String, shutdown: Arc<AtomicBool>) {
+pub(crate) fn channel_loop(
+    listener: TcpListener,
+    ctx: Arc<Shared>,
+    token: String,
+    shutdown: Arc<AtomicBool>,
+) {
     listener.set_nonblocking(true).ok();
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {

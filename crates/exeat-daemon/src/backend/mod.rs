@@ -1,5 +1,6 @@
 pub mod apple;
 pub mod docker;
+pub mod select;
 
 use anyhow::Result;
 use std::path::PathBuf;

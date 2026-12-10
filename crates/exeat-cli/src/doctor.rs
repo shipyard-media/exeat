@@ -41,6 +41,10 @@ pub struct Snapshot {
     pub docker_detail: String,
     pub podman_ok: bool,
     pub apple_present: bool,
+    pub apple_status_ok: bool,
+    pub os: String,
+    pub arch: String,
+    pub macos_major: u32,
     pub state_dir_exists: bool,
     pub state_dir_mode: u32,
     pub secrets_exists: bool,
@@ -64,6 +68,10 @@ impl Snapshot {
             docker_detail: String::new(),
             podman_ok: false,
             apple_present: false,
+            apple_status_ok: false,
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            macos_major: 0,
             state_dir_exists: false,
             state_dir_mode: 0,
             secrets_exists: false,
@@ -84,39 +92,53 @@ impl Snapshot {
 
 pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
     let mut findings = Vec::new();
-    if snapshot.docker_ok {
-        let mut detail = snapshot.docker_detail.clone();
-        if detail.to_ascii_lowercase().contains("docker desktop") {
-            detail
-                .push_str(" (tcp channel via host.docker.internal; Docker Desktop 4.25 or newer)");
+    let facts = exeat_daemon::Facts {
+        os: snapshot.os.clone(),
+        arch: snapshot.arch.clone(),
+        macos_major: snapshot.macos_major,
+        apple_cli: snapshot.apple_present,
+        apple_status_ok: snapshot.apple_status_ok,
+        docker_ok: snapshot.docker_ok || snapshot.podman_ok,
+    };
+    match exeat_daemon::choose(None, &facts) {
+        Ok(choice) => {
+            let mut detail = format!("{} — {}", choice.backend.as_str(), choice.reason);
+            if snapshot.docker_ok
+                && detail.to_ascii_lowercase().contains("docker")
+                && snapshot
+                    .docker_detail
+                    .to_ascii_lowercase()
+                    .contains("docker desktop")
+            {
+                detail.push_str(" (tcp channel; Docker Desktop 4.25 or newer)");
+            }
+            let fix =
+                if snapshot.os == "macos" && choice.backend != exeat_daemon::ChosenBackend::Apple {
+                    Some(exeat_daemon::install_hint())
+                } else {
+                    None
+                };
+            findings.push(Finding {
+                name: "backend",
+                status: Status::Ok,
+                detail,
+                fix,
+            });
+            if choice.backend == exeat_daemon::ChosenBackend::Apple {
+                findings.push(Finding {
+                    name: "apple-net",
+                    status: Status::Warn,
+                    detail: "Designed against apple/container 1.7.1. --internal still routes to the host bridge, and public TCP can escape when the Mac NATs that subnet (apple/container issue 2062, not fixed in 1.7.1). The exeat API stays on 127.0.0.1. The proxy channel requires a session token.".into(),
+                    fix: Some("docs/APPLE_CONTAINER.md".into()),
+                });
+            }
         }
-        findings.push(Finding {
-            name: "docker",
-            status: Status::Ok,
-            detail,
-            fix: None,
-        });
-    } else if snapshot.podman_ok {
-        findings.push(Finding {
-            name: "podman",
-            status: Status::Warn,
-            detail: "Podman answers, and the firewall rules are written for Docker".into(),
-            fix: Some("Prefer Docker for V1. Podman is best-effort. See SECURITY.md.".into()),
-        });
-    } else if snapshot.apple_present {
-        findings.push(Finding {
-            name: "container",
-            status: Status::Warn,
-            detail: "Apple container is on PATH. That backend has not been run here".into(),
-            fix: Some("Use Docker Desktop for V1, or read docs/APPLE_CONTAINER.md before --backend apple.".into()),
-        });
-    } else {
-        findings.push(Finding {
+        Err(err) => findings.push(Finding {
             name: "engine",
             status: Status::Fail,
-            detail: "No container engine responded".into(),
-            fix: Some("Install Docker Desktop and start it, or start dockerd. Then re-run `exeat doctor`.".into()),
-        });
+            detail: err.to_string(),
+            fix: Some(exeat_daemon::install_hint()),
+        }),
     }
 
     if !snapshot.state_dir_exists {
@@ -466,7 +488,15 @@ pub fn collect(state: &Path) -> Snapshot {
         }
     }
     snapshot.podman_ok = command_ok("podman", &["info"]);
-    snapshot.apple_present = command_ok("container", &["--version"]);
+    let facts = exeat_daemon::current_facts();
+    snapshot.os = facts.os;
+    snapshot.arch = facts.arch;
+    snapshot.macos_major = facts.macos_major;
+    snapshot.apple_present = facts.apple_cli;
+    snapshot.apple_status_ok = facts.apple_status_ok;
+    if facts.docker_ok {
+        snapshot.docker_ok = true;
+    }
     if state.is_dir() {
         snapshot.state_dir_exists = true;
         snapshot.state_dir_mode = file_mode(state);
@@ -608,6 +638,26 @@ mod tests {
         assert!(findings.iter().all(|finding| finding.status == Status::Ok));
         let text = render(&findings);
         assert!(text.contains("net mode proxy-container"));
+    }
+
+    #[test]
+    fn macos_selects_apple_container_and_warns_about_the_gaps() {
+        let mut snapshot = ready();
+        snapshot.os = "macos".into();
+        snapshot.arch = "aarch64".into();
+        snapshot.macos_major = 27;
+        snapshot.apple_present = true;
+        snapshot.apple_status_ok = true;
+        let findings = assess(&snapshot);
+        assert!(findings
+            .iter()
+            .any(|finding| { finding.name == "backend" && finding.detail.contains("apple") }));
+        let gap = findings
+            .iter()
+            .find(|finding| finding.name == "apple-net")
+            .expect("gap");
+        assert_eq!(gap.status, Status::Warn);
+        assert!(gap.detail.contains("2062"));
     }
 
     #[test]

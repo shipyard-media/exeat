@@ -31,4 +31,7 @@ pub mod secrets;
 pub mod serve;
 pub mod state;
 
+pub use backend::select::{
+    choose, current_facts, install_hint, Choice, ChosenBackend, Facts, APPLE_RELEASES,
+};
 pub use serve::{serve, BackendChoice, ServeConfig};

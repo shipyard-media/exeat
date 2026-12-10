@@ -91,6 +91,7 @@ pub struct Shared {
     /// Hosts the human marked "always allow" for this daemon process.
     pub session_allows: Mutex<BTreeSet<String>>,
     pub net_mode: Mutex<String>,
+    pub backend_name: Mutex<String>,
 }
 
 impl Shared {

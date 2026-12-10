@@ -7,6 +7,11 @@ final class DaemonDecodingTests: XCTestCase {
         XCTAssertEqual(health.name, "exeat")
         XCTAssertEqual(health.policy, "/tmp/exeat/claude.yaml")
         XCTAssertNil(health.proxy)
+        XCTAssertNil(health.backend)
+        let named = try DaemonDecoding.health(
+            Data(#"{"ok":true,"name":"exeat","session":"ses_demo","audit":"/tmp/a","backend":"apple"}"#.utf8)
+        )
+        XCTAssertEqual(named.backend, "apple")
 
         let approvals = try DaemonDecoding.approvals(Data(ExeatFixtures.approvals.utf8))
         XCTAssertEqual(approvals.count, 1)

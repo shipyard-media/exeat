@@ -157,6 +157,7 @@ fn health(ctx: &Shared) -> crate::httpx::HttpResponse {
             "policy": ctx.policy.source,
             "socket": ctx.state_dir.join(exeat_core::brand::socket_file_name()),
             "net_mode": ctx.net_mode.lock().expect("mode").clone(),
+            "backend": ctx.backend_name.lock().expect("backend").clone(),
         })
         .to_string(),
     )
@@ -396,6 +397,18 @@ fn start_session(
         target: format!("/run/{NAME}/ca.crt"),
         readonly: true,
     }];
+    if backend.name() == "container" {
+        let hosts = ctx.state_dir.join("hosts");
+        let _ = std::fs::write(
+            &hosts,
+            "203.0.113.10 host.docker.internal gateway.docker.internal host.containers.internal host.container.internal\n",
+        );
+        mounts.push(Mount {
+            source: hosts,
+            target: "/etc/hosts".into(),
+            readonly: true,
+        });
+    }
     for mount in body.mounts {
         mounts.push(Mount {
             source: PathBuf::from(mount.source),

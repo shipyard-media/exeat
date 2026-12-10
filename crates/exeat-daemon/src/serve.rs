@@ -24,6 +24,7 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendChoice {
+    Auto,
     Docker,
     Podman,
     Apple,
@@ -51,114 +52,151 @@ pub fn serve(config: ServeConfig) -> Result<()> {
     fs::create_dir_all(&config.state_dir)?;
     let ctx = assemble(policy, secrets, config.state_dir.clone(), approval_timeout)?;
     let shutdown = Arc::new(AtomicBool::new(false));
-    if config.backend == BackendChoice::Apple {
-        return Err(anyhow!(
-            "the Apple container backend is implemented but untested; see docs/APPLE_CONTAINER.md. Refusing to prepare a network with it on this host."
-        ));
-    }
-    let docker = DockerBackend::detect();
-    let mode = netmode::select(
-        config.net_mode.as_deref(),
-        netmode::host_os(),
-        &docker.operating_system(),
-    )?;
-    *ctx.net_mode.lock().expect("mode") = mode.as_str().to_string();
-    eprintln!("{NAME}: network mode {}", mode.as_str());
-
-    let mut firewall = None;
-    let mut network_name = None;
-    let mut plane = None;
-    if config.prepare_network {
-        let net_name = format!("{NAME}-{}", ctx.session.id.replace('_', "-"));
-        if mode == NetMode::ProxyContainer {
-            let link = netmode::select_link(
-                std::env::var("EXEAT_CHANNEL").ok().as_deref(),
-                netmode::host_os(),
-                &docker.operating_system(),
-            )?;
-            let install_firewall = std::env::var("EXEAT_VM_IPTABLES")
-                .map(|value| value != "0")
-                .unwrap_or(true);
-            eprintln!("{NAME}: forwarder link {}", link.as_str());
-            plane = Some(ProxyPlane::bring_up(
-                DockerBackend::detect(),
+    let explicit = match config.backend {
+        BackendChoice::Auto => None,
+        BackendChoice::Apple => Some("apple"),
+        BackendChoice::Docker | BackendChoice::Podman => Some("docker"),
+    };
+    let choice =
+        crate::backend::select::choose(explicit, &crate::backend::select::current_facts())?;
+    *ctx.backend_name.lock().expect("backend") = choice.backend.as_str().to_string();
+    eprintln!(
+        "{NAME}: backend {} ({})",
+        choice.backend.as_str(),
+        choice.reason
+    );
+    let apple_guard = if choice.backend == crate::backend::select::ChosenBackend::Apple {
+        *ctx.net_mode.lock().expect("mode") = "apple-container".into();
+        eprintln!("{NAME}: network mode apple-container");
+        if config.prepare_network {
+            Some(crate::backend::apple::prepare(
+                crate::backend::apple::AppleBackend::new(),
                 Arc::clone(&ctx),
                 Arc::clone(&shutdown),
                 &ctx.session.id.replace('_', "-"),
-                link,
-                install_firewall,
-            )?);
+            )?)
+        } else {
+            None
         }
-        if mode == NetMode::HostBridge {
-            let info = docker.ensure_network(&net_name)?;
-            let proxy_listener = std::net::TcpListener::bind(format!("{}:0", info.gateway))
-                .with_context(|| format!("bind proxy on {}", info.gateway))?;
-            let control_listener = std::net::TcpListener::bind(format!("{}:0", info.gateway))
-                .with_context(|| format!("bind control on {}", info.gateway))?;
-            let proxy_port = proxy_listener.local_addr()?.port();
-            let control_port = control_listener.local_addr()?.port();
-            let (dns_addr, redirect_dns) = match dns::spawn(
-                &format!("{}:53", info.gateway),
-                Arc::clone(&ctx.audit),
-                ctx.session.id.clone(),
-            ) {
-                Ok(addr) => (addr, false),
-                Err(err) => {
-                    eprintln!("{NAME}: dns port 53 unavailable ({err}); using a high port");
-                    (
-                        dns::spawn("0.0.0.0:0", Arc::clone(&ctx.audit), ctx.session.id.clone())?,
-                        true,
+    } else {
+        None
+    };
+    let docker = DockerBackend::detect();
+    let mut firewall = None;
+    let mut network_name = None;
+    let mut plane = None;
+    let mode_name = if apple_guard.is_none() {
+        let mode = netmode::select(
+            config.net_mode.as_deref(),
+            netmode::host_os(),
+            &docker.operating_system(),
+        )?;
+        *ctx.net_mode.lock().expect("mode") = mode.as_str().to_string();
+        eprintln!("{NAME}: network mode {}", mode.as_str());
+        if config.prepare_network {
+            let net_name = format!("{NAME}-{}", ctx.session.id.replace('_', "-"));
+            if mode == NetMode::ProxyContainer {
+                let link = netmode::select_link(
+                    std::env::var("EXEAT_CHANNEL").ok().as_deref(),
+                    netmode::host_os(),
+                    &docker.operating_system(),
+                )?;
+                let install_firewall = std::env::var("EXEAT_VM_IPTABLES")
+                    .map(|value| value != "0")
+                    .unwrap_or(true);
+                eprintln!("{NAME}: forwarder link {}", link.as_str());
+                plane = Some(ProxyPlane::bring_up(
+                    DockerBackend::detect(),
+                    Arc::clone(&ctx),
+                    Arc::clone(&shutdown),
+                    &ctx.session.id.replace('_', "-"),
+                    link,
+                    install_firewall,
+                )?);
+            }
+            if mode == NetMode::HostBridge {
+                let info = docker.ensure_network(&net_name)?;
+                let proxy_listener = std::net::TcpListener::bind(format!("{}:0", info.gateway))
+                    .with_context(|| format!("bind proxy on {}", info.gateway))?;
+                let control_listener =
+                    std::net::TcpListener::bind(format!("{}:0", info.gateway))
+                        .with_context(|| format!("bind control on {}", info.gateway))?;
+                let proxy_port = proxy_listener.local_addr()?.port();
+                let control_port = control_listener.local_addr()?.port();
+                let (dns_addr, redirect_dns) = match dns::spawn(
+                    &format!("{}:53", info.gateway),
+                    Arc::clone(&ctx.audit),
+                    ctx.session.id.clone(),
+                ) {
+                    Ok(addr) => (addr, false),
+                    Err(err) => {
+                        eprintln!("{NAME}: dns port 53 unavailable ({err}); using a high port");
+                        (
+                            dns::spawn(
+                                "0.0.0.0:0",
+                                Arc::clone(&ctx.audit),
+                                ctx.session.id.clone(),
+                            )?,
+                            true,
+                        )
+                    }
+                };
+                firewall = Some(
+                    Firewall::install(
+                        &info.subnet,
+                        &info.gateway,
+                        proxy_port,
+                        control_port,
+                        dns_addr.port(),
+                        redirect_dns,
+                        &net_name,
                     )
-                }
-            };
-            firewall = Some(
-                Firewall::install(
-                    &info.subnet,
-                    &info.gateway,
+                    .map_err(|err| anyhow!("{err:#}"))?,
+                );
+                *ctx.network.lock().expect("network") = Some(LiveNetwork {
+                    name: info.name.clone(),
+                    subnet: info.subnet.clone(),
+                    gateway: info.gateway.clone(),
                     proxy_port,
                     control_port,
-                    dns_addr.port(),
-                    redirect_dns,
-                    &net_name,
-                )
-                .map_err(|err| anyhow!("{err:#}"))?,
-            );
-            *ctx.network.lock().expect("network") = Some(LiveNetwork {
-                name: info.name.clone(),
-                subnet: info.subnet.clone(),
-                gateway: info.gateway.clone(),
-                proxy_port,
-                control_port,
-            });
-            network_name = Some(info.name);
-            {
-                let ctx = Arc::clone(&ctx);
-                let shutdown = Arc::clone(&shutdown);
-                std::thread::spawn(move || proxy_loop(proxy_listener, ctx, shutdown));
-            }
-            {
-                let ctx = Arc::clone(&ctx);
-                let shutdown = Arc::clone(&shutdown);
-                std::thread::spawn(move || {
-                    api_tcp_loop(control_listener, ctx, Surface::Sandbox, None, shutdown)
                 });
-            }
-            let gateway = ctx
-                .network
-                .lock()
-                .expect("net")
-                .as_ref()
-                .unwrap()
-                .gateway
-                .clone();
-            eprintln!(
+                network_name = Some(info.name);
+                {
+                    let ctx = Arc::clone(&ctx);
+                    let shutdown = Arc::clone(&shutdown);
+                    std::thread::spawn(move || proxy_loop(proxy_listener, ctx, shutdown));
+                }
+                {
+                    let ctx = Arc::clone(&ctx);
+                    let shutdown = Arc::clone(&shutdown);
+                    std::thread::spawn(move || {
+                        api_tcp_loop(control_listener, ctx, Surface::Sandbox, None, shutdown)
+                    });
+                }
+                let gateway = ctx
+                    .network
+                    .lock()
+                    .expect("net")
+                    .as_ref()
+                    .unwrap()
+                    .gateway
+                    .clone();
+                eprintln!(
             "{NAME}: sandbox proxy http://{gateway}:{proxy_port} (control {control_port}, dns {})",
             dns_addr
         );
+            }
         }
-    }
+        mode.as_str().to_string()
+    } else {
+        "apple-container".to_string()
+    };
 
-    let backend: Arc<dyn Backend> = Arc::new(DockerBackend::detect());
+    let backend: Arc<dyn Backend> = if apple_guard.is_some() {
+        Arc::new(crate::backend::apple::AppleBackend::new())
+    } else {
+        Arc::new(DockerBackend::detect())
+    };
     let api_listener = std::net::TcpListener::bind(config.api_addr).context("bind host api")?;
     let api_addr = api_listener.local_addr()?;
     let socket_path = config.state_dir.join(exeat_core::brand::socket_file_name());
@@ -173,7 +211,7 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         "ca_cert": config.state_dir.join("ca.crt"),
         "session": ctx.session.id,
         "network": ctx.network.lock().expect("net").clone(),
-        "net_mode": mode.as_str(),
+        "net_mode": mode_name,
     });
     fs::write(
         config.state_dir.join("endpoint.json"),
