@@ -39,8 +39,54 @@ struct ExeatApp: App {
 /// opened; the popover's `.task` only runs once the window appears.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// Held so the window is not released while open.
+    private var debugWindow: NSWindow?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppModel.shared.start()
+        if AppModel.shared.options.debugWindow {
+            openDebugWindow()
+        }
+    }
+
+    /// `EXEAT_DEBUG_WINDOW=1`: the menu bar window's content in an ordinary
+    /// titled window, which scripts and screenshot tools can find and raise.
+    /// The status item keeps working as usual.
+    func openDebugWindow() {
+        let host = NSHostingView(rootView: DebugWindowContent(model: AppModel.shared))
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: host.fittingSize),
+            styleMask: [.titled, .closable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = LaunchOptions.debugWindowTitle
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.setContentSize(host.fittingSize)
+        window.center()
+        // A menu bar app is an accessory; a regular app's window can come
+        // to the front and shows in the Dock and Command-Tab.
+        NSApp.setActivationPolicy(.regular)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        debugWindow = window
+    }
+}
+
+/// The popover, observing the shared model, for the debug window.
+struct DebugWindowContent: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        PopoverView(
+            snapshot: model.snapshot,
+            form: $model.form,
+            startExpanded: $model.startExpanded,
+            isStarting: model.isStarting,
+            actions: model.actions
+        )
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 }
 
@@ -60,6 +106,8 @@ final class AppModel: ObservableObject {
     @AppStorage("socketPath") var socketPath = ""
     @AppStorage("lastProjectPath") var lastProjectPath = ""
 
+    /// `EXEAT_SOCKET`, `EXEAT_DEBUG_WINDOW`, and `EXEAT_MOCK`, read once.
+    let options = LaunchOptions.current
     private var started = false
     private var lastSetupCheck = Date.distantPast
 
@@ -99,8 +147,7 @@ final class AppModel: ObservableObject {
            FileManager.default.fileExists(atPath: lastProjectPath) {
             form.projectPath = lastProjectPath
         }
-        if let raw = ProcessInfo.processInfo.environment["EXEAT_MOCK"] {
-            let state = ExeatFixtures.PreviewState(rawValue: raw) ?? .needsApproval
+        if let state = options.mockState {
             snapshot = ExeatFixtures.snapshot(state)
             mockMode = true
             return
@@ -307,13 +354,9 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func resolvedSocket() -> UnixSocketDaemon {
-        let path = socketPath.isEmpty ? defaultSocketPath() : socketPath
-        return UnixSocketDaemon(path: path)
-    }
-
-    private func defaultSocketPath() -> String {
+    /// `EXEAT_SOCKET` first (never saved), then Settings, then the default.
+    func resolvedSocket() -> UnixSocketDaemon {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return "\(home)/.exeat/exeat.sock"
+        return UnixSocketDaemon(path: options.socketPath(saved: socketPath, home: home))
     }
 }

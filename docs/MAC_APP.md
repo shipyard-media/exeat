@@ -52,6 +52,22 @@ It runs `swift run -c release ExeatSnapshots <outdir>` in `apps/mac` and writes 
 
 `EXEAT_MOCK=<state>` (for example `EXEAT_MOCK=today swift run ExeatApp`) fills the live window from the same fixtures without a daemon; any other value, such as `1`, shows `needs-approval`.
 
+### Launch switches for live screenshots and debugging
+
+Read once at launch (`LaunchOptions` in `ExeatClient`). Nothing here is saved to Settings.
+
+- `EXEAT_SOCKET=/path/to/exeat.sock` talks to that daemon socket. It wins over the path saved in Settings → Daemon and does not overwrite it; Settings shows a note while it is in effect. `~` is expanded.
+- `EXEAT_DEBUG_WINDOW=1` (also `true`, `yes`, `on`) opens, besides the menu bar item, an ordinary titled window named "exeat (debug)" with the same content at its natural width (400 points). The app switches to a regular activation policy and comes to the front, so `screencapture -l` or AppleScript can find the window. It shows live daemon data, or fixture data with `EXEAT_MOCK`, and its buttons do what the menu bar window's do. The status item keeps working.
+
+```sh
+# A second daemon's socket, in a window a script can capture:
+EXEAT_SOCKET=/tmp/e2e/exeat.sock EXEAT_DEBUG_WINDOW=1 swift run ExeatApp
+# Fixture data, same window:
+EXEAT_MOCK=running EXEAT_DEBUG_WINDOW=1 swift run ExeatApp
+# From the bundle:
+EXEAT_DEBUG_WINDOW=1 dist/dmg-root/Exeat.app/Contents/MacOS/ExeatApp
+```
+
 ## Notifications
 
 `UNUserNotificationCenter` traps when the process is not an app bundle, so the app touches it only when `Bundle.main.bundleIdentifier` is set and the bundle path ends in `.app` (the `Exeat.app` from `scripts/build-dmg.sh`). Then it:

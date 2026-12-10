@@ -39,6 +39,12 @@ struct SettingsView: View {
             }
             Section("Daemon") {
                 TextField("Unix socket", text: $model.socketPath, prompt: Text("~/.exeat/exeat.sock"))
+                if let override = model.options.socketOverride {
+                    Text("EXEAT_SOCKET is set, so this run uses \(override). The path above is kept for later runs.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Button("Open audit log") { openAudit() }
                 HStack {
                     Button("Install launch agent") { LaunchAgent.install() }
@@ -56,10 +62,7 @@ struct SettingsView: View {
 
     private func openAudit() {
         Task {
-            let socket = model.socketPath.isEmpty
-                ? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".exeat/exeat.sock").path
-                : model.socketPath
-            if let health = try? await UnixSocketDaemon(path: socket).get("/v1/health", as: DaemonHealth.self) {
+            if let health = try? await model.resolvedSocket().get("/v1/health", as: DaemonHealth.self) {
                 NSWorkspace.shared.open(URL(fileURLWithPath: health.audit))
             }
         }

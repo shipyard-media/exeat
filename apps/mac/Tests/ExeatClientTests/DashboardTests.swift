@@ -380,3 +380,37 @@ final class StateTests: XCTestCase {
         XCTAssertEqual(dockerRows[1].detail, "Anthropic key on this Mac, never in the sandbox")
     }
 }
+
+final class LaunchOptionsTests: XCTestCase {
+    func testEnvironmentSwitches() {
+        let none = LaunchOptions(environment: [:])
+        XCTAssertEqual(none, LaunchOptions())
+        XCTAssertEqual(none.socketPath(saved: "", home: "/Users/me"), "/Users/me/.exeat/exeat.sock")
+        XCTAssertEqual(none.socketPath(saved: "/tmp/saved.sock", home: "/Users/me"), "/tmp/saved.sock")
+
+        let live = LaunchOptions(environment: [
+            "EXEAT_SOCKET": " /tmp/e2e/exeat.sock ",
+            "EXEAT_DEBUG_WINDOW": "1",
+        ])
+        XCTAssertEqual(live.socketOverride, "/tmp/e2e/exeat.sock")
+        XCTAssertTrue(live.debugWindow)
+        XCTAssertNil(live.mockState)
+        XCTAssertEqual(
+            live.socketPath(saved: "/tmp/saved.sock", home: "/Users/me"),
+            "/tmp/e2e/exeat.sock",
+            "the override wins over the saved setting"
+        )
+
+        XCTAssertNil(LaunchOptions(environment: ["EXEAT_SOCKET": ""]).socketOverride)
+        for on in ["1", "true", "YES", "On"] {
+            XCTAssertTrue(LaunchOptions(environment: ["EXEAT_DEBUG_WINDOW": on]).debugWindow, on)
+        }
+        for off in ["0", "", "no", "debug"] {
+            XCTAssertFalse(LaunchOptions(environment: ["EXEAT_DEBUG_WINDOW": off]).debugWindow, off)
+        }
+        XCTAssertEqual(LaunchOptions(environment: ["EXEAT_MOCK": "today"]).mockState, .today)
+        XCTAssertEqual(LaunchOptions(environment: ["EXEAT_MOCK": "1"]).mockState, .needsApproval)
+        XCTAssertNil(LaunchOptions(environment: ["EXEAT_MOCK": ""]).mockState)
+        XCTAssertEqual(LaunchOptions.debugWindowTitle, "exeat (debug)")
+    }
+}
