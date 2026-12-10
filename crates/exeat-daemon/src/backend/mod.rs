@@ -31,6 +31,14 @@ pub struct SandboxSpec {
     pub forbidden_substrings: Vec<String>,
 }
 
+impl SandboxSpec {
+    /// True when a mount (the project folder) provides `/work`, so the
+    /// backend must not put its tmpfs there.
+    pub fn work_is_mounted(&self) -> bool {
+        self.mounts.iter().any(|mount| mount.target == "/work")
+    }
+}
+
 pub trait Backend: Send + Sync {
     fn name(&self) -> &str;
     fn tested(&self) -> bool;

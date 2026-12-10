@@ -455,6 +455,11 @@ fn wait_approval(
     body: &[u8],
 ) -> std::result::Result<Option<String>, crate::httpx::HttpResponse> {
     let id = rid("ap");
+    let push = if path.ends_with("/git-receive-pack") {
+        crate::pushinfo::for_request(ctx, host, path, body)
+    } else {
+        None
+    };
     let approval = Approval {
         id: id.clone(),
         session_id: ctx.session.id.clone(),
@@ -465,6 +470,7 @@ fn wait_approval(
         state: ApprovalState::Pending,
         host: Some(host.to_string()),
         expires: Some((chrono::Utc::now() + ctx.approval_timeout).to_rfc3339()),
+        push,
     };
     ctx.broker.submit(approval.clone());
     record(

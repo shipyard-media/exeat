@@ -88,6 +88,8 @@ fn print_usage() {
   {NAME} daemon [--policy ~/.{NAME}/policies/claude.yaml] [--secrets ~/.{NAME}/secrets.env] [--backend apple|docker] [--approval-timeout 600]
   {NAME} run claude
   {NAME} run codex
+  {NAME} run --project ~/code/app claude
+  {NAME} run --project ~/code/app --model llama3.1 ollama
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
   {NAME} --version
   {NAME} inbox
@@ -529,11 +531,30 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<i32> {
     let mut agent = None;
     let mut mounts = Vec::new();
     let mut command = Vec::new();
+    let mut project = None;
+    let mut model = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--image" => {
                 image = args.get(index + 1).cloned();
+                index += 2;
+            }
+            "--project" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| anyhow!("--project needs a folder"))?;
+                let path =
+                    fs::canonicalize(value).with_context(|| format!("project folder {value}"))?;
+                project = Some(path.display().to_string());
+                index += 2;
+            }
+            "--model" => {
+                model = Some(
+                    args.get(index + 1)
+                        .ok_or_else(|| anyhow!("--model needs a model name"))?
+                        .clone(),
+                );
                 index += 2;
             }
             "--mount" => {
@@ -567,7 +588,7 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<i32> {
         }));
     }
     let agent_name = agent.clone();
-    let body = if let Some(agent) = agent {
+    let mut body = if let Some(agent) = agent {
         serde_json::json!({"agent": agent, "command": command, "mounts": mount_json})
     } else {
         let image = image.ok_or_else(|| anyhow!("--image or an agent name is required"))?;
@@ -576,6 +597,12 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<i32> {
         }
         serde_json::json!({"image": image, "command": command, "mounts": mount_json})
     };
+    if let Some(project) = project {
+        body["project"] = serde_json::json!(project);
+    }
+    if let Some(model) = model {
+        body["model"] = serde_json::json!(model);
+    }
     let value = api(&state, "POST", "/v1/sessions", Some(&body.to_string())).map_err(|err| {
         let backend = api(&state, "GET", "/v1/health", None)
             .ok()

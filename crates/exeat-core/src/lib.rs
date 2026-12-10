@@ -21,7 +21,7 @@ pub mod guest;
 pub mod policy;
 pub mod redact;
 
-pub use approval::{Approval, ApprovalState, Inbox, InboxError};
+pub use approval::{Approval, ApprovalState, Inbox, InboxError, PushCommit, PushDetails};
 pub use audit::AuditEvent;
 pub use brand::NAME;
 pub use decide::{

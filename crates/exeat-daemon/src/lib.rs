@@ -28,9 +28,12 @@ pub mod mock;
 pub mod netmode;
 pub mod pf;
 pub mod proxy;
+pub mod pushinfo;
 pub mod secrets;
 pub mod serve;
+pub mod setup;
 pub mod state;
+pub mod stats;
 
 pub use backend::select::{
     choose, current_facts, install_hint, Choice, ChosenBackend, Facts, APPLE_RELEASES,

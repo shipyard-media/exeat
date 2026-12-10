@@ -12,6 +12,7 @@ use std::time::Duration;
 pub const CLAUDE_POLICY: &str = include_str!("../../../policies/claude.yaml");
 pub const CODEX_POLICY: &str = include_str!("../../../policies/codex.yaml");
 pub const DEFAULT_POLICY: &str = include_str!("../../../policies/default.yaml");
+pub const OLLAMA_POLICY: &str = include_str!("../../../policies/ollama.yaml");
 
 const SECRETS_TEMPLATE: &str = "\
 # Real keys stay in this file. The sandbox only sees a placeholder.
@@ -628,6 +629,11 @@ pub fn init_state(state: &Path) -> Result<Vec<String>> {
     write_missing(
         &state.join("policies/default.yaml"),
         DEFAULT_POLICY,
+        &mut notes,
+    )?;
+    write_missing(
+        &state.join("policies/ollama.yaml"),
+        OLLAMA_POLICY,
         &mut notes,
     )?;
     let secrets = state.join("secrets.env");

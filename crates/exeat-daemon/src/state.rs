@@ -32,6 +32,21 @@ pub struct SandboxRecord {
     /// What the in-guest check reported: true means IPv6 was enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guest_ipv6: Option<bool>,
+    /// RFC3339 time the sandbox started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started: Option<String>,
+    /// Host folder mounted at the sandbox's working directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Local model name, for an Ollama run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Container engine that runs it (`apple` or `docker`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// True once someone asked the daemon to stop it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stop_requested: bool,
 }
 
 /// Tagged payload on `GET /v1/events`. The `type` field is `audit` or `approval`.

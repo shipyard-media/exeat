@@ -128,6 +128,14 @@ fn route(
         ("GET", "/v1/decisions", Surface::Host) => recent_decisions(ctx, request),
         ("GET", "/v1/sessions", Surface::Host) => list_sessions(ctx),
         ("POST", "/v1/sessions", Surface::Host) => start_session(ctx, request, backend),
+        ("POST", "/v1/runs", Surface::Host) => start_run(ctx, request, backend),
+        ("POST", path, Surface::Host)
+            if path.starts_with("/v1/sessions/") && path.ends_with("/stop") =>
+        {
+            stop_session(ctx, path, backend)
+        }
+        ("GET", "/v1/stats", Surface::Host) => crate::stats::stats_response(ctx, request),
+        ("GET", "/v1/setup", Surface::Host) => crate::setup::setup_response(ctx, backend),
         ("GET", path, Surface::Host) if path.starts_with("/v1/sessions/") => {
             session_status(ctx, path)
         }
@@ -244,7 +252,7 @@ fn recent_decisions(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpRe
     json_response(200, &json!({"decisions": &events[start..]}).to_string())
 }
 
-fn query_value<'a>(target: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn query_value<'a>(target: &'a str, key: &str) -> Option<&'a str> {
     let query = target.split_once('?')?.1;
     query.split('&').find_map(|pair| {
         let (name, value) = pair.split_once('=')?;
@@ -294,6 +302,7 @@ fn sandbox_submit(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpResp
         state: exeat_core::ApprovalState::Pending,
         host: None,
         expires: Some((chrono::Utc::now() + ctx.approval_timeout).to_rfc3339()),
+        push: None,
     };
     ctx.broker.submit(approval.clone());
     ctx.audit_approval(&approval, "ask", "sandbox asked for approval");
@@ -323,7 +332,7 @@ fn sandbox_wait(ctx: &Shared, path: &str) -> crate::httpx::HttpResponse {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct SessionBody {
     #[serde(default)]
     agent: String,
@@ -333,6 +342,191 @@ struct SessionBody {
     command: Vec<String>,
     #[serde(default)]
     mounts: Vec<MountBody>,
+    /// Host folder mounted writable at the sandbox's working directory.
+    #[serde(default)]
+    project: String,
+    /// Local model name for an Ollama agent.
+    #[serde(default)]
+    model: String,
+}
+
+/// Where the project folder appears inside the sandbox. It is also the
+/// working directory, so the backends leave out their `/work` tmpfs.
+pub const PROJECT_TARGET: &str = "/work";
+
+/// A project folder the sandbox may edit: an existing directory that is not
+/// `/`, not the home folder, and neither holds nor sits inside the exeat
+/// state directory (which holds the real keys).
+pub fn validate_project(project: &str, state_dir: &std::path::Path) -> Result<PathBuf, String> {
+    if project.trim().is_empty() {
+        return Err("choose a project folder".into());
+    }
+    let path = PathBuf::from(project);
+    if !path.is_absolute() {
+        return Err(format!("project folder {project} is not an absolute path"));
+    }
+    let Ok(canonical) = path.canonicalize() else {
+        return Err(format!("project folder {project} does not exist"));
+    };
+    if !canonical.is_dir() {
+        return Err(format!("{project} is not a folder"));
+    }
+    if canonical.parent().is_none() {
+        return Err("the root folder cannot be a project".into());
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if home.canonicalize().ok().as_deref() == Some(canonical.as_path()) {
+            return Err(
+                "your home folder cannot be a project; choose the repository folder".into(),
+            );
+        }
+    }
+    let state = state_dir
+        .canonicalize()
+        .unwrap_or_else(|_| state_dir.to_path_buf());
+    if state.starts_with(&canonical) || canonical.starts_with(&state) {
+        return Err(format!(
+            "{} holds the exeat state directory and its keys; choose the repository folder",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Model names go on the agent's command line, so only plain names pass.
+pub fn validate_model(model: &str) -> Result<(), String> {
+    let ok = !model.is_empty()
+        && model.len() <= 128
+        && model
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false)
+        && model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:/@-".contains(c));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("'{model}' is not a model name such as llama3.1:8b"))
+    }
+}
+
+/// Single-quote a shell word unless it is plain.
+pub fn shell_quote(word: &str) -> String {
+    if !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:@=+,%".contains(c))
+    {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// The `exeat run` line that starts the same sandbox from a terminal.
+pub fn equivalent_command(project: &str, agent: &str, model: Option<&str>) -> String {
+    let mut parts = vec![NAME.to_string(), "run".into()];
+    if !project.is_empty() {
+        parts.push("--project".into());
+        parts.push(shell_quote(project));
+    }
+    if let Some(model) = model.filter(|m| !m.is_empty()) {
+        parts.push("--model".into());
+        parts.push(shell_quote(model));
+    }
+    parts.push(shell_quote(agent));
+    parts.join(" ")
+}
+
+#[derive(Deserialize)]
+struct RunBody {
+    #[serde(default)]
+    project: String,
+    #[serde(default)]
+    agent: String,
+    #[serde(default)]
+    model: String,
+}
+
+/// `POST /v1/runs`: what the Mac app's Start button sends. Same launch path
+/// as `exeat run --project DIR AGENT`.
+fn start_run(
+    ctx: &Arc<Shared>,
+    request: &HttpRequest,
+    backend: Option<&Arc<dyn Backend>>,
+) -> crate::httpx::HttpResponse {
+    let body: RunBody = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(err) => return json_response(400, &json!({"error": err.to_string()}).to_string()),
+    };
+    if body.agent.is_empty() {
+        return json_response(400, &json!({"error":"choose an agent"}).to_string());
+    }
+    if body.project.is_empty() {
+        return json_response(400, &json!({"error":"choose a project folder"}).to_string());
+    }
+    let command = equivalent_command(
+        &body.project,
+        &body.agent,
+        (!body.model.is_empty()).then_some(body.model.as_str()),
+    );
+    let session = SessionBody {
+        agent: body.agent,
+        project: body.project,
+        model: body.model,
+        ..SessionBody::default()
+    };
+    match launch(ctx, session, backend) {
+        Ok(record) => {
+            let mut value = serde_json::to_value(&record).unwrap_or_else(|_| json!({}));
+            value["command"] = json!(command);
+            json_response(200, &value.to_string())
+        }
+        Err((status, error)) => json_response(
+            status,
+            &json!({"error": error, "command": command}).to_string(),
+        ),
+    }
+}
+
+fn stop_session(
+    ctx: &Shared,
+    path: &str,
+    backend: Option<&Arc<dyn Backend>>,
+) -> crate::httpx::HttpResponse {
+    let id = path
+        .trim_start_matches("/v1/sessions/")
+        .trim_end_matches("/stop")
+        .trim_matches('/');
+    let Some(backend) = backend else {
+        return json_response(503, &json!({"error":"no container backend"}).to_string());
+    };
+    let container = {
+        let mut sandboxes = ctx.sandboxes.lock().expect("sandboxes");
+        let Some(record) = sandboxes.get_mut(id) else {
+            return json_response(404, &json!({"error":"no such session"}).to_string());
+        };
+        if record.status != "running" {
+            return json_response(
+                409,
+                &json!({"error": format!("session {id} is {}", record.status)}).to_string(),
+            );
+        }
+        record.stop_requested = true;
+        record.container_id.clone()
+    };
+    // Removing the container ends the wait in `finish_session`, which keeps
+    // the log, records the exit, and cleans up the run directory.
+    if let Err(err) = backend.remove(&container) {
+        return json_response(500, &json!({"error": format!("{err:#}")}).to_string());
+    }
+    let record = ctx.sandboxes.lock().expect("sandboxes").get(id).cloned();
+    json_response(
+        200,
+        &serde_json::to_string(&record).unwrap_or_else(|_| "{}".into()),
+    )
 }
 
 #[derive(Deserialize)]
@@ -348,25 +542,54 @@ fn start_session(
     request: &HttpRequest,
     backend: Option<&Arc<dyn Backend>>,
 ) -> crate::httpx::HttpResponse {
-    let Some(backend) = backend else {
-        return json_response(503, &json!({"error":"no container backend"}).to_string());
-    };
     let body: SessionBody = match serde_json::from_slice(&request.body) {
         Ok(body) => body,
         Err(err) => return json_response(400, &json!({"error": err.to_string()}).to_string()),
     };
-    let (image, command) = if !body.agent.is_empty() {
+    match launch(ctx, body, backend) {
+        Ok(record) => json_response(
+            200,
+            &serde_json::to_string(&record).unwrap_or_else(|_| "{}".into()),
+        ),
+        Err((status, error)) => json_response(status, &json!({"error": error}).to_string()),
+    }
+}
+
+/// The error for an agent this daemon's policy does not define, naming the
+/// policy under the state directory that does, when there is one.
+fn unknown_agent(ctx: &Shared, agent: &str) -> String {
+    let hint = crate::setup::policy_for_agent(&ctx.state_dir, agent)
+        .map(|path| {
+            format!(
+                " Start the daemon with `{NAME} daemon --policy {}`.",
+                path.display()
+            )
+        })
+        .unwrap_or_default();
+    format!("this daemon's policy has no '{agent}' agent.{hint}")
+}
+
+/// Start one sandbox. Shared by `POST /v1/sessions` (`exeat run`) and
+/// `POST /v1/runs` (the Mac app).
+fn launch(
+    ctx: &Arc<Shared>,
+    body: SessionBody,
+    backend: Option<&Arc<dyn Backend>>,
+) -> Result<SandboxRecord, (u16, String)> {
+    let project = if body.project.is_empty() {
+        None
+    } else {
+        Some(validate_project(&body.project, &ctx.state_dir).map_err(|err| (400, err))?)
+    };
+    if !body.model.is_empty() {
+        validate_model(&body.model).map_err(|err| (400, err))?;
+    }
+    let (image, mut command) = if !body.agent.is_empty() {
         let Some(agent) = ctx.policy.agent(&body.agent) else {
-            return json_response(
-                404,
-                &json!({"error": format!("unknown agent '{}'", body.agent)}).to_string(),
-            );
+            return Err((404, unknown_agent(ctx, &body.agent)));
         };
         if agent.image.is_empty() || agent.command.is_empty() {
-            return json_response(
-                400,
-                &json!({"error": "agent profile needs image and command"}).to_string(),
-            );
+            return Err((400, "agent profile needs image and command".into()));
         }
         let mut command = agent.command.clone();
         command.extend(body.command);
@@ -375,14 +598,18 @@ fn start_session(
         (body.image, body.command)
     };
     if image.is_empty() || command.is_empty() {
-        return json_response(
-            400,
-            &json!({"error":"image and command are required"}).to_string(),
-        );
+        return Err((400, "image and command are required".into()));
+    }
+    let Some(backend) = backend else {
+        return Err((503, "no container backend".into()));
+    };
+    if !body.model.is_empty() {
+        command.push("--model".into());
+        command.push(body.model.clone());
     }
     let network = ctx.network.lock().expect("network").clone();
     let Some(network) = network else {
-        return json_response(503, &json!({"error":"network is not prepared"}).to_string());
+        return Err((503, "network is not prepared".into()));
     };
     let proxy = format!("http://{}:{}", network.gateway, network.proxy_port);
     let control = format!("http://{}:{}", network.gateway, network.control_port);
@@ -400,17 +627,23 @@ fn start_session(
     .collect();
     env.push(("HOME".into(), "/tmp".into()));
     env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+    if !body.model.is_empty() {
+        // Read by Ollama clients. The proxy carries 127.0.0.1:11434 to the
+        // host when the policy has the `ollama` upstream.
+        env.push(("OLLAMA_HOST".into(), "http://127.0.0.1:11434".into()));
+        env.push(("OLLAMA_MODEL".into(), body.model.clone()));
+        env.push((
+            "CODEX_OSS_BASE_URL".into(),
+            "http://127.0.0.1:11434/v1".into(),
+        ));
+    }
     // Every apple sandbox start re-checks that the bridge still matches the
     // loaded pf anchor and that pf is enforcing it. A Docker fallback is not
     // possible mid-daemon, so the start is refused.
     if backend.name() == "container" && cfg!(target_os = "macos") {
         let check = crate::pf::live_bridge_check();
         if !check.ok() {
-            return json_response(
-                503,
-                &json!({"error": format!("apple container refused: {}", check.message())})
-                    .to_string(),
-            );
+            return Err((503, format!("apple container refused: {}", check.message())));
         }
     }
     let id = format!(
@@ -428,7 +661,7 @@ fn start_session(
         backend.name() == "container",
     ) {
         Ok(dir) => dir,
-        Err(err) => return json_response(500, &json!({"error": format!("{err:#}")}).to_string()),
+        Err(err) => return Err((500, format!("{err:#}"))),
     };
     let mut mounts = vec![Mount {
         source: run_dir.ca,
@@ -441,6 +674,14 @@ fn start_session(
             source: PathBuf::from(mount.source),
             target: mount.target,
             readonly: mount.readonly,
+        });
+    }
+    if let Some(project) = &project {
+        mounts.retain(|mount| mount.target != PROJECT_TARGET);
+        mounts.push(Mount {
+            source: project.clone(),
+            target: PROJECT_TARGET.into(),
+            readonly: false,
         });
     }
     mounts.push(Mount {
@@ -469,7 +710,7 @@ fn start_session(
         Ok(id) => id,
         Err(err) => {
             let _ = std::fs::remove_dir_all(&run_dir.dir);
-            return json_response(500, &json!({"error": err.to_string()}).to_string());
+            return Err((500, err.to_string()));
         }
     };
     for warning in backend.take_warnings() {
@@ -481,7 +722,7 @@ fn start_session(
         Err(err) => {
             let _ = backend.remove(&container_id);
             let _ = std::fs::remove_dir_all(&run_dir.dir);
-            return json_response(500, &json!({"error": err.to_string()}).to_string());
+            return Err((500, err.to_string()));
         }
     };
     let record = SandboxRecord {
@@ -496,12 +737,18 @@ fn start_session(
             Some(body.agent.clone())
         },
         guest_ipv6: None,
+        started: Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        project: project.as_ref().map(|path| path.display().to_string()),
+        model: (!body.model.is_empty()).then(|| body.model.clone()),
+        backend: Some(ctx.backend_name.lock().expect("backend").clone()),
+        stop_requested: false,
     };
     ctx.sandboxes
         .lock()
         .expect("sandboxes")
         .insert(id.clone(), record.clone());
     *ctx.active_sandbox.lock().expect("sandbox") = Some(id.clone());
+    audit_session(ctx, &record, "start", start_reason(&record));
     let wait_ctx = Arc::clone(ctx);
     let wait_backend = Arc::clone(backend);
     thread::spawn(move || {
@@ -516,10 +763,48 @@ fn start_session(
             &run_dir.status,
         );
     });
-    json_response(
-        200,
-        &serde_json::to_string(&record).unwrap_or_else(|_| "{}".into()),
-    )
+    Ok(record)
+}
+
+/// What a sandbox runs, for audit lines: the agent, or the image.
+fn subject(record: &SandboxRecord) -> String {
+    record
+        .agent
+        .clone()
+        .unwrap_or_else(|| "a sandbox".to_string())
+}
+
+fn folder_name(record: &SandboxRecord) -> Option<String> {
+    let project = record.project.as_deref()?;
+    std::path::Path::new(project)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
+fn start_reason(record: &SandboxRecord) -> String {
+    match folder_name(record) {
+        Some(folder) => format!("started {} in {folder}", subject(record)),
+        None => format!("started {}", subject(record)),
+    }
+}
+
+pub fn exit_reason(record: &SandboxRecord) -> String {
+    if record.stop_requested {
+        return format!("{} stopped by you", subject(record));
+    }
+    match record.exit_code {
+        Some(code) => format!("{} exited with code {code}", subject(record)),
+        None => format!("{} stopped without an exit status", subject(record)),
+    }
+}
+
+/// One `session` channel line: `start` when a sandbox starts, `exit` when
+/// it stops. `command` is the agent.
+fn audit_session(ctx: &Shared, record: &SandboxRecord, decision: &str, reason: String) {
+    let mut event = exeat_core::AuditEvent::new(&ctx.session.id, decision, reason, "session");
+    event.sandbox = Some(record.id.clone());
+    event.command = record.agent.clone();
+    ctx.publish_audit(&event);
 }
 
 fn session_status(ctx: &Shared, path: &str) -> crate::httpx::HttpResponse {
@@ -762,9 +1047,16 @@ pub(crate) fn finish_session(
 }
 
 pub fn mark_exited(ctx: &Shared, id: &str, code: Option<i32>) {
-    if let Some(record) = ctx.sandboxes.lock().expect("sandboxes").get_mut(id) {
-        record.status = "exited".into();
-        record.exit_code = code;
+    let exited = {
+        let mut sandboxes = ctx.sandboxes.lock().expect("sandboxes");
+        sandboxes.get_mut(id).map(|record| {
+            record.status = "exited".into();
+            record.exit_code = code;
+            record.clone()
+        })
+    };
+    if let Some(record) = exited {
+        audit_session(ctx, &record, "exit", exit_reason(&record));
     }
     let mut active = ctx.active_sandbox.lock().expect("sandbox");
     if active.as_deref() == Some(id) {
@@ -959,6 +1251,11 @@ mod tests {
                 log_path: log_path.display().to_string(),
                 agent: None,
                 guest_ipv6: None,
+                started: None,
+                project: None,
+                model: None,
+                backend: None,
+                stop_requested: false,
             },
         );
         let started = std::time::Instant::now();

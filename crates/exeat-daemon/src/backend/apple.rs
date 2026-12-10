@@ -642,11 +642,13 @@ pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
         "ipv6.disable=1".into(),
         "--tmpfs".into(),
         "/tmp".into(),
-        "--tmpfs".into(),
-        "/work".into(),
         "--workdir".into(),
         "/work".into(),
     ];
+    if !spec.work_is_mounted() {
+        args.push("--tmpfs".into());
+        args.push("/work".into());
+    }
     if let Some(dns) = &spec.dns {
         args.push("--dns".into());
         args.push(dns.clone());

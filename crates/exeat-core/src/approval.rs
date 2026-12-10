@@ -28,6 +28,45 @@ pub struct Approval {
     /// RFC3339 time after which the daemon marks this approval expired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires: Option<String>,
+    /// What a `git push` would send, read from the sandbox's project when
+    /// the push arrived. Absent for other asks or when it could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<PushDetails>,
+}
+
+/// One commit in a push: full hash and first line of the message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct PushCommit {
+    pub sha: String,
+    pub subject: String,
+}
+
+/// A push request, summarised for the human who approves it. Commit and
+/// file lists are samples; the counts are the full numbers when known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct PushDetails {
+    /// Remote name from the project's config (`origin`), or the URL host and
+    /// path when no remote matches.
+    pub remote: String,
+    /// `https://github.com/owner/repo.git` as the agent addressed it.
+    pub remote_url: String,
+    /// Branch or tag short name of the first ref updated (`main`).
+    pub branch: String,
+    /// Every ref the push updates (`refs/heads/main`).
+    pub refs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_count: Option<u32>,
+    pub commits: Vec<PushCommit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_changed: Option<u32>,
+    pub files: Vec<String>,
+    /// The ref does not exist on the remote yet.
+    pub new_branch: bool,
+    /// The push deletes the ref.
+    pub delete: bool,
+    /// The old tip is not an ancestor of the new one, so history is rewritten.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forced: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -112,6 +151,7 @@ mod tests {
             state: ApprovalState::Pending,
             host: Some("github.com".into()),
             expires: None,
+            push: None,
         });
         assert_eq!(inbox.pending().len(), 1);
         inbox.resolve("ap_1", true).unwrap();
@@ -135,6 +175,7 @@ mod tests {
             state: ApprovalState::Pending,
             host: None,
             expires: Some("2026-12-09T00:10:00Z".into()),
+            push: None,
         });
         assert_eq!(inbox.expire("ap_2").unwrap().state, ApprovalState::Expired);
         assert!(inbox.pending().is_empty());

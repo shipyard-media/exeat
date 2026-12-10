@@ -32,11 +32,114 @@ Running and recently exited sandboxes started by this daemon.
       "container_id": "8e66ba06d70c",
       "status": "running",
       "log_path": "/Users/me/.exeat/sbx_ab12.log",
-      "agent": "claude"
+      "agent": "claude",
+      "started": "2026-12-10T09:12:03Z",
+      "project": "/Users/me/code/app",
+      "backend": "apple"
     }
   ]
 }
 ```
+
+`started`, `project` (the host folder mounted at `/work`), `model` (an Ollama run), and `backend` are present for sandboxes started by this version. `stop_requested` is `true` once `POST /v1/sessions/{id}/stop` was called.
+
+## `POST /v1/sessions`
+
+What `exeat run` sends. `agent` names a profile in the loaded policy; without it, `image` and `command` are required. `mounts` is a list of `{source, target, readonly}`. `project` is a host folder mounted writable at `/work`, the sandbox's working directory, in place of the usual `/work` tmpfs. `model` is appended to the agent command as `--model NAME` and set as `OLLAMA_MODEL`, with `OLLAMA_HOST` and `CODEX_OSS_BASE_URL` pointing at `http://127.0.0.1:11434`. The response is the session record.
+
+A project folder must be an absolute path to an existing directory. `/`, your home folder, and any folder that holds or sits inside the exeat state directory (which holds `secrets.env`) are refused with `400`. A model name is letters, digits, and `._:/@-`, up to 128 characters.
+
+## `POST /v1/runs`
+
+What the Mac app's Start button sends. The same launch path as `exeat run --project DIR [--model NAME] AGENT`.
+
+```json
+{ "project": "/Users/me/code/app", "agent": "claude" }
+```
+
+The response is the session record plus the equivalent terminal command:
+
+```json
+{
+  "id": "sbx_ab12",
+  "status": "running",
+  "agent": "claude",
+  "project": "/Users/me/code/app",
+  "started": "2026-12-10T09:12:03Z",
+  "command": "exeat run --project /Users/me/code/app claude"
+}
+```
+
+Errors carry `command` too. An agent the loaded policy does not define is `404`, and the error names the policy under `~/.exeat/policies` that does, for example `exeat daemon --policy ~/.exeat/policies/codex.yaml`. No container backend or no network is `503`.
+
+## `POST /v1/sessions/{id}/stop`
+
+Force-removes the container. The session turns `exited` once its log is complete, as it does for an agent that exits on its own, and the audit log gets an `exit` line that reads "stopped by you". `404` for an unknown id, `409` when it is not running.
+
+## `GET /v1/stats?since=today`
+
+Counts read from the audit log (and its rotated `.1` file) at or after `since`: `today` (local midnight, the default) or an RFC3339 time. Approval states come from the live list.
+
+```json
+{
+  "since": "2026-12-10T08:00:00Z",
+  "totals": {
+    "allowed": 212,
+    "blocked": 9,
+    "keys_injected": 180,
+    "pending_approvals": 1,
+    "pushes_approved": 2,
+    "pushes_denied": 1,
+    "approvals_approved": 2,
+    "approvals_denied": 1,
+    "sessions": 3
+  },
+  "by_session": {
+    "sbx_ab12": { "allowed": 120, "blocked": 4, "keys_injected": 101, "pending_approvals": 1, "pushes_approved": 0, "pushes_denied": 0, "approvals_approved": 0, "approvals_denied": 0, "sessions": 1 }
+  }
+}
+```
+
+- `allowed` and `keys_injected`: `allow` lines on any channel; `keys_injected` is those with `secret_injected`.
+- `blocked`: `deny` lines on the proxy, DNS, firewall, and command channels.
+- `approvals_*`: `approve` and `deny` lines on the `approval` channel. An expired ask is a deny. `pushes_*` are those whose label mentions `push`.
+- `sessions`: `start` lines on the `session` channel.
+- `by_session` is keyed by sandbox id. Lines without a sandbox count only in `totals`.
+
+A bad `since` is `400`.
+
+## `GET /v1/setup`
+
+Whether this Mac can start an agent now. Key values are never returned, only provider and variable names.
+
+```json
+{
+  "ready": false,
+  "backend": { "name": "apple", "running": true, "detail": "Apple container is running" },
+  "firewall": {
+    "applies": true,
+    "state": "stale",
+    "detail": "the sandbox bridge is now bridge101, but the firewall protects bridge100. ...",
+    "fix": "sudo exeat setup-firewall"
+  },
+  "keys": [
+    { "provider": "Anthropic", "env": "ANTHROPIC_API_KEY", "secret": "anthropic", "hosts": ["api.anthropic.com"], "configured": true, "in_policy": true },
+    { "provider": "OpenAI", "env": "OPENAI_API_KEY", "hosts": [], "configured": true, "in_policy": false }
+  ],
+  "agents": [
+    { "name": "claude", "description": "Claude Code CLI", "image": "exeat-claude:local", "available": true },
+    { "name": "codex", "description": "", "image": "", "available": false, "policy": "/Users/me/.exeat/policies/codex.yaml", "fix": "exeat daemon --policy /Users/me/.exeat/policies/codex.yaml" },
+    { "name": "ollama", "description": "", "image": "", "available": false, "policy": "/Users/me/.exeat/policies/ollama.yaml", "fix": "exeat daemon --policy /Users/me/.exeat/policies/ollama.yaml" }
+  ],
+  "policy": "/Users/me/.exeat/policies/claude.yaml",
+  "warnings": []
+}
+```
+
+- `backend.running` comes from `container system status` or `docker info`, with a 3 second limit. `fix` is `container system start` or `open -a Docker`.
+- `firewall.state` is `active`, `stale` (installed but not protecting the bridge in use: pf disabled, a different bridge, or a restart since setup), `missing` (no anchor), or `not_needed` when the backend is Docker. It is the same check every Apple sandbox start runs.
+- `keys` lists the policy's secrets (configured, or the daemon would not have started), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`.
+- `agents` always includes `claude`, `codex`, and `ollama`, plus any other profile in the policy.
 
 `agent` is present when the session was started with `exeat run claude`. `exit_code` appears after the container exits.
 
@@ -59,6 +162,31 @@ Pending approval requests only. When the wait elapses, the approval becomes `exp
   ]
 }
 ```
+
+A `git push` through the proxy also carries `push`, read from the project folder of the sandbox that is running:
+
+```json
+"push": {
+  "remote": "origin",
+  "remote_url": "https://github.com/me/app.git",
+  "branch": "main",
+  "refs": ["refs/heads/main"],
+  "commit_count": 3,
+  "commits": [
+    { "sha": "9f3c…", "subject": "Add retry to the upload client" },
+    { "sha": "41ab…", "subject": "Test the retry limit" }
+  ],
+  "files_changed": 4,
+  "files": ["src/upload.rs", "src/retry.rs", "tests/upload.rs", "README.md"],
+  "new_branch": false,
+  "delete": false,
+  "forced": false
+}
+```
+
+`refs`, `branch`, and `remote_url` come from the request itself. `remote` is the name from the project's git config whose URL matches, or `host/path`. `commits` holds up to 20, newest first, and `files` up to 10; the counts are the full numbers. `commit_count`, `files_changed`, and `forced` are omitted when the commits are not in the project folder (for example a clone made inside the sandbox). For a new branch the commits are the ones not on the remote's tracking refs.
+
+The project's `.git` is writable by the agent, so the daemon never runs git inside it. Git runs against a scratch bare repository in the state directory with the project's object directory as an alternate, `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ALLOW_PROTOCOL=none`, and a 4 second limit per call. The project's config, hooks, and attributes are not loaded; the remote name comes from reading the config text.
 
 ## `POST /v1/approvals/{id}/approve`
 
@@ -115,7 +243,7 @@ The most recent audit records, oldest first inside the returned window. `limit` 
 }
 ```
 
-`decision` is `allow`, `deny`, `ask`, or `approve`.
+`decision` is `allow`, `deny`, `ask`, or `approve`, and on the `session` channel `start` or `exit`. A `session` line has the sandbox in `sandbox`, the agent in `command`, and a reason such as `started claude in app`, `claude exited with code 0`, or `claude stopped by you`.
 
 ## `GET /v1/events`
 

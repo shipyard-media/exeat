@@ -126,3 +126,293 @@ fn wait_id(api: std::net::SocketAddr) -> String {
         thread::sleep(Duration::from_millis(40));
     }
 }
+
+/// Stands in for a container engine: `run` succeeds, the container "runs"
+/// until `remove` is called, and the log is a short echo.
+struct FakeBackend {
+    stopped: std::sync::Mutex<bool>,
+    wake: std::sync::Condvar,
+    specs: std::sync::Mutex<Vec<exeat_daemon::backend::SandboxSpec>>,
+}
+
+impl FakeBackend {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            stopped: std::sync::Mutex::new(false),
+            wake: std::sync::Condvar::new(),
+            specs: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl exeat_daemon::backend::Backend for FakeBackend {
+    fn name(&self) -> &str {
+        "fake"
+    }
+    fn tested(&self) -> bool {
+        false
+    }
+    fn ensure_network(&self, name: &str) -> anyhow::Result<exeat_daemon::backend::NetworkInfo> {
+        Ok(exeat_daemon::backend::NetworkInfo {
+            name: name.into(),
+            subnet: String::new(),
+            gateway: String::new(),
+        })
+    }
+    fn remove_network(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn run(&self, spec: &exeat_daemon::backend::SandboxSpec) -> anyhow::Result<String> {
+        self.specs.lock().unwrap().push(spec.clone());
+        Ok(format!("c-{}", spec.name))
+    }
+    fn logs_to_file(
+        &self,
+        _: &str,
+        log_path: &std::path::Path,
+    ) -> anyhow::Result<std::process::Child> {
+        let file = std::fs::File::create(log_path)?;
+        Ok(std::process::Command::new("sh")
+            .args(["-c", "echo working"])
+            .stdout(file)
+            .spawn()?)
+    }
+    fn wait(&self, _: &str) -> anyhow::Result<Option<i32>> {
+        let mut stopped = self.stopped.lock().unwrap();
+        while !*stopped {
+            stopped = self.wake.wait(stopped).unwrap();
+        }
+        Ok(Some(137))
+    }
+    fn remove(&self, _: &str) -> anyhow::Result<()> {
+        *self.stopped.lock().unwrap() = true;
+        self.wake.notify_all();
+        Ok(())
+    }
+}
+
+const RUN_POLICY: &str = r#"
+version: 1
+default: deny
+agents:
+  claude:
+    image: exeat-claude:local
+    command: ["claude"]
+    secrets: ["anthropic"]
+    description: Claude Code CLI
+secrets:
+  - id: anthropic
+    env: ANTHROPIC_API_KEY
+    header: x-api-key
+    hosts: ["api.anthropic.com"]
+"#;
+
+const RUN_SECRETS: &str = "ANTHROPIC_API_KEY=sk-ant-placeholder-for-tests\n";
+
+fn post(addr: std::net::SocketAddr, path: &str, body: &str) -> String {
+    http(
+        addr,
+        &format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
+fn get(addr: std::net::SocketAddr, path: &str) -> String {
+    http(
+        addr,
+        &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+    )
+}
+
+fn json_body(response: &str) -> serde_json::Value {
+    serde_json::from_str(body(response)).unwrap_or(serde_json::Value::Null)
+}
+
+fn temp_project(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("exeat-project-{}-{}", std::process::id(), name));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+#[test]
+fn the_app_starts_a_run_stops_it_and_counts_it() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(RUN_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("app");
+    let request = serde_json::json!({"project": project, "agent": "claude"}).to_string();
+    let started = post(harness.api, "/v1/runs", &request);
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+    let run = json_body(&started);
+    let id = run["id"].as_str().unwrap().to_string();
+    assert_eq!(run["status"], "running");
+    assert_eq!(run["agent"], "claude");
+    assert_eq!(run["project"], project.display().to_string());
+    assert!(run["started"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(
+        run["command"],
+        format!("exeat run --project {} claude", project.display())
+    );
+    {
+        let specs = backend.specs.lock().unwrap();
+        let mount = specs[0]
+            .mounts
+            .iter()
+            .find(|mount| mount.target == "/work")
+            .expect("project mount");
+        assert_eq!(mount.source, project);
+        assert!(!mount.readonly);
+        let env = format!("{:?}", specs[0].env);
+        assert!(!env.contains("sk-ant-placeholder-for-tests"));
+    }
+
+    let stopped = post(harness.api, &format!("/v1/sessions/{id}/stop"), "");
+    assert!(stopped.starts_with("HTTP/1.1 200"), "{stopped}");
+    assert_eq!(json_body(&stopped)["stop_requested"], true);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = json_body(&get(harness.api, &format!("/v1/sessions/{id}")));
+        if status["status"] == "exited" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "session did not exit: {status}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let again = post(harness.api, &format!("/v1/sessions/{id}/stop"), "");
+    assert!(again.starts_with("HTTP/1.1 409"), "{again}");
+    let missing = post(harness.api, "/v1/sessions/sbx_nope/stop", "");
+    assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+
+    let stats = json_body(&get(harness.api, "/v1/stats?since=today"));
+    assert_eq!(stats["totals"]["sessions"], 1, "{stats}");
+    assert_eq!(stats["by_session"][&id]["sessions"], 1, "{stats}");
+    assert_eq!(stats["totals"]["pending_approvals"], 0);
+    let decisions = body(&get(harness.api, "/v1/decisions?limit=20")).to_string();
+    assert!(decisions.contains("\"decision\":\"start\""), "{decisions}");
+    assert!(decisions.contains("stopped by you"), "{decisions}");
+    let bad = get(harness.api, "/v1/stats?since=whenever");
+    assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn a_run_is_refused_for_a_bad_folder_agent_or_model() {
+    let harness =
+        exeat_daemon::harness::start_with_backend(RUN_POLICY, RUN_SECRETS, FakeBackend::new())
+            .expect("harness");
+    let project = temp_project("refuse");
+    for (request, status, needle) in [
+        (
+            serde_json::json!({"project": "/nonexistent/exeat/folder", "agent": "claude"}),
+            400,
+            "does not exist",
+        ),
+        (
+            serde_json::json!({"project": "relative/path", "agent": "claude"}),
+            400,
+            "absolute",
+        ),
+        (
+            serde_json::json!({"project": harness.state, "agent": "claude"}),
+            400,
+            "state directory",
+        ),
+        (
+            serde_json::json!({"project": project, "agent": "codex"}),
+            404,
+            "no 'codex' agent",
+        ),
+        (
+            serde_json::json!({"project": project, "agent": "claude", "model": "--rm -rf"}),
+            400,
+            "not a model name",
+        ),
+        (serde_json::json!({"agent": "claude"}), 400, "project"),
+    ] {
+        let response = post(harness.api, "/v1/runs", &request.to_string());
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{request}: {response}"
+        );
+        assert!(body(&response).contains(needle), "{request}: {response}");
+    }
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn setup_names_keys_and_agents_without_values() {
+    let harness =
+        exeat_daemon::harness::start_with_backend(RUN_POLICY, RUN_SECRETS, FakeBackend::new())
+            .expect("harness");
+    std::fs::create_dir_all(harness.state.join("policies")).unwrap();
+    std::fs::write(
+        harness.state.join("policies/codex.yaml"),
+        "version: 1\ndefault: deny\nagents:\n  codex:\n    image: exeat-codex:local\n    command: [\"codex\"]\n",
+    )
+    .unwrap();
+    let response = get(harness.api, "/v1/setup");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(!response.contains("sk-ant-placeholder-for-tests"));
+    let setup = json_body(&response);
+    assert_eq!(setup["backend"]["name"], "docker");
+    assert_eq!(setup["firewall"]["applies"], false);
+    assert_eq!(setup["firewall"]["state"], "not_needed");
+    assert_eq!(setup["keys"][0]["provider"], "Anthropic");
+    assert_eq!(setup["keys"][0]["env"], "ANTHROPIC_API_KEY");
+    assert_eq!(setup["keys"][0]["configured"], true);
+    let agents = setup["agents"].as_array().unwrap();
+    let claude = agents.iter().find(|a| a["name"] == "claude").unwrap();
+    assert_eq!(claude["available"], true);
+    let codex = agents.iter().find(|a| a["name"] == "codex").unwrap();
+    assert_eq!(codex["available"], false);
+    assert!(codex["fix"].as_str().unwrap().contains("daemon --policy"));
+    let ollama = agents.iter().find(|a| a["name"] == "ollama").unwrap();
+    assert_eq!(ollama["available"], false);
+}
+
+#[test]
+fn a_push_approval_carries_the_refs_from_the_request() {
+    // No project folder is registered, so only the request itself is read.
+    let harness = start(
+        "version: 1\ndefault: deny\nhosts:\n  - host: git.demo.exeat.test\n    action: allow\n    upstream: git\n    routes:\n      - suffix: /git-receive-pack\n        action: ask\n        label: git push\n",
+        "",
+    )
+    .expect("harness");
+    let old = "a".repeat(40);
+    let new = "b".repeat(40);
+    let line = format!("{old} {new} refs/heads/main\0 report-status\n");
+    let mut payload = format!("{:04x}{line}0000", line.len() + 4).into_bytes();
+    payload.extend(b"PACK");
+    let mut request = format!(
+        "POST http://git.demo.exeat.test/repo.git/git-receive-pack HTTP/1.1\r\nHost: git.demo.exeat.test\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: {}\r\n\r\n",
+        payload.len()
+    )
+    .into_bytes();
+    request.extend(payload);
+    let proxy = harness.proxy;
+    let pusher = thread::spawn(move || {
+        let mut stream = std::net::TcpStream::connect(proxy).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        stream.write_all(&request).unwrap();
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf);
+    });
+    let id = wait_id(harness.api);
+    let pending = json_body(&get(harness.api, "/v1/approvals"));
+    let push = &pending["approvals"][0]["push"];
+    assert_eq!(push["branch"], "main", "{pending}");
+    assert_eq!(push["remote"], "git.demo.exeat.test/repo");
+    assert_eq!(push["refs"][0], "refs/heads/main");
+    assert_eq!(push["new_branch"], false);
+    assert!(push.get("commit_count").is_none());
+    let denied = post(harness.api, &format!("/v1/approvals/{id}/deny"), "{}");
+    assert!(denied.starts_with("HTTP/1.1 200"), "{denied}");
+    pusher.join().unwrap();
+    let stats = json_body(&get(harness.api, "/v1/stats"));
+    assert_eq!(stats["totals"]["pushes_denied"], 1, "{stats}");
+}

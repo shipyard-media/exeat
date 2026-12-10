@@ -292,8 +292,6 @@ pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
         "--read-only".into(),
         "--tmpfs".into(),
         "/tmp:rw,nosuid,mode=1777,size=64m".into(),
-        "--tmpfs".into(),
-        "/work:rw,nosuid,mode=1777,size=128m".into(),
         "--user".into(),
         "65534:65534".into(),
         "-w".into(),
@@ -301,6 +299,10 @@ pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
         "--sysctl".into(),
         "net.ipv6.conf.all.disable_ipv6=1".into(),
     ];
+    if !spec.work_is_mounted() {
+        args.push("--tmpfs".into());
+        args.push("/work:rw,nosuid,mode=1777,size=128m".into());
+    }
     if let Some(dns) = &spec.dns {
         args.push("--dns".into());
         args.push(dns.clone());
@@ -429,5 +431,35 @@ mod tests {
         assert!(joined.contains("exeat-placeholder-demo"));
         assert!(!joined.contains("demo-real-key-not-in-sandbox"));
         assert!(joined.contains("--add-host host.docker.internal:203.0.113.10"));
+    }
+
+    #[test]
+    fn a_project_mount_replaces_the_work_tmpfs() {
+        let spec = SandboxSpec {
+            name: "exeat-sbx".into(),
+            image: "alpine:3.20".into(),
+            network: "exeat-net".into(),
+            dns: None,
+            env: vec![],
+            mounts: vec![],
+            command: vec!["true".into()],
+            forbidden_substrings: vec![],
+        };
+        assert!(run_args(&spec).join(" ").contains("--tmpfs /work:"));
+        let mounted = SandboxSpec {
+            mounts: vec![crate::backend::Mount {
+                source: "/Users/me/code/app".into(),
+                target: "/work".into(),
+                readonly: false,
+            }],
+            ..spec
+        };
+        let joined = run_args(&mounted).join(" ");
+        assert!(!joined.contains("--tmpfs /work"));
+        assert!(joined.contains("-v /Users/me/code/app:/work:rw"));
+        assert!(joined.contains("-w /work"));
+        let apple = crate::backend::apple::run_args(&mounted).join(" ");
+        assert!(!apple.contains("--tmpfs /work"));
+        assert!(apple.contains("--workdir /work"));
     }
 }

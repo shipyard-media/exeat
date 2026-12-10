@@ -1,5 +1,6 @@
 use crate::api::{api_tcp_loop, Surface};
 use crate::auditlog::AuditLog;
+use crate::backend::Backend;
 use crate::broker::Broker;
 use crate::ca::CertificateAuthority;
 use crate::httpx::split_host_port;
@@ -24,6 +25,8 @@ pub struct Harness {
     pub ca_cert: PathBuf,
     pub state: PathBuf,
     pub shutdown: Arc<AtomicBool>,
+    /// Daemon state, for tests that set up a sandbox record directly.
+    pub ctx: Arc<Shared>,
 }
 
 impl Drop for Harness {
@@ -42,6 +45,30 @@ pub fn start_with_timeout(
     secrets_env: &str,
     timeout: Duration,
 ) -> Result<Harness> {
+    start_full(policy_yaml, secrets_env, timeout, None)
+}
+
+/// A harness whose host API can start sandboxes on `backend`. The network
+/// is a stand-in; nothing is dialed through it.
+pub fn start_with_backend(
+    policy_yaml: &str,
+    secrets_env: &str,
+    backend: Arc<dyn Backend>,
+) -> Result<Harness> {
+    start_full(
+        policy_yaml,
+        secrets_env,
+        Duration::from_secs(20),
+        Some(backend),
+    )
+}
+
+fn start_full(
+    policy_yaml: &str,
+    secrets_env: &str,
+    timeout: Duration,
+    backend: Option<Arc<dyn Backend>>,
+) -> Result<Harness> {
     let policy = exeat_core::load_policy_str(policy_yaml)?;
     let dir = std::env::temp_dir().join(format!(
         "{NAME}-test-{}/{}",
@@ -53,6 +80,15 @@ pub fn start_with_timeout(
     std::fs::write(&secrets_path, secrets_env)?;
     let secrets = SecretStore::load(&policy, Some(&secrets_path))?;
     let ctx = assemble(policy, secrets, dir.clone(), timeout)?;
+    if backend.is_some() {
+        *ctx.network.lock().expect("network") = Some(crate::state::LiveNetwork {
+            name: format!("{NAME}-test"),
+            subnet: "192.0.2.0/24".into(),
+            gateway: "192.0.2.1".into(),
+            proxy_port: 3128,
+            control_port: 3129,
+        });
+    }
     let proxy_listener = TcpListener::bind("127.0.0.1:0")?;
     let api_listener = TcpListener::bind("127.0.0.1:0")?;
     let sandbox_listener = TcpListener::bind("127.0.0.1:0")?;
@@ -70,7 +106,9 @@ pub fn start_with_timeout(
     {
         let ctx = Arc::clone(&ctx);
         let shutdown = Arc::clone(&shutdown);
-        std::thread::spawn(move || api_tcp_loop(api_listener, ctx, Surface::Host, None, shutdown));
+        std::thread::spawn(move || {
+            api_tcp_loop(api_listener, ctx, Surface::Host, backend, shutdown)
+        });
     }
     {
         let ctx = Arc::clone(&ctx);
@@ -87,6 +125,7 @@ pub fn start_with_timeout(
         ca_cert,
         state: dir,
         shutdown,
+        ctx,
     })
 }
 

@@ -2,6 +2,15 @@
 # The agent still has no direct route; this host is reached through the exeat proxy.
 version: 1
 default: deny
+agents:
+  # Codex CLI in --oss mode talks to Ollama. `exeat run --model llama3.1 ollama`
+  # appends `--model llama3.1` and sets OLLAMA_MODEL, OLLAMA_HOST, and
+  # CODEX_OSS_BASE_URL to the proxied http://127.0.0.1:11434.
+  ollama:
+    image: exeat-codex:local
+    command: ["codex", "--oss"]
+    secrets: []
+    description: Codex CLI against a local Ollama model
 hosts:
   - host: 127.0.0.1
     action: allow
