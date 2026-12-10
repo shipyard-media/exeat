@@ -35,14 +35,16 @@ public struct Approval: Codable, Equatable, Identifiable {
     public var host: String?
     public var expires: String?
     public var sandboxId: String?
+    /// Present for a `git push` the daemon could read.
+    public var push: PushDetails?
 
     enum CodingKeys: String, CodingKey {
-        case id, label, detail, created, state, host, expires
+        case id, label, detail, created, state, host, expires, push
         case sessionId = "session_id"
         case sandboxId = "sandbox_id"
     }
 
-    public init(id: String, sessionId: String, label: String, detail: String, created: String, state: String, host: String?, expires: String? = nil, sandboxId: String? = nil) {
+    public init(id: String, sessionId: String, label: String, detail: String, created: String, state: String, host: String?, expires: String? = nil, sandboxId: String? = nil, push: PushDetails? = nil) {
         self.id = id
         self.sessionId = sessionId
         self.label = label
@@ -52,18 +54,124 @@ public struct Approval: Codable, Equatable, Identifiable {
         self.host = host
         self.expires = expires
         self.sandboxId = sandboxId
+        self.push = push
     }
 
     public var isPending: Bool { state == "pending" }
 
     public var expiresDate: Date? {
         guard let expires else { return nil }
+        return ExeatDate.parse(expires)
+    }
+
+    public var createdDate: Date? {
+        ExeatDate.parse(created)
+    }
+}
+
+/// RFC3339 with or without fractional seconds, as the daemon writes them.
+public enum ExeatDate {
+    public static func parse(_ text: String) -> Date? {
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: expires) {
+        if let date = fractional.date(from: text) {
             return date
         }
-        return ISO8601DateFormatter().date(from: expires)
+        return ISO8601DateFormatter().date(from: text)
+    }
+}
+
+public struct PushCommit: Codable, Equatable, Hashable {
+    public var sha: String
+    public var subject: String
+
+    public init(sha: String, subject: String) {
+        self.sha = sha
+        self.subject = subject
+    }
+
+    public var shortSHA: String { String(sha.prefix(7)) }
+}
+
+/// What a push would send, from `approval.push`. Counts are nil when the
+/// daemon could not read the commits from the project folder.
+public struct PushDetails: Codable, Equatable {
+    public var remote: String
+    public var remoteUrl: String
+    public var branch: String
+    public var refs: [String]
+    public var commitCount: Int?
+    public var commits: [PushCommit]
+    public var filesChanged: Int?
+    public var files: [String]
+    public var newBranch: Bool
+    public var delete: Bool
+    public var forced: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case remote, branch, refs, commits, files, delete, forced
+        case remoteUrl = "remote_url"
+        case commitCount = "commit_count"
+        case filesChanged = "files_changed"
+        case newBranch = "new_branch"
+    }
+
+    public init(
+        remote: String,
+        remoteUrl: String = "",
+        branch: String,
+        refs: [String] = [],
+        commitCount: Int? = nil,
+        commits: [PushCommit] = [],
+        filesChanged: Int? = nil,
+        files: [String] = [],
+        newBranch: Bool = false,
+        delete: Bool = false,
+        forced: Bool? = nil
+    ) {
+        self.remote = remote
+        self.remoteUrl = remoteUrl
+        self.branch = branch
+        self.refs = refs
+        self.commitCount = commitCount
+        self.commits = commits
+        self.filesChanged = filesChanged
+        self.files = files
+        self.newBranch = newBranch
+        self.delete = delete
+        self.forced = forced
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        remote = try c.decodeIfPresent(String.self, forKey: .remote) ?? ""
+        remoteUrl = try c.decodeIfPresent(String.self, forKey: .remoteUrl) ?? ""
+        branch = try c.decodeIfPresent(String.self, forKey: .branch) ?? ""
+        refs = try c.decodeIfPresent([String].self, forKey: .refs) ?? []
+        commitCount = try c.decodeIfPresent(Int.self, forKey: .commitCount)
+        commits = try c.decodeIfPresent([PushCommit].self, forKey: .commits) ?? []
+        filesChanged = try c.decodeIfPresent(Int.self, forKey: .filesChanged)
+        files = try c.decodeIfPresent([String].self, forKey: .files) ?? []
+        newBranch = try c.decodeIfPresent(Bool.self, forKey: .newBranch) ?? false
+        delete = try c.decodeIfPresent(Bool.self, forKey: .delete) ?? false
+        forced = try c.decodeIfPresent(Bool.self, forKey: .forced)
+    }
+
+    /// `origin/main`, or `github.com/o/r (main)` when no remote name matched.
+    public var destination: String {
+        if branch.isEmpty { return remote }
+        if remote.contains("/") { return "\(remote) (\(branch))" }
+        return "\(remote)/\(branch)"
+    }
+
+    /// Commits the card does not list.
+    public var moreCommits: Int {
+        max(0, (commitCount ?? commits.count) - commits.count)
+    }
+
+    /// Files the card does not list.
+    public var moreFiles: Int {
+        max(0, (filesChanged ?? files.count) - files.count)
     }
 }
 
@@ -154,21 +262,67 @@ public struct SandboxSession: Codable, Equatable, Identifiable {
     public var exitCode: Int?
     public var logPath: String
     public var agent: String?
+    public var started: String?
+    /// Host folder mounted at the sandbox's working directory.
+    public var project: String?
+    public var model: String?
+    public var backend: String?
+    public var stopRequested: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case id, status, agent
+        case id, status, agent, started, project, model, backend
         case containerId = "container_id"
         case exitCode = "exit_code"
         case logPath = "log_path"
+        case stopRequested = "stop_requested"
     }
 
-    public init(id: String, containerId: String, status: String, exitCode: Int?, logPath: String, agent: String?) {
+    public init(
+        id: String,
+        containerId: String,
+        status: String,
+        exitCode: Int?,
+        logPath: String,
+        agent: String?,
+        started: String? = nil,
+        project: String? = nil,
+        model: String? = nil,
+        backend: String? = nil,
+        stopRequested: Bool? = nil
+    ) {
         self.id = id
         self.containerId = containerId
         self.status = status
         self.exitCode = exitCode
         self.logPath = logPath
         self.agent = agent
+        self.started = started
+        self.project = project
+        self.model = model
+        self.backend = backend
+        self.stopRequested = stopRequested
+    }
+
+    public var isRunning: Bool { status == "running" }
+
+    public var startedDate: Date? {
+        started.flatMap(ExeatDate.parse)
+    }
+
+    /// Last path component of the project folder.
+    public var folderName: String? {
+        guard let project, !project.isEmpty else { return nil }
+        let trimmed = project.hasSuffix("/") ? String(project.dropLast()) : project
+        return trimmed.split(separator: "/").last.map(String.init)
+    }
+
+    /// `Claude Code`, `Codex`, `Ollama · llama3.1`, or the raw agent name.
+    public var agentDisplayName: String {
+        let base = AgentChoice(daemonName: agent ?? "")?.title ?? title
+        if let model, !model.isEmpty {
+            return "\(base) · \(model)"
+        }
+        return base
     }
 
     public var title: String {

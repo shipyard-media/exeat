@@ -1,0 +1,404 @@
+import Foundation
+
+// MARK: - GET /v1/stats
+
+/// One set of counts from `/v1/stats`. Missing keys decode as zero so an
+/// older or newer daemon never breaks the summary.
+public struct Tally: Codable, Equatable {
+    public var allowed: Int
+    public var blocked: Int
+    public var keysInjected: Int
+    public var pendingApprovals: Int
+    public var pushesApproved: Int
+    public var pushesDenied: Int
+    public var approvalsApproved: Int
+    public var approvalsDenied: Int
+    public var sessions: Int
+
+    enum CodingKeys: String, CodingKey {
+        case allowed, blocked, sessions
+        case keysInjected = "keys_injected"
+        case pendingApprovals = "pending_approvals"
+        case pushesApproved = "pushes_approved"
+        case pushesDenied = "pushes_denied"
+        case approvalsApproved = "approvals_approved"
+        case approvalsDenied = "approvals_denied"
+    }
+
+    public static let zero = Tally()
+
+    public init(
+        allowed: Int = 0,
+        blocked: Int = 0,
+        keysInjected: Int = 0,
+        pendingApprovals: Int = 0,
+        pushesApproved: Int = 0,
+        pushesDenied: Int = 0,
+        approvalsApproved: Int = 0,
+        approvalsDenied: Int = 0,
+        sessions: Int = 0
+    ) {
+        self.allowed = allowed
+        self.blocked = blocked
+        self.keysInjected = keysInjected
+        self.pendingApprovals = pendingApprovals
+        self.pushesApproved = pushesApproved
+        self.pushesDenied = pushesDenied
+        self.approvalsApproved = approvalsApproved
+        self.approvalsDenied = approvalsDenied
+        self.sessions = sessions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func int(_ key: CodingKeys) throws -> Int {
+            try c.decodeIfPresent(Int.self, forKey: key) ?? 0
+        }
+        allowed = try int(.allowed)
+        blocked = try int(.blocked)
+        keysInjected = try int(.keysInjected)
+        pendingApprovals = try int(.pendingApprovals)
+        pushesApproved = try int(.pushesApproved)
+        pushesDenied = try int(.pushesDenied)
+        approvalsApproved = try int(.approvalsApproved)
+        approvalsDenied = try int(.approvalsDenied)
+        sessions = try int(.sessions)
+    }
+}
+
+public struct StatsDocument: Codable, Equatable {
+    public var since: String
+    public var totals: Tally
+    public var bySession: [String: Tally]
+
+    enum CodingKeys: String, CodingKey {
+        case since, totals
+        case bySession = "by_session"
+    }
+
+    public init(since: String, totals: Tally, bySession: [String: Tally] = [:]) {
+        self.since = since
+        self.totals = totals
+        self.bySession = bySession
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        since = try c.decodeIfPresent(String.self, forKey: .since) ?? ""
+        totals = try c.decodeIfPresent(Tally.self, forKey: .totals) ?? .zero
+        bySession = try c.decodeIfPresent([String: Tally].self, forKey: .bySession) ?? [:]
+    }
+}
+
+// MARK: - GET /v1/setup
+
+public struct BackendCheck: Codable, Equatable {
+    public var name: String
+    public var running: Bool
+    public var detail: String
+    public var fix: String?
+
+    public init(name: String, running: Bool, detail: String, fix: String? = nil) {
+        self.name = name
+        self.running = running
+        self.detail = detail
+        self.fix = fix
+    }
+}
+
+public enum FirewallState: String, Equatable {
+    case active, stale, missing
+    case notNeeded = "not_needed"
+    case unknown
+}
+
+public struct FirewallCheck: Codable, Equatable {
+    public var applies: Bool
+    public var state: String
+    public var detail: String
+    public var fix: String?
+
+    public init(applies: Bool, state: String, detail: String, fix: String? = nil) {
+        self.applies = applies
+        self.state = state
+        self.detail = detail
+        self.fix = fix
+    }
+
+    public var firewallState: FirewallState {
+        FirewallState(rawValue: state) ?? .unknown
+    }
+}
+
+public struct KeyCheck: Codable, Equatable, Identifiable {
+    public var provider: String
+    public var env: String
+    public var secret: String?
+    public var hosts: [String]
+    public var configured: Bool
+    public var inPolicy: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case provider, env, secret, hosts, configured
+        case inPolicy = "in_policy"
+    }
+
+    public var id: String { env }
+
+    public init(provider: String, env: String, secret: String? = nil, hosts: [String] = [], configured: Bool, inPolicy: Bool) {
+        self.provider = provider
+        self.env = env
+        self.secret = secret
+        self.hosts = hosts
+        self.configured = configured
+        self.inPolicy = inPolicy
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try c.decode(String.self, forKey: .provider)
+        env = try c.decode(String.self, forKey: .env)
+        secret = try c.decodeIfPresent(String.self, forKey: .secret)
+        hosts = try c.decodeIfPresent([String].self, forKey: .hosts) ?? []
+        configured = try c.decodeIfPresent(Bool.self, forKey: .configured) ?? false
+        inPolicy = try c.decodeIfPresent(Bool.self, forKey: .inPolicy) ?? false
+    }
+}
+
+public struct AgentOption: Codable, Equatable, Identifiable {
+    public var name: String
+    public var description: String
+    public var image: String
+    public var available: Bool
+    public var policy: String?
+    public var fix: String?
+
+    public var id: String { name }
+
+    public init(name: String, description: String = "", image: String = "", available: Bool, policy: String? = nil, fix: String? = nil) {
+        self.name = name
+        self.description = description
+        self.image = image
+        self.available = available
+        self.policy = policy
+        self.fix = fix
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        image = try c.decodeIfPresent(String.self, forKey: .image) ?? ""
+        available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? false
+        policy = try c.decodeIfPresent(String.self, forKey: .policy)
+        fix = try c.decodeIfPresent(String.self, forKey: .fix)
+    }
+}
+
+public struct SetupReport: Codable, Equatable {
+    public var ready: Bool
+    public var backend: BackendCheck
+    public var firewall: FirewallCheck
+    public var keys: [KeyCheck]
+    public var agents: [AgentOption]
+    public var policy: String?
+    public var warnings: [String]
+
+    public init(ready: Bool, backend: BackendCheck, firewall: FirewallCheck, keys: [KeyCheck], agents: [AgentOption], policy: String? = nil, warnings: [String] = []) {
+        self.ready = ready
+        self.backend = backend
+        self.firewall = firewall
+        self.keys = keys
+        self.agents = agents
+        self.policy = policy
+        self.warnings = warnings
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ready = try c.decodeIfPresent(Bool.self, forKey: .ready) ?? false
+        backend = try c.decode(BackendCheck.self, forKey: .backend)
+        firewall = try c.decode(FirewallCheck.self, forKey: .firewall)
+        keys = try c.decodeIfPresent([KeyCheck].self, forKey: .keys) ?? []
+        agents = try c.decodeIfPresent([AgentOption].self, forKey: .agents) ?? []
+        policy = try c.decodeIfPresent(String.self, forKey: .policy)
+        warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
+    }
+
+    public func agent(_ choice: AgentChoice) -> AgentOption? {
+        agents.first { $0.name == choice.daemonName }
+    }
+}
+
+// MARK: - POST /v1/runs
+
+public struct StartRunRequest: Codable, Equatable {
+    public var project: String
+    public var agent: String
+    public var model: String?
+
+    public init(project: String, agent: String, model: String? = nil) {
+        self.project = project
+        self.agent = agent
+        self.model = model
+    }
+}
+
+/// The session record plus `command`; an error body carries `error` and,
+/// for `/v1/runs`, `command` as well.
+public struct StartRunResponse: Codable, Equatable {
+    public var id: String?
+    public var status: String?
+    public var command: String?
+    public var error: String?
+}
+
+// MARK: - Agent choice and the CLI command
+
+public enum AgentChoice: String, CaseIterable, Identifiable, Equatable {
+    case claude, codex, ollama
+
+    public var id: String { rawValue }
+
+    public init?(daemonName: String) {
+        switch daemonName {
+        case "claude", "claude-code": self = .claude
+        case "codex", "codex-cli": self = .codex
+        case "ollama": self = .ollama
+        default: return nil
+        }
+    }
+
+    /// The agent profile name in the policy.
+    public var daemonName: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .claude: return "Claude Code"
+        case .codex: return "Codex"
+        case .ollama: return "Ollama"
+        }
+    }
+
+    public var pickerTitle: String {
+        switch self {
+        case .claude: return "Claude"
+        case .codex: return "Codex"
+        case .ollama: return "Local model"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .claude: return "Anthropic key stays on this Mac"
+        case .codex: return "OpenAI key stays on this Mac"
+        case .ollama: return "Runs against Ollama on this Mac; nothing leaves it"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .claude: return "sparkles"
+        case .codex: return "chevron.left.forwardslash.chevron.right"
+        case .ollama: return "desktopcomputer"
+        }
+    }
+
+    public var needsModel: Bool { self == .ollama }
+}
+
+public enum RunCommand {
+    /// Same rule as the daemon's `shell_quote`: plain words stay bare,
+    /// everything else is single-quoted.
+    public static func shellQuote(_ word: String) -> String {
+        let safe = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./:@=+,%")
+        if !word.isEmpty && word.allSatisfy({ safe.contains($0) }) {
+            return word
+        }
+        return "'" + word.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// `exeat run --project /path [--model m] agent`, matching what
+    /// `POST /v1/runs` returns.
+    public static func cli(project: String, agent: AgentChoice, model: String? = nil) -> String {
+        var parts = ["exeat", "run"]
+        if !project.isEmpty {
+            parts += ["--project", shellQuote(project)]
+        }
+        if let model, !model.isEmpty, agent.needsModel {
+            parts += ["--model", shellQuote(model)]
+        }
+        parts.append(shellQuote(agent.daemonName))
+        return parts.joined(separator: " ")
+    }
+
+    /// Mirrors the daemon's model-name rule so the form can say no early.
+    public static func isValidModel(_ model: String) -> Bool {
+        guard let first = model.unicodeScalars.first, model.count <= 128 else { return false }
+        let alnum = CharacterSet.alphanumerics
+        let ascii = { (s: Unicode.Scalar) in s.isASCII }
+        guard ascii(first), alnum.contains(first) else { return false }
+        let extra = Set("._:/@-".unicodeScalars)
+        return model.unicodeScalars.allSatisfy { ascii($0) && (alnum.contains($0) || extra.contains($0)) }
+    }
+}
+
+/// The Start-an-agent form. It lives in the app model, not in view state,
+/// so it survives the popover closing while the folder panel is open.
+public struct StartRunForm: Equatable {
+    public var projectPath: String
+    public var agent: AgentChoice
+    public var model: String
+
+    public init(projectPath: String = "", agent: AgentChoice = .claude, model: String = "") {
+        self.projectPath = projectPath
+        self.agent = agent
+        self.model = model
+    }
+
+    public var folderName: String {
+        projectPath.split(separator: "/").last.map(String.init) ?? ""
+    }
+
+    public var trimmedModel: String {
+        model.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Why Start is disabled, or nil when the form can be sent.
+    public func problem(setup: SetupReport?) -> String? {
+        if projectPath.isEmpty {
+            return "Choose the project folder the agent may edit."
+        }
+        if agent.needsModel {
+            if trimmedModel.isEmpty {
+                return "Enter the Ollama model name, such as llama3.1."
+            }
+            if !RunCommand.isValidModel(trimmedModel) {
+                return "Model names use letters, digits, and . _ : / @ -"
+            }
+        }
+        if let option = setup?.agent(agent), !option.available {
+            if let fix = option.fix {
+                return "The running daemon has no \(agent.title) profile. Restart it with: \(fix)"
+            }
+            return "The running daemon's policy has no \(agent.title) profile."
+        }
+        return nil
+    }
+
+    public var request: StartRunRequest {
+        StartRunRequest(
+            project: projectPath,
+            agent: agent.daemonName,
+            model: agent.needsModel ? trimmedModel : nil
+        )
+    }
+
+    public var command: String {
+        RunCommand.cli(
+            project: projectPath.isEmpty ? "/path/to/project" : projectPath,
+            agent: agent,
+            model: agent.needsModel ? (trimmedModel.isEmpty ? "MODEL" : trimmedModel) : nil
+        )
+    }
+}

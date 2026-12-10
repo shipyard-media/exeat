@@ -25,6 +25,128 @@ public enum ExeatFixtures {
 
     """
 
+    // MARK: - Fixtures for the redesigned popover
+
+    /// The clock every preview and snapshot is drawn at.
+    public static let now = ExeatDate.parse("2026-12-10T17:30:00Z") ?? Date(timeIntervalSince1970: 1_797_010_200)
+
+    public static let healthApple = """
+    {"ok":true,"name":"exeat","session":"ses_4821","proxy":"http://192.168.66.1:35805","audit":"/Users/me/.exeat/audit.jsonl","policy":"/Users/me/.exeat/policies/claude.yaml","socket":"/Users/me/.exeat/exeat.sock","backend":"apple","warnings":[]}
+    """
+
+    public static let setupReady = """
+    {"ready":true,"backend":{"name":"apple","running":true,"detail":"Apple container is running"},"firewall":{"applies":true,"state":"active","detail":"pf blocks every route out of the sandbox bridge bridge100 except the proxy"},"keys":[{"provider":"Anthropic","env":"ANTHROPIC_API_KEY","secret":"anthropic","hosts":["api.anthropic.com"],"configured":true,"in_policy":true},{"provider":"OpenAI","env":"OPENAI_API_KEY","hosts":[],"configured":true,"in_policy":false}],"agents":[{"name":"claude","description":"Claude Code CLI","image":"exeat-claude:local","available":true},{"name":"codex","description":"","image":"","available":false,"policy":"/Users/me/.exeat/policies/codex.yaml","fix":"exeat daemon --policy /Users/me/.exeat/policies/codex.yaml"},{"name":"ollama","description":"","image":"","available":false,"policy":"/Users/me/.exeat/policies/ollama.yaml","fix":"exeat daemon --policy /Users/me/.exeat/policies/ollama.yaml"}],"policy":"/Users/me/.exeat/policies/claude.yaml","warnings":[]}
+    """
+
+    public static let setupProblems = """
+    {"ready":false,"backend":{"name":"apple","running":false,"detail":"Apple container is not running","fix":"container system start"},"firewall":{"applies":true,"state":"stale","detail":"the sandbox bridge is now bridge101, but the firewall protects bridge100. Run `sudo exeat setup-firewall`.","fix":"sudo exeat setup-firewall"},"keys":[],"agents":[{"name":"claude","description":"Claude Code CLI","image":"exeat-claude:local","available":true},{"name":"codex","available":false},{"name":"ollama","available":false}],"policy":"/Users/me/.exeat/policies/claude.yaml","warnings":["the sandbox bridge is now bridge101, but the firewall protects bridge100."]}
+    """
+
+    public static let sessionsRunning = """
+    {"sessions":[{"id":"sbx_7f3a","container_id":"exeat-sbx_7f3a","status":"running","log_path":"/Users/me/.exeat/sbx_7f3a.log","agent":"claude","started":"2026-12-10T17:12:03Z","project":"/Users/me/code/weather-app","backend":"apple"},{"id":"sbx_91c0","container_id":"exeat-sbx_91c0","status":"running","log_path":"/Users/me/.exeat/sbx_91c0.log","agent":"claude","started":"2026-12-10T17:24:40Z","project":"/Users/me/code/billing-api","backend":"apple"}]}
+    """
+
+    public static let sessionsFinished = """
+    {"sessions":[{"id":"sbx_2b10","container_id":"exeat-sbx_2b10","status":"exited","exit_code":0,"log_path":"/Users/me/.exeat/sbx_2b10.log","agent":"claude","started":"2026-12-10T14:02:11Z","project":"/Users/me/code/weather-app","backend":"apple"}]}
+    """
+
+    public static let approvalsPush = """
+    {"approvals":[{"id":"ap_7d21","session_id":"ses_4821","sandbox_id":"sbx_7f3a","label":"git push","detail":"POST /me/weather-app.git/git-receive-pack host=github.com","created":"2026-12-10T17:28:00Z","state":"pending","host":"github.com","expires":"2026-12-10T17:38:00Z","push":{"remote":"origin","remote_url":"https://github.com/me/weather-app.git","branch":"main","refs":["refs/heads/main"],"commit_count":3,"commits":[{"sha":"9f3c2a17be04c1d2a8e5f6071b2c3d4e5f607182","subject":"Retry forecast requests on a 503"},{"sha":"41ab9e0c7d6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b","subject":"Cache the last good forecast for an hour"},{"sha":"c07e11aa22bb33cc44dd55ee66ff778899001122","subject":"Test the retry limit"}],"files_changed":4,"files":["Sources/Forecast/Client.swift","Sources/Forecast/Cache.swift","Tests/ForecastTests/RetryTests.swift","README.md"],"new_branch":false,"delete":false,"forced":false}}]}
+    """
+
+    public static let decisionsLive = """
+    {"decisions":[
+    {"ts":"2026-12-10T17:12:03.000Z","session":"ses_4821","sandbox":"sbx_7f3a","decision":"start","reason":"started claude in weather-app","command":"claude","channel":"session"},
+    {"ts":"2026-12-10T17:12:09.120Z","session":"ses_4821","sandbox":"sbx_7f3a","decision":"allow","host":"api.anthropic.com","method":"POST","path":"/v1/messages","reason":"credential injected","secret_injected":true,"channel":"proxy"},
+    {"ts":"2026-12-10T17:14:30.400Z","session":"ses_4821","sandbox":"sbx_7f3a","decision":"allow","host":"registry.npmjs.org","method":"GET","path":"/undici","reason":"forwarded","channel":"proxy"},
+    {"ts":"2026-12-10T17:19:51.000Z","session":"ses_4821","sandbox":"sbx_7f3a","decision":"deny","host":"pastebin.com","method":"CONNECT","reason":"pastebin.com is not on the allow list","channel":"proxy"},
+    {"ts":"2026-12-10T17:21:02.000Z","session":"ses_4821","sandbox":"sbx_7f3a","decision":"deny","host":"telemetry.example.net","reason":"DNS lookup refused","channel":"dns"},
+    {"ts":"2026-12-10T17:24:40.000Z","session":"ses_4821","sandbox":"sbx_91c0","decision":"start","reason":"started claude in billing-api","command":"claude","channel":"session"},
+    {"ts":"2026-12-10T17:26:12.000Z","session":"ses_4821","sandbox":"sbx_91c0","decision":"allow","host":"api.anthropic.com","method":"POST","path":"/v1/messages","reason":"credential injected","secret_injected":true,"channel":"proxy"},
+    {"ts":"2026-12-10T17:28:00.000Z","session":"ses_4821","sandbox":"sbx_7f3a","decision":"ask","host":"github.com","method":"POST","path":"/me/weather-app.git/git-receive-pack","reason":"policy asks before contacting github.com","approval_id":"ap_7d21","command":"git push","channel":"proxy"}
+    ]}
+    """
+
+    public static let decisionsFinished = """
+    {"decisions":[
+    {"ts":"2026-12-10T14:02:11.000Z","session":"ses_4821","sandbox":"sbx_2b10","decision":"start","reason":"started claude in weather-app","command":"claude","channel":"session"},
+    {"ts":"2026-12-10T14:40:00.000Z","session":"ses_4821","sandbox":"sbx_2b10","decision":"approve","host":"github.com","reason":"human approved","approval_id":"ap_1100","command":"git push","channel":"approval"},
+    {"ts":"2026-12-10T15:31:08.000Z","session":"ses_4821","sandbox":"sbx_2b10","decision":"exit","reason":"claude exited with code 0","command":"claude","channel":"session"}
+    ]}
+    """
+
+    public static let statsLive = """
+    {"since":"2026-12-10T08:00:00Z","totals":{"allowed":212,"blocked":9,"keys_injected":180,"pending_approvals":1,"pushes_approved":2,"pushes_denied":1,"approvals_approved":2,"approvals_denied":1,"sessions":4},"by_session":{"sbx_7f3a":{"allowed":131,"blocked":7,"keys_injected":109,"pending_approvals":1,"sessions":1},"sbx_91c0":{"allowed":18,"blocked":0,"keys_injected":16,"sessions":1}}}
+    """
+
+    public static let statsFinished = """
+    {"since":"2026-12-10T08:00:00Z","totals":{"allowed":486,"blocked":14,"keys_injected":401,"pending_approvals":0,"pushes_approved":3,"pushes_denied":1,"approvals_approved":3,"approvals_denied":1,"sessions":5},"by_session":{}}
+    """
+
+    public static let statsEmpty = """
+    {"since":"2026-12-10T08:00:00Z","totals":{},"by_session":{}}
+    """
+
+    /// The screens the popover can be in, for previews and snapshots.
+    public enum PreviewState: String, CaseIterable {
+        case firstRun = "first-run"
+        case setupProblems = "setup-problems"
+        case running
+        case needsApproval = "needs-approval"
+        case today
+        case disconnected
+    }
+
+    private static func decode<T>(_ json: String, _ decode: (Data) throws -> T) -> T? {
+        try? decode(Data(json.utf8))
+    }
+
+    public static func snapshot(_ state: PreviewState) -> AppSnapshot {
+        let health = decode(healthApple, DaemonDecoding.health)
+        let ready = decode(setupReady, DaemonDecoding.setup)
+        switch state {
+        case .firstRun:
+            return AppSnapshot(
+                connected: true, health: health, setup: ready,
+                stats: decode(statsEmpty, DaemonDecoding.stats)
+            )
+        case .setupProblems:
+            return AppSnapshot(
+                connected: true, health: health,
+                setup: decode(setupProblems, DaemonDecoding.setup),
+                stats: decode(statsEmpty, DaemonDecoding.stats)
+            )
+        case .running:
+            return AppSnapshot(
+                connected: true, health: health, setup: ready,
+                sessions: (decode(sessionsRunning, DaemonDecoding.sessions) ?? []),
+                decisions: Array((decode(decisionsLive, DaemonDecoding.decisions) ?? []).dropLast()),
+                stats: decode(statsLive, DaemonDecoding.stats).map { stats in
+                    var stats = stats
+                    stats.totals.pendingApprovals = 0
+                    return stats
+                }
+            )
+        case .needsApproval:
+            return AppSnapshot(
+                connected: true, health: health, setup: ready,
+                sessions: (decode(sessionsRunning, DaemonDecoding.sessions) ?? []),
+                approvals: (decode(approvalsPush, DaemonDecoding.approvals) ?? []),
+                decisions: (decode(decisionsLive, DaemonDecoding.decisions) ?? []),
+                stats: decode(statsLive, DaemonDecoding.stats)
+            )
+        case .today:
+            return AppSnapshot(
+                connected: true, health: health, setup: ready,
+                sessions: (decode(sessionsFinished, DaemonDecoding.sessions) ?? []),
+                decisions: (decode(decisionsFinished, DaemonDecoding.decisions) ?? []),
+                stats: decode(statsFinished, DaemonDecoding.stats)
+            )
+        case .disconnected:
+            return .disconnected
+        }
+    }
+
     public static func previewSessions() throws -> [SandboxSession] {
         try DaemonDecoding.sessions(Data(sessions.utf8))
     }

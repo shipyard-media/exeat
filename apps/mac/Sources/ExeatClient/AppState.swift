@@ -1,0 +1,402 @@
+import Foundation
+
+// MARK: - Menu bar
+
+/// What the status item shows.
+public enum MenuBarState: Equatable {
+    case disconnected
+    case idle
+    case running(agents: Int)
+    case needsYou(pending: Int)
+
+    public static func derive(connected: Bool, sessions: [SandboxSession], approvals: [Approval]) -> MenuBarState {
+        let pending = approvals.filter(\.isPending).count
+        if pending > 0 {
+            // A pending approval matters even if the poll just failed.
+            return .needsYou(pending: pending)
+        }
+        guard connected else { return .disconnected }
+        let running = sessions.filter(\.isRunning).count
+        return running > 0 ? .running(agents: running) : .idle
+    }
+
+    /// SF Symbols to try in order. The app falls back to a bundled image
+    /// and then a drawn doorway if none exists on this macOS.
+    public var symbolNames: [String] {
+        switch self {
+        case .disconnected: return ["door.left.hand.closed", "lock"]
+        case .idle: return ["door.left.hand.closed", "door.left.hand.open"]
+        case .running: return ["door.left.hand.open", "figure.walk"]
+        case .needsYou: return ["hand.raised.fill", "exclamationmark.circle.fill"]
+        }
+    }
+
+    /// Number drawn next to the symbol.
+    public var badge: String? {
+        switch self {
+        case .needsYou(let pending): return pending > 99 ? "99+" : "\(pending)"
+        default: return nil
+        }
+    }
+
+    public var accessibilityLabel: String {
+        switch self {
+        case .disconnected: return "exeat, not connected to the daemon"
+        case .idle: return "exeat, no agents running"
+        case .running(let agents): return "exeat, \(Plural.count(agents, "agent")) running"
+        case .needsYou(let pending): return "exeat, \(Plural.count(pending, "request")) waiting for you"
+        }
+    }
+
+    /// The header's one-line status.
+    public var headline: String {
+        switch self {
+        case .disconnected: return "Daemon not running"
+        case .idle: return "Ready"
+        case .running(let agents): return agents == 1 ? "Watching 1 agent" : "Watching \(agents) agents"
+        case .needsYou(let pending): return pending == 1 ? "1 request needs you" : "\(pending) requests need you"
+        }
+    }
+}
+
+// MARK: - Protection strip
+
+/// The four numbers in the protection strip.
+public struct ProtectionTally: Equatable {
+    public var allowed: Int
+    public var blocked: Int
+    public var keysKeptOut: Int
+    public var awaiting: Int
+
+    public init(allowed: Int = 0, blocked: Int = 0, keysKeptOut: Int = 0, awaiting: Int = 0) {
+        self.allowed = allowed
+        self.blocked = blocked
+        self.keysKeptOut = keysKeptOut
+        self.awaiting = awaiting
+    }
+
+    /// Counts from `/v1/stats` when there are some, else counted from the
+    /// events at hand. `awaiting` is always the live approval list.
+    public static func from(stats: Tally?, events: [DecisionEvent], approvals: [Approval]) -> ProtectionTally {
+        let awaiting = approvals.filter(\.isPending).count
+        if let stats {
+            return ProtectionTally(
+                allowed: stats.allowed,
+                blocked: stats.blocked,
+                keysKeptOut: stats.keysInjected,
+                awaiting: awaiting
+            )
+        }
+        var tally = ProtectionTally(awaiting: awaiting)
+        for event in events {
+            switch (event.channel, event.decision) {
+            case ("session", _), ("approval", _), ("audit", _):
+                continue
+            case (_, "allow"):
+                tally.allowed += 1
+                if event.keyWasInjected { tally.keysKeptOut += 1 }
+            case (_, "deny"):
+                tally.blocked += 1
+            default:
+                continue
+            }
+        }
+        return tally
+    }
+}
+
+// MARK: - Today
+
+public struct TodaySummary: Equatable {
+    public var sessions: Int
+    public var allowed: Int
+    public var blocked: Int
+    public var keysInjected: Int
+    public var pushesApproved: Int
+    public var pushesDenied: Int
+
+    public init(_ tally: Tally) {
+        sessions = tally.sessions
+        allowed = tally.allowed
+        blocked = tally.blocked
+        keysInjected = tally.keysInjected
+        pushesApproved = tally.pushesApproved
+        pushesDenied = tally.pushesDenied
+    }
+
+    public var isEmpty: Bool {
+        sessions == 0 && allowed == 0 && blocked == 0 && keysInjected == 0 && pushesApproved == 0 && pushesDenied == 0
+    }
+
+    /// One sentence for the top of the summary.
+    public var sentence: String {
+        if isEmpty {
+            return "Nothing yet today. Start an agent and exeat will keep count."
+        }
+        var parts = [String]()
+        parts.append("ran \(Plural.count(sessions, "session"))")
+        parts.append("let \(Plural.count(allowed, "request")) through")
+        parts.append("blocked \(blocked.formatted(.number))")
+        var sentence = "Today exeat " + list(parts)
+        if keysInjected > 0 {
+            sentence += ". Your keys were added \(Plural.count(keysInjected, "time")) and never entered a sandbox"
+        }
+        let pushes = pushesApproved + pushesDenied
+        if pushes > 0 {
+            sentence += ". You approved \(pushesApproved) of \(Plural.count(pushes, "push", "pushes"))"
+        }
+        return sentence + "."
+    }
+
+    private func list(_ parts: [String]) -> String {
+        guard parts.count > 1 else { return parts.first ?? "" }
+        return parts.dropLast().joined(separator: ", ") + ", and " + parts.last!
+    }
+}
+
+// MARK: - Time
+
+public enum Elapsed {
+    /// `0:42`, `12:05`, `1:02:03`.
+    public static func clock(from start: Date, to now: Date) -> String {
+        let total = max(0, Int(now.timeIntervalSince(start)))
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let seconds = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
+        return String(format: "%d:%02d", minutes, seconds)
+    }
+
+    /// `running for 12 minutes` style, for VoiceOver.
+    public static func spoken(from start: Date, to now: Date) -> String {
+        let total = max(0, Int(now.timeIntervalSince(start)))
+        if total < 60 { return Plural.count(total, "second") }
+        if total < 3600 { return Plural.count(total / 60, "minute") }
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        return minutes == 0 ? Plural.count(hours, "hour") : "\(Plural.count(hours, "hour")) \(Plural.count(minutes, "minute"))"
+    }
+}
+
+extension ApprovalTiming {
+    /// Under a minute left: the countdown turns to a warning color.
+    public static func isUrgent(until expires: Date, now: Date) -> Bool {
+        expires.timeIntervalSince(now) < 60
+    }
+
+    /// Share of the wait that is left, 0...1, for a progress ring.
+    public static func fractionLeft(created: Date?, expires: Date, now: Date) -> Double {
+        guard let created else { return expires > now ? 1 : 0 }
+        let whole = expires.timeIntervalSince(created)
+        guard whole > 0 else { return 0 }
+        return min(1, max(0, expires.timeIntervalSince(now) / whole))
+    }
+
+    /// `4 minutes 10 seconds left`, for VoiceOver.
+    public static func spoken(until expires: Date, now: Date) -> String {
+        let seconds = Int(expires.timeIntervalSince(now))
+        if seconds <= 0 { return "expired" }
+        let minutes = seconds / 60
+        let rest = seconds % 60
+        if minutes == 0 { return "\(Plural.count(rest, "second")) left" }
+        return "\(Plural.count(minutes, "minute")) \(Plural.count(rest, "second")) left"
+    }
+}
+
+// MARK: - Setup checklist
+
+public enum CheckStatus: String, Equatable {
+    case ok, warning, problem
+}
+
+/// How a setup row offers its fix.
+public enum SetupFix: Equatable {
+    /// Show the command with a Copy button (it needs Terminal or sudo).
+    case copy(command: String)
+    /// A button that opens an app (`Docker`).
+    case openApp(name: String, label: String)
+    /// A button that runs a command as the user (`container system start`).
+    case run(arguments: [String], label: String, display: String)
+    /// A button that opens a file (`~/.exeat/secrets.env`).
+    case openFile(path: String, label: String)
+}
+
+public struct SetupRow: Equatable, Identifiable {
+    public var id: String
+    public var title: String
+    public var status: CheckStatus
+    public var detail: String
+    public var symbolName: String
+    public var fix: SetupFix?
+
+    public init(id: String, title: String, status: CheckStatus, detail: String, symbolName: String, fix: SetupFix? = nil) {
+        self.id = id
+        self.title = title
+        self.status = status
+        self.detail = detail
+        self.symbolName = symbolName
+        self.fix = fix
+    }
+}
+
+public enum SetupChecklist {
+    public static let secretsPath = "~/.exeat/secrets.env"
+
+    public static func rows(_ report: SetupReport) -> [SetupRow] {
+        var rows: [SetupRow] = []
+        let backend = report.backend
+        let engine = backend.name == "apple" ? "Apple container" : (backend.name == "docker" ? "Docker" : backend.name)
+        var backendFix: SetupFix?
+        if !backend.running {
+            if backend.name == "apple" {
+                backendFix = .run(arguments: ["container", "system", "start"], label: "Start", display: "container system start")
+            } else if backend.name == "docker" {
+                backendFix = .openApp(name: "Docker", label: "Open Docker")
+            } else if let fix = backend.fix {
+                backendFix = .copy(command: fix)
+            }
+        }
+        rows.append(SetupRow(
+            id: "backend",
+            title: "Sandbox engine",
+            status: backend.running ? .ok : .problem,
+            detail: backend.running ? "\(engine) is running" : "\(engine) is not running",
+            symbolName: "shippingbox",
+            fix: backendFix
+        ))
+
+        let firewall = report.firewall
+        if firewall.applies {
+            let state = firewall.firewallState
+            let status: CheckStatus = state == .active ? .ok : .problem
+            let detail: String
+            switch state {
+            case .active: detail = "Active. The sandbox can only reach the exeat proxy."
+            case .stale: detail = "Out of date. Run setup again so it covers the current bridge."
+            case .missing: detail = "Not installed. Apple container sandboxes cannot start without it."
+            case .notNeeded, .unknown: detail = firewall.detail
+            }
+            rows.append(SetupRow(
+                id: "firewall",
+                title: "Firewall",
+                status: status,
+                detail: detail,
+                symbolName: "flame",
+                fix: status == .ok ? nil : .copy(command: firewall.fix ?? "sudo exeat setup-firewall")
+            ))
+        }
+
+        let configured = report.keys.filter(\.configured)
+        let keyDetail: String
+        let keyStatus: CheckStatus
+        if configured.isEmpty {
+            keyDetail = "No provider keys. Add one to \(secretsPath); a local Ollama model needs none."
+            keyStatus = .warning
+        } else {
+            let names = configured.map(\.provider)
+            keyDetail = names.joined(separator: ", ") + (names.count == 1 ? " key" : " keys") + " on this Mac, never in the sandbox"
+            keyStatus = .ok
+        }
+        rows.append(SetupRow(
+            id: "keys",
+            title: "Keys",
+            status: keyStatus,
+            detail: keyDetail,
+            symbolName: "key",
+            fix: keyStatus == .ok ? nil : .openFile(path: secretsPath, label: "Open secrets file")
+        ))
+        return rows
+    }
+
+    /// True when every row is fine.
+    public static func allClear(_ report: SetupReport) -> Bool {
+        rows(report).allSatisfy { $0.status == .ok }
+    }
+}
+
+// MARK: - Everything the popover shows
+
+/// One immutable picture of the daemon, built by the app model each poll
+/// and by `ExeatFixtures` for previews and snapshots.
+public struct AppSnapshot: Equatable {
+    public var connected: Bool
+    public var health: DaemonHealth?
+    public var setup: SetupReport?
+    public var sessions: [SandboxSession]
+    public var approvals: [Approval]
+    /// Audit events, any order.
+    public var decisions: [DecisionEvent]
+    public var stats: StatsDocument?
+    /// Last error from starting or stopping a run.
+    public var message: String?
+
+    public init(
+        connected: Bool,
+        health: DaemonHealth? = nil,
+        setup: SetupReport? = nil,
+        sessions: [SandboxSession] = [],
+        approvals: [Approval] = [],
+        decisions: [DecisionEvent] = [],
+        stats: StatsDocument? = nil,
+        message: String? = nil
+    ) {
+        self.connected = connected
+        self.health = health
+        self.setup = setup
+        self.sessions = sessions
+        self.approvals = approvals
+        self.decisions = decisions
+        self.stats = stats
+        self.message = message
+    }
+
+    public static let disconnected = AppSnapshot(connected: false)
+
+    public var running: [SandboxSession] {
+        sessions.filter(\.isRunning).sorted { ($0.started ?? "") > ($1.started ?? "") }
+    }
+
+    public var pending: [Approval] {
+        approvals.filter(\.isPending).sorted { ($0.expires ?? "") < ($1.expires ?? "") }
+    }
+
+    public var menuBarState: MenuBarState {
+        MenuBarState.derive(connected: connected, sessions: sessions, approvals: approvals)
+    }
+
+    public var protection: ProtectionTally {
+        ProtectionTally.from(stats: stats?.totals, events: decisions, approvals: approvals)
+    }
+
+    public func protection(for session: SandboxSession) -> ProtectionTally {
+        let pending = approvals.filter { $0.sandboxId == session.id }
+        let events = decisions.filter { $0.sandbox == session.id }
+        return ProtectionTally.from(stats: stats?.bySession[session.id], events: events, approvals: pending)
+    }
+
+    public var feed: [FeedLine] {
+        FeedPhrasing.lines(events: decisions, sessions: sessions, approvals: approvals, limit: 30)
+    }
+
+    public var today: TodaySummary {
+        TodaySummary(stats?.totals ?? .zero)
+    }
+
+    /// No agent ever ran today and none runs now: lead with the pitch.
+    public var isFirstRun: Bool {
+        running.isEmpty && (stats?.totals.sessions ?? 0) == 0 && sessions.isEmpty
+    }
+
+    public var warnings: [String] {
+        let fromSetup = setup?.warnings ?? []
+        let fromHealth = health?.warnings ?? []
+        var seen = Set<String>()
+        return (fromSetup + fromHealth).filter { seen.insert($0).inserted }
+    }
+
+    public func agentName(for approval: Approval) -> String? {
+        sessions.first { $0.id == approval.sandboxId }?.agent
+    }
+}

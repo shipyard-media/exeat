@@ -1,0 +1,355 @@
+import ExeatClient
+import XCTest
+
+final class FixtureTests: XCTestCase {
+    func testEveryFixtureDecodes() throws {
+        XCTAssertNoThrow(try DaemonDecoding.health(Data(ExeatFixtures.healthApple.utf8)))
+        let ready = try DaemonDecoding.setup(Data(ExeatFixtures.setupReady.utf8))
+        XCTAssertTrue(ready.ready)
+        XCTAssertEqual(ready.firewall.firewallState, .active)
+        XCTAssertEqual(ready.keys.map(\.provider), ["Anthropic", "OpenAI"])
+        XCTAssertEqual(ready.agent(.codex)?.available, false)
+        let problems = try DaemonDecoding.setup(Data(ExeatFixtures.setupProblems.utf8))
+        XCTAssertEqual(problems.firewall.firewallState, .stale)
+        XCTAssertEqual(problems.agents.first { $0.name == "codex" }?.description, "")
+
+        let sessions = try DaemonDecoding.sessions(Data(ExeatFixtures.sessionsRunning.utf8))
+        XCTAssertEqual(sessions.count, 2)
+        XCTAssertEqual(sessions[0].folderName, "weather-app")
+        XCTAssertEqual(sessions[0].agentDisplayName, "Claude Code")
+        XCTAssertNotNil(sessions[0].startedDate)
+        XCTAssertNoThrow(try DaemonDecoding.sessions(Data(ExeatFixtures.sessionsFinished.utf8)))
+
+        let approvals = try DaemonDecoding.approvals(Data(ExeatFixtures.approvalsPush.utf8))
+        let push = try XCTUnwrap(approvals.first?.push)
+        XCTAssertEqual(push.destination, "origin/main")
+        XCTAssertEqual(push.commitCount, 3)
+        XCTAssertEqual(push.commits.first?.shortSHA, "9f3c2a1")
+        XCTAssertEqual(push.filesChanged, 4)
+        XCTAssertEqual(push.moreFiles, 0)
+
+        XCTAssertEqual(try DaemonDecoding.decisions(Data(ExeatFixtures.decisionsLive.utf8)).count, 8)
+        XCTAssertEqual(try DaemonDecoding.decisions(Data(ExeatFixtures.decisionsFinished.utf8)).count, 3)
+        let stats = try DaemonDecoding.stats(Data(ExeatFixtures.statsLive.utf8))
+        XCTAssertEqual(stats.totals.keysInjected, 180)
+        XCTAssertEqual(stats.bySession["sbx_91c0"]?.pushesApproved, 0, "missing keys decode as zero")
+        XCTAssertEqual(try DaemonDecoding.stats(Data(ExeatFixtures.statsEmpty.utf8)).totals, .zero)
+        XCTAssertNoThrow(try DaemonDecoding.stats(Data(ExeatFixtures.statsFinished.utf8)))
+    }
+
+    func testEveryPreviewStateHasTheRightShape() {
+        for state in ExeatFixtures.PreviewState.allCases {
+            let snapshot = ExeatFixtures.snapshot(state)
+            switch state {
+            case .firstRun:
+                XCTAssertTrue(snapshot.isFirstRun)
+                XCTAssertEqual(snapshot.menuBarState, .idle)
+                XCTAssertNotNil(snapshot.setup)
+            case .setupProblems:
+                XCTAssertFalse(SetupChecklist.allClear(snapshot.setup!))
+            case .running:
+                XCTAssertEqual(snapshot.menuBarState, .running(agents: 2))
+                XCTAssertFalse(snapshot.feed.isEmpty)
+            case .needsApproval:
+                XCTAssertEqual(snapshot.menuBarState, .needsYou(pending: 1))
+                XCTAssertNotNil(snapshot.pending.first?.push)
+            case .today:
+                XCTAssertTrue(snapshot.running.isEmpty)
+                XCTAssertFalse(snapshot.today.isEmpty)
+                XCTAssertFalse(snapshot.isFirstRun)
+            case .disconnected:
+                XCTAssertEqual(snapshot.menuBarState, .disconnected)
+            }
+        }
+    }
+
+    func testOlderDaemonJSONStillDecodes() throws {
+        let sessions = try DaemonDecoding.sessions(Data(ExeatFixtures.sessions.utf8))
+        XCTAssertNil(sessions[0].started)
+        XCTAssertNil(sessions[0].folderName)
+        let approvals = try DaemonDecoding.approvals(Data(ExeatFixtures.approvals.utf8))
+        XCTAssertNil(approvals[0].push)
+        let sparse = try DaemonDecoding.approvals(Data(#"{"approvals":[{"id":"a","session_id":"s","label":"git push","detail":"","created":"","state":"pending","push":{"branch":"main"}}]}"#.utf8))
+        XCTAssertEqual(sparse[0].push?.branch, "main")
+        XCTAssertNil(sparse[0].push?.commitCount)
+        XCTAssertEqual(sparse[0].push?.commits, [])
+    }
+
+    func testErrorBodiesAndTheStatsPath() {
+        XCTAssertEqual(
+            DaemonDecoding.errorMessage(Data(#"{"error":"choose a project folder","command":"exeat run claude"}"#.utf8)),
+            "choose a project folder"
+        )
+        XCTAssertNil(DaemonDecoding.errorMessage(Data("not json".utf8)))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        XCTAssertEqual(
+            DaemonDecoding.statsPath(since: ExeatFixtures.now, calendar: calendar),
+            "/v1/stats?since=2026-12-10T08:00:00Z"
+        )
+    }
+}
+
+final class FeedPhrasingTests: XCTestCase {
+    private func event(
+        _ decision: String,
+        channel: String = "proxy",
+        host: String? = nil,
+        sandbox: String? = "sbx_1",
+        reason: String = "",
+        injected: Bool? = nil,
+        approval: String? = nil,
+        command: String? = nil,
+        path: String? = nil
+    ) -> DecisionEvent {
+        DecisionEvent(
+            ts: "2026-12-10T17:00:00Z", session: "ses", decision: decision, host: host, path: path,
+            method: nil, reason: reason, secretInjected: injected, approvalId: approval,
+            command: command, channel: channel, sandbox: sandbox
+        )
+    }
+
+    private let context = FeedContext(
+        agentBySandbox: ["sbx_1": "claude"],
+        folderBySandbox: ["sbx_1": "weather-app"],
+        approvalsById: [
+            "ap_1": Approval(
+                id: "ap_1", sessionId: "ses", label: "git push", detail: "POST /o/r.git/git-receive-pack host=github.com",
+                created: "", state: "pending", host: "github.com", sandboxId: "sbx_1",
+                push: PushDetails(remote: "origin", branch: "main", commitCount: 3)
+            ),
+        ]
+    )
+
+    private func text(_ event: DecisionEvent) -> String {
+        FeedPhrasing.line(for: event, context: context).text
+    }
+
+    func testBlockedLines() {
+        XCTAssertEqual(text(event("deny", host: "pastebin.com", reason: "not on the allow list")), "Blocked claude from reaching pastebin.com")
+        XCTAssertEqual(text(event("deny", channel: "dns", host: "evil.test")), "Blocked claude from looking up evil.test")
+        XCTAssertEqual(text(event("deny", channel: "firewall", host: "192.168.1.5")), "Blocked a direct connection from claude to 192.168.1.5")
+        XCTAssertEqual(text(event("deny", channel: "command", command: "git push --force")), "Blocked claude from running git push --force")
+        XCTAssertEqual(text(event("deny", host: "pastebin.com", sandbox: nil)), "Blocked your agent from reaching pastebin.com")
+        XCTAssertEqual(text(event("deny", host: "api.example.com", reason: "forward failed: timeout")), "claude could not reach api.example.com; it did not answer")
+        XCTAssertEqual(FeedPhrasing.line(for: event("deny", host: "x.test"), context: context).tone, .blocked)
+    }
+
+    func testKeysAndAllows() {
+        let key = FeedPhrasing.line(for: event("allow", host: "api.anthropic.com", injected: true), context: context)
+        XCTAssertEqual(key.text, "Added your Anthropic key for api.anthropic.com — never visible to the agent")
+        XCTAssertEqual(key.tone, .keyInjected)
+        XCTAssertEqual(text(event("allow", host: "api.openai.com", injected: true)), "Added your OpenAI key for api.openai.com — never visible to the agent")
+        XCTAssertEqual(text(event("allow", host: "llm.internal", injected: true)), "Added your key for llm.internal — never visible to the agent")
+        XCTAssertEqual(text(event("allow", host: "registry.npmjs.org")), "Let claude reach registry.npmjs.org")
+        XCTAssertEqual(text(event("allow", host: "github.com", approval: "ap_1", command: "git push")), "Sent claude's approved push to github.com")
+    }
+
+    func testAsksAndDecisions() {
+        XCTAssertEqual(
+            text(event("ask", host: "github.com", approval: "ap_1", command: "git push")),
+            "claude wants to push 3 commits to origin/main"
+        )
+        XCTAssertEqual(
+            text(event("ask", host: "github.com", approval: "ap_unknown", command: "git push")),
+            "claude wants to push to github.com"
+        )
+        XCTAssertEqual(text(event("ask", channel: "approval", command: "make deploy")), "claude is asking to run make deploy")
+        XCTAssertEqual(
+            text(event("approve", channel: "approval", host: "github.com", approval: "ap_1", command: "git push")),
+            "You let claude push 3 commits to origin/main"
+        )
+        XCTAssertEqual(
+            text(event("approve", channel: "approval", host: "github.com", reason: "human approved; host allowed for this session", approval: "ap_1", command: "git push")),
+            "You let claude push 3 commits to origin/main, and github.com for the rest of this session"
+        )
+        XCTAssertEqual(text(event("deny", channel: "approval", reason: "human denied", approval: "ap_1", command: "git push")), "You refused claude's push")
+        XCTAssertEqual(text(event("deny", channel: "approval", reason: "approval expired", command: "git push")), "claude's push waited too long and was refused")
+        XCTAssertEqual(
+            text(event("deny", host: "github.com", reason: "exeat: approval expired", approval: "ap_1", command: "git push")),
+            "claude's push waited too long and was refused"
+        )
+        XCTAssertEqual(text(event("approve", channel: "approval", command: "make deploy")), "You approved claude's make deploy")
+    }
+
+    func testSessionLines() {
+        XCTAssertEqual(text(event("start", channel: "session", command: "claude")), "Started claude in weather-app")
+        XCTAssertEqual(text(event("start", channel: "session", sandbox: "sbx_9", command: "codex")), "Started codex")
+        XCTAssertEqual(text(event("exit", channel: "session", reason: "claude exited with code 0")), "claude finished")
+        XCTAssertEqual(text(event("exit", channel: "session", reason: "claude exited with code 3")), "claude exited with code 3")
+        XCTAssertEqual(text(event("exit", channel: "session", reason: "claude stopped by you")), "You stopped claude")
+    }
+
+    func testPushPhrases() {
+        var push = PushDetails(remote: "origin", branch: "main", commitCount: 1)
+        let approval = { (push: PushDetails) in
+            Approval(id: "a", sessionId: "s", label: "git push", detail: "", created: "", state: "pending", host: "github.com", push: push)
+        }
+        XCTAssertEqual(FeedPhrasing.pushPhrase(approval(push), host: nil), "push 1 commit to origin/main")
+        push.forced = true
+        XCTAssertEqual(FeedPhrasing.pushPhrase(approval(push), host: nil), "force-push 1 commit to origin/main")
+        push = PushDetails(remote: "github.com/o/r", branch: "feature", delete: true)
+        XCTAssertEqual(FeedPhrasing.pushPhrase(approval(push), host: nil), "delete github.com/o/r (feature)")
+        XCTAssertEqual(FeedPhrasing.pushPhrase(nil, host: "gitlab.com"), "push to gitlab.com")
+    }
+
+    func testLinesAreNewestFirstAndDeduplicated() {
+        let older = event("deny", host: "a.test")
+        var newer = event("deny", host: "b.test")
+        newer.ts = "2026-12-10T17:05:00Z"
+        let lines = FeedPhrasing.lines(events: [older, newer, older], limit: 10)
+        XCTAssertEqual(lines.map(\.text), ["Blocked your agent from reaching b.test", "Blocked your agent from reaching a.test"])
+        XCTAssertEqual(FeedPhrasing.lines(events: [older, newer], limit: 1).count, 1)
+    }
+
+    func testApprovalHeadlineAndBody() {
+        let approvals = try! DaemonDecoding.approvals(Data(ExeatFixtures.approvalsPush.utf8))
+        XCTAssertEqual(
+            ApprovalWording.headline(for: approvals[0], agent: "claude"),
+            "claude wants to push 3 commits to origin/main"
+        )
+        let body = ApprovalWording.richBody(for: approvals[0], agent: "claude")
+        XCTAssertTrue(body.contains("• Retry forecast requests on a 503"))
+        XCTAssertFalse(body.contains("and "))
+        let plain = Approval(id: "b", sessionId: "s", label: "make deploy", detail: "", created: "", state: "pending", host: nil)
+        XCTAssertEqual(ApprovalWording.headline(for: plain, agent: nil), "Your agent wants to run make deploy")
+    }
+}
+
+final class StateTests: XCTestCase {
+    private func session(_ id: String, _ status: String) -> SandboxSession {
+        SandboxSession(id: id, containerId: "c", status: status, exitCode: nil, logPath: "", agent: "claude")
+    }
+
+    private func approval(_ id: String, state: String = "pending") -> Approval {
+        Approval(id: id, sessionId: "s", label: "git push", detail: "", created: "", state: state, host: nil)
+    }
+
+    func testMenuBarState() {
+        XCTAssertEqual(MenuBarState.derive(connected: false, sessions: [], approvals: []), .disconnected)
+        XCTAssertEqual(MenuBarState.derive(connected: true, sessions: [session("a", "exited")], approvals: []), .idle)
+        XCTAssertEqual(MenuBarState.derive(connected: true, sessions: [session("a", "running"), session("b", "running")], approvals: []), .running(agents: 2))
+        let needs = MenuBarState.derive(connected: true, sessions: [session("a", "running")], approvals: [approval("1"), approval("2"), approval("3", state: "approved")])
+        XCTAssertEqual(needs, .needsYou(pending: 2))
+        XCTAssertEqual(needs.badge, "2")
+        XCTAssertEqual(needs.accessibilityLabel, "exeat, 2 requests waiting for you")
+        XCTAssertEqual(needs.headline, "2 requests need you")
+        XCTAssertEqual(MenuBarState.needsYou(pending: 120).badge, "99+")
+        XCTAssertEqual(MenuBarState.running(agents: 1).accessibilityLabel, "exeat, 1 agent running")
+        XCTAssertEqual(MenuBarState.derive(connected: false, sessions: [], approvals: [approval("1")]), .needsYou(pending: 1))
+        for state in [MenuBarState.disconnected, .idle, .running(agents: 1), .needsYou(pending: 1)] {
+            XCTAssertGreaterThanOrEqual(state.symbolNames.count, 2)
+        }
+        XCTAssertNil(MenuBarState.idle.badge)
+    }
+
+    func testProtectionTallyPrefersStatsAndFallsBackToEvents() {
+        let events = try! DaemonDecoding.decisions(Data(ExeatFixtures.decisionsLive.utf8))
+        let counted = ProtectionTally.from(stats: nil, events: events, approvals: [approval("1")])
+        XCTAssertEqual(counted, ProtectionTally(allowed: 3, blocked: 2, keysKeptOut: 2, awaiting: 1))
+        let stats = Tally(allowed: 10, blocked: 4, keysInjected: 7, pendingApprovals: 9)
+        XCTAssertEqual(
+            ProtectionTally.from(stats: stats, events: events, approvals: []),
+            ProtectionTally(allowed: 10, blocked: 4, keysKeptOut: 7, awaiting: 0),
+            "awaiting is the live list, not the stats count"
+        )
+        let snapshot = ExeatFixtures.snapshot(.needsApproval)
+        let first = snapshot.running.first { $0.id == "sbx_7f3a" }!
+        XCTAssertEqual(snapshot.protection(for: first).keysKeptOut, 109)
+        XCTAssertEqual(snapshot.protection(for: first).awaiting, 1)
+    }
+
+    func testTodaySentence() {
+        XCTAssertEqual(TodaySummary(.zero).sentence, "Nothing yet today. Start an agent and exeat will keep count.")
+        let one = TodaySummary(Tally(allowed: 1, blocked: 0, sessions: 1))
+        XCTAssertEqual(one.sentence, "Today exeat ran 1 session, let 1 request through, and blocked 0.")
+        let busy = TodaySummary(Tally(allowed: 212, blocked: 9, keysInjected: 180, pushesApproved: 2, pushesDenied: 1, sessions: 4))
+        XCTAssertEqual(
+            busy.sentence,
+            "Today exeat ran 4 sessions, let 212 requests through, and blocked 9. Your keys were added 180 times and never entered a sandbox. You approved 2 of 3 pushes."
+        )
+    }
+
+    func testElapsedAndCountdown() {
+        let start = ExeatDate.parse("2026-12-10T17:00:00Z")!
+        XCTAssertEqual(Elapsed.clock(from: start, to: start.addingTimeInterval(42)), "0:42")
+        XCTAssertEqual(Elapsed.clock(from: start, to: start.addingTimeInterval(725)), "12:05")
+        XCTAssertEqual(Elapsed.clock(from: start, to: start.addingTimeInterval(3723)), "1:02:03")
+        XCTAssertEqual(Elapsed.clock(from: start, to: start.addingTimeInterval(-5)), "0:00")
+        XCTAssertEqual(Elapsed.spoken(from: start, to: start.addingTimeInterval(725)), "12 minutes")
+        XCTAssertEqual(Elapsed.spoken(from: start, to: start.addingTimeInterval(3660)), "1 hour 1 minute")
+
+        let expires = start.addingTimeInterval(600)
+        XCTAssertEqual(ApprovalTiming.remaining(until: expires, now: start.addingTimeInterval(350)), "4:10 left")
+        XCTAssertEqual(ApprovalTiming.remaining(until: expires, now: expires), "expired")
+        XCTAssertEqual(ApprovalTiming.spoken(until: expires, now: start.addingTimeInterval(350)), "4 minutes 10 seconds left")
+        XCTAssertFalse(ApprovalTiming.isUrgent(until: expires, now: start))
+        XCTAssertTrue(ApprovalTiming.isUrgent(until: expires, now: expires.addingTimeInterval(-30)))
+        XCTAssertEqual(ApprovalTiming.fractionLeft(created: start, expires: expires, now: start.addingTimeInterval(150)), 0.75, accuracy: 0.001)
+        XCTAssertEqual(ApprovalTiming.fractionLeft(created: start, expires: expires, now: expires.addingTimeInterval(9)), 0)
+    }
+
+    func testCommandAndForm() {
+        XCTAssertEqual(RunCommand.cli(project: "/Users/me/code/app", agent: .claude), "exeat run --project /Users/me/code/app claude")
+        XCTAssertEqual(
+            RunCommand.cli(project: "/Users/me/My Code/it's", agent: .codex),
+            "exeat run --project '/Users/me/My Code/it'\\''s' codex"
+        )
+        XCTAssertEqual(
+            RunCommand.cli(project: "/p", agent: .ollama, model: "llama3.1:8b"),
+            "exeat run --project /p --model llama3.1:8b ollama"
+        )
+        XCTAssertEqual(RunCommand.cli(project: "/p", agent: .claude, model: "ignored"), "exeat run --project /p claude")
+        XCTAssertTrue(RunCommand.isValidModel("qwen2.5-coder:7b"))
+        XCTAssertFalse(RunCommand.isValidModel("--rm"))
+        XCTAssertFalse(RunCommand.isValidModel("a b"))
+        XCTAssertFalse(RunCommand.isValidModel(""))
+        XCTAssertFalse(RunCommand.isValidModel("modèle"))
+
+        let setup = try! DaemonDecoding.setup(Data(ExeatFixtures.setupReady.utf8))
+        var form = StartRunForm()
+        XCTAssertEqual(form.problem(setup: setup), "Choose the project folder the agent may edit.")
+        XCTAssertEqual(form.command, "exeat run --project /path/to/project claude")
+        form.projectPath = "/Users/me/code/weather-app"
+        XCTAssertNil(form.problem(setup: setup))
+        XCTAssertEqual(form.folderName, "weather-app")
+        XCTAssertEqual(form.request, StartRunRequest(project: "/Users/me/code/weather-app", agent: "claude", model: nil))
+        form.agent = .ollama
+        XCTAssertEqual(form.problem(setup: nil), "Enter the Ollama model name, such as llama3.1.")
+        form.model = " llama3.1 "
+        XCTAssertNil(form.problem(setup: nil))
+        XCTAssertEqual(form.request.model, "llama3.1")
+        XCTAssertTrue(form.problem(setup: setup)?.contains("exeat daemon --policy /Users/me/.exeat/policies/ollama.yaml") ?? false)
+        XCTAssertEqual(AgentChoice(daemonName: "claude-code"), .claude)
+        XCTAssertNil(AgentChoice(daemonName: "aider"))
+    }
+
+    func testSetupChecklist() throws {
+        let ready = try DaemonDecoding.setup(Data(ExeatFixtures.setupReady.utf8))
+        let rows = SetupChecklist.rows(ready)
+        XCTAssertEqual(rows.map(\.id), ["backend", "firewall", "keys"])
+        XCTAssertTrue(rows.allSatisfy { $0.status == .ok && $0.fix == nil })
+        XCTAssertEqual(rows[2].detail, "Anthropic, OpenAI keys on this Mac, never in the sandbox")
+        XCTAssertFalse(rows.map(\.detail).joined().contains("sk-"))
+
+        let problems = try DaemonDecoding.setup(Data(ExeatFixtures.setupProblems.utf8))
+        let bad = SetupChecklist.rows(problems)
+        XCTAssertEqual(bad[0].fix, .run(arguments: ["container", "system", "start"], label: "Start", display: "container system start"))
+        XCTAssertEqual(bad[1].status, .problem)
+        XCTAssertEqual(bad[1].fix, .copy(command: "sudo exeat setup-firewall"))
+        XCTAssertEqual(bad[2].status, .warning)
+        XCTAssertEqual(bad[2].fix, .openFile(path: "~/.exeat/secrets.env", label: "Open secrets file"))
+
+        let docker = SetupReport(
+            ready: false,
+            backend: BackendCheck(name: "docker", running: false, detail: "", fix: "open -a Docker"),
+            firewall: FirewallCheck(applies: false, state: "not_needed", detail: ""),
+            keys: [KeyCheck(provider: "Anthropic", env: "ANTHROPIC_API_KEY", configured: true, inPolicy: true)],
+            agents: []
+        )
+        let dockerRows = SetupChecklist.rows(docker)
+        XCTAssertEqual(dockerRows.map(\.id), ["backend", "keys"], "no firewall row on Docker")
+        XCTAssertEqual(dockerRows[0].fix, .openApp(name: "Docker", label: "Open Docker"))
+        XCTAssertEqual(dockerRows[1].detail, "Anthropic key on this Mac, never in the sandbox")
+    }
+}

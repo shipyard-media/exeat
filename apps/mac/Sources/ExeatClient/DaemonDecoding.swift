@@ -17,6 +17,35 @@ public enum DaemonDecoding {
         try decoder.decode(DecisionsDocument.self, from: data).decisions
     }
 
+    public static func stats(_ data: Data) throws -> StatsDocument {
+        try decoder.decode(StatsDocument.self, from: data)
+    }
+
+    public static func setup(_ data: Data) throws -> SetupReport {
+        try decoder.decode(SetupReport.self, from: data)
+    }
+
+    public static func runResponse(_ data: Data) throws -> StartRunResponse {
+        try decoder.decode(StartRunResponse.self, from: data)
+    }
+
+    /// The `error` field of a non-2xx body, or nil.
+    public static func errorMessage(_ data: Data) -> String? {
+        (try? decoder.decode(ErrorBody.self, from: data))?.error
+    }
+
+    /// `/v1/stats?since=` for local midnight of `now`, as RFC3339 UTC.
+    public static func statsPath(since now: Date, calendar: Calendar = .current) -> String {
+        let midnight = calendar.startOfDay(for: now)
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return "/v1/stats?since=" + formatter.string(from: midnight)
+    }
+
+    private struct ErrorBody: Decodable {
+        var error: String
+    }
+
     /// Parse one SSE `data:` payload. The daemon tags each event `audit` or `approval`.
     public static func feedItem(_ data: Data) throws -> FeedItem {
         let envelope = try decoder.decode(WireEnvelope.self, from: data)
