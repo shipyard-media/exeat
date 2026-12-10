@@ -1,8 +1,8 @@
 use crate::ca::install_crypto;
 use crate::httpx::{
     encode_request, hop_by_hop, host_header_name, read_http_response, redact_http_response,
-    response_bytes, split_absolute_url, split_host_port, text_response, write_response, HttpRequest,
-    IoBuf, MAX_BODY_BYTES,
+    response_bytes, split_absolute_url, split_host_port, text_response, write_response,
+    HttpRequest, IoBuf, MAX_BODY_BYTES,
 };
 use crate::state::{Shared, Upstream};
 use anyhow::{anyhow, Context, Result};
@@ -97,6 +97,11 @@ pub fn proxy_unix_loop(listener: UnixListener, ctx: Arc<Shared>, shutdown: Arc<A
     }
 }
 
+pub(crate) fn drive_proxy(stream: TcpStream, ctx: Arc<Shared>) -> Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    handle_client(stream, ctx)
+}
+
 fn handle_client<S: ProxyConn>(mut stream: S, ctx: Arc<Shared>) -> Result<()> {
     let mut io = IoBuf::new(stream.duplicate()?);
     let request = io.read_request()?;
@@ -154,7 +159,17 @@ fn handle_connect<S: ProxyConn>(mut stream: S, request: &HttpRequest, ctx: &Shar
     if !mitm {
         match connect_public(&host, port) {
             Ok(remote) => {
-                record(ctx, "allow", &host, "", "CONNECT", "tunnel", false, approval_id, None);
+                record(
+                    ctx,
+                    "allow",
+                    &host,
+                    "",
+                    "CONNECT",
+                    "tunnel",
+                    false,
+                    approval_id,
+                    None,
+                );
                 tunnel(stream, remote);
             }
             Err(err) => record(
@@ -289,16 +304,38 @@ fn finish(
         } => {
             if ctx.allows_host(host) {
                 return forward_and_audit(
-                    ctx, host, port, path, query, https, method, headers, body, upstream, false,
-                    None, Some(label),
+                    ctx,
+                    host,
+                    port,
+                    path,
+                    query,
+                    https,
+                    method,
+                    headers,
+                    body,
+                    upstream,
+                    false,
+                    None,
+                    Some(label),
                 );
             }
             match wait_approval(ctx, &label, &reason, host, path, method) {
-            Ok(id) => forward_and_audit(
-                ctx, host, port, path, query, https, method, headers, body, upstream, false, id,
-                Some(label),
-            ),
-            Err(response) => response_bytes(&response),
+                Ok(id) => forward_and_audit(
+                    ctx,
+                    host,
+                    port,
+                    path,
+                    query,
+                    https,
+                    method,
+                    headers,
+                    body,
+                    upstream,
+                    false,
+                    id,
+                    Some(label),
+                ),
+                Err(response) => response_bytes(&response),
             }
         }
         Decision::Allow {
@@ -399,7 +436,11 @@ fn forward_and_audit(
                 approval_id,
                 label,
             );
-            response_bytes(&text_response(502, "Bad Gateway", "upstream request failed"))
+            response_bytes(&text_response(
+                502,
+                "Bad Gateway",
+                "upstream request failed",
+            ))
         }
     }
 }
@@ -496,7 +537,10 @@ fn forward(
     };
     let mut headers = headers.to_vec();
     headers.retain(|(name, _)| !hop_by_hop(name) && !name.eq_ignore_ascii_case("content-length"));
-    if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("host")) {
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+    {
         let host_value = if port == 80 || port == 443 {
             host.to_string()
         } else {
@@ -572,7 +616,8 @@ fn exchange_tls(host: &str, port: u16, payload: &[u8]) -> Result<Vec<u8>> {
     let stream = TcpStream::connect_timeout(&public_addr(host, port)?, Duration::from_secs(10))?;
     install_crypto();
     let name = ServerName::try_from(host.to_string()).map_err(|_| anyhow!("bad server name"))?;
-    let conn = ClientConnection::new(client_config(), name).map_err(|err| anyhow!("tls client: {err}"))?;
+    let conn =
+        ClientConnection::new(client_config(), name).map_err(|err| anyhow!("tls client: {err}"))?;
     let mut tls = StreamOwned::new(conn, stream);
     tls.write_all(payload)?;
     tls.flush()?;
@@ -580,7 +625,8 @@ fn exchange_tls(host: &str, port: u16, payload: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn connect_public(host: &str, port: u16) -> Result<TcpStream> {
-    TcpStream::connect_timeout(&public_addr(host, port)?, Duration::from_secs(10)).map_err(Into::into)
+    TcpStream::connect_timeout(&public_addr(host, port)?, Duration::from_secs(10))
+        .map_err(Into::into)
 }
 
 fn public_addr(host: &str, port: u16) -> Result<SocketAddr> {

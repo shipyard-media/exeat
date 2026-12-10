@@ -72,76 +72,87 @@ pub fn serve(config: ServeConfig) -> Result<()> {
     if config.prepare_network {
         let net_name = format!("{NAME}-{}", ctx.session.id.replace('_', "-"));
         if mode == NetMode::ProxyContainer {
+            let link = netmode::select_link(
+                std::env::var("EXEAT_CHANNEL").ok().as_deref(),
+                netmode::host_os(),
+                &docker.operating_system(),
+            )?;
+            let install_firewall = std::env::var("EXEAT_VM_IPTABLES")
+                .map(|value| value != "0")
+                .unwrap_or(true);
+            eprintln!("{NAME}: forwarder link {}", link.as_str());
             plane = Some(ProxyPlane::bring_up(
                 DockerBackend::detect(),
                 Arc::clone(&ctx),
                 Arc::clone(&shutdown),
                 &ctx.session.id.replace('_', "-"),
+                link,
+                install_firewall,
             )?);
         }
         if mode == NetMode::HostBridge {
-        let info = docker.ensure_network(&net_name)?;
-        let proxy_listener = std::net::TcpListener::bind(format!("{}:0", info.gateway))
-            .with_context(|| format!("bind proxy on {}", info.gateway))?;
-        let control_listener = std::net::TcpListener::bind(format!("{}:0", info.gateway))
-            .with_context(|| format!("bind control on {}", info.gateway))?;
-        let proxy_port = proxy_listener.local_addr()?.port();
-        let control_port = control_listener.local_addr()?.port();
-        let (dns_addr, redirect_dns) = match dns::spawn(
-            &format!("{}:53", info.gateway),
-            Arc::clone(&ctx.audit),
-            ctx.session.id.clone(),
-        ) {
-            Ok(addr) => (addr, false),
-            Err(err) => {
-                eprintln!("{NAME}: dns port 53 unavailable ({err}); using a high port");
-                (
-                    dns::spawn("0.0.0.0:0", Arc::clone(&ctx.audit), ctx.session.id.clone())?,
-                    true,
+            let info = docker.ensure_network(&net_name)?;
+            let proxy_listener = std::net::TcpListener::bind(format!("{}:0", info.gateway))
+                .with_context(|| format!("bind proxy on {}", info.gateway))?;
+            let control_listener = std::net::TcpListener::bind(format!("{}:0", info.gateway))
+                .with_context(|| format!("bind control on {}", info.gateway))?;
+            let proxy_port = proxy_listener.local_addr()?.port();
+            let control_port = control_listener.local_addr()?.port();
+            let (dns_addr, redirect_dns) = match dns::spawn(
+                &format!("{}:53", info.gateway),
+                Arc::clone(&ctx.audit),
+                ctx.session.id.clone(),
+            ) {
+                Ok(addr) => (addr, false),
+                Err(err) => {
+                    eprintln!("{NAME}: dns port 53 unavailable ({err}); using a high port");
+                    (
+                        dns::spawn("0.0.0.0:0", Arc::clone(&ctx.audit), ctx.session.id.clone())?,
+                        true,
+                    )
+                }
+            };
+            firewall = Some(
+                Firewall::install(
+                    &info.subnet,
+                    &info.gateway,
+                    proxy_port,
+                    control_port,
+                    dns_addr.port(),
+                    redirect_dns,
+                    &net_name,
                 )
-            }
-        };
-        firewall = Some(
-            Firewall::install(
-                &info.subnet,
-                &info.gateway,
+                .map_err(|err| anyhow!("{err:#}"))?,
+            );
+            *ctx.network.lock().expect("network") = Some(LiveNetwork {
+                name: info.name.clone(),
+                subnet: info.subnet.clone(),
+                gateway: info.gateway.clone(),
                 proxy_port,
                 control_port,
-                dns_addr.port(),
-                redirect_dns,
-                &net_name,
-            )
-            .map_err(|err| anyhow!("{err:#}"))?,
-        );
-        *ctx.network.lock().expect("network") = Some(LiveNetwork {
-            name: info.name.clone(),
-            subnet: info.subnet.clone(),
-            gateway: info.gateway.clone(),
-            proxy_port,
-            control_port,
-        });
-        network_name = Some(info.name);
-        {
-            let ctx = Arc::clone(&ctx);
-            let shutdown = Arc::clone(&shutdown);
-            std::thread::spawn(move || proxy_loop(proxy_listener, ctx, shutdown));
-        }
-        {
-            let ctx = Arc::clone(&ctx);
-            let shutdown = Arc::clone(&shutdown);
-            std::thread::spawn(move || {
-                api_tcp_loop(control_listener, ctx, Surface::Sandbox, None, shutdown)
             });
-        }
-        let gateway = ctx
-            .network
-            .lock()
-            .expect("net")
-            .as_ref()
-            .unwrap()
-            .gateway
-            .clone();
-        eprintln!(
+            network_name = Some(info.name);
+            {
+                let ctx = Arc::clone(&ctx);
+                let shutdown = Arc::clone(&shutdown);
+                std::thread::spawn(move || proxy_loop(proxy_listener, ctx, shutdown));
+            }
+            {
+                let ctx = Arc::clone(&ctx);
+                let shutdown = Arc::clone(&shutdown);
+                std::thread::spawn(move || {
+                    api_tcp_loop(control_listener, ctx, Surface::Sandbox, None, shutdown)
+                });
+            }
+            let gateway = ctx
+                .network
+                .lock()
+                .expect("net")
+                .as_ref()
+                .unwrap()
+                .gateway
+                .clone();
+            eprintln!(
             "{NAME}: sandbox proxy http://{gateway}:{proxy_port} (control {control_port}, dns {})",
             dns_addr
         );
@@ -177,7 +188,10 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         fs::Permissions::from_mode(0o644),
     );
     let _ = fs::set_permissions(ctx.audit.path(), fs::Permissions::from_mode(0o644));
-    let _ = fs::set_permissions(config.state_dir.join("ca.crt"), fs::Permissions::from_mode(0o644));
+    let _ = fs::set_permissions(
+        config.state_dir.join("ca.crt"),
+        fs::Permissions::from_mode(0o644),
+    );
     eprintln!("{NAME}: api http://{api_addr}");
     eprintln!("{NAME}: socket {}", socket_path.display());
 

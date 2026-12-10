@@ -2,26 +2,32 @@
 //!
 //! The agent container is attached only to an internal Docker network. Its
 //! HTTP(S)_PROXY and DNS point at a forwarder container on that same network.
-//! The forwarder copies TCP to the daemon's proxy and control sockets, and
-//! relays DNS to the daemon so the audit line is written on the host. It has
-//! no second interface, so it is not a router, and it has no secrets. The
-//! socket directory is mounted only into the forwarder.
+//! On Linux the forwarder copies bytes to Unix sockets. Docker Desktop 4.25
+//! file sharing does not show socket inodes, so that path dials a loopback TCP
+//! port on the host (`host.docker.internal`) and sends a per-session token
+//! first. The forwarder then has a second, normal network so it can reach the
+//! host, with forwarding switched off and without NET_ADMIN, so it cannot
+//! route for the agent. The agent stays on the internal network only.
 
 use crate::api::{api_unix_loop, Surface};
 use crate::backend::docker::DockerBackend;
 use crate::dns;
 use crate::firewall::{self, Firewall, VmFirewall};
-use crate::proxy::proxy_unix_loop;
+use crate::netmode::ForwarderLink;
+use crate::proxy::{drive_proxy, proxy_unix_loop};
 use crate::state::{LiveNetwork, Shared};
 use anyhow::{anyhow, Context, Result};
 use exeat_core::NAME;
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io::Read;
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 const DOCKERFILE: &str = include_str!("../../../forwarder/Dockerfile");
 const FORWARDER_SOURCE: &str = include_str!("../../../forwarder/exeat-forward.c");
@@ -38,8 +44,12 @@ fn image_ref() -> String {
 pub struct ProxyPlane {
     backend: DockerBackend,
     pub network: String,
+    pub egress: Option<String>,
     pub forwarder_id: String,
     pub proxy_ip: String,
+    /// Host the forwarder dials. Empty in Unix mode.
+    pub channel_host: Option<String>,
+    pub channel_port: u16,
     socket_dir: PathBuf,
     firewall: Option<Firewall>,
     vm_firewall: Option<VmFirewall>,
@@ -51,59 +61,97 @@ impl ProxyPlane {
         ctx: Arc<Shared>,
         shutdown: Arc<AtomicBool>,
         tag: &str,
+        link: ForwarderLink,
+        install_firewall: bool,
     ) -> Result<Self> {
-        // 0700 directory and 0600 sockets, so other host users cannot connect
-        // and use the proxy. The forwarder gets CAP_DAC_OVERRIDE because
-        // Docker Desktop does not preserve the host uid. That capability
-        // applies only inside the forwarder's mount namespace, which has no
-        // secrets. The directory is mounted only into the forwarder.
         let socket_dir = ctx.state_dir.join("fwd");
-        let _ = fs::remove_dir_all(&socket_dir);
-        fs::create_dir_all(&socket_dir).context("create forwarder socket dir")?;
-        let _ = fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700));
-        let proxy_path = socket_dir.join("proxy.sock");
-        let control_path = socket_dir.join("control.sock");
-        let dns_path = socket_dir.join("dns.sock");
-        let proxy_listener = UnixListener::bind(&proxy_path).context("bind proxy socket")?;
-        let control_listener = UnixListener::bind(&control_path).context("bind control socket")?;
-        let dns_listener = UnixListener::bind(&dns_path).context("bind dns socket")?;
-        for path in [&proxy_path, &control_path, &dns_path] {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-        }
-        {
-            let ctx = Arc::clone(&ctx);
-            let shutdown = Arc::clone(&shutdown);
-            std::thread::spawn(move || proxy_unix_loop(proxy_listener, ctx, shutdown));
-        }
-        {
-            let ctx = Arc::clone(&ctx);
-            let shutdown = Arc::clone(&shutdown);
-            std::thread::spawn(move || {
-                api_unix_loop(control_listener, ctx, Surface::Sandbox, None, shutdown)
-            });
-        }
-        {
-            let audit = Arc::clone(&ctx.audit);
-            let session = ctx.session.id.clone();
-            let shutdown = Arc::clone(&shutdown);
-            std::thread::spawn(move || dns::dns_unix_loop(dns_listener, audit, session, shutdown));
-        }
-
         ensure_image(&backend)?;
         let network_name = format!("{NAME}-int-{tag}");
         let info = backend.create_internal_network(&network_name)?;
-        let forwarder_id = start_forwarder(&backend, &network_name, &socket_dir, tag)?;
-        let proxy_ip = backend.container_ipv4(&forwarder_id, &network_name)?;
+        let (forwarder_id, egress, channel_host, channel_port) = match link {
+            ForwarderLink::Unix => {
+                listen_unix(&socket_dir, Arc::clone(&ctx), Arc::clone(&shutdown))?;
+                let id = start_forwarder_unix(&backend, &network_name, &socket_dir, tag)?;
+                (id, None, None, 0)
+            }
+            ForwarderLink::TcpLoopback | ForwarderLink::TcpGateway => {
+                let token = exeat_core::policy::random_token(32).context("channel token")?;
+                let egress_name = format!("{NAME}-egr-{tag}");
+                let egress_info = backend.create_egress_network(&egress_name)?;
+                let bind_ip = match link {
+                    ForwarderLink::TcpLoopback => "127.0.0.1".to_string(),
+                    ForwarderLink::TcpGateway => egress_info.gateway.clone(),
+                    ForwarderLink::Unix => unreachable!(),
+                };
+                let dial_host = match link {
+                    ForwarderLink::TcpLoopback => "host.docker.internal".to_string(),
+                    ForwarderLink::TcpGateway => egress_info.gateway.clone(),
+                    ForwarderLink::Unix => unreachable!(),
+                };
+                let listener = TcpListener::bind(format!("{bind_ip}:0"))
+                    .with_context(|| format!("bind channel on {bind_ip}"))?;
+                let port = listener.local_addr()?.port();
+                let upstream = format!("{dial_host}:{port}");
+                {
+                    let ctx = Arc::clone(&ctx);
+                    let shutdown = Arc::clone(&shutdown);
+                    let token = token.clone();
+                    std::thread::spawn(move || channel_loop(listener, ctx, token, shutdown));
+                }
+                let id = match start_forwarder_tcp(
+                    &backend,
+                    &network_name,
+                    &egress_name,
+                    &upstream,
+                    &token,
+                    tag,
+                ) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        let _ = backend
+                            .command()
+                            .args(["network", "rm", &egress_name])
+                            .output();
+                        let _ = backend
+                            .command()
+                            .args(["network", "rm", &network_name])
+                            .output();
+                        return Err(err);
+                    }
+                };
+                (id, Some(egress_name), Some(dial_host), port)
+            }
+        };
+        let proxy_ip = match backend.container_ipv4(&forwarder_id, &network_name) {
+            Ok(ip) => ip,
+            Err(err) => {
+                let _ = backend.command().args(["rm", "-f", &forwarder_id]).output();
+                if let Some(name) = &egress {
+                    let _ = backend.command().args(["network", "rm", name]).output();
+                }
+                let _ = backend
+                    .command()
+                    .args(["network", "rm", &network_name])
+                    .output();
+                return Err(err);
+            }
+        };
         let (firewall, vm_firewall) = match isolate(
-            &backend,
             &info.subnet,
             &proxy_ip,
             &format!("{NAME}-{tag}"),
+            install_firewall,
         ) {
             Ok(guards) => guards,
             Err(err) => {
                 let _ = backend.command().args(["rm", "-f", &forwarder_id]).output();
-                let _ = backend.command().args(["network", "rm", &network_name]).output();
+                if let Some(name) = &egress {
+                    let _ = backend.command().args(["network", "rm", name]).output();
+                }
+                let _ = backend
+                    .command()
+                    .args(["network", "rm", &network_name])
+                    .output();
                 return Err(err);
             }
         };
@@ -114,15 +162,24 @@ impl ProxyPlane {
             proxy_port: PROXY_PORT,
             control_port: CONTROL_PORT,
         });
-        eprintln!(
-            "{NAME}: proxy-container mode, agent proxy http://{proxy_ip}:{PROXY_PORT} control {CONTROL_PORT} via {}",
-            socket_dir.display()
-        );
+        match &channel_host {
+            Some(host) => eprintln!(
+                "{NAME}: proxy-container mode, agent proxy http://{proxy_ip}:{PROXY_PORT}, forwarder dials {host}:{channel_port} with a session token ({})",
+                link.as_str()
+            ),
+            None => eprintln!(
+                "{NAME}: proxy-container mode, agent proxy http://{proxy_ip}:{PROXY_PORT} via {}",
+                socket_dir.display()
+            ),
+        }
         Ok(Self {
             backend,
             network: network_name,
+            egress,
             forwarder_id,
             proxy_ip,
+            channel_host,
+            channel_port,
             socket_dir,
             firewall,
             vm_firewall,
@@ -130,12 +187,51 @@ impl ProxyPlane {
     }
 }
 
+fn listen_unix(socket_dir: &Path, ctx: Arc<Shared>, shutdown: Arc<AtomicBool>) -> Result<()> {
+    let _ = fs::remove_dir_all(socket_dir);
+    fs::create_dir_all(socket_dir).context("create forwarder socket dir")?;
+    let _ = fs::set_permissions(socket_dir, fs::Permissions::from_mode(0o700));
+    let proxy_path = socket_dir.join("proxy.sock");
+    let control_path = socket_dir.join("control.sock");
+    let dns_path = socket_dir.join("dns.sock");
+    let proxy_listener = UnixListener::bind(&proxy_path).context("bind proxy socket")?;
+    let control_listener = UnixListener::bind(&control_path).context("bind control socket")?;
+    let dns_listener = UnixListener::bind(&dns_path).context("bind dns socket")?;
+    for path in [&proxy_path, &control_path, &dns_path] {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    {
+        let ctx = Arc::clone(&ctx);
+        let shutdown = Arc::clone(&shutdown);
+        std::thread::spawn(move || proxy_unix_loop(proxy_listener, ctx, shutdown));
+    }
+    {
+        let ctx = Arc::clone(&ctx);
+        let shutdown = Arc::clone(&shutdown);
+        std::thread::spawn(move || {
+            api_unix_loop(control_listener, ctx, Surface::Sandbox, None, shutdown)
+        });
+    }
+    {
+        let audit = Arc::clone(&ctx.audit);
+        let session = ctx.session.id.clone();
+        std::thread::spawn(move || dns::dns_unix_loop(dns_listener, audit, session, shutdown));
+    }
+    Ok(())
+}
+
 fn isolate(
-    _backend: &DockerBackend,
     subnet: &str,
     proxy_ip: &str,
     tag: &str,
+    install_firewall: bool,
 ) -> Result<(Option<Firewall>, Option<VmFirewall>)> {
+    if !install_firewall {
+        eprintln!(
+            "{NAME}: firewall helper skipped. The agent network is internal and the channel is not on it."
+        );
+        return Ok((None, None));
+    }
     if firewall::iptables_present() {
         let fw = Firewall::isolate_subnet(subnet, proxy_ip, tag).context(
             "refusing to start the sandbox without a host firewall in front of the bridge gateway",
@@ -149,7 +245,7 @@ fn isolate(
         }
         Err(err) => {
             eprintln!(
-                "{NAME}: could not install firewall rules inside the Docker VM ({err:#}). The internal network has no default route; the bridge gateway may still be reachable from the sandbox."
+                "{NAME}: could not install firewall rules inside the Docker VM ({err:#}). The channel is not on the internal gateway, and that network has no default route."
             );
             Ok((None, None))
         }
@@ -168,6 +264,13 @@ impl Drop for ProxyPlane {
             .command()
             .args(["network", "rm", &self.network])
             .output();
+        if let Some(egress) = &self.egress {
+            let _ = self
+                .backend
+                .command()
+                .args(["network", "rm", egress])
+                .output();
+        }
         if let Some(fw) = self.firewall.take() {
             fw.remove();
         }
@@ -202,7 +305,7 @@ fn ensure_image(backend: &DockerBackend) -> Result<()> {
     Ok(())
 }
 
-fn start_forwarder(
+fn start_forwarder_unix(
     backend: &DockerBackend,
     network: &str,
     socket_dir: &Path,
@@ -250,20 +353,15 @@ fn start_forwarder(
     }
     // Give the process a moment to bind, then fail if it already exited.
     std::thread::sleep(std::time::Duration::from_millis(400));
-    let state = backend.output(&[
-        "inspect",
-        &id,
-        "-f",
-        "{{.State.Running}}",
-    ])?;
+    let state = backend.output(&["inspect", &id, "-f", "{{.State.Running}}"])?;
     if String::from_utf8_lossy(&state.stdout).trim() != "true" {
-        let logs = backend.output(&["logs", &id]).unwrap_or_else(|_| {
-            std::process::Output {
+        let logs = backend
+            .output(&["logs", &id])
+            .unwrap_or_else(|_| std::process::Output {
                 status: Default::default(),
                 stdout: Vec::new(),
                 stderr: b"no logs".to_vec(),
-            }
-        });
+            });
         return Err(anyhow!(
             "forwarder exited: {}",
             String::from_utf8_lossy(&logs.stderr)
@@ -272,10 +370,221 @@ fn start_forwarder(
     Ok(id)
 }
 
+fn start_forwarder_tcp(
+    backend: &DockerBackend,
+    internal: &str,
+    egress: &str,
+    upstream: &str,
+    token: &str,
+    tag: &str,
+) -> Result<String> {
+    let name = format!("{NAME}-fwd-{tag}");
+    let _ = backend.command().args(["rm", "-f", &name]).output();
+    let image = image_ref();
+    // Start on the egress network so the default route can reach the host.
+    // The internal network is attached second and does not replace that route.
+    // ip_forward is forced off. No NET_ADMIN, so the process cannot turn it
+    // back on or add routes. A rejected sysctl is retried without it; the
+    // binary also writes the sysctl itself.
+    let mut args = vec![
+        "run".to_string(),
+        "-d".into(),
+        "--name".into(),
+        name.clone(),
+        "--network".into(),
+        egress.into(),
+        "--cap-drop".into(),
+        "ALL".into(),
+        "--cap-add".into(),
+        "NET_BIND_SERVICE".into(),
+        "--security-opt".into(),
+        "no-new-privileges:true".into(),
+        "--read-only".into(),
+        "--sysctl".into(),
+        "net.ipv4.ip_forward=0".into(),
+        "--sysctl".into(),
+        "net.ipv6.conf.all.forwarding=0".into(),
+        "--sysctl".into(),
+        "net.ipv6.conf.all.disable_ipv6=1".into(),
+        "-e".into(),
+        format!("EXEAT_UPSTREAM={upstream}"),
+        "-e".into(),
+        format!("EXEAT_TOKEN={token}"),
+        image.clone(),
+    ];
+    let mut output = backend
+        .command()
+        .args(&args)
+        .output()
+        .context("start forwarder")?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).to_string();
+        if err.contains("sysctl") {
+            args = vec![
+                "run".into(),
+                "-d".into(),
+                "--name".into(),
+                name.clone(),
+                "--network".into(),
+                egress.into(),
+                "--cap-drop".into(),
+                "ALL".into(),
+                "--cap-add".into(),
+                "NET_BIND_SERVICE".into(),
+                "--security-opt".into(),
+                "no-new-privileges:true".into(),
+                "--read-only".into(),
+                "--sysctl".into(),
+                "net.ipv6.conf.all.disable_ipv6=1".into(),
+                "-e".into(),
+                format!("EXEAT_UPSTREAM={upstream}"),
+                "-e".into(),
+                format!("EXEAT_TOKEN={token}"),
+                image,
+            ];
+            output = backend
+                .command()
+                .args(&args)
+                .output()
+                .context("start forwarder without forwarding sysctl")?;
+        }
+    }
+    if !output.status.success() {
+        return Err(anyhow!(
+            "forwarder start failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if id.is_empty() {
+        return Err(anyhow!("forwarder did not return a container id"));
+    }
+    let connect = backend
+        .command()
+        .args(["network", "connect", internal, &id])
+        .output()
+        .context("attach forwarder to the internal network")?;
+    if !connect.status.success() {
+        let _ = backend.command().args(["rm", "-f", &id]).output();
+        return Err(anyhow!(
+            "forwarder network connect failed: {}",
+            String::from_utf8_lossy(&connect.stderr)
+        ));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let state = backend.output(&["inspect", &id, "-f", "{{.State.Running}}"])?;
+    if String::from_utf8_lossy(&state.stdout).trim() != "true" {
+        let logs = backend
+            .output(&["logs", &id])
+            .unwrap_or_else(|_| std::process::Output {
+                status: Default::default(),
+                stdout: Vec::new(),
+                stderr: b"no logs".to_vec(),
+            });
+        return Err(anyhow!(
+            "forwarder exited: {} {}",
+            String::from_utf8_lossy(&logs.stdout),
+            String::from_utf8_lossy(&logs.stderr)
+        ));
+    }
+    Ok(id)
+}
+
+fn channel_loop(listener: TcpListener, ctx: Arc<Shared>, token: String, shutdown: Arc<AtomicBool>) {
+    listener.set_nonblocking(true).ok();
+    while !shutdown.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).ok();
+                let ctx = Arc::clone(&ctx);
+                let token = token.clone();
+                std::thread::spawn(move || {
+                    if let Err(err) = drive_channel(stream, &ctx, &token) {
+                        eprintln!("{NAME} channel: {err:#}");
+                    }
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(40)),
+        }
+    }
+}
+
+fn drive_channel(mut stream: std::net::TcpStream, ctx: &Arc<Shared>, token: &str) -> Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let line = read_preamble_line(&mut stream)?;
+    let role = accepted_role(&line, token)?;
+    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    match role {
+        "proxy" => drive_proxy(stream, Arc::clone(ctx)),
+        "control" => {
+            crate::api::drive_sandbox(stream, Arc::clone(ctx));
+            Ok(())
+        }
+        "dns" => {
+            dns::drive_dns(&mut stream, &ctx.audit, &ctx.session.id)
+                .map_err(|err| anyhow!("dns channel: {err}"))?;
+            Ok(())
+        }
+        other => Err(anyhow!("unknown channel role {other}")),
+    }
+}
+
+fn read_preamble_line(stream: &mut impl Read) -> Result<String> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = stream.read(&mut byte)?;
+        if n == 0 {
+            return Err(anyhow!("channel closed before the handshake"));
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        if line.len() > 240 {
+            return Err(anyhow!("channel handshake too long"));
+        }
+        line.push(byte[0]);
+    }
+    Ok(String::from_utf8_lossy(&line).trim().to_string())
+}
+
+fn accepted_role(line: &str, token: &str) -> Result<&'static str> {
+    let mut parts = line.split_whitespace();
+    let magic = parts.next().unwrap_or("");
+    let got = parts.next().unwrap_or("");
+    let role = parts.next().unwrap_or("");
+    if magic != "EXEAT1" || !tokens_match(got, token) {
+        return Err(anyhow!("rejected channel handshake"));
+    }
+    match role {
+        "proxy" => Ok("proxy"),
+        "control" => Ok("control"),
+        "dns" => Ok("dns"),
+        _ => Err(anyhow!("rejected channel handshake")),
+    }
+}
+
+fn tokens_match(got: &str, expect: &str) -> bool {
+    let got = got.as_bytes();
+    let expect = expect.as_bytes();
+    if got.len() != expect.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in got.iter().zip(expect) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::harness::assemble;
+    use crate::netmode::ForwarderLink;
     use crate::secrets::SecretStore;
     use exeat_core::load_policy_str;
     use std::sync::atomic::AtomicBool;
@@ -324,13 +633,14 @@ mod tests {
             return;
         };
         ensure_demo(&backend).expect("demo image");
-        let dir = std::env::temp_dir().join(format!(
-            "{NAME}-contain-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("{NAME}-contain-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("secrets.env"), "DEMO_API_KEY=demo-real-key-not-in-sandbox\n").unwrap();
+        fs::write(
+            dir.join("secrets.env"),
+            "DEMO_API_KEY=demo-real-key-not-in-sandbox\n",
+        )
+        .unwrap();
         let policy = load_policy_str(include_str!("../../../policies/demo.yaml")).unwrap();
         let secrets = SecretStore::load(&policy, Some(&dir.join("secrets.env"))).unwrap();
         let ctx = assemble(
@@ -343,8 +653,15 @@ mod tests {
         *ctx.net_mode.lock().unwrap() = "proxy-container".into();
         let shutdown = Arc::new(AtomicBool::new(false));
         let tag = format!("t{}", std::process::id());
-        let plane = ProxyPlane::bring_up(DockerBackend::detect(), Arc::clone(&ctx), shutdown, &tag)
-            .expect("proxy plane");
+        let plane = ProxyPlane::bring_up(
+            DockerBackend::detect(),
+            Arc::clone(&ctx),
+            shutdown,
+            &tag,
+            ForwarderLink::Unix,
+            true,
+        )
+        .expect("proxy plane");
 
         let proxy = format!("http://{}:3128", plane.proxy_ip);
         let network = plane.network.clone();
@@ -524,17 +841,17 @@ mod tests {
             String::from_utf8_lossy(&gw.stdout),
             String::from_utf8_lossy(&gw.stderr)
         );
-        assert!(!gw.status.success(), "bridge gateway must not answer: {gw_err}");
+        assert!(
+            !gw.status.success(),
+            "bridge gateway must not answer: {gw_err}"
+        );
         assert!(
             !gw_err.to_ascii_lowercase().contains("connection refused"),
             "bridge gateway is reachable from the sandbox: {gw_err}"
         );
 
         let health_url = format!("http://{}:3129/v1/health", plane.proxy_ip);
-        let approve_url = format!(
-            "http://{}:3129/v1/approvals/ap_x/approve",
-            plane.proxy_ip
-        );
+        let approve_url = format!("http://{}:3129/v1/approvals/ap_x/approve", plane.proxy_ip);
         let health = run_shell(
             &backend,
             &[
@@ -621,7 +938,10 @@ mod tests {
                 "-e",
                 "SSL_CERT_FILE=/tmp/exeat-ca.crt",
                 "-v",
-                &format!("{}:/run/exeat/ca.crt:ro", ctx.state_dir.join("ca.crt").display()),
+                &format!(
+                    "{}:/run/exeat/ca.crt:ro",
+                    ctx.state_dir.join("ca.crt").display()
+                ),
                 "exeat-demo:local",
                 "curl",
                 "-sS",
@@ -663,28 +983,308 @@ mod tests {
         assert!(env_text.contains("exeat-placeholder-demo"));
         assert!(!env_text.contains("demo-real-key-not-in-sandbox"));
 
-        let fwd = backend
-            .output(&["inspect", &plane.forwarder_id])
-            .unwrap();
+        let fwd = backend.output(&["inspect", &plane.forwarder_id]).unwrap();
         let fwd_text = String::from_utf8_lossy(&fwd.stdout);
         assert!(!fwd_text.contains("demo-real-key-not-in-sandbox"));
         let _ = plane;
     }
 
     #[test]
-    fn vm_iptables_drops_the_bridge_gateway() {
+    fn handshake_rejects_a_missing_token() {
+        assert!(accepted_role("GET / HTTP/1.1", "abc").is_err());
+        assert!(accepted_role("EXEAT1 wrong proxy", "abc").is_err());
+        assert_eq!(accepted_role("EXEAT1 abc proxy", "abc").unwrap(), "proxy");
+        assert_eq!(accepted_role("EXEAT1 abc dns", "abc").unwrap(), "dns");
+    }
+
+    #[test]
+    fn tcp_channel_is_the_only_egress_without_sockets_or_iptables() {
         let Some(backend) = docker_ready() else {
-            eprintln!("skipping vm firewall test: docker is not available");
+            eprintln!("SKIP tcp_channel_is_the_only_egress_without_sockets_or_iptables: docker is not available");
             return;
         };
-        if !backend
-            .output(&["image", "inspect", "alpine:3.20"])
-            .map(|output| output.status.success())
-            .unwrap_or(false)
-        {
-            eprintln!("skipping vm firewall test: alpine:3.20 is not present");
+        ensure_demo(&backend).expect("demo image");
+        let dir = std::env::temp_dir().join(format!("{NAME}-tcp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("secrets.env"),
+            "DEMO_API_KEY=demo-real-key-not-in-sandbox\n",
+        )
+        .unwrap();
+        let policy = load_policy_str(include_str!("../../../policies/demo.yaml")).unwrap();
+        let secrets = SecretStore::load(&policy, Some(&dir.join("secrets.env"))).unwrap();
+        let ctx = assemble(
+            policy,
+            secrets,
+            dir.clone(),
+            std::time::Duration::from_secs(20),
+        )
+        .unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let tag = format!("p{}", std::process::id());
+        let plane = ProxyPlane::bring_up(
+            DockerBackend::detect(),
+            Arc::clone(&ctx),
+            shutdown,
+            &tag,
+            ForwarderLink::TcpGateway,
+            false,
+        )
+        .expect("tcp proxy plane");
+        let proxy = format!("http://{}:3128", plane.proxy_ip);
+        let network = plane.network.clone();
+        let channel = format!(
+            "http://{}:{}/",
+            plane.channel_host.as_deref().unwrap(),
+            plane.channel_port
+        );
+
+        let denied = run_shell(
+            &backend,
+            &[
+                "run",
+                "--rm",
+                "--network",
+                &network,
+                "--dns",
+                &plane.proxy_ip,
+                "--cap-drop",
+                "ALL",
+                "--add-host",
+                "host.docker.internal:203.0.113.10",
+                "-e",
+                &format!("http_proxy={proxy}"),
+                "-e",
+                &format!("https_proxy={proxy}"),
+                "exeat-demo:local",
+                "curl",
+                "-sS",
+                "--max-time",
+                "20",
+                "https://example.com",
+            ],
+        )
+        .unwrap();
+        assert!(
+            !denied.status.success(),
+            "proxied example.com should be denied: {}",
+            String::from_utf8_lossy(&denied.stderr)
+        );
+        let audit = fs::read_to_string(ctx.audit.path()).unwrap_or_else(|err| {
+            panic!(
+                "no audit ({err}); curl {}",
+                String::from_utf8_lossy(&denied.stderr)
+            )
+        });
+        assert!(audit.contains("example.com"), "{audit}");
+        assert!(!audit.contains("demo-real-key-not-in-sandbox"), "{audit}");
+
+        let direct = run_shell(
+            &backend,
+            &[
+                "run",
+                "--rm",
+                "--network",
+                &network,
+                "--cap-drop",
+                "ALL",
+                "--add-host",
+                "host.docker.internal:203.0.113.10",
+                "exeat-demo:local",
+                "curl",
+                "-sS",
+                "--noproxy",
+                "*",
+                "--connect-timeout",
+                "3",
+                "--max-time",
+                "5",
+                "http://1.1.1.1/",
+            ],
+        )
+        .unwrap();
+        assert!(!direct.status.success(), "direct IP must fail");
+
+        let host_name = run_shell(
+            &backend,
+            &[
+                "run",
+                "--rm",
+                "--network",
+                &network,
+                "--cap-drop",
+                "ALL",
+                "--add-host",
+                "host.docker.internal:203.0.113.10",
+                "exeat-demo:local",
+                "curl",
+                "-sS",
+                "--noproxy",
+                "*",
+                "--connect-timeout",
+                "3",
+                "--max-time",
+                "5",
+                "http://host.docker.internal/",
+            ],
+        )
+        .unwrap();
+        assert!(
+            !host_name.status.success(),
+            "host.docker.internal must not be reachable from the agent"
+        );
+
+        let channel_hit = run_shell(
+            &backend,
+            &[
+                "run",
+                "--rm",
+                "--network",
+                &network,
+                "--cap-drop",
+                "ALL",
+                "exeat-demo:local",
+                "curl",
+                "-sS",
+                "--noproxy",
+                "*",
+                "--connect-timeout",
+                "2",
+                "--max-time",
+                "3",
+                &channel,
+            ],
+        )
+        .unwrap();
+        let channel_err = format!(
+            "{} {}",
+            String::from_utf8_lossy(&channel_hit.stdout),
+            String::from_utf8_lossy(&channel_hit.stderr)
+        );
+        assert!(
+            !channel_hit.status.success(),
+            "agent reached the host channel: {channel_err}"
+        );
+        assert!(
+            !channel_err
+                .to_ascii_lowercase()
+                .contains("connection refused")
+                && !channel_hit.stdout.starts_with(b"HTTP")
+                && !channel_err.contains("403"),
+            "agent got a response from the channel at {channel}: {channel_err}"
+        );
+
+        let egress = plane.egress.clone().unwrap();
+        let bare = run_shell(
+            &backend,
+            &[
+                "run",
+                "--rm",
+                "--network",
+                &egress,
+                "exeat-demo:local",
+                "curl",
+                "-sS",
+                "--noproxy",
+                "*",
+                "--connect-timeout",
+                "3",
+                "--max-time",
+                "5",
+                &channel,
+            ],
+        )
+        .unwrap();
+        let bare_out = String::from_utf8_lossy(&bare.stdout);
+        assert!(
+            !bare.status.success() && !bare_out.contains("example"),
+            "a neighbor without the token drove the proxy: {bare_out} {}",
+            String::from_utf8_lossy(&bare.stderr)
+        );
+
+        let injected = run_shell(
+            &backend,
+            &[
+                "run",
+                "--rm",
+                "--network",
+                &network,
+                "--dns",
+                &plane.proxy_ip,
+                "--cap-drop",
+                "ALL",
+                "-e",
+                &format!("http_proxy={proxy}"),
+                "-e",
+                &format!("https_proxy={proxy}"),
+                "-e",
+                "DEMO_API_KEY=exeat-placeholder-demo",
+                "-e",
+                "SSL_CERT_FILE=/tmp/exeat-ca.crt",
+                "-v",
+                &format!(
+                    "{}:/run/exeat/ca.crt:ro",
+                    ctx.state_dir.join("ca.crt").display()
+                ),
+                "exeat-demo:local",
+                "curl",
+                "-sS",
+                "--max-time",
+                "20",
+                "--cacert",
+                "/tmp/exeat-ca.crt",
+                "https://api.demo.exeat.test/v1/ping",
+                "-H",
+                "Authorization: Bearer exeat-placeholder-demo",
+            ],
+        )
+        .unwrap();
+        let injected_out = String::from_utf8_lossy(&injected.stdout);
+        assert!(
+            injected.status.success() && injected_out.contains("\"auth\":\"accepted\""),
+            "key injection via tcp failed: {injected_out} {}",
+            String::from_utf8_lossy(&injected.stderr)
+        );
+        assert!(!injected_out.contains("demo-real-key-not-in-sandbox"));
+
+        let fwd_pid = backend
+            .output(&["inspect", &plane.forwarder_id, "-f", "{{.State.Pid}}"])
+            .unwrap();
+        let pid = String::from_utf8_lossy(&fwd_pid.stdout).trim().to_string();
+        let fwd_net = format!("container:{}", plane.forwarder_id);
+        let forward_flag = run_shell(
+            &backend,
+            &[
+                "run",
+                "--rm",
+                "--network",
+                &fwd_net,
+                "exeat-demo:local",
+                "cat",
+                "/proc/sys/net/ipv4/ip_forward",
+            ],
+        )
+        .unwrap();
+        assert!(
+            forward_flag.status.success(),
+            "could not read forwarder ip_forward: {}",
+            String::from_utf8_lossy(&forward_flag.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&forward_flag.stdout).trim(),
+            "0",
+            "forwarder ip_forward must stay off (pid {pid})"
+        );
+        let _ = plane;
+    }
+
+    #[test]
+    fn vm_iptables_drops_the_bridge_gateway() {
+        let Some(backend) = docker_ready() else {
+            eprintln!("SKIP vm_iptables_drops_the_bridge_gateway: docker is not available");
             return;
-        }
+        };
         let name = format!("{NAME}-vm-{}", std::process::id());
         let info = backend.create_internal_network(&name).expect("network");
         let fw = VmFirewall::isolate_subnet(
@@ -722,7 +1322,9 @@ mod tests {
             "gateway should fail while isolated: {blocked_err}"
         );
         assert!(
-            !blocked_err.to_ascii_lowercase().contains("connection refused"),
+            !blocked_err
+                .to_ascii_lowercase()
+                .contains("connection refused"),
             "gateway still answered through the VM firewall: {blocked_err}"
         );
         drop(fw);
@@ -749,7 +1351,9 @@ mod tests {
             String::from_utf8_lossy(&opened.stderr)
         );
         assert!(
-            opened_err.to_ascii_lowercase().contains("connection refused")
+            opened_err
+                .to_ascii_lowercase()
+                .contains("connection refused")
                 || opened_err.to_ascii_lowercase().contains("can't connect"),
             "gateway should be reachable again after rule removal: {opened_err}"
         );

@@ -9,6 +9,7 @@
  */
 #include <arpa/inet.h>
 #include <errno.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
@@ -25,6 +26,37 @@
 #define SOCK_PATH "/run/exeat/proxy.sock"
 #define CONTROL_PATH "/run/exeat/control.sock"
 #define DNS_PATH "/run/exeat/dns.sock"
+
+/* Set by the daemon when Unix sockets cannot cross the file share. */
+static char upstream_host[256];
+static int upstream_port;
+static char token[160];
+
+static int tcp_mode(void) {
+    return upstream_host[0] != 0 && token[0] != 0 && upstream_port > 0;
+}
+
+static void load_upstream(void) {
+    const char *up = getenv("EXEAT_UPSTREAM");
+    const char *tok = getenv("EXEAT_TOKEN");
+    const char *colon;
+    size_t host_len;
+    if (up == NULL || tok == NULL) {
+        return;
+    }
+    colon = strrchr(up, ':');
+    if (colon == NULL || colon == up) {
+        return;
+    }
+    host_len = (size_t)(colon - up);
+    if (host_len >= sizeof(upstream_host)) {
+        return;
+    }
+    memcpy(upstream_host, up, host_len);
+    upstream_host[host_len] = 0;
+    upstream_port = atoi(colon + 1);
+    strncpy(token, tok, sizeof(token) - 1);
+}
 
 static int write_all(int fd, const char *buf, size_t n) {
     size_t off = 0;
@@ -112,6 +144,63 @@ static int listen_udp(void) {
     addr.sin_port = htons(DNS_PORT);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("udp listen");
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int connect_unix(const char *path);
+
+static int connect_tcp(void) {
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    struct addrinfo *item;
+    char port[8];
+    int fd = -1;
+    snprintf(port, sizeof(port), "%d", upstream_port);
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(upstream_host, port, &hints, &res) != 0) {
+        return -1;
+    }
+    for (item = res; item != NULL; item = item->ai_next) {
+        fd = socket(item->ai_family, item->ai_socktype, item->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        if (connect(fd, item->ai_addr, item->ai_addrlen) == 0) {
+            break;
+        }
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+
+static int write_preamble(int fd, const char *role) {
+    char line[320];
+    int n = snprintf(line, sizeof(line), "EXEAT1 %s %s\n", token, role);
+    if (n < 0 || (size_t)n >= sizeof(line)) {
+        return -1;
+    }
+    return write_all(fd, line, (size_t)n);
+}
+
+/* Unix path, or TCP plus a token line. `target` is a socket path or a role. */
+static int open_daemon(const char *target) {
+    int fd;
+    if (!tcp_mode()) {
+        return connect_unix(target);
+    }
+    fd = connect_tcp();
+    if (fd < 0) {
+        perror("connect daemon");
+        return -1;
+    }
+    if (write_preamble(fd, target) < 0) {
         close(fd);
         return -1;
     }
@@ -236,7 +325,7 @@ static void handle_dns(int udp) {
     if (n < 12) {
         return;
     }
-    fd = connect_unix(DNS_PATH);
+    fd = open_daemon(tcp_mode() ? "dns" : DNS_PATH);
     if (fd >= 0) {
         lenb[0] = (unsigned char)((n >> 8) & 0xff);
         lenb[1] = (unsigned char)(n & 0xff);
@@ -259,7 +348,7 @@ static void handle_dns(int udp) {
 }
 
 static void handle_client(int client, const char *path) {
-    int upstream = connect_unix(path);
+    int upstream = open_daemon(path);
     if (upstream < 0) {
         perror(path);
         close(client);
@@ -291,8 +380,10 @@ int main(void) {
     int proxy;
     int control;
     int udp;
+    load_upstream();
     disable_forwarding();
     signal(SIGCHLD, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN);
     proxy = listen_tcp(PROXY_PORT);
     control = listen_tcp(CONTROL_PORT);
     udp = listen_udp();
@@ -331,10 +422,10 @@ int main(void) {
             handle_dns(udp);
         }
         if (FD_ISSET(proxy, &fds)) {
-            accept_tcp(proxy, control, udp, SOCK_PATH);
+            accept_tcp(proxy, control, udp, tcp_mode() ? "proxy" : SOCK_PATH);
         }
         if (FD_ISSET(control, &fds)) {
-            accept_tcp(control, proxy, udp, CONTROL_PATH);
+            accept_tcp(control, proxy, udp, tcp_mode() ? "control" : CONTROL_PATH);
         }
     }
 }

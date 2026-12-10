@@ -1,8 +1,8 @@
 use crate::auditlog::AuditLog;
 use exeat_core::AuditEvent;
 use std::io::{Read, Write};
-use std::net::UdpSocket;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::net::{TcpStream, UdpSocket};
+use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -10,7 +10,11 @@ use std::time::Duration;
 
 /// Non-recursive sink. Every name gets TEST-NET 203.0.113.10. The server
 /// never forwards a query, and the host firewall drops traffic to that address.
-pub fn spawn(bind: &str, audit: Arc<AuditLog>, session: String) -> std::io::Result<std::net::SocketAddr> {
+pub fn spawn(
+    bind: &str,
+    audit: Arc<AuditLog>,
+    session: String,
+) -> std::io::Result<std::net::SocketAddr> {
     let socket = UdpSocket::bind(bind)?;
     let addr = socket.local_addr()?;
     thread::spawn(move || {
@@ -58,7 +62,20 @@ pub fn dns_unix_loop(
     }
 }
 
-fn answer_stream(stream: &mut UnixStream, audit: &AuditLog, session: &str) -> std::io::Result<()> {
+pub(crate) fn drive_dns(
+    stream: &mut TcpStream,
+    audit: &AuditLog,
+    session: &str,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    answer_stream(stream, audit, session)
+}
+
+fn answer_stream(
+    stream: &mut (impl Read + Write),
+    audit: &AuditLog,
+    session: &str,
+) -> std::io::Result<()> {
     let mut len_buf = [0u8; 2];
     stream.read_exact(&mut len_buf)?;
     let len = u16::from_be_bytes(len_buf) as usize;

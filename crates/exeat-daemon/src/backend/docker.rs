@@ -12,13 +12,25 @@ pub struct DockerBackend {
 impl DockerBackend {
     pub fn detect() -> Self {
         if command_ok("docker", &["info"]) {
-            Self { bin: "docker".into(), sudo: false }
+            Self {
+                bin: "docker".into(),
+                sudo: false,
+            }
         } else if command_ok("sudo", &["-n", "docker", "info"]) {
-            Self { bin: "docker".into(), sudo: true }
+            Self {
+                bin: "docker".into(),
+                sudo: true,
+            }
         } else if command_ok("podman", &["info"]) {
-            Self { bin: "podman".into(), sudo: false }
+            Self {
+                bin: "podman".into(),
+                sudo: false,
+            }
         } else {
-            Self { bin: "docker".into(), sudo: true }
+            Self {
+                bin: "docker".into(),
+                sudo: true,
+            }
         }
     }
 
@@ -50,6 +62,10 @@ impl DockerBackend {
         self.create_network(name, true)
     }
 
+    pub(crate) fn create_egress_network(&self, name: &str) -> Result<NetworkInfo> {
+        self.create_network(name, false)
+    }
+
     fn create_network(&self, name: &str, internal: bool) -> Result<NetworkInfo> {
         let _ = self.command().args(["network", "rm", name]).output();
         let mut args = vec!["network", "create", "--ipv6=false"];
@@ -57,11 +73,15 @@ impl DockerBackend {
             args.push("--internal");
         }
         args.push(name);
-        let create = self.command().args(&args).output().context("create network")?;
+        let create = self
+            .command()
+            .args(&args)
+            .output()
+            .context("create network")?;
         if !create.status.success() {
             return Err(anyhow!(
-                "network create failed: {}",
-                String::from_utf8_lossy(&create.stderr)
+                "network create failed: {}\nIs the container engine running? `exeat doctor` prints what to fix.",
+                String::from_utf8_lossy(&create.stderr).trim()
             ));
         }
         self.inspect_network(name)
@@ -103,12 +123,7 @@ impl DockerBackend {
     pub(crate) fn container_ipv4(&self, id: &str, network: &str) -> Result<String> {
         let inspect = self
             .command()
-            .args([
-                "inspect",
-                id,
-                "-f",
-                "{{json .NetworkSettings.Networks}}",
-            ])
+            .args(["inspect", id, "-f", "{{json .NetworkSettings.Networks}}"])
             .output()
             .context("inspect container networks")?;
         if !inspect.status.success() {
@@ -147,8 +162,8 @@ impl Backend for DockerBackend {
             .context("create network")?;
         if !create.status.success() {
             return Err(anyhow!(
-                "network create failed: {}",
-                String::from_utf8_lossy(&create.stderr)
+                "network create failed: {}\nIs the container engine running? `exeat doctor` prints what to fix.",
+                String::from_utf8_lossy(&create.stderr).trim()
             ));
         }
         let inspect = self
@@ -191,14 +206,22 @@ impl Backend for DockerBackend {
     fn run(&self, spec: &SandboxSpec) -> Result<String> {
         validate_spec(spec)?;
         let mut args = run_args(spec);
-        let output = self.command().args(&args).output().context("container run")?;
+        let output = self
+            .command()
+            .args(&args)
+            .output()
+            .context("container run")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
             if stderr.contains("sysctl") || stderr.contains("disable_ipv6") {
                 if let Some(pos) = args.iter().position(|arg| arg == "--sysctl") {
                     args.drain(pos..pos + 2);
                 }
-                let output = self.command().args(&args).output().context("container run retry")?;
+                let output = self
+                    .command()
+                    .args(&args)
+                    .output()
+                    .context("container run retry")?;
                 if !output.status.success() {
                     return Err(anyhow!(
                         "container run failed: {}",
@@ -207,7 +230,10 @@ impl Backend for DockerBackend {
                 }
                 return parse_id(&output.stdout);
             }
-            return Err(anyhow!("container run failed: {stderr}"));
+            return Err(anyhow!(
+                "container run failed: {}\nIf the image is missing, build it from images/Dockerfile.claude or images/Dockerfile.codex.",
+                stderr.trim()
+            ));
         }
         parse_id(&output.stdout)
     }
@@ -293,7 +319,11 @@ pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
     for mount in &spec.mounts {
         let mode = if mount.readonly { "ro" } else { "rw" };
         args.push("-v".into());
-        args.push(format!("{}:{}:{mode}", mount.source.display(), mount.target));
+        args.push(format!(
+            "{}:{}:{mode}",
+            mount.source.display(),
+            mount.target
+        ));
     }
     args.push(spec.image.clone());
     args.extend(spec.command.iter().cloned());
@@ -320,7 +350,9 @@ fn validate_mount(mount: &Mount, forbidden: &[String]) -> Result<()> {
         return Err(anyhow!("refusing to mount a container engine socket"));
     }
     if mount.target.ends_with("/ca.key") || mount.target.ends_with("/secrets.env") {
-        return Err(anyhow!("refusing to mount host secret material into the sandbox"));
+        return Err(anyhow!(
+            "refusing to mount host secret material into the sandbox"
+        ));
     }
     ensure_clean(&source, forbidden)
 }

@@ -5,7 +5,7 @@ use exeat_core::{guest_environment, GuestEndpoints, NAME};
 use serde::Deserialize;
 use serde_json::json;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,6 +75,11 @@ where
     });
 }
 
+pub(crate) fn drive_sandbox(stream: TcpStream, ctx: Arc<Shared>) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+    let _ = handle_stream(stream, ctx, Surface::Sandbox, None);
+}
+
 fn handle_stream<S: Read + Write>(
     mut stream: S,
     ctx: Arc<Shared>,
@@ -123,7 +128,9 @@ fn route(
         ("GET", "/v1/decisions", Surface::Host) => recent_decisions(ctx, request),
         ("GET", "/v1/sessions", Surface::Host) => list_sessions(ctx),
         ("POST", "/v1/sessions", Surface::Host) => start_session(ctx, request, backend),
-        ("GET", path, Surface::Host) if path.starts_with("/v1/sessions/") => session_status(ctx, path),
+        ("GET", path, Surface::Host) if path.starts_with("/v1/sessions/") => {
+            session_status(ctx, path)
+        }
         ("POST", "/v1/sandbox/approvals", Surface::Sandbox) => sandbox_submit(ctx, request),
         ("GET", path, Surface::Sandbox)
             if path.starts_with("/v1/sandbox/approvals/") && path.ends_with("/wait") =>
@@ -193,11 +200,7 @@ fn decide(
             } else {
                 "human denied"
             };
-            ctx.audit_approval(
-                &approval,
-                if approve { "approve" } else { "deny" },
-                reason,
-            );
+            ctx.audit_approval(&approval, if approve { "approve" } else { "deny" }, reason);
             json_response(
                 200,
                 &serde_json::to_string(&approval).unwrap_or_else(|_| "{}".into()),
@@ -276,7 +279,11 @@ fn sandbox_submit(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpResp
     let approval = exeat_core::Approval {
         id: id.clone(),
         session_id: ctx.session.id.clone(),
-        label: if ask.label.is_empty() { "command".into() } else { ask.label },
+        label: if ask.label.is_empty() {
+            "command".into()
+        } else {
+            ask.label
+        },
         detail: ask.detail,
         created: chrono::Utc::now().to_rfc3339(),
         state: exeat_core::ApprovalState::Pending,
@@ -353,7 +360,10 @@ fn start_session(
         (body.image, body.command)
     };
     if image.is_empty() || command.is_empty() {
-        return json_response(400, &json!({"error":"image and command are required"}).to_string());
+        return json_response(
+            400,
+            &json!({"error":"image and command are required"}).to_string(),
+        );
     }
     let network = ctx.network.lock().expect("network").clone();
     let Some(network) = network else {

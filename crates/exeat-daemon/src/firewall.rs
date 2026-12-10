@@ -29,7 +29,16 @@ impl Firewall {
         fw.insert(
             "filter",
             "INPUT",
-            &["-s", subnet, "-m", "comment", "--comment", &comment, "-j", "DROP"],
+            &[
+                "-s",
+                subnet,
+                "-m",
+                "comment",
+                "--comment",
+                &comment,
+                "-j",
+                "DROP",
+            ],
         )?;
         fw.ensure_docker_user()?;
         // Insert the drop first. Each later insert lands at the head, so the
@@ -37,13 +46,30 @@ impl Firewall {
         fw.insert(
             "filter",
             "DOCKER-USER",
-            &["-s", subnet, "-m", "comment", "--comment", &comment, "-j", "DROP"],
+            &[
+                "-s",
+                subnet,
+                "-m",
+                "comment",
+                "--comment",
+                &comment,
+                "-j",
+                "DROP",
+            ],
         )?;
         fw.insert(
             "filter",
             "DOCKER-USER",
             &[
-                "-s", proxy_ip, "-d", subnet, "-m", "comment", "--comment", &comment, "-j",
+                "-s",
+                proxy_ip,
+                "-d",
+                subnet,
+                "-m",
+                "comment",
+                "--comment",
+                &comment,
+                "-j",
                 "ACCEPT",
             ],
         )?;
@@ -51,14 +77,22 @@ impl Firewall {
             "filter",
             "DOCKER-USER",
             &[
-                "-s", subnet, "-d", proxy_ip, "-m", "comment", "--comment", &comment, "-j",
+                "-s",
+                subnet,
+                "-d",
+                proxy_ip,
+                "-m",
+                "comment",
+                "--comment",
+                &comment,
+                "-j",
                 "ACCEPT",
             ],
         )?;
         Ok(fw)
     }
 
-pub fn install(
+    pub fn install(
         subnet: &str,
         gateway: &str,
         proxy_port: u16,
@@ -83,7 +117,16 @@ pub fn install(
         fw.insert(
             "filter",
             "INPUT",
-            &["-s", subnet, "-m", "comment", "--comment", &comment, "-j", "DROP"],
+            &[
+                "-s",
+                subnet,
+                "-m",
+                "comment",
+                "--comment",
+                &comment,
+                "-j",
+                "DROP",
+            ],
         )?;
         fw.allow_tcp("INPUT", subnet, gateway, &proxy, &comment)?;
         fw.allow_tcp("INPUT", subnet, gateway, &control, &comment)?;
@@ -91,15 +134,36 @@ pub fn install(
             "filter",
             "INPUT",
             &[
-                "-s", subnet, "-d", gateway, "-p", "udp", "--dport", &dns, "-m", "comment",
-                "--comment", &comment, "-j", "ACCEPT",
+                "-s",
+                subnet,
+                "-d",
+                gateway,
+                "-p",
+                "udp",
+                "--dport",
+                &dns,
+                "-m",
+                "comment",
+                "--comment",
+                &comment,
+                "-j",
+                "ACCEPT",
             ],
         )?;
         fw.ensure_docker_user()?;
         fw.insert(
             "filter",
             "DOCKER-USER",
-            &["-s", subnet, "-m", "comment", "--comment", &comment, "-j", "DROP"],
+            &[
+                "-s",
+                subnet,
+                "-m",
+                "comment",
+                "--comment",
+                &comment,
+                "-j",
+                "DROP",
+            ],
         )?;
         fw.allow_tcp("DOCKER-USER", subnet, gateway, &proxy, &comment)?;
         fw.allow_tcp("DOCKER-USER", subnet, gateway, &control, &comment)?;
@@ -108,8 +172,20 @@ pub fn install(
                 "nat",
                 "PREROUTING",
                 &[
-                    "-s", subnet, "-p", "udp", "--dport", "53", "-m", "comment", "--comment",
-                    &comment, "-j", "REDIRECT", "--to-ports", &dns,
+                    "-s",
+                    subnet,
+                    "-p",
+                    "udp",
+                    "--dport",
+                    "53",
+                    "-m",
+                    "comment",
+                    "--comment",
+                    &comment,
+                    "-j",
+                    "REDIRECT",
+                    "--to-ports",
+                    &dns,
                 ],
             )?;
         }
@@ -128,15 +204,30 @@ pub fn install(
             "filter",
             chain,
             &[
-                "-s", subnet, "-d", gateway, "-p", "tcp", "--dport", port, "-m", "comment",
-                "--comment", comment, "-j", "ACCEPT",
+                "-s",
+                subnet,
+                "-d",
+                gateway,
+                "-p",
+                "tcp",
+                "--dport",
+                port,
+                "-m",
+                "comment",
+                "--comment",
+                comment,
+                "-j",
+                "ACCEPT",
             ],
         )
     }
 
     fn ensure_docker_user(&mut self) -> Result<()> {
         let _ = self.run(&["-t", "filter", "-N", "DOCKER-USER"]);
-        if self.run(&["-t", "filter", "-C", "FORWARD", "-j", "DOCKER-USER"]).is_err() {
+        if self
+            .run(&["-t", "filter", "-C", "FORWARD", "-j", "DOCKER-USER"])
+            .is_err()
+        {
             self.run(&["-t", "filter", "-I", "FORWARD", "1", "-j", "DOCKER-USER"])
                 .context("link DOCKER-USER into FORWARD")?;
         }
@@ -250,10 +341,10 @@ impl VmFirewall {
                 return Err(anyhow!("refusing to pass '{value}' to iptables"));
             }
         }
-        let bin = which_vm_iptables(&docker)?;
+        ensure_iptables_image(&docker)?;
         let mut fw = Self {
             docker,
-            bin,
+            bin: "iptables".into(),
             deletes: Vec::new(),
         };
         let comment = tag.to_string();
@@ -261,18 +352,44 @@ impl VmFirewall {
         fw.insert(
             "filter",
             "INPUT",
-            &["-s", subnet, "-m", "comment", "--comment", &comment, "-j", "DROP"],
-        )?;
-        fw.insert(
-            "filter",
-            "DOCKER-USER",
-            &["-s", subnet, "-m", "comment", "--comment", &comment, "-j", "DROP"],
+            &[
+                "-s",
+                subnet,
+                "-m",
+                "comment",
+                "--comment",
+                &comment,
+                "-j",
+                "DROP",
+            ],
         )?;
         fw.insert(
             "filter",
             "DOCKER-USER",
             &[
-                "-s", proxy_ip, "-d", subnet, "-m", "comment", "--comment", &comment, "-j",
+                "-s",
+                subnet,
+                "-m",
+                "comment",
+                "--comment",
+                &comment,
+                "-j",
+                "DROP",
+            ],
+        )?;
+        fw.insert(
+            "filter",
+            "DOCKER-USER",
+            &[
+                "-s",
+                proxy_ip,
+                "-d",
+                subnet,
+                "-m",
+                "comment",
+                "--comment",
+                &comment,
+                "-j",
                 "ACCEPT",
             ],
         )?;
@@ -280,7 +397,15 @@ impl VmFirewall {
             "filter",
             "DOCKER-USER",
             &[
-                "-s", subnet, "-d", proxy_ip, "-m", "comment", "--comment", &comment, "-j",
+                "-s",
+                subnet,
+                "-d",
+                proxy_ip,
+                "-m",
+                "comment",
+                "--comment",
+                &comment,
+                "-j",
                 "ACCEPT",
             ],
         )?;
@@ -300,11 +425,22 @@ impl VmFirewall {
     }
 
     fn run_strs(&self, args: &[&str]) -> Result<()> {
-        self.run(&args.iter().map(|part| (*part).to_string()).collect::<Vec<_>>())
+        self.run(
+            &args
+                .iter()
+                .map(|part| (*part).to_string())
+                .collect::<Vec<_>>(),
+        )
     }
 
     fn insert(&mut self, table: &str, chain: &str, spec: &[&str]) -> Result<()> {
-        let mut args = vec!["-t".to_string(), table.into(), "-I".into(), chain.into(), "1".into()];
+        let mut args = vec![
+            "-t".to_string(),
+            table.into(),
+            "-I".into(),
+            chain.into(),
+            "1".into(),
+        ];
         args.extend(spec.iter().map(|part| (*part).to_string()));
         self.run(&args)
             .with_context(|| format!("vm iptables insert {chain}"))?;
@@ -324,11 +460,10 @@ impl VmFirewall {
             "host",
             "--network",
             "host",
-            "alpine:3.20",
+            IPTABLES_IMAGE,
             "nsenter",
             "-t",
             "1",
-            "-m",
             "-n",
             "--",
             &self.bin,
@@ -361,45 +496,38 @@ impl Drop for VmFirewall {
     }
 }
 
-fn which_vm_iptables(docker: &crate::backend::docker::DockerBackend) -> Result<String> {
-    for candidate in ["/usr/sbin/iptables", "/sbin/iptables"] {
-        let mut cmd = docker.command();
-        cmd.args([
-            "run",
-            "--rm",
-            "--privileged",
-            "--pid",
-            "host",
-            "--network",
-            "host",
-            "alpine:3.20",
-            "nsenter",
-            "-t",
-            "1",
-            "-m",
-            "-n",
-            "--",
-            candidate,
-            "-w",
-            "2",
-            "-V",
-        ]);
-        if cmd
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false)
-        {
-            return Ok(candidate.to_string());
-        }
+const IPTABLES_IMAGE: &str = "exeat-iptables:1";
+const IPTABLES_DOCKERFILE: &str = "FROM alpine:3.20\nRUN apk add --no-cache iptables\n";
+
+/// The Desktop VM has no iptables binary. This image carries one, and
+/// `nsenter -n` (network namespace only) applies it to the VM's netns.
+fn ensure_iptables_image(docker: &crate::backend::docker::DockerBackend) -> Result<()> {
+    let inspect = docker.output(&["image", "inspect", IPTABLES_IMAGE])?;
+    if inspect.status.success() {
+        return Ok(());
     }
-    Err(anyhow!(
-        "the Docker VM has no iptables at /usr/sbin/iptables or /sbin/iptables"
-    ))
+    let dir = std::env::temp_dir().join("exeat-iptables-src");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("Dockerfile"), IPTABLES_DOCKERFILE)?;
+    let build = docker
+        .command()
+        .args(["build", "-t", IPTABLES_IMAGE])
+        .arg(&dir)
+        .output()
+        .context("build iptables helper image")?;
+    if build.status.success() {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "iptables helper image build failed: {}",
+            String::from_utf8_lossy(&build.stderr)
+        ))
+    }
 }
 
 fn safe_iptables_token(value: &str) -> bool {
     !value.is_empty()
-        && value.chars().all(|ch| {
-            ch.is_ascii_alphanumeric() || matches!(ch, '.' | '/' | ':' | '-' | '_')
-        })
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '/' | ':' | '-' | '_'))
 }

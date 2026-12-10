@@ -20,10 +20,31 @@ else
   as_root() { sudo -n "$@"; }
 fi
 cleanup() {
+  # Always finish. A failing command here must not skip the docker rm.
+  set +e
   if [ -f "$STATE/daemon.pid" ]; then
-    kill "$(cat "$STATE/daemon.pid")" 2>/dev/null || true
-    wait "$(cat "$STATE/daemon.pid")" 2>/dev/null || true
+    pid=$(cat "$STATE/daemon.pid")
+    kill -INT "$pid" 2>/dev/null
+    i=0
+    while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 25 ]; do
+      sleep 0.2
+      i=$((i + 1))
+    done
+    kill -TERM "$pid" 2>/dev/null
+    sleep 0.2
+    kill -KILL "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
   fi
+  ids=$(docker_cmd ps -aq --filter name=exeat-fwd- 2>/dev/null)
+  ids="$ids $(docker_cmd ps -aq --filter name=exeat-sbx 2>/dev/null)"
+  for id in $ids; do
+    [ -n "$id" ] && docker_cmd rm -f "$id" >/dev/null 2>&1
+  done
+  docker_cmd network ls --format '{{.Name}}' 2>/dev/null | while read -r net; do
+    case "$net" in
+      exeat-int-*|exeat-egr-*) docker_cmd network rm "$net" >/dev/null 2>&1 ;;
+    esac
+  done
 }
 trap cleanup EXIT INT TERM
 

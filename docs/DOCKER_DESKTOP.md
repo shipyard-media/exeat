@@ -20,11 +20,11 @@ It picks the mode from the host and from `docker info`.
 
 `EXEAT_NET_MODE` or `exeat daemon --net-mode host-bridge|proxy-container` overrides that. Linux CI forces `proxy-container` that way. The default on Linux dockerd stays `host-bridge`.
 
-`proxy-container` does not put the proxy, the keys, or the policy in a container. A dual-homed proxy container would be a router (`ip_forward` is often already 1) and would hold the real keys. Instead:
+`proxy-container` does not put the proxy, the keys, or the policy in a container. A dual-homed proxy that forwards packets would be a router, and it would hold the real keys. Instead:
 
 1. The agent container joins only an `internal` Docker network with IPv6 disabled. That network has no default route.
-2. A forwarder container joins that same network and no other. It listens on TCP 3128 (the proxy), TCP 3129 (the sandbox control API), and UDP 53.
-3. TCP is copied to Unix sockets in the daemon's state directory. DNS queries are relayed there too. The daemon process answers them: allow, deny, ask, key injection, and the JSONL audit log, including `channel: dns`.
+2. A forwarder container listens on that network (TCP 3128 for the proxy, TCP 3129 for the sandbox control API, UDP 53). On Linux it copies those bytes to Unix sockets. Docker Desktop 4.25's file sharing does not pass socket inodes (`type fakeowner`), so there the forwarder also joins a normal network and dials `host.docker.internal` on the Mac's loopback. The first line of each connection is a per-session token. The forwarder is started with forwarding off and without `NET_ADMIN`, so it cannot route packets for the agent. Minimum Docker Desktop is 4.25. `exeat doctor` says so.
+3. The daemon process on the host answers: allow, deny, ask, key injection, and the JSONL audit log, including `channel: dns`. The token never goes into the agent container.
 4. `HTTP_PROXY` and `HTTPS_PROXY` in the agent point at the forwarder's address, port 3128. `--dns` is that same address. `host.docker.internal`, `gateway.docker.internal`, and `host.containers.internal` are pinned to `203.0.113.10`, because Docker Desktop writes those names into `/etc/hosts` and that file bypasses `--dns`.
 5. On Linux the daemon drops the sandbox subnet in `iptables`, except traffic to and from the forwarder. On a Mac it installs those rules inside the Docker VM, using a short-lived privileged container that runs the VM's `iptables`. The agent is not that container: it is `--cap-drop ALL`, `no-new-privileges`, read-only, and it does not get the engine socket or the sockets the forwarder uses.
 
@@ -82,8 +82,32 @@ docker exec "$(docker ps -q --filter name=exeat-sbx)" \
 
 Each of those should fail. `https://example.com` through the proxy (no `--noproxy`) should be a logged deny, not a page. `docker logs` on the `exeat-fwd-…` container should show it listening, and should not contain a real API key.
 
+The daemon log should include `forwarder link tcp-loopback` and `forwarder dials host.docker.internal:<port>`. `docker logs` on `exeat-fwd-…` should not say `Not supported` or `dns relay unavailable`.
+
+## Re-test on Docker Desktop 4.25
+
+From a tree that contains this fix:
+
+```sh
+cargo build -p exeat-cli
+export PATH="$PWD/target/debug:$PATH"
+sh demo/demo.sh
+```
+
+Expect `network mode: proxy-container`, then a git-push approval and a denial, and `audit ok`. The daemon log line is `forwarder link tcp-loopback`. Direct `curl --noproxy '*'` still fails. The sandbox log does not contain the real key.
+
+If the demo fails, these two commands show which half broke:
+
+```sh
+docker logs "$(docker ps -aq --filter name=exeat-fwd- | head -n 1)"
+docker exec "$(docker ps -q --filter name=exeat-sbx)" \
+  curl -sv --max-time 10 https://example.com
+```
+
+A reset with `Not supported` in the forwarder log means it is still on the Unix-socket path. `EXEAT_CHANNEL=tcp exeat daemon ...` forces the TCP path.
+
 ## If the proxy never answers
 
-`docker logs` on `exeat-fwd-…` says whether the forwarder reached the sockets. `Permission denied` or `No such file` on `/run/exeat/proxy.sock` means the VM did not pass the host socket through. Egress stays closed (the agent gets a reset). It does not fall open to the internet.
+`docker logs` on `exeat-fwd-…` should show `connect daemon` when the dial fails. Egress stays closed. It does not fall open to the internet.
 
-If the daemon printed that it could not install firewall rules inside the VM, the internal network still has no default route, but the bridge gateway address may answer. That is the gap in SECURITY.md. Privileged containers have to be allowed for the helper, and the VM needs `iptables` at `/usr/sbin/iptables` or `/sbin/iptables`.
+If the daemon printed that it could not install firewall rules inside the VM, that is the helper image's iptables failing in the VM network namespace. The channel port is on the Mac's loopback, not on the internal bridge. The agent network still has no default route. `host.docker.internal` inside the agent is pinned to `203.0.113.10`.
