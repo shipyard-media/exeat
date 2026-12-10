@@ -316,141 +316,217 @@ fn iptables_bin() -> String {
     }
 }
 
-pub fn parse_drop_line(line: &str) -> Option<(String, String, String)> {
-    if !line.contains("exeat-drop:")
-        && !line.contains("pflog")
-        && !line.contains("rule ")
-        && !line.contains("SRC=")
-        && !line.contains(" > ")
-    {
-        return None;
-    }
-    if line.contains("SRC=") && line.contains("DST=") {
-        let src = field(line, "SRC=")?;
-        let dst = field(line, "DST=")?;
-        let port = field(line, "DPT=").unwrap_or_else(|| "-".into());
-        return Some((src, dst, port));
-    }
-    None
+/// A dropped packet worth one audit line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dropped {
+    pub src: String,
+    pub dst: String,
+    /// Destination port, or `-` for ICMP and other portless packets.
+    pub port: String,
 }
 
-fn follow_pflog(
-    audit: std::sync::Arc<crate::auditlog::AuditLog>,
-    session: String,
-    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
-    let Ok(mut child) = Command::new("sudo")
-        .args(["-n", "tcpdump", "-n", "-l", "-i", "pflog0"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
-        return;
-    };
-    let Some(stdout) = child.stdout.take() else {
-        return;
-    };
-    let reader = std::io::BufReader::new(stdout);
-    for line in std::io::BufRead::lines(reader) {
-        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
-        }
-        let Ok(line) = line else { break };
-        if let Some((src, dst, port)) = parse_pflog_line(&line) {
-            let mut event = exeat_core::AuditEvent::new(
-                &session,
-                "deny",
-                format!("firewall dropped {src} -> {dst}:{port}"),
-                "firewall",
-            );
-            event.host = Some(dst);
-            audit.record(&event);
-        }
+impl Dropped {
+    fn key(&self) -> String {
+        format!("{}>{}:{}", self.src, self.dst, self.port)
     }
-    let _ = child.kill();
-    let _ = child.wait();
+
+    fn reason(&self) -> String {
+        format!(
+            "firewall dropped {} -> {}:{}",
+            self.src, self.dst, self.port
+        )
+    }
+}
+
+/// An iptables LOG line from one of exeat's own rules. Other LOG rules on
+/// the host (ufw, firewalld) also print SRC= and DST=, so the prefix is
+/// required.
+pub fn parse_drop_line(line: &str) -> Option<Dropped> {
+    let rest = line.split("exeat-drop:").nth(1)?;
+    Some(Dropped {
+        src: field(rest, "SRC=")?,
+        dst: field(rest, "DST=")?,
+        port: field(rest, "DPT=").unwrap_or_else(|| "-".into()),
+    })
 }
 
 fn field(line: &str, key: &str) -> Option<String> {
     let rest = line.split(key).nth(1)?;
-    Some(
-        rest.split_whitespace()
-            .next()
-            .unwrap_or("")
-            .trim_end_matches(':')
-            .to_string(),
-    )
+    let value = rest
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(':');
+    (!value.is_empty()).then(|| value.to_string())
 }
 
-pub fn parse_pflog_line(line: &str) -> Option<(String, String, String)> {
-    let arrow = line.split(" > ").nth(1)?;
-    let dst = arrow.split(':').next()?.trim();
-    let src = line.split(" > ").next()?.split_whitespace().last()?.trim();
-    let (dst_host, dst_port) = split_host_port(dst)?;
-    let (src_host, _) = split_host_port(src).unwrap_or((src.to_string(), "-".into()));
-    Some((src_host, dst_host, dst_port))
-}
-
-fn split_host_port(addr: &str) -> Option<(String, String)> {
-    if let Some(rest) = addr.strip_prefix('[') {
-        let (host, port) = rest.split_once("]:")?;
-        return Some((host.to_string(), port.to_string()));
+/// One line of `tcpdump -n -e -l -i pflog0`, kept only when an exeat rule
+/// logged it. With `-e` the header names the ruleset:
+/// `rule 2.exeat.5/0(match): block in on bridge101: 192.168.220.2.40000 > 192.168.220.1.80: Flags [S]`.
+/// A header without a ruleset still counts when the source is the sandbox
+/// subnet, since only the exeat anchor logs that traffic.
+pub fn parse_pflog_line(line: &str) -> Option<Dropped> {
+    let (header, packet) = line.split_once("): ")?;
+    if !header.contains("rule ") {
+        return None;
     }
-    let (host, port) = addr.rsplit_once('.')?;
-    if port.chars().all(|c| c.is_ascii_digit()) {
-        Some((host.to_string(), port.to_string()))
+    let packet = packet.split_once(": ").map_or(packet, |(_, rest)| rest);
+    let (left, right) = packet.split_once(" > ")?;
+    let src = left.split_whitespace().last()?;
+    let dst = right.split(": ").next()?.split_whitespace().next()?;
+    let (src_host, _) = split_endpoint(src);
+    let (dst_host, port) = split_endpoint(dst);
+    let ours = header.contains(".exeat.") || in_sandbox_subnet(&src_host);
+    ours.then_some(Dropped {
+        src: src_host,
+        dst: dst_host,
+        port,
+    })
+}
+
+fn in_sandbox_subnet(addr: &str) -> bool {
+    let prefix = crate::pf::GATEWAY
+        .rsplit_once('.')
+        .map(|(net, _)| net)
+        .unwrap_or("");
+    addr.rsplit_once('.').map(|(net, _)| net) == Some(prefix)
+}
+
+/// tcpdump writes `host.port` for IPv4 and IPv6 alike, and just `host`
+/// when there is no port. IPv4 has four dots with a port, three without.
+fn split_endpoint(addr: &str) -> (String, String) {
+    let addr = addr.trim_end_matches(',');
+    let has_port = if addr.contains(':') {
+        addr.contains('.')
     } else {
-        None
+        addr.matches('.').count() == 4
+    };
+    match addr.rsplit_once('.') {
+        Some((host, port)) if has_port && port.chars().all(|c| c.is_ascii_digit()) => {
+            (host.to_string(), port.to_string())
+        }
+        _ => (addr.to_string(), "-".into()),
     }
 }
 
-pub fn spawn_drop_audit(
-    audit: std::sync::Arc<crate::auditlog::AuditLog>,
-    session: String,
-    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
-    let audit_pf = std::sync::Arc::clone(&audit);
-    let session_pf = session.clone();
-    let shutdown_pf = std::sync::Arc::clone(&shutdown);
-    std::thread::spawn(move || follow_pflog(audit_pf, session_pf, shutdown_pf));
-    std::thread::spawn(move || {
-        let mut command = Command::new("dmesg");
-        command.args(["-W"]);
-        if !is_root() {
-            let mut sudo = Command::new("sudo");
-            sudo.arg("-n").arg("dmesg").arg("-W");
-            command = sudo;
+/// Where kernel drop lines come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropSource {
+    /// macOS pf with the exeat anchor: `tcpdump -i pflog0` as root.
+    Pflog,
+    /// Linux iptables LOG lines: `dmesg -W`.
+    Kmsg,
+}
+
+/// The followers started by [`spawn_drop_audit`]. `stop` (or drop) sends
+/// SIGTERM. With sudo in front, sudo relays it to tcpdump or dmesg; a
+/// SIGKILL to sudo would leave the root child running.
+pub struct DropAudit {
+    pids: Vec<u32>,
+}
+
+impl DropAudit {
+    pub fn stop(&mut self) {
+        for pid in self.pids.drain(..) {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
-        let Ok(mut child) = command
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        else {
-            return;
-        };
-        let Some(stdout) = child.stdout.take() else {
-            return;
-        };
+    }
+}
+
+impl Drop for DropAudit {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The command for a follower, or None when it would need a password.
+/// `sudo -n -l <cmd>` answers without prompting, so a follower is never
+/// started that could hang on a password or print a prompt.
+fn follower_command(argv: &[&str]) -> Option<Command> {
+    if is_root() {
+        let mut cmd = Command::new(argv[0]);
+        cmd.args(&argv[1..]);
+        return Some(cmd);
+    }
+    let allowed = Command::new("sudo")
+        .arg("-n")
+        .arg("-l")
+        .args(argv)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if !allowed {
+        return None;
+    }
+    let mut cmd = Command::new("sudo");
+    cmd.arg("-n").args(argv);
+    Some(cmd)
+}
+
+pub fn drop_source_argv(source: DropSource) -> &'static [&'static str] {
+    match source {
+        DropSource::Pflog => &["/usr/sbin/tcpdump", "-n", "-e", "-l", "-i", "pflog0"],
+        DropSource::Kmsg => &["dmesg", "-W"],
+    }
+}
+
+/// Copy kernel drops into the audit log, one line per source, destination,
+/// and port per 30 seconds. Returns None, and starts nothing, when the
+/// follower needs a password. Kmsg on Linux can run `dmesg` unprivileged
+/// when `kernel.dmesg_restrict` is 0.
+pub fn spawn_drop_audit(
+    ctx: std::sync::Arc<crate::state::Shared>,
+    source: DropSource,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Option<DropAudit> {
+    let argv = drop_source_argv(source);
+    let mut cmd = if source == DropSource::Kmsg && !is_root() && dmesg_readable() {
+        let mut cmd = Command::new(argv[0]);
+        cmd.args(&argv[1..]);
+        cmd
+    } else {
+        follower_command(argv)?
+    };
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let pid = child.id();
+    std::thread::spawn(move || {
         let reader = std::io::BufReader::new(stdout);
         for line in std::io::BufRead::lines(reader) {
             if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
             let Ok(line) = line else { break };
-            if let Some((src, dst, port)) = parse_drop_line(&line) {
-                let mut event = exeat_core::AuditEvent::new(
-                    &session,
-                    "deny",
-                    format!("firewall dropped {src} -> {dst}:{port}"),
-                    "firewall",
-                );
-                event.host = Some(dst);
-                audit.record(&event);
+            let dropped = match source {
+                DropSource::Pflog => parse_pflog_line(&line),
+                DropSource::Kmsg => parse_drop_line(&line),
+            };
+            if let Some(dropped) = dropped {
+                ctx.audit_edge("firewall", &dropped.key(), &dropped.dst, dropped.reason());
             }
         }
-        let _ = child.kill();
         let _ = child.wait();
     });
+    Some(DropAudit { pids: vec![pid] })
+}
+
+fn dmesg_readable() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/dmesg_restrict")
+        .map(|text| text.trim() == "0")
+        .unwrap_or(false)
 }
 
 pub fn iptables_present() -> bool {
@@ -719,23 +795,70 @@ fn safe_iptables_token(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_drop_line;
+    use super::*;
 
     #[test]
     fn a_kernel_drop_line_becomes_an_audit_target() {
-        let line = "exeat-drop: IN=br SRC=192.168.220.2 DST=1.1.1.1 PROTO=TCP SPT=1 DPT=443";
+        let line = "[12.3] exeat-drop: IN=br OUT= SRC=172.21.0.2 DST=1.1.1.1 LEN=60 PROTO=TCP SPT=1 DPT=443";
         assert_eq!(
             parse_drop_line(line),
-            Some(("192.168.220.2".into(), "1.1.1.1".into(), "443".into()))
+            Some(Dropped {
+                src: "172.21.0.2".into(),
+                dst: "1.1.1.1".into(),
+                port: "443".into()
+            })
         );
-        let pf = "rule 1/0(match): block in on bridge100: 192.168.220.2.40000 > 192.168.220.1.18081: Flags [S]";
+        let icmp = "exeat-drop: IN=br SRC=172.21.0.2 DST=1.1.1.1 PROTO=ICMP TYPE=8";
+        assert_eq!(parse_drop_line(icmp).unwrap().port, "-");
+        // Another tool's LOG rule is not ours.
         assert_eq!(
-            super::parse_pflog_line(pf),
-            Some((
-                "192.168.220.2".into(),
-                "192.168.220.1".into(),
-                "18081".into()
-            ))
+            parse_drop_line("[UFW BLOCK] IN=eth0 SRC=10.0.0.5 DST=10.0.0.1 DPT=22"),
+            None
         );
+    }
+
+    #[test]
+    fn pflog_lines_from_the_exeat_anchor_become_drops() {
+        let v4 = "12:00:00.000000 rule 2.exeat.5/0(match): block in on bridge101: 192.168.220.2.40000 > 192.168.220.1.18081: Flags [S], seq 1, win 64240, length 0";
+        assert_eq!(
+            parse_pflog_line(v4),
+            Some(Dropped {
+                src: "192.168.220.2".into(),
+                dst: "192.168.220.1".into(),
+                port: "18081".into()
+            })
+        );
+        let v6 = "12:00:00.000000 rule 2.exeat.6/0(match): block in on bridge101: fe80::1c2b:3cff:fe4d:5e6f.51000 > fe80::1.22: Flags [S], seq 1, length 0";
+        assert_eq!(
+            parse_pflog_line(v6),
+            Some(Dropped {
+                src: "fe80::1c2b:3cff:fe4d:5e6f".into(),
+                dst: "fe80::1".into(),
+                port: "22".into()
+            })
+        );
+        let icmp6 = "12:00:00.000000 rule 2.exeat.6/0(match): block in on bridge101: fe80::2 > ff02::2: ICMP6, router solicitation, length 16";
+        assert_eq!(
+            parse_pflog_line(icmp6),
+            Some(Dropped {
+                src: "fe80::2".into(),
+                dst: "ff02::2".into(),
+                port: "-".into()
+            })
+        );
+        let ping = "12:00:00.000000 rule 2.exeat.1/0(match): block in on bridge101: 192.168.220.2 > 192.168.220.1: ICMP echo request, id 1, seq 1, length 64";
+        assert_eq!(parse_pflog_line(ping).unwrap().port, "-");
+        assert_eq!(parse_pflog_line(ping).unwrap().dst, "192.168.220.1");
+        // A block from some other ruleset, from another subnet, is not ours.
+        let other = "12:00:00.000000 rule 0.com.apple.4/0(match): block in on en0: 10.0.0.5.5353 > 224.0.0.251.5353: UDP, length 40";
+        assert_eq!(parse_pflog_line(other), None);
+        assert_eq!(parse_pflog_line("tcpdump: listening on pflog0"), None);
+    }
+
+    #[test]
+    fn followers_are_root_commands_with_absolute_paths() {
+        assert_eq!(drop_source_argv(DropSource::Pflog)[0], "/usr/sbin/tcpdump");
+        assert!(drop_source_argv(DropSource::Pflog).contains(&"-e"));
+        assert_eq!(drop_source_argv(DropSource::Kmsg), &["dmesg", "-W"]);
     }
 }

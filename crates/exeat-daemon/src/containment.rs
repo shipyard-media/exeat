@@ -263,9 +263,8 @@ fn listen_unix(socket_dir: &Path, ctx: Arc<Shared>, shutdown: Arc<AtomicBool>) -
         });
     }
     {
-        let audit = Arc::clone(&ctx.audit);
-        let session = ctx.session.id.clone();
-        std::thread::spawn(move || dns::dns_unix_loop(dns_listener, audit, session, shutdown));
+        let ctx = Arc::clone(&ctx);
+        std::thread::spawn(move || dns::dns_unix_loop(dns_listener, ctx, shutdown));
     }
     Ok(())
 }
@@ -584,8 +583,7 @@ fn drive_channel(mut stream: std::net::TcpStream, ctx: &Arc<Shared>, token: &str
             Ok(())
         }
         "dns" => {
-            dns::drive_dns(&mut stream, &ctx.audit, &ctx.session.id)
-                .map_err(|err| anyhow!("dns channel: {err}"))?;
+            dns::drive_dns(&mut stream, ctx).map_err(|err| anyhow!("dns channel: {err}"))?;
             Ok(())
         }
         other => Err(anyhow!("unknown channel role {other}")),

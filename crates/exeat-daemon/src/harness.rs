@@ -142,6 +142,7 @@ pub fn assemble(
         backend_name: Mutex::new("docker".into()),
         active_sandbox: Mutex::new(None),
         warnings: Mutex::new(Vec::new()),
+        dedup: crate::auditlog::Dedup::new(Duration::from_secs(30)),
     }))
 }
 

@@ -1,5 +1,4 @@
-use crate::auditlog::AuditLog;
-use exeat_core::AuditEvent;
+use crate::state::Shared;
 use std::io::{Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::os::unix::net::UnixListener;
@@ -10,11 +9,7 @@ use std::time::Duration;
 
 /// Non-recursive sink. Every name gets TEST-NET 203.0.113.10. The server
 /// never forwards a query, and the host firewall drops traffic to that address.
-pub fn spawn(
-    bind: &str,
-    audit: Arc<AuditLog>,
-    session: String,
-) -> std::io::Result<std::net::SocketAddr> {
+pub fn spawn(bind: &str, ctx: Arc<Shared>) -> std::io::Result<std::net::SocketAddr> {
     let socket = UdpSocket::bind(bind)?;
     let addr = socket.local_addr()?;
     thread::spawn(move || {
@@ -27,7 +22,7 @@ pub fn spawn(
                 continue;
             }
             let query = &buf[..n];
-            let _ = socket.send_to(&record_and_answer(&audit, &session, query), peer);
+            let _ = socket.send_to(&record_and_answer(&ctx, query), peer);
         }
     });
     Ok(addr)
@@ -36,22 +31,16 @@ pub fn spawn(
 /// One DNS query from the forwarder. The framing is a big-endian length
 /// followed by the raw query, then the same framing for the answer. The
 /// forwarder never recurses; this process writes the audit line.
-pub fn dns_unix_loop(
-    listener: UnixListener,
-    audit: Arc<AuditLog>,
-    session: String,
-    shutdown: Arc<AtomicBool>,
-) {
+pub fn dns_unix_loop(listener: UnixListener, ctx: Arc<Shared>, shutdown: Arc<AtomicBool>) {
     listener.set_nonblocking(true).ok();
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((mut stream, _)) => {
                 stream.set_nonblocking(false).ok();
                 stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-                let audit = Arc::clone(&audit);
-                let session = session.clone();
+                let ctx = Arc::clone(&ctx);
                 thread::spawn(move || {
-                    let _ = answer_stream(&mut stream, &audit, &session);
+                    let _ = answer_stream(&mut stream, &ctx);
                 });
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -62,20 +51,12 @@ pub fn dns_unix_loop(
     }
 }
 
-pub(crate) fn drive_dns(
-    stream: &mut TcpStream,
-    audit: &AuditLog,
-    session: &str,
-) -> std::io::Result<()> {
+pub(crate) fn drive_dns(stream: &mut TcpStream, ctx: &Shared) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    answer_stream(stream, audit, session)
+    answer_stream(stream, ctx)
 }
 
-fn answer_stream(
-    stream: &mut (impl Read + Write),
-    audit: &AuditLog,
-    session: &str,
-) -> std::io::Result<()> {
+fn answer_stream(stream: &mut (impl Read + Write), ctx: &Shared) -> std::io::Result<()> {
     let mut len_buf = [0u8; 2];
     stream.read_exact(&mut len_buf)?;
     let len = u16::from_be_bytes(len_buf) as usize;
@@ -84,7 +65,7 @@ fn answer_stream(
     }
     let mut query = vec![0u8; len];
     stream.read_exact(&mut query)?;
-    let answer = record_and_answer(audit, session, &query);
+    let answer = record_and_answer(ctx, &query);
     let n = u16::try_from(answer.len()).unwrap_or(0);
     stream.write_all(&n.to_be_bytes())?;
     stream.write_all(&answer)?;
@@ -92,28 +73,44 @@ fn answer_stream(
     Ok(())
 }
 
-pub fn record_and_answer(audit: &AuditLog, session: &str, query: &[u8]) -> Vec<u8> {
+/// Answer with the sink address and write one audit line per name per 30
+/// seconds. A and AAAA for the same name, resolver retries, and search-domain
+/// expansions are not separate lines.
+pub fn record_and_answer(ctx: &Shared, query: &[u8]) -> Vec<u8> {
     let name = qname(query).unwrap_or_else(|| "-".into());
-    if skip_dns_audit(&name) {
-        return sink_a(query);
+    if !skip_dns_audit(&name) {
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        ctx.audit_edge(
+            "dns",
+            &name,
+            &name,
+            format!("dns query for {name} answered with a non-routable sink address"),
+        );
     }
-    let mut event = AuditEvent::new(
-        session,
-        "deny",
-        format!("dns query for {name} answered with a non-routable sink address"),
-        "dns",
-    );
-    event.host = Some(name);
-    audit.record(&event);
     sink_a(query)
 }
 
-fn skip_dns_audit(name: &str) -> bool {
-    let name = name.trim_end_matches('.');
+/// Suffixes a resolver appends from the search list, plus reverse lookups.
+const NOISE_SUFFIXES: &[&str] = &[
+    ".local",
+    ".localdomain",
+    ".lan",
+    ".home",
+    ".home.arpa",
+    ".internal",
+    ".localhost",
+    ".in-addr.arpa",
+    ".ip6.arpa",
+    ".docker.internal",
+];
+
+pub fn skip_dns_audit(name: &str) -> bool {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
     name.is_empty()
-        || name.eq_ignore_ascii_case("localhost")
+        || name == "-"
+        || name == "localhost"
         || !name.contains('.')
-        || name.to_ascii_lowercase().ends_with(".local")
+        || NOISE_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
 }
 
 fn qname(packet: &[u8]) -> Option<String> {
@@ -173,4 +170,62 @@ fn sink_a(query: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&[0x00, 0x00, 0x00, 0x05, 0x00, 0x04]);
     out.extend_from_slice(&[203, 0, 113, 10]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn query(name: &str, qtype: u16) -> Vec<u8> {
+        let mut packet = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in name.split('.') {
+            packet.push(label.len() as u8);
+            packet.extend_from_slice(label.as_bytes());
+        }
+        packet.push(0);
+        packet.extend_from_slice(&qtype.to_be_bytes());
+        packet.extend_from_slice(&[0, 1]);
+        packet
+    }
+
+    #[test]
+    fn search_domain_and_single_label_lookups_are_not_audited() {
+        assert!(skip_dns_audit("printer"));
+        assert!(skip_dns_audit("api.github.com.localdomain"));
+        assert!(skip_dns_audit("api.github.com.lan."));
+        assert!(skip_dns_audit("10.0.0.10.in-addr.arpa"));
+        assert!(skip_dns_audit("HOST.DOCKER.INTERNAL"));
+        assert!(!skip_dns_audit("api.github.com"));
+        assert!(!skip_dns_audit("example.com."));
+    }
+
+    #[test]
+    fn a_and_aaaa_and_retries_make_one_audit_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "exeat-dns-{}-{}",
+            std::process::id(),
+            exeat_core::policy::random_token(4).unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy = exeat_core::load_policy_str("version: 1\ndefault: deny\n").unwrap();
+        let secrets = crate::secrets::SecretStore::load(&policy, None).unwrap();
+        let ctx =
+            crate::harness::assemble(policy, secrets, dir.clone(), Duration::from_secs(5)).unwrap();
+        *ctx.active_sandbox.lock().unwrap() = Some("sbx_dns".into());
+        for qtype in [1u16, 28, 1, 28] {
+            let answer = record_and_answer(&ctx, &query("example.com", qtype));
+            assert_eq!(&answer[answer.len() - 4..], &[203, 0, 113, 10]);
+        }
+        record_and_answer(&ctx, &query("example.com.localdomain", 1));
+        record_and_answer(&ctx, &query("printer", 1));
+        let text = std::fs::read_to_string(ctx.audit.path()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        let event: exeat_core::AuditEvent = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(event.channel, "dns");
+        assert_eq!(event.decision, "deny");
+        assert_eq!(event.host.as_deref(), Some("example.com"));
+        assert_eq!(event.sandbox.as_deref(), Some("sbx_dns"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

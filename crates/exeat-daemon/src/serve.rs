@@ -50,6 +50,11 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         .approval_timeout
         .unwrap_or_else(|| Duration::from_secs(policy.approval_timeout_secs.max(1)));
     fs::create_dir_all(&config.state_dir)?;
+    // Private before anything is created in it, including the socket: bind()
+    // makes the socket with the umask's mode, and the chmod to 0600 comes
+    // after. A 0700 directory closes that window for other users.
+    fs::set_permissions(&config.state_dir, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("chmod 700 {}", config.state_dir.display()))?;
     restrict_private_logs(&config.state_dir);
     let ctx = assemble(policy, secrets, config.state_dir.clone(), approval_timeout)?;
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -138,24 +143,17 @@ pub fn serve(config: ServeConfig) -> Result<()> {
                         .with_context(|| format!("bind control on {}", info.gateway))?;
                 let proxy_port = proxy_listener.local_addr()?.port();
                 let control_port = control_listener.local_addr()?.port();
-                let (dns_addr, redirect_dns) = match dns::spawn(
-                    &format!("{}:53", info.gateway),
-                    Arc::clone(&ctx.audit),
-                    ctx.session.id.clone(),
-                ) {
-                    Ok(addr) => (addr, false),
-                    Err(err) => {
-                        eprintln!("{NAME}: dns port 53 unavailable ({err}); using a high port");
-                        (
-                            dns::spawn(
-                                "0.0.0.0:0",
-                                Arc::clone(&ctx.audit),
-                                ctx.session.id.clone(),
-                            )?,
-                            true,
-                        )
-                    }
-                };
+                let (dns_addr, redirect_dns) =
+                    match dns::spawn(&format!("{}:53", info.gateway), Arc::clone(&ctx)) {
+                        Ok(addr) => (addr, false),
+                        Err(err) => {
+                            eprintln!("{NAME}: dns port 53 unavailable ({err}); using a high port");
+                            (
+                                dns::spawn(&format!("{}:0", info.gateway), Arc::clone(&ctx))?,
+                                true,
+                            )
+                        }
+                    };
                 firewall = Some(
                     Firewall::install(
                         &info.subnet,
@@ -207,11 +205,27 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         "apple-container".to_string()
     };
 
-    crate::firewall::spawn_drop_audit(
-        Arc::clone(&ctx.audit),
-        ctx.session.id.clone(),
-        Arc::clone(&shutdown),
-    );
+    // pf logs exeat's blocks to pflog0 on macOS; iptables LOG lines land in
+    // the Linux kernel log. Either follower starts only when it can run
+    // without a password, and stops with the daemon.
+    let drop_source = if apple_guard.is_some() && cfg!(target_os = "macos") {
+        Some(crate::firewall::DropSource::Pflog)
+    } else if cfg!(target_os = "linux") {
+        Some(crate::firewall::DropSource::Kmsg)
+    } else {
+        None
+    };
+    let mut drop_audit = drop_source.and_then(|source| {
+        let follower =
+            crate::firewall::spawn_drop_audit(Arc::clone(&ctx), source, Arc::clone(&shutdown));
+        if follower.is_none() {
+            eprintln!(
+                "{NAME}: firewall drops are enforced but not copied to the audit log ({} needs root without a password)",
+                crate::firewall::drop_source_argv(source).join(" ")
+            );
+        }
+        follower
+    });
     let backend: Arc<dyn Backend> = if apple_guard.is_some() {
         Arc::new(crate::backend::apple::AppleBackend::new())
     } else {
@@ -240,7 +254,6 @@ pub fn serve(config: ServeConfig) -> Result<()> {
     )?;
     // The directory stays private. The files the CLI reads are mode 0644,
     // and the owner of the daemon can traverse a 0700 directory.
-    let _ = fs::set_permissions(&config.state_dir, fs::Permissions::from_mode(0o700));
     let _ = fs::set_permissions(
         config.state_dir.join("endpoint.json"),
         fs::Permissions::from_mode(0o644),
@@ -277,6 +290,9 @@ pub fn serve(config: ServeConfig) -> Result<()> {
     .context("install ctrl-c handler")?;
     let _ = rx.recv();
     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(follower) = drop_audit.as_mut() {
+        follower.stop();
+    }
     if let Some(fw) = firewall.take() {
         fw.remove();
     }
@@ -296,7 +312,7 @@ fn restrict_private_logs(dir: &std::path::Path) {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name == "audit.jsonl" || name.ends_with(".log") || name.ends_with(".exit") {
+        if name.starts_with("audit.jsonl") || name.ends_with(".log") || name.ends_with(".exit") {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;

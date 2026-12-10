@@ -100,6 +100,8 @@ pub struct Shared {
     /// Degraded protections the human should know about. Shown by
     /// `/v1/health` and printed once on stderr.
     pub warnings: Mutex<Vec<String>>,
+    /// Collapses repeated DNS lookups and firewall drops.
+    pub dedup: crate::auditlog::Dedup,
 }
 
 impl Shared {
@@ -128,6 +130,19 @@ impl Shared {
         self.events.publish(&WireEvent::Approval {
             approval: approval.clone(),
         });
+    }
+
+    /// One deny line for a DNS lookup or a firewall drop. The same key within
+    /// 30 seconds is not written again. The event carries the sandbox and goes
+    /// to `/v1/events` like proxy decisions do.
+    pub fn audit_edge(&self, channel: &str, key: &str, host: &str, reason: String) {
+        if !self.dedup.first(&format!("{channel}|{key}")) {
+            return;
+        }
+        let mut event = AuditEvent::new(&self.session.id, "deny", reason, channel);
+        event.host = Some(host.to_string());
+        event.sandbox = self.sandbox_id();
+        self.publish_audit(&event);
     }
 
     pub fn warn(&self, message: impl Into<String>) {
