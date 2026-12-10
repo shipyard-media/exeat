@@ -30,7 +30,7 @@ Packaging items below are **done** in this tree. They stay inert until the owner
 | `exeat doctor` reports loose socket and secrets modes | done | Mode `0600` / `0700` is the access control on the local API. Docker Desktop 4.25+ is named in the docker line |
 | Signed, notarized DMG | done | Identity is `Developer ID Application: Todd Williams (5JJZ666ZG4)`. `scripts/build-dmg.sh` signs when that identity is in the keychain and notarizes with the `exeat-notary` profile. No installer package. The tag is not cut |
 | Vulnerability reports | done | GitHub private vulnerability reporting on toddw/exeat. No email address. `SECURITY.md` is the threat model |
-| Apple `container` backend | done in tree, unproven on a Mac | Default on macOS 26+ arm64 when `container system status` succeeds. Designed against 1.7.1. Bridge TCP and issue 2062 are warnings in `exeat doctor`. The containment test is ignored until the Mac runs it |
+| Apple `container` backend | done in tree, unproven on a Mac | Default only when `container system status` succeeds and the pf anchor from `sudo exeat setup-firewall` is active. Otherwise Docker. The ignored test checks a host port and a public IP |
 | Podman firewall | needs owner | Best-effort. The rules assume Docker's `DOCKER-USER` chain |
 
 ## Trust the install

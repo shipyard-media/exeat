@@ -22,9 +22,14 @@ From a clean checkout of the tag you are about to push:
 sh scripts/build-dmg.sh
 ```
 
-The script looks up `Developer ID Application: Todd Williams (5JJZ666ZG4)` in the keychain when `EXEAT_SIGN_IDENTITY` is unset. It signs `Contents/MacOS/exeat`, `Contents/MacOS/ExeatApp`, the app bundle, and the DMG with the hardened runtime and a secure timestamp. It then runs:
+The script looks up `Developer ID Application: Todd Williams (5JJZ666ZG4)` in the keychain when `EXEAT_SIGN_IDENTITY` is unset. It builds a universal CLI (`arm64` and `x86_64`) and asks Swift for both architectures. It signs `Contents/MacOS/exeat`, `Contents/MacOS/ExeatApp`, and the app bundle. It notarizes and staples `Exeat.app` before the disk image is packed, then signs, notarizes, and staples the DMG. The image contains an `/Applications` shortcut and `AppIcon.icns`.
 
 ```sh
+ditto -c -k --keepParent dist/dmg-root/Exeat.app dist/Exeat.zip
+xcrun notarytool submit dist/Exeat.zip \
+  --keychain-profile ${EXEAT_NOTARY_PROFILE:-exeat-notary} \
+  --wait
+xcrun stapler staple dist/dmg-root/Exeat.app
 xcrun notarytool submit dist/Exeat-0.1.0.dmg \
   --keychain-profile ${EXEAT_NOTARY_PROFILE:-exeat-notary} \
   --wait

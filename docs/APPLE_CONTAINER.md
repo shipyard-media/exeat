@@ -2,7 +2,7 @@
 
 Designed against [apple/container 1.7.1](https://github.com/apple/container/releases/tag/1.7.1) (published 2026-11-06, Containerization 0.54.0). The command reference on `main` is ahead of that tag. [PR 2509](https://github.com/apple/container/pull/2509), which would drop the default gateway on a host-only network, is not in 1.7.1. `AppleBackend::tested()` stays false until the ignored test below has been run on a Mac.
 
-On macOS 26 or later, Apple silicon, exeat uses this backend when `container` is on `PATH` and `container system status` succeeds. Linux uses Docker. A Mac that cannot run Apple container uses Docker. `EXEAT_BACKEND` or `exeat daemon --backend apple|container|docker|podman` overrides the choice. `exeat doctor` prints the choice, why, and the install hint when Apple container was not selected.
+On macOS 26 or later, Apple silicon, exeat uses this backend when `container` is on `PATH`, `container system status` succeeds, and the pf anchor from `sudo exeat setup-firewall` is active. Linux uses Docker. A Mac without the anchor uses Docker when Docker is available, and refuses to start when it is not, because the anchor is what makes this path as locked down as Docker. `EXEAT_BACKEND=apple` still starts Apple container without the anchor and says so. `exeat doctor` prints the choice and why.
 
 ## Install
 
@@ -31,7 +31,7 @@ container network create --internal --subnet 192.168.220.0/24 exeat-int-…
 
 There is no `--add-host`. The agent bind-mounts an `/etc/hosts` that pins `host.docker.internal`, `gateway.docker.internal`, `host.containers.internal`, and `host.container.internal` to `203.0.113.10`.
 
-The forwarder and the agent are separate VMs on this network. The forwarder dials `192.168.220.1` on an ephemeral port with the same `EXEAT1 <token>` preamble the Docker Desktop channel uses. The token is only in the forwarder's environment. The agent's `HTTP_PROXY`, `HTTPS_PROXY`, and `--dns` point at the forwarder's address on that network (ports 3128, 3129, and 53). The approval API stays on `127.0.0.1` and the Unix socket.
+The forwarder and the agent are separate VMs on this network. The forwarder dials `192.168.220.1:17332` with the same `EXEAT1 <token>` preamble the Docker Desktop channel uses. The port is fixed so the pf anchor can name it. The token is only in the forwarder's environment. The agent's `HTTP_PROXY`, `HTTPS_PROXY`, and `--dns` point at the forwarder's address on that network (ports 3128, 3129, and 53). The approval API stays on `127.0.0.1` and the Unix socket. The network is created with `--subnet-v6 fd00:ea71::/64` so the IPv6 prefix is one the anchor can block.
 
 `container system dns create --localhost` is not used. That command redirects one address to every loopback port on the Mac, for every container.
 
@@ -45,15 +45,17 @@ The agent is `--user 65534:65534 --cap-drop ALL --read-only`. The forwarder is `
 - The host aliases above are pinned to the documentation range.
 - The sandbox control port can read health and cannot approve. Approve and deny stay on `127.0.0.1`.
 
-## What is not the same
+## pf anchor
 
-These are weaker than the Docker iptables path. `exeat doctor` warns on both when this backend is selected. The daemon also prints them at startup.
+`--internal` on 1.7.1 does not match Docker's iptables by itself. Three holes stay open until pf is loaded:
 
-1. **Bridge TCP.** The agent can open TCP to any service the Mac listens on the vmnet gateway address. That is usually a process bound to `0.0.0.0`. It is not `127.0.0.1`. Docker drops this path. Here the exeat channel on that address requires the session token. Any other listener on the bridge address does not.
-2. **Public TCP when the Mac NATs the subnet.** [apple/container issue 2062](https://github.com/apple/container/issues/2062) is open. It was reproduced on 1.2.0 and was still discussed in November 2026: `--internal` does not block outbound TCP to a public IP if `net.inet.ip.forwarding` is 1 and a broad pf NAT rule covers the subnet (`nat on en0 from any to any`, or a rule that names the subnet). UDP, DNS, and ICMP are not forwarded. The agent's DNS points at the forwarder, which does not recurse, so a name does not leave. A literal IP can. PR 2509 is not in 1.7.1.
-3. **IPv6.** An address can be allocated even when `--subnet-v6` was not passed. If `container inspect` shows `ipv6Address`, the daemon prints a warning. That path is not filtered. Do not treat IPv6 as disabled.
+1. **Bridge TCP.** The agent can open TCP to any service the Mac listens on the vmnet gateway. That is usually a process bound to `0.0.0.0`. It is not `127.0.0.1`. The exeat channel requires the session token. Other listeners on that address do not.
+2. **Public TCP when the Mac NATs the subnet.** [apple/container issue 2062](https://github.com/apple/container/issues/2062) is open and the fix is not in 1.7.1. If `net.inet.ip.forwarding` is 1 and a broad pf NAT rule covers the subnet, a literal public IP can leave. DNS still points at the forwarder, which does not recurse.
+3. **IPv6.** The runtime can assign an address even when no prefix was requested. This build requests `fd00:ea71::/64` and the anchor drops it.
 
-Per-container VMs are the part that is stronger than Docker: the forwarder cannot route for the agent, and a process in the agent is not in the forwarder's network namespace.
+`sudo exeat setup-firewall` writes `/etc/pf.anchors/exeat`, adds `anchor "exeat"` to `/etc/pf.conf`, and loads it. The rules allow TCP from `192.168.220.0/24` to `192.168.220.1:17332` only, drop every other protocol to that gateway, drop forwarding from the subnet to anywhere else, and drop `fd00:ea71::/64`. `exeat doctor` reports the anchor as active when `pfctl -a exeat -sr` shows those rules, or when the status file from setup is present and `pfctl` cannot be read without root. `sudo exeat uninstall-firewall` removes the anchor and the `pf.conf` lines.
+
+Per-container VMs are the part that is stronger than Docker: the forwarder cannot route for the agent, and a process in the agent is not in the forwarder's network namespace. Dropped packets are not copied into the audit log. Reading them would require the daemon to hold root or `CAP_NET_ADMIN` for the life of the process. See `SECURITY.md`.
 
 ## Ollama
 
@@ -66,10 +68,14 @@ brew install container
 container system kernel set --recommended
 container system start
 container system status
+sudo exeat setup-firewall
+sudo pfctl -a exeat -sr
 
 EXEAT_APPLE_INTEGRATION=1 cargo test -p exeat-daemon --test apple_integration -- --ignored --nocapture
 ```
 
-The test builds the forwarder and the demo image with `container build`, then checks denied egress through the proxy, a direct name that must fail, the pinned host alias, key injection, and a fake approve that must return 404. If `http://1.1.1.1/` succeeds, the test fails and names issue 2062. That failure means this Mac is forwarding the subnet. It is not a pass.
+`pfctl -a exeat -sr` should show the pass for port 17332, the block to the gateway, the block from `192.168.220.0/24` to anywhere outside that subnet, and the IPv6 blocks. The test builds the forwarder and the demo image with `container build`, then checks denied egress through the proxy, a direct name that must fail, the pinned host alias, key injection, a fake approve that must return 404, a connection to `192.168.220.1:80` that must time out rather than be refused, and `http://1.1.1.1/`. If the anchor is missing the test stops and names `sudo exeat setup-firewall`.
+
+Remove it with `sudo exeat uninstall-firewall`.
 
 `cargo test` without `--ignored` does not run it. On Linux the same command panics with the install hint instead of passing.

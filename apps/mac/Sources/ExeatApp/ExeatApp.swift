@@ -11,10 +11,11 @@ struct ExeatApp: App {
             MenuContent()
                 .environmentObject(model)
         } label: {
-            if model.approvals.isEmpty {
-                Image(systemName: "checkmark.shield")
-            } else {
-                Image(systemName: "checkmark.shield.fill")
+            DoorwayMark()
+                .fill(.primary, style: FillStyle(eoFill: true))
+                .frame(width: 18, height: 18)
+                .accessibilityLabel("exeat")
+            if !model.approvals.isEmpty {
                 Text("\(model.approvals.count)")
             }
         }
@@ -91,10 +92,11 @@ final class AppModel: ObservableObject {
         do {
             let health = try await socket.get("/v1/health", as: DaemonHealth.self)
             connected = health.ok
-            statusLine = health.backend.map { "\($0) · \(health.name)" } ?? health.name
+            statusLine = health.backend ?? "connected"
             sessions = try await socket.get("/v1/sessions", as: SessionsDocument.self).sessions
             approvals = try await socket.get("/v1/approvals", as: ApprovalsDocument.self).approvals
-            feed = try await socket.get("/v1/decisions?limit=40", as: DecisionsDocument.self).decisions.reversed()
+            let decisions = try await socket.get("/v1/decisions?limit=40", as: DecisionsDocument.self).decisions
+            feed = decisions.reversed().filter { $0.session == health.session }
             for approval in approvals where notified.insert(approval.id).inserted {
                 ApprovalNotifier.post(approval)
             }

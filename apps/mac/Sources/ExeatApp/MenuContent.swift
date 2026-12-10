@@ -24,9 +24,10 @@ struct MenuContent: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Image(systemName: model.connected ? "circle.fill" : "circle")
-                .font(.caption2)
-                .foregroundStyle(model.connected ? Color.green : Color.secondary)
+            DoorwayMark()
+                .fill(model.connected ? Color.primary : Color.secondary, style: FillStyle(eoFill: true))
+                .frame(width: 16, height: 16)
+                .accessibilityLabel("exeat")
             Text("exeat")
                 .font(.headline)
             Spacer()
@@ -131,9 +132,12 @@ struct ApprovalCard: View {
             }
             HStack {
                 Button("Deny") { Task { await model.deny(approval) } }
+                    .accessibilityLabel("Deny")
                 Button("Approve") { Task { await model.approve(approval, always: false) } }
                     .buttonStyle(.borderedProminent)
+                    .accessibilityLabel("Approve")
                 Button("Always allow") { Task { await model.approve(approval, always: true) } }
+                    .accessibilityLabel("Always allow")
             }
             .controlSize(.small)
         }
@@ -143,7 +147,11 @@ struct ApprovalCard: View {
     }
 
     private var sessionLine: String {
-        var parts = ["Session \(approval.sessionId)"]
+        var parts = [String]()
+        if let sandbox = approval.sandboxId, !sandbox.isEmpty {
+            parts.append("Sandbox \(sandbox)")
+        }
+        parts.append("Session \(approval.sessionId)")
         if let host = approval.host, !host.isEmpty {
             parts.append(host)
         }
@@ -164,6 +172,9 @@ struct ActivityRow: View {
                 Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Text(when)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
             }
             Spacer(minLength: 0)
         }
@@ -175,7 +186,19 @@ struct ActivityRow: View {
     }
 
     private var subtitle: String {
-        event.keyWasInjected ? "\(event.reason) · key injected" : event.reason
+        var text = event.keyWasInjected ? "\(event.reason) · key injected" : event.reason
+        if let sandbox = event.sandbox, !sandbox.isEmpty {
+            text += " · \(sandbox)"
+        }
+        return text
+    }
+
+    private var when: String {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let date = fractional.date(from: event.ts) ?? ISO8601DateFormatter().date(from: event.ts)
+        guard let date else { return event.ts }
+        return date.formatted(date: .omitted, time: .standard)
     }
 
     private var symbol: String {
@@ -202,6 +225,25 @@ struct ActivityRow: View {
         default:
             return .secondary
         }
+    }
+}
+
+/// Menu-bar template mark: a doorway outline with a small square passing through.
+struct DoorwayMark: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let inset = rect.width * 0.08
+        path.addRect(rect.insetBy(dx: inset, dy: inset))
+        let inner = rect.width * 0.22
+        path.addRect(rect.insetBy(dx: inner, dy: inner))
+        let side = rect.width * 0.22
+        path.addRect(CGRect(
+            x: rect.midX - side / 2,
+            y: rect.midY - side / 2,
+            width: side,
+            height: side
+        ))
+        return path
     }
 }
 

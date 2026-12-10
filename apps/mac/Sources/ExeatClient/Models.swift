@@ -31,13 +31,15 @@ public struct Approval: Codable, Equatable, Identifiable {
     public var state: String
     public var host: String?
     public var expires: String?
+    public var sandboxId: String?
 
     enum CodingKeys: String, CodingKey {
         case id, label, detail, created, state, host, expires
         case sessionId = "session_id"
+        case sandboxId = "sandbox_id"
     }
 
-    public init(id: String, sessionId: String, label: String, detail: String, created: String, state: String, host: String?, expires: String? = nil) {
+    public init(id: String, sessionId: String, label: String, detail: String, created: String, state: String, host: String?, expires: String? = nil, sandboxId: String? = nil) {
         self.id = id
         self.sessionId = sessionId
         self.label = label
@@ -46,6 +48,7 @@ public struct Approval: Codable, Equatable, Identifiable {
         self.state = state
         self.host = host
         self.expires = expires
+        self.sandboxId = sandboxId
     }
 
     public var isPending: Bool { state == "pending" }
@@ -138,9 +141,10 @@ public struct DecisionEvent: Codable, Equatable, Identifiable {
     public var approvalId: String?
     public var command: String?
     public var channel: String
+    public var sandbox: String?
 
     enum CodingKeys: String, CodingKey {
-        case ts, session, decision, host, path, method, reason, command, channel
+        case ts, session, decision, host, path, method, reason, command, channel, sandbox
         case secretInjected = "secret_injected"
         case approvalId = "approval_id"
     }
@@ -164,7 +168,8 @@ public struct DecisionEvent: Codable, Equatable, Identifiable {
         secretInjected: Bool?,
         approvalId: String?,
         command: String?,
-        channel: String
+        channel: String,
+        sandbox: String? = nil
     ) {
         self.ts = ts
         self.session = session
@@ -177,6 +182,7 @@ public struct DecisionEvent: Codable, Equatable, Identifiable {
         self.approvalId = approvalId
         self.command = command
         self.channel = channel
+        self.sandbox = sandbox
     }
 }
 

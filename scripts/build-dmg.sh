@@ -17,9 +17,20 @@ if [ "$(uname -s)" != "Darwin" ]; then
 fi
 
 "$ROOT/scripts/build-xcframework.sh"
-cargo build --release -p exeat-cli --manifest-path "$ROOT/Cargo.toml"
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+cargo build --release -p exeat-cli --manifest-path "$ROOT/Cargo.toml" --target aarch64-apple-darwin
+cargo build --release -p exeat-cli --manifest-path "$ROOT/Cargo.toml" --target x86_64-apple-darwin
+mkdir -p "$ROOT/dist"
+lipo -create \
+  "$ROOT/target/aarch64-apple-darwin/release/exeat" \
+  "$ROOT/target/x86_64-apple-darwin/release/exeat" \
+  -output "$ROOT/dist/exeat"
+echo "exeat: universal CLI (arm64+x86_64)"
 cd "$ROOT/apps/mac"
-swift build -c release --product ExeatApp
+if ! swift build -c release --product ExeatApp --arch arm64 --arch x86_64; then
+  echo "exeat: Swift did not link x86_64. The app in this image is Apple silicon only."
+  swift build -c release --product ExeatApp
+fi
 # Swift 6.4 prints the products directory. The last line is the path;
 # earlier lines are build progress when the cache is cold.
 BIN_DIR=$(swift build -c release --product ExeatApp --show-bin-path | tail -n 1)
@@ -40,7 +51,21 @@ APP="$STAGE/Exeat.app"
 rm -rf "$STAGE"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/ExeatApp"
-cp "$ROOT/target/release/exeat" "$APP/Contents/MacOS/exeat"
+cp "$ROOT/dist/exeat" "$APP/Contents/MacOS/exeat"
+ln -s /Applications "$STAGE/Applications"
+ICON_SRC="$ROOT/apps/mac/Sources/ExeatApp/Resources/AppIcon.png"
+if [ -f "$ICON_SRC" ] && command -v sips >/dev/null && command -v iconutil >/dev/null; then
+  ICONSET="$ROOT/dist/AppIcon.iconset"
+  rm -rf "$ICONSET"
+  mkdir -p "$ICONSET"
+  for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" "$ICON_SRC" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    sips -z "$double" "$double" "$ICON_SRC" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+  echo "exeat: wrote AppIcon.icns"
+fi
 chmod 755 "$APP/Contents/MacOS/ExeatApp" "$APP/Contents/MacOS/exeat"
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -59,6 +84,8 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <string>0.1.0</string>
   <key>CFBundleExecutable</key>
   <string>ExeatApp</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>LSMinimumSystemVersion</key>
@@ -89,9 +116,18 @@ if [ -n "$identity" ]; then
     "$APP/Contents/MacOS/ExeatApp"
   codesign --force --options runtime --timestamp --sign "$identity" "$APP"
   echo "exeat: signed with ${identity}"
+  profile="${EXEAT_NOTARY_PROFILE:-exeat-notary}"
+  if xcrun notarytool history --keychain-profile "$profile" >/dev/null 2>&1; then
+    APP_ZIP="$ROOT/dist/Exeat.zip"
+    rm -f "$APP_ZIP"
+    ditto -c -k --keepParent "$APP" "$APP_ZIP"
+    xcrun notarytool submit "$APP_ZIP" --keychain-profile "$profile" --wait
+    xcrun stapler staple "$APP"
+    rm -f "$APP_ZIP"
+    echo "exeat: notarized and stapled Exeat.app"
+  fi
   hdiutil create -volname Exeat -srcfolder "$STAGE" -ov -format UDZO "$DMG"
   codesign --force --timestamp --sign "$identity" "$DMG"
-  profile="${EXEAT_NOTARY_PROFILE:-exeat-notary}"
   if xcrun notarytool history --keychain-profile "$profile" >/dev/null 2>&1; then
     xcrun notarytool submit "$DMG" --keychain-profile "$profile" --wait
     xcrun stapler staple "$DMG"

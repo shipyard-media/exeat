@@ -47,7 +47,7 @@ exeat run claude</code></pre>
       <ol class="steps">
         <li>
           <strong>The container has no useful route.</strong>
-          On Linux, iptables drops every packet that is not the proxy. On a Mac, Apple container is the default: the agent and a forwarder share one host-only network. Docker Desktop is the fallback. Two Apple container gaps are named in the docs: other listeners on the bridge address, and public TCP if the Mac NATs that subnet.
+          On Linux, iptables drops every packet that is not the proxy. On a Mac, Apple container is the default after <code>sudo exeat setup-firewall</code> loads a pf anchor. Docker is the fallback until that anchor is active.
         </li>
         <li>
           <strong>The real key stays on the host.</strong>
