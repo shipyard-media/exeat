@@ -108,10 +108,8 @@ impl Snapshot {
     }
 }
 
-pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    let mut image_tool = "docker";
-    let facts = exeat_daemon::Facts {
+fn facts_of(snapshot: &Snapshot) -> exeat_daemon::Facts {
+    exeat_daemon::Facts {
         os: snapshot.os.clone(),
         arch: snapshot.arch.clone(),
         macos_major: snapshot.macos_major,
@@ -119,7 +117,13 @@ pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
         apple_status_ok: snapshot.apple_status_ok,
         docker_ok: snapshot.docker_ok || snapshot.podman_ok,
         pf_anchor_ok: snapshot.pf_anchor_ok,
-    };
+    }
+}
+
+pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let mut image_tool = "docker";
+    let facts = facts_of(snapshot);
     match exeat_daemon::choose(None, &facts) {
         Ok(choice) => {
             let mut detail = format!("{} — {}", choice.backend.as_str(), choice.reason);
@@ -476,7 +480,9 @@ pub fn resolve_policy(
     }
 }
 
-pub fn explain_run_error(message: &str, agent: Option<&str>) -> String {
+/// `backend` is what the running daemon reported in `/v1/health`; image
+/// hints name `container build` for the apple backend.
+pub fn explain_run_error(message: &str, agent: Option<&str>, backend: Option<&str>) -> String {
     let mut out = message.trim().to_string();
     let lower = message.to_ascii_lowercase();
     if lower.contains("daemon")
@@ -495,13 +501,16 @@ pub fn explain_run_error(message: &str, agent: Option<&str>) -> String {
     if lower.contains("unable to find image")
         || lower.contains("no such image")
         || lower.contains("pull access denied")
+        || lower.contains("image not found")
+        || (lower.contains("notfound") && lower.contains("image"))
+        || (lower.contains("failed to fetch") && lower.contains("exeat-"))
     {
         let (file, tag) = if agent == Some("codex") {
             ("images/Dockerfile.codex", "exeat-codex:local")
         } else {
             ("images/Dockerfile.claude", "exeat-claude:local")
         };
-        let tool = if exeat_daemon::current_facts().pf_anchor_ok {
+        let tool = if matches!(backend, Some("apple") | Some("container")) {
             "container"
         } else {
             "docker"
@@ -652,9 +661,14 @@ pub fn collect(state: &Path) -> Snapshot {
         snapshot.net_mode = mode;
         snapshot.daemon_reachable = health_ok;
     }
-    if snapshot.docker_ok || snapshot.podman_ok {
+    let apple_default = exeat_daemon::choose(None, &facts_of(&snapshot))
+        .map(|choice| choice.backend == exeat_daemon::ChosenBackend::Apple)
+        .unwrap_or(false);
+    if apple_default || snapshot.docker_ok || snapshot.podman_ok {
         snapshot.images_checked = true;
-        let bin = if snapshot.docker_ok {
+        let bin = if apple_default {
+            "container"
+        } else if snapshot.docker_ok {
             "docker"
         } else {
             "podman"
@@ -924,16 +938,42 @@ mod tests {
 
     #[test]
     fn run_errors_name_the_next_command() {
-        let down = explain_run_error("read /tmp/endpoint.json (is `exeat daemon` running?)", None);
+        let down = explain_run_error(
+            "read /tmp/endpoint.json (is `exeat daemon` running?)",
+            None,
+            None,
+        );
         assert!(down.contains("doctor"));
-        let unknown = explain_run_error("unknown agent 'claude'", Some("claude"));
+        let unknown = explain_run_error("unknown agent 'claude'", Some("claude"), None);
         assert!(unknown.contains("init"));
         let image = explain_run_error(
             "container run failed: Unable to find image 'exeat-codex:local'",
             Some("codex"),
+            Some("docker"),
         );
         assert!(image.contains("Dockerfile.codex"));
         assert!(image.contains("exeat-codex:local"));
+        assert!(image.contains("docker build"));
+        let apple = explain_run_error(
+            "container run failed: Error: notFound: \"image not found: exeat-claude:local\"",
+            Some("claude"),
+            Some("apple"),
+        );
+        assert!(
+            apple.contains("container build -f images/Dockerfile.claude"),
+            "{apple}"
+        );
+        let mut snapshot = ready();
+        snapshot.os = "macos".into();
+        snapshot.arch = "aarch64".into();
+        snapshot.macos_major = 27;
+        snapshot.apple_present = true;
+        snapshot.apple_status_ok = true;
+        snapshot.pf_anchor_ok = true;
+        snapshot.claude_image = false;
+        let findings = assess(&snapshot);
+        let hint = findings.iter().find(|f| f.name == "image claude").unwrap();
+        assert!(hint.fix.as_deref().unwrap().starts_with("container build"));
     }
 
     #[test]

@@ -1,5 +1,19 @@
 mod doctor;
 
+/// `println!` panics when stdout is a closed pipe (`exeat approvals | head`).
+/// These exit 0 quietly instead.
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        let _ = emit(&format!($($arg)*));
+    }};
+}
+
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        let _ = emit_raw(&format!($($arg)*));
+    }};
+}
+
 use anyhow::{anyhow, Context, Result};
 use doctor::{ensure_initialized, explain_run_error, init_state, resolve_policy};
 use exeat_core::NAME;
@@ -30,7 +44,7 @@ fn run() -> Result<()> {
         .iter()
         .any(|arg| arg == "--version" || arg == "-V" || arg == "version")
     {
-        println!("{NAME} {}", env!("CARGO_PKG_VERSION"));
+        outln!("{NAME} {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     match args.first().map(String::as_str) {
@@ -38,7 +52,7 @@ fn run() -> Result<()> {
         Some("doctor") => cmd_doctor(&state),
         Some("daemon") => cmd_daemon(&args[1..], state),
         Some("health") => {
-            println!("{}", api(&state, "GET", "/v1/health", None)?);
+            outln!("{}", api(&state, "GET", "/v1/health", None)?);
             Ok(())
         }
         Some("approvals") => cmd_approvals(state),
@@ -64,7 +78,7 @@ fn run() -> Result<()> {
 }
 
 fn print_usage() {
-    println!(
+    outln!(
         "\
 {NAME} — a sandbox for coding agents
 
@@ -182,9 +196,9 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
 fn cmd_init(state: &std::path::Path) -> Result<()> {
     let notes = init_state(state)?;
     for note in notes {
-        println!("{note}");
+        outln!("{note}");
     }
-    println!(
+    outln!(
         "Next: edit {} and add a key, then `{NAME} doctor`.",
         state.join("secrets.env").display()
     );
@@ -193,7 +207,7 @@ fn cmd_init(state: &std::path::Path) -> Result<()> {
 
 fn cmd_doctor(state: &std::path::Path) -> Result<()> {
     let findings = doctor::assess(&doctor::collect(state));
-    print!("{}", doctor::render(&findings));
+    out!("{}", doctor::render(&findings));
     if doctor::has_failure(&findings) {
         return Err(anyhow!("doctor found a problem"));
     }
@@ -204,11 +218,11 @@ fn cmd_approvals(state: PathBuf) -> Result<()> {
     let value = api(&state, "GET", "/v1/approvals", None)?;
     let parsed: Value = serde_json::from_str(&value).unwrap_or(Value::Null);
     let Some(items) = parsed.get("approvals").and_then(|item| item.as_array()) else {
-        println!("{value}");
+        outln!("{value}");
         return Ok(());
     };
     if items.is_empty() {
-        println!("no pending approvals");
+        outln!("no pending approvals");
         return Ok(());
     }
     for item in items {
@@ -241,7 +255,7 @@ fn emit(line: &str) -> Result<()> {
 
 fn cmd_firewall(install: bool, args: &[String]) -> Result<()> {
     if !install {
-        println!("{}", exeat_daemon::uninstall_pf()?);
+        outln!("{}", exeat_daemon::uninstall_pf()?);
         return Ok(());
     }
     let mut iface = None;
@@ -276,7 +290,7 @@ fn cmd_firewall(install: bool, args: &[String]) -> Result<()> {
         return Ok(());
     }
     let iface = iface.or_else(|| exeat_daemon::pf::bridge_interface(exeat_daemon::pf::GATEWAY));
-    println!("{}", exeat_daemon::pf::install_for(iface)?);
+    outln!("{}", exeat_daemon::pf::install_for(iface)?);
     Ok(())
 }
 
@@ -294,7 +308,7 @@ fn cmd_decision(state: PathBuf, id: Option<&str>, approve: bool) -> Result<()> {
         .and_then(|value| value.as_str())
         .unwrap_or("");
     let verb = if approve { "approved" } else { "denied" };
-    println!("{verb} {id} {label}");
+    outln!("{verb} {id} {label}");
     Ok(())
 }
 
@@ -365,10 +379,10 @@ fn pending(state: &std::path::Path) -> Result<Vec<Value>> {
 
 fn print_pending(items: &[Value]) -> Result<()> {
     if items.is_empty() {
-        println!("no pending approvals");
+        outln!("no pending approvals");
         return Ok(());
     }
-    println!("pending approvals:");
+    outln!("pending approvals:");
     for (index, item) in items.iter().enumerate() {
         let sandbox = item
             .get("sandbox_id")
@@ -387,7 +401,7 @@ fn print_pending(items: &[Value]) -> Result<()> {
 }
 
 fn print_inbox_prompt() {
-    print!("[a]pprove first  [d]eny first  [r]efresh  [q]uit > ");
+    out!("[a]pprove first  [d]eny first  [r]efresh  [q]uit > ");
     let _ = std::io::stdout().flush();
 }
 
@@ -478,9 +492,17 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<i32> {
         serde_json::json!({"image": image, "command": command, "mounts": mount_json})
     };
     let value = api(&state, "POST", "/v1/sessions", Some(&body.to_string())).map_err(|err| {
+        let backend = api(&state, "GET", "/v1/health", None)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|health| health.get("backend")?.as_str().map(str::to_string));
         anyhow!(
             "{}",
-            explain_run_error(&format!("{err:#}"), agent_name.as_deref())
+            explain_run_error(
+                &format!("{err:#}"),
+                agent_name.as_deref(),
+                backend.as_deref()
+            )
         )
     })?;
     let parsed: Value = serde_json::from_str(&value)?;
