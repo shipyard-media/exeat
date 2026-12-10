@@ -45,6 +45,10 @@ pub struct Snapshot {
     pub pf_anchor_ok: bool,
     pub pf_anchor_file: bool,
     pub pf_inet6_ok: bool,
+    /// Why the anchor is not active, from `exeat_daemon::pf::PfReport::gap`.
+    pub pf_gap: String,
+    /// `pfctl -nf` on the anchor setup-firewall would write. None off macOS.
+    pub pf_syntax: Option<exeat_daemon::pf::SyntaxCheck>,
     pub ip_forwarding: bool,
     pub ip6_forwarding: bool,
     pub socket_listening: bool,
@@ -78,6 +82,8 @@ impl Snapshot {
             pf_anchor_ok: false,
             pf_anchor_file: false,
             pf_inet6_ok: false,
+            pf_gap: String::new(),
+            pf_syntax: None,
             ip_forwarding: false,
             ip6_forwarding: false,
             socket_listening: false,
@@ -153,34 +159,69 @@ pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
                 && snapshot.apple_status_ok
                 && !snapshot.pf_anchor_ok
             {
-                let stale = snapshot.pf_anchor_file && !snapshot.pf_inet6_ok;
+                let detail = if snapshot.pf_anchor_file && !snapshot.pf_gap.is_empty() {
+                    format!(
+                        "Apple container is installed but the default stays Docker: {}.",
+                        snapshot.pf_gap
+                    )
+                } else {
+                    "Apple container is installed but the pf anchor is not active, so the default stays Docker.".into()
+                };
                 findings.push(Finding {
                     name: "apple-firewall",
                     status: Status::Warn,
-                    detail: if stale {
-                        "The pf anchor is missing the bridge inet6 block. Link-local fe80 on that bridge still reaches the Mac. Rerun `sudo exeat setup-firewall` after a container has created 192.168.220.1.".into()
-                    } else {
-                        "Apple container is installed but the pf anchor is not active, so the default stays Docker.".into()
-                    },
+                    detail,
                     fix: Some("`sudo exeat setup-firewall`".into()),
                 });
             }
             if snapshot.ip_forwarding || snapshot.ip6_forwarding {
-                let covered = snapshot.pf_anchor_ok;
+                let apple_installed = snapshot.os == "macos" && snapshot.apple_present;
+                let (status, detail, fix) = if snapshot.pf_anchor_ok {
+                    (
+                        Status::Ok,
+                        "IP forwarding is on. Apple container's network needs it, so this is expected. The exeat anchor keeps sandbox traffic from being forwarded.".to_string(),
+                        None,
+                    )
+                } else if apple_installed {
+                    (
+                        Status::Warn,
+                        "IP forwarding is on (Apple container turns it on). Until the pf anchor is active, an Apple container sandbox could route through this Mac. Docker sandboxes are not affected.".to_string(),
+                        Some("`sudo exeat setup-firewall`".to_string()),
+                    )
+                } else {
+                    (
+                        Status::Ok,
+                        "IP forwarding is on. The Docker backend does not use it.".to_string(),
+                        None,
+                    )
+                };
                 findings.push(Finding {
                     name: "forwarding",
-                    status: if covered { Status::Ok } else { Status::Warn },
-                    detail: if covered {
-                        "net.inet.ip.forwarding or net.inet6.ip6.forwarding is on, which installing container enables. The pf anchor is active and blocks the sandbox from using that path.".into()
-                    } else {
-                        "net.inet.ip.forwarding or net.inet6.ip6.forwarding is on. Installing Apple container turns these on.".into()
-                    },
-                    fix: if covered {
-                        None
-                    } else {
-                        Some("`sudo exeat setup-firewall`".into())
-                    },
+                    status,
+                    detail,
+                    fix,
                 });
+            }
+            match &snapshot.pf_syntax {
+                Some(exeat_daemon::pf::SyntaxCheck::Ok) => findings.push(Finding {
+                    name: "pf-syntax",
+                    status: Status::Ok,
+                    detail: "the anchor setup-firewall writes parses with `pfctl -nf`".into(),
+                    fix: None,
+                }),
+                Some(exeat_daemon::pf::SyntaxCheck::Skipped(why)) => findings.push(Finding {
+                    name: "pf-syntax",
+                    status: Status::Ok,
+                    detail: format!("pf rule parse check skipped ({why})"),
+                    fix: None,
+                }),
+                Some(exeat_daemon::pf::SyntaxCheck::Failed(err)) => findings.push(Finding {
+                    name: "pf-syntax",
+                    status: Status::Fail,
+                    detail: format!("pfctl rejects the anchor setup-firewall would write: {err}"),
+                    fix: Some("Report this; `exeat setup-firewall --print` shows the rules".into()),
+                }),
+                None => {}
             }
         }
         Err(err) => findings.push(Finding {
@@ -569,8 +610,15 @@ pub fn collect(state: &Path) -> Snapshot {
     snapshot.apple_present = facts.apple_cli;
     snapshot.apple_status_ok = facts.apple_status_ok;
     snapshot.pf_anchor_ok = facts.pf_anchor_ok;
-    snapshot.pf_anchor_file = exeat_daemon::pf::anchor_file_has_subnet();
-    snapshot.pf_inet6_ok = exeat_daemon::pf::inet6_rule_present();
+    if snapshot.os == "macos" {
+        let report = exeat_daemon::pf::report();
+        snapshot.pf_anchor_file = report.anchor_file;
+        snapshot.pf_inet6_ok = report.iface.is_some();
+        snapshot.pf_gap = report.gap();
+        snapshot.pf_syntax = Some(exeat_daemon::pf::syntax_check(
+            &exeat_daemon::pf::current_rules(None),
+        ));
+    }
     snapshot.ip_forwarding = sysctl_is_one("net.inet.ip.forwarding");
     snapshot.ip6_forwarding = sysctl_is_one("net.inet6.ip6.forwarding");
     if facts.docker_ok {
@@ -824,6 +872,54 @@ mod tests {
         let _ = fs::remove_dir_all(&missing);
         let err = resolve_policy(None, &missing).unwrap_err();
         assert!(err.contains("init"));
+    }
+
+    #[test]
+    fn forwarding_is_calm_when_the_anchor_covers_it_and_pf_parse_failures_fail() {
+        let mut snapshot = ready();
+        snapshot.os = "macos".into();
+        snapshot.arch = "aarch64".into();
+        snapshot.macos_major = 27;
+        snapshot.apple_present = true;
+        snapshot.apple_status_ok = true;
+        snapshot.pf_anchor_ok = true;
+        snapshot.ip_forwarding = true;
+        snapshot.pf_syntax = Some(exeat_daemon::pf::SyntaxCheck::Skipped("needs root".into()));
+        let findings = assess(&snapshot);
+        let forwarding = findings.iter().find(|f| f.name == "forwarding").unwrap();
+        assert_eq!(forwarding.status, Status::Ok);
+        assert!(forwarding.detail.contains("expected"));
+        assert!(forwarding.fix.is_none());
+        let syntax = findings.iter().find(|f| f.name == "pf-syntax").unwrap();
+        assert_eq!(syntax.status, Status::Ok);
+        assert!(syntax.detail.contains("skipped"));
+
+        snapshot.pf_anchor_ok = false;
+        snapshot.pf_anchor_file = true;
+        snapshot.pf_gap = "pf is disabled, so the anchor enforces nothing".into();
+        snapshot.pf_syntax = Some(exeat_daemon::pf::SyntaxCheck::Failed(
+            "6: syntax error".into(),
+        ));
+        let findings = assess(&snapshot);
+        let forwarding = findings.iter().find(|f| f.name == "forwarding").unwrap();
+        assert_eq!(forwarding.status, Status::Warn);
+        let anchor = findings
+            .iter()
+            .find(|f| f.name == "apple-firewall")
+            .unwrap();
+        assert!(
+            anchor.detail.contains("pf is disabled"),
+            "{}",
+            anchor.detail
+        );
+        assert!(has_failure(&findings));
+
+        let mut linux = ready();
+        linux.os = "linux".into();
+        linux.ip_forwarding = true;
+        let findings = assess(&linux);
+        let forwarding = findings.iter().find(|f| f.name == "forwarding").unwrap();
+        assert_eq!(forwarding.status, Status::Ok);
     }
 
     #[test]

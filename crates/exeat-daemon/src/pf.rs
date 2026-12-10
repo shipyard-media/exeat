@@ -6,7 +6,7 @@
 use anyhow::{anyhow, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub const ANCHOR: &str = "exeat";
 pub const SUBNET: &str = "192.168.220.0/24";
@@ -38,10 +38,154 @@ block drop log quick inet6 from any to {V6_PREFIX}
     rules
 }
 
+/// Interface named by the two inet6 block rules, in and out, when both are
+/// present for the same interface. Comments are ignored, so a commented-out
+/// rule or the `exeat-inet6-interface` marker never counts. Works on the
+/// anchor file and on `pfctl -a exeat -sr`, which prints rules in the same
+/// order (`block drop in log quick on bridge100 inet6 all`).
+pub fn inet6_block_iface(rules: &str) -> Option<String> {
+    let mut inbound: Vec<String> = Vec::new();
+    let mut outbound: Vec<String> = Vec::new();
+    for line in rules.lines() {
+        let code = line.split('#').next().unwrap_or("");
+        let tokens: Vec<&str> = code.split_whitespace().collect();
+        if let ["block", "drop", direction, "log", "quick", "on", iface, "inet6", "all"] =
+            tokens.as_slice()
+        {
+            if !valid_iface(iface) {
+                continue;
+            }
+            match *direction {
+                "in" => inbound.push((*iface).to_string()),
+                "out" => outbound.push((*iface).to_string()),
+                _ => {}
+            }
+        }
+    }
+    inbound
+        .into_iter()
+        .find(|iface| outbound.iter().any(|other| other == iface))
+}
+
 pub fn blocks_inet6(rules: &str) -> bool {
-    rules.contains("inet6 all")
-        && rules.contains("exeat-inet6-interface:")
-        && !rules.contains("exeat-inet6-interface: unset")
+    inet6_block_iface(rules).is_some()
+}
+
+/// Whether the inet6 block covers the bridge the sandbox is on right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Coverage {
+    /// The anchor blocks inet6 on the live bridge.
+    Covered(String),
+    /// The anchor names another interface, or none. Apple container picks the
+    /// next free bridgeN when a network is created, so this happens after a
+    /// reboot or when another vmnet network took bridge100 first.
+    Stale {
+        live: String,
+        anchored: Option<String>,
+    },
+    /// No interface holds the gateway, so there is nothing to compare.
+    NoBridge,
+}
+
+pub fn coverage(live: Option<&str>, anchored: Option<&str>) -> Coverage {
+    match (live, anchored) {
+        (None, _) => Coverage::NoBridge,
+        (Some(live), Some(anchored)) if live == anchored => Coverage::Covered(live.to_string()),
+        (Some(live), anchored) => Coverage::Stale {
+            live: live.to_string(),
+            anchored: anchored.map(str::to_string),
+        },
+    }
+}
+
+/// The interface the loaded anchor blocks inet6 on. `pfctl -sr` needs root,
+/// so a normal user falls back to the status file `setup-firewall` wrote
+/// (it holds the rules pfctl showed then), then to the anchor file.
+pub fn anchored_iface() -> Option<String> {
+    if let Some(rules) = pfctl_anchor_rules() {
+        return inet6_block_iface(&rules);
+    }
+    if let Ok(status) = fs::read_to_string(STATUS_PATH) {
+        if let Some(iface) = inet6_block_iface(&status) {
+            return Some(iface);
+        }
+    }
+    fs::read_to_string(ANCHOR_PATH)
+        .ok()
+        .and_then(|text| inet6_block_iface(&text))
+}
+
+pub fn live_coverage(gateway: &str) -> Coverage {
+    coverage(
+        bridge_interface(gateway).as_deref(),
+        anchored_iface().as_deref(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PfState {
+    Enabled,
+    Disabled,
+    /// `pfctl -s info` needs root and `sudo -n` was refused.
+    Unknown,
+}
+
+/// `pfctl -s info` prints `Status: Enabled for 0 days 00:01:02 ...`.
+pub fn parse_pf_status(info: &str) -> PfState {
+    for line in info.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Status:") {
+            let word = rest.split_whitespace().next().unwrap_or("");
+            return match word {
+                "Enabled" => PfState::Enabled,
+                "Disabled" => PfState::Disabled,
+                _ => PfState::Unknown,
+            };
+        }
+    }
+    PfState::Unknown
+}
+
+pub fn pf_state() -> PfState {
+    if !cfg!(target_os = "macos") {
+        return PfState::Unknown;
+    }
+    let bin = pfctl_bin();
+    pfctl_output(bin, &["-s", "info"])
+        .or_else(|| pfctl_output("sudo", &["-n", bin, "-s", "info"]))
+        .map(|text| parse_pf_status(&text))
+        .unwrap_or(PfState::Unknown)
+}
+
+/// `sysctl -n kern.boottime` prints `{ sec = 1765390000, usec = 1 } Thu ...`.
+pub fn parse_boot_time(text: &str) -> Option<u64> {
+    let rest = text.split("sec =").nth(1)?;
+    rest.trim()
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+pub fn boot_time() -> Option<u64> {
+    let output = Command::new("sysctl")
+        .args(["-n", "kern.boottime"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_boot_time(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Boot time recorded by the last `setup-firewall`. pf comes up disabled
+/// after a reboot unless something enables it, so a status file from an
+/// earlier boot does not prove the anchor is enforcing anything.
+pub fn status_boot(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("boot "))
+        .and_then(|value| value.trim().parse().ok())
 }
 
 fn valid_iface(name: &str) -> bool {
@@ -121,15 +265,7 @@ fn addresses_on(ifconfig: &str, iface: &str, pred: impl Fn(&str) -> bool) -> Vec
 }
 
 pub fn inet6_rule_present() -> bool {
-    if fs::read_to_string(ANCHOR_PATH)
-        .map(|text| blocks_inet6(&text))
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    pfctl_anchor_rules()
-        .map(|text| text.contains("inet6 all"))
-        .unwrap_or(false)
+    anchored_iface().is_some()
 }
 
 pub fn anchor_file_has_subnet() -> bool {
@@ -138,11 +274,62 @@ pub fn anchor_file_has_subnet() -> bool {
         .unwrap_or(false)
 }
 
-pub fn pf_conf_lines() -> &'static str {
-    "\
-anchor \"exeat\"
-load anchor \"exeat\" from \"/etc/pf.anchors/exeat\"
-"
+pub const PF_CONF_ANCHOR: &str = "anchor \"exeat\"";
+pub const PF_CONF_LOAD: &str = "load anchor \"exeat\" from \"/etc/pf.anchors/exeat\"";
+
+pub fn pf_conf_lines() -> String {
+    format!("{PF_CONF_ANCHOR}\n{PF_CONF_LOAD}\n")
+}
+
+fn is_exeat_conf_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed == PF_CONF_ANCHOR || trimmed.starts_with("load anchor \"exeat\"")
+}
+
+/// `/etc/pf.conf` with the exeat lines in place. The filter anchor goes
+/// before the first filter rule or filter anchor (on a stock Mac that is
+/// `anchor "com.apple/*"`), so a `pass quick` in Apple's anchors or in the
+/// main ruleset cannot match sandbox traffic before the exeat blocks do.
+/// pf.conf wants translation rules before filter rules; `nat-anchor` and
+/// `rdr-anchor` lines stay above. The `load anchor` line goes last.
+pub fn merge_pf_conf(conf: &str) -> String {
+    let kept: Vec<&str> = conf
+        .lines()
+        .filter(|line| !is_exeat_conf_line(line))
+        .collect();
+    let first_filter = kept.iter().position(|line| {
+        let first = line.split_whitespace().next().unwrap_or("");
+        matches!(first, "anchor" | "pass" | "block" | "match")
+    });
+    let mut lines: Vec<&str> = Vec::with_capacity(kept.len() + 2);
+    match first_filter {
+        Some(index) => {
+            lines.extend_from_slice(&kept[..index]);
+            lines.push(PF_CONF_ANCHOR);
+            lines.extend_from_slice(&kept[index..]);
+        }
+        None => {
+            lines.extend_from_slice(&kept);
+            lines.push(PF_CONF_ANCHOR);
+        }
+    }
+    lines.push(PF_CONF_LOAD);
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// `/etc/pf.conf` with the exeat lines removed.
+pub fn strip_pf_conf(conf: &str) -> String {
+    let mut out = conf
+        .lines()
+        .filter(|line| !is_exeat_conf_line(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
 }
 
 pub fn anchor_installed() -> bool {
@@ -151,41 +338,109 @@ pub fn anchor_installed() -> bool {
         .unwrap_or(false)
 }
 
-/// True when the anchor file is present and pf is either showing the rules
-/// or the last `setup-firewall` recorded them as loaded. `pfctl` often
-/// refuses a non-root caller; the status file is what doctor can read then.
+fn rules_complete(rules: &str) -> bool {
+    rules.contains(SUBNET) && rules.contains(&CHANNEL_PORT.to_string()) && blocks_inet6(rules)
+}
+
+/// What auto-selection and doctor know about the anchor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PfReport {
+    pub anchor_file: bool,
+    /// Rules pfctl shows now, when pfctl could be read.
+    pub loaded_complete: Option<bool>,
+    pub status_complete: bool,
+    pub state: PfState,
+    /// The status file was written during this boot.
+    pub same_boot: Option<bool>,
+    pub iface: Option<String>,
+}
+
+impl PfReport {
+    /// The anchor is loaded, has the inet6 block, and pf is enforcing it.
+    /// A disabled pf fails. When pf state cannot be read without root, the
+    /// status file must come from this boot, because pf starts disabled
+    /// after a reboot unless something enables it.
+    pub fn active(&self) -> bool {
+        if !self.anchor_file || self.state == PfState::Disabled {
+            return false;
+        }
+        let loaded = match self.loaded_complete {
+            Some(loaded) => loaded,
+            None => self.status_complete,
+        };
+        if !loaded {
+            return false;
+        }
+        match self.state {
+            PfState::Enabled => true,
+            PfState::Disabled => false,
+            PfState::Unknown => self.same_boot == Some(true),
+        }
+    }
+
+    pub fn gap(&self) -> String {
+        if !self.anchor_file {
+            return "the pf anchor is not installed; run `sudo exeat setup-firewall`".into();
+        }
+        if self.state == PfState::Disabled {
+            return "pf is disabled, so the anchor enforces nothing; run `sudo exeat setup-firewall` (it enables pf)".into();
+        }
+        let loaded = self.loaded_complete.unwrap_or(self.status_complete);
+        if !loaded {
+            return "the loaded anchor is missing the IPv4 lockdown or the bridge inet6 block; run `sudo exeat setup-firewall` while a sandbox is up".into();
+        }
+        if self.state == PfState::Unknown && self.same_boot != Some(true) {
+            return "the Mac restarted since `setup-firewall`, and pf may be disabled; run `sudo exeat setup-firewall` again".into();
+        }
+        "the pf anchor is active".into()
+    }
+}
+
+pub fn report() -> PfReport {
+    let anchor_file = anchor_installed();
+    let loaded = pfctl_anchor_rules();
+    let status = fs::read_to_string(STATUS_PATH).unwrap_or_default();
+    let status_complete = status.starts_with("active") && rules_complete(&status);
+    let same_boot = match (status_boot(&status), boot_time()) {
+        (Some(recorded), Some(now)) => Some(recorded == now),
+        _ => None,
+    };
+    let iface = loaded
+        .as_deref()
+        .and_then(inet6_block_iface)
+        .or_else(|| inet6_block_iface(&status));
+    PfReport {
+        anchor_file,
+        loaded_complete: loaded.as_deref().map(rules_complete),
+        status_complete,
+        state: pf_state(),
+        same_boot,
+        iface,
+    }
+}
+
+/// True when the anchor is installed, loaded with the inet6 block, and pf
+/// is enforcing it (or, without root to ask, was set up during this boot).
 pub fn anchor_active() -> bool {
-    if !anchor_installed() || !inet6_rule_present() {
-        return false;
-    }
-    if let Some(rules) = pfctl_anchor_rules() {
-        return rules.contains(SUBNET)
-            && rules.contains(&CHANNEL_PORT.to_string())
-            && rules.contains("inet6 all");
-    }
-    fs::read_to_string(STATUS_PATH)
-        .map(|text| {
-            text.contains("active")
-                && text.contains(&CHANNEL_PORT.to_string())
-                && text.contains("inet6 all")
-        })
-        .unwrap_or(false)
+    report().active()
 }
 
 fn pfctl_anchor_rules() -> Option<String> {
-    for bin in ["pfctl", "/sbin/pfctl"] {
-        if let Some(text) = pfctl_output(bin, &["-a", ANCHOR, "-sr"]) {
-            return Some(text);
-        }
-        if let Some(text) = pfctl_output("sudo", &["-n", bin, "-a", ANCHOR, "-sr"]) {
-            return Some(text);
-        }
+    if !cfg!(target_os = "macos") {
+        return None;
     }
-    None
+    let bin = pfctl_bin();
+    pfctl_output(bin, &["-a", ANCHOR, "-sr"])
+        .or_else(|| pfctl_output("sudo", &["-n", bin, "-a", ANCHOR, "-sr"]))
 }
 
 fn pfctl_output(bin: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(bin).args(args).output().ok()?;
+    let output = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
     if output.status.success() {
         Some(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
@@ -193,30 +448,141 @@ fn pfctl_output(bin: &str, args: &[&str]) -> Option<String> {
     }
 }
 
+/// Result of `pfctl -nf` on generated rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyntaxCheck {
+    Ok,
+    /// pfctl is missing or wants root even for a parse.
+    Skipped(String),
+    Failed(String),
+}
+
+/// pfctl's answer to a parse-only run, sorted into ok, skipped, or failed.
+pub fn classify_parse(success: bool, stderr: &str) -> SyntaxCheck {
+    if success {
+        return SyntaxCheck::Ok;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("permission denied")
+        || lower.contains("operation not permitted")
+        || lower.contains("/dev/pf")
+    {
+        SyntaxCheck::Skipped(format!("pfctl -n needs root here: {}", stderr.trim()))
+    } else {
+        SyntaxCheck::Failed(stderr.trim().to_string())
+    }
+}
+
+/// Parse `text` with `pfctl -nf` from a private temporary file. Nothing
+/// is loaded. Off macOS this is skipped.
+pub fn syntax_check(text: &str) -> SyntaxCheck {
+    if !cfg!(target_os = "macos") {
+        return SyntaxCheck::Skipped("pfctl is macOS only".into());
+    }
+    let file = match PrivateTemp::write("exeat-pf-check", text) {
+        Ok(file) => file,
+        Err(err) => return SyntaxCheck::Skipped(format!("temporary file: {err:#}")),
+    };
+    let output = match Command::new(pfctl_bin())
+        .arg("-nf")
+        .arg(file.path())
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) => return SyntaxCheck::Skipped(format!("run pfctl: {err}")),
+    };
+    classify_parse(
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+/// A 0600 file with an unguessable name, created with O_EXCL so another
+/// user cannot pre-plant it or a symlink in its place. Removed on drop.
+pub struct PrivateTemp(PathBuf);
+
+impl PrivateTemp {
+    pub fn write(stem: &str, text: &str) -> Result<Self> {
+        use std::io::Write;
+        let suffix = exeat_core::policy::random_token(8).context("random name")?;
+        let path = std::env::temp_dir().join(format!("{stem}-{suffix}"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&path)
+            .with_context(|| format!("create {}", path.display()))?;
+        file.write_all(text.as_bytes())?;
+        Ok(Self(path))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateTemp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// The rules `setup-firewall` would write right now, for `--print`.
+pub fn current_rules(iface: Option<&str>) -> String {
+    match iface {
+        Some(name) => anchor_rules(Some(name)),
+        None => anchor_rules(bridge_interface(GATEWAY).as_deref()),
+    }
+}
+
 pub fn install() -> Result<String> {
+    install_for(bridge_interface(GATEWAY))
+}
+
+/// Write and load the anchor for `iface`. The generated rules are parsed
+/// with `pfctl -nf` first; a parse failure stops before any file changes.
+pub fn install_for(iface: Option<String>) -> Result<String> {
+    if let Some(name) = iface.as_deref() {
+        if !valid_iface(name) {
+            return Err(anyhow!("'{name}' is not an interface name"));
+        }
+    }
+    let rules = anchor_rules(iface.as_deref());
+    if let SyntaxCheck::Failed(err) = syntax_check(&rules) {
+        return Err(anyhow!(
+            "pfctl rejected the generated anchor, so nothing was changed: {err}"
+        ));
+    }
     let anchor = Path::new(ANCHOR_PATH);
     if let Some(parent) = anchor.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    let iface = bridge_interface(GATEWAY);
     if iface.is_none() {
         eprintln!(
-            "exeat: no interface has {GATEWAY} yet. IPv4 rules will load, but the inet6 block needs the bridge. Start a container, then run `sudo exeat setup-firewall` again."
+            "exeat: no interface has {GATEWAY} yet. IPv4 rules will load, but the inet6 block needs the bridge. Start `exeat daemon` with the apple backend and run `sudo exeat setup-firewall` while it waits."
         );
     }
-    fs::write(anchor, anchor_rules(iface.as_deref()))
-        .with_context(|| format!("write {}", anchor.display()))?;
+    fs::write(anchor, &rules).with_context(|| format!("write {}", anchor.display()))?;
     let pf_conf = Path::new("/etc/pf.conf");
-    let mut conf = fs::read_to_string(pf_conf).unwrap_or_default();
-    if !conf.contains("anchor \"exeat\"") {
-        if !conf.is_empty() && !conf.ends_with('\n') {
-            conf.push('\n');
+    let conf = fs::read_to_string(pf_conf).unwrap_or_default();
+    let merged = merge_pf_conf(&conf);
+    if merged != conf {
+        if let SyntaxCheck::Failed(err) = syntax_check(&merged) {
+            return Err(anyhow!(
+                "pfctl rejected /etc/pf.conf with the exeat lines, so it was not changed: {err}"
+            ));
         }
-        conf.push_str(pf_conf_lines());
-        fs::write(pf_conf, &conf).context("update /etc/pf.conf")?;
+        fs::write(pf_conf, &merged).context("update /etc/pf.conf")?;
     }
     run_pfctl(&["-f", "/etc/pf.conf"]).context("reload /etc/pf.conf")?;
     run_pfctl(&["-a", ANCHOR, "-f", ANCHOR_PATH]).context("load the exeat anchor")?;
+    // -E takes a reference on pf, so it stays enabled when another tool
+    // releases its own reference.
     run_pfctl(&["-E"]).ok();
     let shown = pfctl_anchor_rules().unwrap_or_default();
     if !shown.contains(SUBNET) {
@@ -224,20 +590,23 @@ pub fn install() -> Result<String> {
             "pf loaded the anchor file but `pfctl -a exeat -sr` does not show {SUBNET}"
         ));
     }
-    if !blocks_inet6(&fs::read_to_string(anchor).unwrap_or_default())
-        && !shown.contains("inet6 all")
-    {
+    let state = pf_state();
+    if state == PfState::Disabled {
         return Err(anyhow!(
-            "the anchor has no inet6 block on the sandbox bridge. Link-local fe80 can still reach the Mac. Start a container so {GATEWAY} exists, then run `sudo exeat setup-firewall` again."
+            "the anchor is loaded but pf is disabled (`pfctl -s info`). Run `sudo pfctl -E`."
         ));
     }
     let status_path = PathBuf::from(STATUS_PATH);
     if let Some(parent) = status_path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let boot = boot_time().map(|sec| sec.to_string()).unwrap_or_default();
     fs::write(
         &status_path,
-        format!("active\nport {CHANNEL_PORT}\nsubnet {SUBNET}\n{shown}"),
+        format!(
+            "active\nboot {boot}\niface {}\nport {CHANNEL_PORT}\nsubnet {SUBNET}\n{shown}",
+            iface.as_deref().unwrap_or("unset")
+        ),
     )?;
     #[cfg(unix)]
     {
@@ -245,43 +614,57 @@ pub fn install() -> Result<String> {
         let _ = fs::set_permissions(&status_path, fs::Permissions::from_mode(0o644));
         let _ = fs::set_permissions(anchor, fs::Permissions::from_mode(0o644));
     }
+    let Some(iface) = iface.filter(|_| blocks_inet6(&shown)) else {
+        return Err(anyhow!(
+            "the anchor has no inet6 block on the sandbox bridge. Link-local fe80 can still reach the Mac. Start `exeat daemon --backend apple`, and while it waits for the firewall run `sudo exeat setup-firewall` again."
+        ));
+    };
     Ok(format!(
-        "pf anchor \"{ANCHOR}\" is active on {}. It allows {SUBNET} to reach {GATEWAY}:{CHANNEL_PORT} only, blocks other host ports and forwarding, and blocks all inet6 on that bridge.",
-        iface.unwrap_or_else(|| "the sandbox bridge".into())
+        "pf anchor \"{ANCHOR}\" is active on {iface}. It allows {SUBNET} to reach {GATEWAY}:{CHANNEL_PORT} only, blocks other host ports and forwarding, and blocks all inet6 on that bridge."
     ))
 }
 
-/// After a container attaches, the bridge exists and this can name it.
-/// A non-root daemon tries `sudo -n` and does not fail the session if that is refused.
+/// After a container attaches, the bridge exists and can be named. A
+/// non-root daemon asks `sudo -n exeat setup-firewall`, which computes the
+/// interface itself as root, so nothing the daemon passes ends up in the
+/// rules. Without a sudoers entry for that exact command this fails fast.
 pub fn try_refresh(gateway: &str) -> Result<String> {
     let iface = bridge_interface(gateway).ok_or_else(|| anyhow!("no interface has {gateway}"))?;
-    let rules = anchor_rules(Some(&iface));
-    let tmp = std::env::temp_dir().join("exeat-pf-anchor");
-    fs::write(&tmp, &rules)?;
-    if fs::write(ANCHOR_PATH, &rules).is_ok()
-        && run_pfctl(&["-a", ANCHOR, "-f", ANCHOR_PATH]).is_ok()
-    {
+    if is_root() {
+        install_for(Some(iface.clone()))?;
         return Ok(iface);
     }
-    let script = format!(
-        "cp '{}' '{}' && '{}' -a {} -f '{}'",
-        tmp.display(),
-        ANCHOR_PATH,
-        pfctl_bin(),
-        ANCHOR,
-        ANCHOR_PATH
-    );
+    let exe = std::env::current_exe().context("locate the exeat binary")?;
+    if exe.file_name().and_then(|name| name.to_str()) != Some("exeat") {
+        return Err(anyhow!(
+            "run `sudo exeat setup-firewall` so link-local IPv6 on {iface} is blocked"
+        ));
+    }
     let output = Command::new("sudo")
-        .args(["-n", "sh", "-c", &script])
+        .arg("-n")
+        .arg(&exe)
+        .arg("setup-firewall")
+        .stdin(Stdio::null())
         .output()
-        .context("sudo -n pfctl")?;
-    if output.status.success() && inet6_rule_present() {
+        .context("sudo -n exeat setup-firewall")?;
+    if output.status.success() && anchored_iface().as_deref() == Some(iface.as_str()) {
         Ok(iface)
     } else {
         Err(anyhow!(
-            "could not reload the anchor for {iface}. Run `sudo exeat setup-firewall` so link-local IPv6 on the bridge is blocked."
+            "could not reload the anchor for {iface} without a password. Run `sudo exeat setup-firewall` so link-local IPv6 on that bridge is blocked."
         ))
     }
+}
+
+fn is_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|text| text.trim() == "0")
+        .unwrap_or(false)
 }
 
 fn pfctl_bin() -> &'static str {
@@ -296,18 +679,10 @@ pub fn uninstall() -> Result<String> {
     let _ = run_pfctl(&["-a", ANCHOR, "-F", "all"]);
     let pf_conf = Path::new("/etc/pf.conf");
     if let Ok(conf) = fs::read_to_string(pf_conf) {
-        let cleaned: String = conf
-            .lines()
-            .filter(|line| {
-                !line.contains("anchor \"exeat\"") && !line.contains("/etc/pf.anchors/exeat")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut cleaned = cleaned;
-        if !cleaned.is_empty() && !cleaned.ends_with('\n') {
-            cleaned.push('\n');
+        let cleaned = strip_pf_conf(&conf);
+        if cleaned != conf {
+            fs::write(pf_conf, cleaned).context("update /etc/pf.conf")?;
         }
-        fs::write(pf_conf, cleaned).context("update /etc/pf.conf")?;
         let _ = run_pfctl(&["-f", "/etc/pf.conf"]);
     }
     let _ = fs::remove_file(ANCHOR_PATH);
@@ -318,6 +693,7 @@ pub fn uninstall() -> Result<String> {
 fn run_pfctl(args: &[&str]) -> Result<String> {
     let output = Command::new(pfctl_bin())
         .args(args)
+        .stdin(Stdio::null())
         .output()
         .context("run pfctl")?;
     if output.status.success() {
@@ -335,17 +711,323 @@ fn run_pfctl(args: &[&str]) -> Result<String> {
 mod tests {
     use super::*;
 
+    /// Check one rule line against the pf.conf(5) order:
+    /// action [direction] [log] [quick] [on iface] [af] [proto p]
+    /// (all | from addr [port p] to addr [port p]) [flags a/b] [keep state].
+    fn check_rule_order(line: &str) -> std::result::Result<(), String> {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let mut i = 0;
+        let at = |i: usize| tokens.get(i).copied();
+        match at(i) {
+            Some("pass") => i += 1,
+            Some("block") => {
+                i += 1;
+                if matches!(at(i), Some("drop") | Some("return")) {
+                    i += 1;
+                }
+            }
+            other => return Err(format!("action expected, got {other:?}")),
+        }
+        if matches!(at(i), Some("in") | Some("out")) {
+            i += 1;
+        }
+        if at(i) == Some("log") {
+            i += 1;
+        }
+        if at(i) == Some("quick") {
+            i += 1;
+        }
+        if at(i) == Some("on") {
+            let iface = at(i + 1).ok_or("interface expected after on")?;
+            if !valid_iface(iface) {
+                return Err(format!("bad interface {iface}"));
+            }
+            i += 2;
+        }
+        if matches!(at(i), Some("inet") | Some("inet6")) {
+            i += 1;
+        }
+        if at(i) == Some("proto") {
+            at(i + 1).ok_or("protocol expected after proto")?;
+            i += 2;
+        }
+        let address = |i: &mut usize| -> std::result::Result<(), String> {
+            if at(*i) == Some("!") {
+                *i += 1;
+            }
+            let addr = at(*i).ok_or("address expected")?;
+            if matches!(
+                addr,
+                "in" | "out" | "log" | "quick" | "on" | "inet" | "inet6" | "proto" | "to" | "from"
+            ) {
+                return Err(format!("keyword {addr} where an address belongs"));
+            }
+            *i += 1;
+            if at(*i) == Some("port") {
+                at(*i + 1).ok_or("port expected")?;
+                *i += 2;
+            }
+            Ok(())
+        };
+        if at(i) == Some("all") {
+            i += 1;
+        } else {
+            if at(i) != Some("from") {
+                return Err(format!("from or all expected, got {:?}", at(i)));
+            }
+            i += 1;
+            address(&mut i)?;
+            if at(i) != Some("to") {
+                return Err(format!("to expected, got {:?}", at(i)));
+            }
+            i += 1;
+            address(&mut i)?;
+        }
+        if at(i) == Some("flags") {
+            at(i + 1).ok_or("flags value expected")?;
+            i += 2;
+        }
+        if at(i) == Some("keep") {
+            if at(i + 1) != Some("state") {
+                return Err("keep state expected".into());
+            }
+            i += 2;
+        }
+        if i != tokens.len() {
+            return Err(format!("unexpected trailing tokens {:?}", &tokens[i..]));
+        }
+        Ok(())
+    }
+
+    fn rule_lines(rules: &str) -> Vec<&str> {
+        rules
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect()
+    }
+
+    #[test]
+    fn every_generated_rule_follows_pf_conf_order() {
+        for rules in [anchor_rules(Some("bridge100")), anchor_rules(None)] {
+            let lines = rule_lines(&rules);
+            assert!(!lines.is_empty());
+            for line in lines {
+                check_rule_order(line).unwrap_or_else(|err| panic!("{line}: {err}"));
+            }
+        }
+        // The checker itself rejects the order that broke setup-firewall.
+        assert!(check_rule_order("block drop log in quick on bridge100 inet6 all").is_err());
+        assert!(check_rule_order("block drop quick in on bridge100 inet6 all").is_err());
+        assert!(check_rule_order("pass in quick inet6 on bridge100 all").is_err());
+    }
+
+    #[test]
+    fn the_inet6_lines_are_byte_identical_to_what_the_mac_parsed() {
+        let rules = anchor_rules(Some("bridge100"));
+        let lines: Vec<&str> = rules.lines().collect();
+        assert!(lines.contains(&"block drop in log quick on bridge100 inet6 all"));
+        assert!(lines.contains(&"block drop out log quick on bridge100 inet6 all"));
+        assert!(rules.contains(
+            "block drop in log quick on bridge100 inet6 all\nblock drop out log quick on bridge100 inet6 all\n"
+        ));
+    }
+
     #[test]
     fn the_anchor_blocks_the_subnet_except_the_channel_port() {
         let rules = anchor_rules(Some("bridge100"));
-        assert!(rules.contains("pass in quick inet proto tcp"));
+        let lines = rule_lines(&rules);
+        assert!(lines[0].starts_with("pass in quick inet proto tcp"));
         assert!(rules.contains("192.168.220.1 port 17332"));
         assert!(
             rules.contains("block drop log quick inet from 192.168.220.0/24 to ! 192.168.220.0/24")
         );
-        assert!(rules.contains("on bridge100 inet6 all"));
-        assert!(blocks_inet6(&rules));
+        assert_eq!(inet6_block_iface(&rules).as_deref(), Some("bridge100"));
         assert!(!blocks_inet6(&anchor_rules(None)));
+        // A bad name never reaches the rules.
+        assert!(!anchor_rules(Some("bridge100 inet6 all\npass all")).contains("pass all"));
+    }
+
+    #[test]
+    fn comments_and_one_direction_do_not_count_as_the_inet6_block() {
+        let commented = "# block drop in log quick on bridge100 inet6 all\n# block drop out log quick on bridge100 inet6 all\n# exeat-inet6-interface: bridge100\n";
+        assert_eq!(inet6_block_iface(commented), None);
+        let trailing = "pass all # block drop in log quick on bridge100 inet6 all\n";
+        assert_eq!(inet6_block_iface(trailing), None);
+        let inbound_only = "block drop in log quick on bridge100 inet6 all\n";
+        assert_eq!(inet6_block_iface(inbound_only), None);
+        let split = "block drop in log quick on bridge100 inet6 all\nblock drop out log quick on bridge101 inet6 all\n";
+        assert_eq!(inet6_block_iface(split), None);
+        // The old, unparseable order is not accepted as present either.
+        let old = "block drop log in quick on bridge100 inet6 all\nblock drop log out quick on bridge100 inet6 all\n";
+        assert_eq!(inet6_block_iface(old), None);
+    }
+
+    #[test]
+    fn pfctl_show_rules_output_is_read() {
+        // `pfctl -a exeat -sr` prints ports with `=` and keeps this order.
+        let shown = "\
+pass in quick inet proto tcp from 192.168.220.0/24 to 192.168.220.1 port = 17332 flags S/SA keep state
+block drop log quick inet from 192.168.220.0/24 to 192.168.220.1
+block drop log quick inet from 192.168.220.0/24 to ! 192.168.220.0/24
+block drop log quick inet6 from fd00:ea71::/64 to any
+block drop log quick inet6 from any to fd00:ea71::/64
+block drop in log quick on bridge101 inet6 all
+block drop out log quick on bridge101 inet6 all
+";
+        assert_eq!(inet6_block_iface(shown).as_deref(), Some("bridge101"));
+        assert!(rules_complete(shown));
+    }
+
+    #[test]
+    fn a_renamed_bridge_makes_the_anchor_stale() {
+        assert_eq!(
+            coverage(Some("bridge100"), Some("bridge100")),
+            Coverage::Covered("bridge100".into())
+        );
+        assert_eq!(
+            coverage(Some("bridge101"), Some("bridge100")),
+            Coverage::Stale {
+                live: "bridge101".into(),
+                anchored: Some("bridge100".into())
+            }
+        );
+        assert_eq!(
+            coverage(Some("bridge101"), None),
+            Coverage::Stale {
+                live: "bridge101".into(),
+                anchored: None
+            }
+        );
+        assert_eq!(coverage(None, Some("bridge100")), Coverage::NoBridge);
+    }
+
+    #[test]
+    fn pf_status_and_boot_time_parse() {
+        assert_eq!(
+            parse_pf_status("Status: Enabled for 0 days 00:10:02           Debug: Urgent\n"),
+            PfState::Enabled
+        );
+        assert_eq!(
+            parse_pf_status("No ALTQ support in kernel\nStatus: Disabled for 3 days\n"),
+            PfState::Disabled
+        );
+        assert_eq!(
+            parse_pf_status("pfctl: /dev/pf: Permission denied"),
+            PfState::Unknown
+        );
+        assert_eq!(
+            parse_boot_time("{ sec = 1765390000, usec = 123456 } Wed Dec 10 08:00:00 2026\n"),
+            Some(1765390000)
+        );
+        assert_eq!(parse_boot_time("garbage"), None);
+        assert_eq!(
+            status_boot("active\nboot 1765390000\niface bridge100\n"),
+            Some(1765390000)
+        );
+    }
+
+    fn report(state: PfState, same_boot: Option<bool>) -> PfReport {
+        PfReport {
+            anchor_file: true,
+            loaded_complete: None,
+            status_complete: true,
+            state,
+            same_boot,
+            iface: Some("bridge100".into()),
+        }
+    }
+
+    #[test]
+    fn a_disabled_pf_or_a_reboot_is_not_active() {
+        assert!(report(PfState::Enabled, None).active());
+        assert!(!report(PfState::Disabled, Some(true)).active());
+        assert!(report(PfState::Unknown, Some(true)).active());
+        assert!(!report(PfState::Unknown, Some(false)).active());
+        assert!(!report(PfState::Unknown, None).active());
+        assert!(report(PfState::Disabled, Some(true))
+            .gap()
+            .contains("disabled"));
+        assert!(report(PfState::Unknown, Some(false))
+            .gap()
+            .contains("restarted"));
+        let mut loaded_without_v6 = report(PfState::Enabled, Some(true));
+        loaded_without_v6.loaded_complete = Some(false);
+        assert!(!loaded_without_v6.active());
+        let mut missing = report(PfState::Enabled, Some(true));
+        missing.anchor_file = false;
+        assert!(!missing.active());
+    }
+
+    const STOCK_PF_CONF: &str = "\
+#
+# Default PF configuration file.
+#
+scrub-anchor \"com.apple/*\"
+nat-anchor \"com.apple/*\"
+rdr-anchor \"com.apple/*\"
+dummynet-anchor \"com.apple/*\"
+anchor \"com.apple/*\"
+load anchor \"com.apple\" from \"/etc/pf.anchors/com.apple\"
+";
+
+    #[test]
+    fn the_exeat_anchor_is_evaluated_before_apples_filter_anchor() {
+        let merged = merge_pf_conf(STOCK_PF_CONF);
+        let lines: Vec<&str> = merged.lines().collect();
+        let ours = lines
+            .iter()
+            .position(|line| *line == PF_CONF_ANCHOR)
+            .unwrap();
+        let apple = lines
+            .iter()
+            .position(|line| *line == "anchor \"com.apple/*\"")
+            .unwrap();
+        let rdr = lines
+            .iter()
+            .position(|line| line.starts_with("rdr-anchor"))
+            .unwrap();
+        assert!(rdr < ours && ours < apple, "{merged}");
+        assert_eq!(lines.last(), Some(&PF_CONF_LOAD));
+        // Idempotent, and an older install that appended both lines moves up.
+        assert_eq!(merge_pf_conf(&merged), merged);
+        let appended = format!("{STOCK_PF_CONF}{}", pf_conf_lines());
+        assert_eq!(merge_pf_conf(&appended), merged);
+        assert_eq!(strip_pf_conf(&merged), STOCK_PF_CONF);
+        assert_eq!(merge_pf_conf(""), pf_conf_lines());
+        // The generated pf.conf lines are well formed.
+        assert_eq!(PF_CONF_ANCHOR, "anchor \"exeat\"");
+        assert_eq!(
+            PF_CONF_LOAD,
+            "load anchor \"exeat\" from \"/etc/pf.anchors/exeat\""
+        );
+    }
+
+    #[test]
+    fn a_parse_error_fails_and_a_root_requirement_skips() {
+        assert_eq!(classify_parse(true, ""), SyntaxCheck::Ok);
+        assert!(matches!(
+            classify_parse(false, "/tmp/x:6: syntax error"),
+            SyntaxCheck::Failed(err) if err.contains("syntax error")
+        ));
+        assert!(matches!(
+            classify_parse(false, "pfctl: /dev/pf: Permission denied"),
+            SyntaxCheck::Skipped(_)
+        ));
+    }
+
+    #[test]
+    fn private_temp_files_are_0600_and_removed() {
+        let file = PrivateTemp::write("exeat-pf-test", "pass all\n").unwrap();
+        let path = file.path().to_path_buf();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        drop(file);
+        assert!(!path.exists());
     }
 
     #[test]
@@ -355,20 +1037,22 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
 	inet 192.168.1.20 netmask 0xffffff00 broadcast 192.168.1.255
 	inet6 fe80::1%en0 prefixlen 64 scopeid 0x4
 bridge100: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 192.168.64.1 netmask 0xffffff00 broadcast 192.168.64.255
+bridge101: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
 	inet 192.168.220.1 netmask 0xffffff00 broadcast 192.168.220.255
-	inet6 fe80::abcd:1%bridge100 prefixlen 64 scopeid 0x15
+	inet6 fe80::abcd:1%bridge101 prefixlen 64 scopeid 0x15
 	inet6 fd00:ea71::1 prefixlen 64
 ";
         assert_eq!(
             parse_bridge_interface(sample, "192.168.220.1").as_deref(),
-            Some("bridge100")
+            Some("bridge101")
         );
         assert_eq!(
-            link_locals(sample, "bridge100"),
+            link_locals(sample, "bridge101"),
             vec!["fe80::abcd:1".to_string()]
         );
         assert_eq!(
-            ula_addresses(sample, "bridge100"),
+            ula_addresses(sample, "bridge101"),
             vec!["fd00:ea71::1".to_string()]
         );
     }

@@ -46,8 +46,8 @@ fn run() -> Result<()> {
         Some("deny") => cmd_decision(state, args.get(1).map(String::as_str), false),
         Some("inbox") => cmd_inbox(state, args.iter().any(|arg| arg == "--once")),
         Some("run") => cmd_run(state, &args[1..]),
-        Some("setup-firewall") => cmd_firewall(true),
-        Some("remove-firewall") | Some("uninstall-firewall") => cmd_firewall(false),
+        Some("setup-firewall") => cmd_firewall(true, &args[1..]),
+        Some("remove-firewall") | Some("uninstall-firewall") => cmd_firewall(false, &[]),
         Some("help") | Some("--help") | Some("-h") => {
             print_usage();
             Ok(())
@@ -70,7 +70,7 @@ fn print_usage() {
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
   {NAME} --version
   {NAME} inbox
-  {NAME} setup-firewall
+  {NAME} setup-firewall [--iface bridge100] [--print | --print-conf]
   {NAME} remove-firewall
   {NAME} approvals
   {NAME} approve <id>
@@ -216,6 +216,15 @@ fn cmd_approvals(state: PathBuf) -> Result<()> {
     Ok(())
 }
 
+fn emit_raw(text: &str) -> Result<()> {
+    let mut out = std::io::stdout();
+    match out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => std::process::exit(0),
+        Err(err) => Err(err.into()),
+    }
+}
+
 fn emit(line: &str) -> Result<()> {
     match writeln!(std::io::stdout(), "{line}") {
         Ok(()) => Ok(()),
@@ -224,12 +233,44 @@ fn emit(line: &str) -> Result<()> {
     }
 }
 
-fn cmd_firewall(install: bool) -> Result<()> {
-    if install {
-        println!("{}", exeat_daemon::install_pf()?);
-    } else {
+fn cmd_firewall(install: bool, args: &[String]) -> Result<()> {
+    if !install {
         println!("{}", exeat_daemon::uninstall_pf()?);
+        return Ok(());
     }
+    let mut iface = None;
+    let mut print = false;
+    let mut print_conf = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--iface" => {
+                iface = Some(
+                    args.get(index + 1)
+                        .ok_or_else(|| anyhow!("--iface needs an interface name"))?
+                        .clone(),
+                );
+                index += 2;
+                continue;
+            }
+            "--print" => print = true,
+            "--print-conf" => print_conf = true,
+            other => return Err(anyhow!("unknown setup-firewall flag {other}")),
+        }
+        index += 1;
+    }
+    // --print and --print-conf need no root. CI parses their output with pfctl -nf.
+    if print {
+        emit_raw(&exeat_daemon::pf::current_rules(iface.as_deref()))?;
+        return Ok(());
+    }
+    if print_conf {
+        let conf = fs::read_to_string("/etc/pf.conf").unwrap_or_default();
+        emit_raw(&exeat_daemon::pf::merge_pf_conf(&conf))?;
+        return Ok(());
+    }
+    let iface = iface.or_else(|| exeat_daemon::pf::bridge_interface(exeat_daemon::pf::GATEWAY));
+    println!("{}", exeat_daemon::pf::install_for(iface)?);
     Ok(())
 }
 

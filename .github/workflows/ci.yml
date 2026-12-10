@@ -26,6 +26,32 @@ jobs:
       - name: install script parses
         run: sh -n install.sh && cmp install.sh site/install.sh
 
+  pf-syntax:
+    name: pf rules parse on macOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build
+        run: cargo build -p exeat-cli
+      - name: parse the generated anchor and pf.conf
+        run: |
+          set -eu
+          out="$RUNNER_TEMP/pf"
+          mkdir -p "$out"
+          ./target/debug/exeat setup-firewall --print --iface bridge100 > "$out/anchor"
+          cat "$out/anchor"
+          grep -qxF 'block drop in log quick on bridge100 inet6 all' "$out/anchor"
+          grep -qxF 'block drop out log quick on bridge100 inet6 all' "$out/anchor"
+          sudo pfctl -nvf "$out/anchor"
+          # Load the anchor path the merged pf.conf refers to, then parse
+          # the whole file. Nothing is loaded into the kernel with -n.
+          sudo mkdir -p /etc/pf.anchors
+          sudo cp "$out/anchor" /etc/pf.anchors/exeat
+          ./target/debug/exeat setup-firewall --print-conf > "$out/pf.conf"
+          cat "$out/pf.conf"
+          sudo pfctl -nvf "$out/pf.conf"
+
   swift:
     name: swift
     runs-on: ubuntu-latest
