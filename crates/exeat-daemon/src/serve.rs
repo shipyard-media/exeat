@@ -203,6 +203,7 @@ pub fn serve(config: ServeConfig) -> Result<()> {
     let _ = fs::remove_file(&socket_path);
     let unix_listener = UnixListener::bind(&socket_path).context("bind unix socket")?;
     let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
+    let _socket_guard = RemoveOnDrop(socket_path.clone());
     let endpoint = json!({
         "name": NAME,
         "api": format!("http://{api_addr}"),
@@ -224,7 +225,7 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         config.state_dir.join("endpoint.json"),
         fs::Permissions::from_mode(0o644),
     );
-    let _ = fs::set_permissions(ctx.audit.path(), fs::Permissions::from_mode(0o644));
+    let _ = fs::set_permissions(ctx.audit.path(), fs::Permissions::from_mode(0o600));
     let _ = fs::set_permissions(
         config.state_dir.join("ca.crt"),
         fs::Permissions::from_mode(0o644),
@@ -265,4 +266,12 @@ pub fn serve(config: ServeConfig) -> Result<()> {
     }
     eprintln!("{NAME}: stopped");
     Ok(())
+}
+
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }

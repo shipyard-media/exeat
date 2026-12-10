@@ -16,11 +16,13 @@ impl AuditLog {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
-        Ok(Self {
+        let log = Self {
             path,
             lock: Mutex::new(()),
             needles,
-        })
+        };
+        restrict(&log.path);
+        Ok(log)
     }
 
     pub fn path(&self) -> &Path {
@@ -53,6 +55,16 @@ impl AuditLog {
             .open(&self.path)
         {
             let _ = writeln!(file, "{line}");
+            restrict(&self.path);
         }
     }
+}
+
+fn restrict(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    let _ = path;
 }

@@ -244,6 +244,11 @@ impl Backend for DockerBackend {
             std::fs::create_dir_all(parent)?;
         }
         let file = std::fs::File::create(log_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(log_path, std::fs::Permissions::from_mode(0o600));
+        }
         let err = file.try_clone()?;
         self.command()
             .args(["logs", "-f", container_id])

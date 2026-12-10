@@ -26,11 +26,14 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let state = take_state(&mut args);
+    if args
+        .iter()
+        .any(|arg| arg == "--version" || arg == "-V" || arg == "version")
+    {
+        println!("{NAME} {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     match args.first().map(String::as_str) {
-        Some("version") => {
-            println!("{NAME} {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
-        }
         Some("init") => cmd_init(&state),
         Some("doctor") => cmd_doctor(&state),
         Some("daemon") => cmd_daemon(&args[1..], state),
@@ -43,6 +46,8 @@ fn run() -> Result<()> {
         Some("deny") => cmd_decision(state, args.get(1).map(String::as_str), false),
         Some("inbox") => cmd_inbox(state, args.iter().any(|arg| arg == "--once")),
         Some("run") => cmd_run(state, &args[1..]),
+        Some("setup-firewall") => cmd_firewall(true),
+        Some("uninstall-firewall") => cmd_firewall(false),
         Some("help") | Some("--help") | Some("-h") => {
             print_usage();
             Ok(())
@@ -63,7 +68,10 @@ fn print_usage() {
   {NAME} run claude
   {NAME} run codex
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
+  {NAME} --version
   {NAME} inbox
+  {NAME} setup-firewall
+  {NAME} uninstall-firewall
   {NAME} approvals
   {NAME} approve <id>
   {NAME} deny <id>
@@ -208,6 +216,15 @@ fn cmd_approvals(state: PathBuf) -> Result<()> {
     Ok(())
 }
 
+fn cmd_firewall(install: bool) -> Result<()> {
+    if install {
+        println!("{}", exeat_daemon::install_pf()?);
+    } else {
+        println!("{}", exeat_daemon::uninstall_pf()?);
+    }
+    Ok(())
+}
+
 fn cmd_decision(state: PathBuf, id: Option<&str>, approve: bool) -> Result<()> {
     let id = id.ok_or_else(|| anyhow!("missing approval id"))?;
     let path = if approve {
@@ -215,49 +232,141 @@ fn cmd_decision(state: PathBuf, id: Option<&str>, approve: bool) -> Result<()> {
     } else {
         format!("/v1/approvals/{id}/deny")
     };
-    println!("{}", api(&state, "POST", &path, Some("{}"))?);
+    let body = api(&state, "POST", &path, Some("{}"))?;
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let label = parsed
+        .get("label")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let verb = if approve { "approved" } else { "denied" };
+    println!("{verb} {id} {label}");
     Ok(())
 }
 
 fn cmd_inbox(state: PathBuf, once: bool) -> Result<()> {
-    loop {
-        let value = api(&state, "GET", "/v1/approvals", None)?;
-        let parsed: Value = serde_json::from_str(&value).unwrap_or(Value::Null);
-        let items = parsed
-            .get("approvals")
-            .and_then(|item| item.as_array())
-            .cloned()
-            .unwrap_or_default();
-        if items.is_empty() {
-            println!("no pending approvals");
-        } else {
-            println!("pending approvals:");
-            for (index, item) in items.iter().enumerate() {
-                println!(
-                    "  [{}] {}  {}  {}",
-                    index + 1,
-                    item.get("id").and_then(|v| v.as_str()).unwrap_or(""),
-                    item.get("label").and_then(|v| v.as_str()).unwrap_or(""),
-                    item.get("detail").and_then(|v| v.as_str()).unwrap_or("")
-                );
+    if once {
+        print_pending(&pending(&state)?)?;
+        return Ok(());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watch_state = state.clone();
+    let watch_tx = tx.clone();
+    std::thread::spawn(move || {
+        let _ = watch_approvals(&watch_state, &watch_tx);
+    });
+    let input_tx = tx;
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        loop {
+            let mut line = String::new();
+            if stdin.read_line(&mut line).is_err() {
+                break;
+            }
+            if input_tx.send(InboxNote::Line(line)).is_err() {
+                break;
             }
         }
-        if once {
-            return Ok(());
-        }
-        print!("[a]pprove first  [d]eny first  [r]efresh  [q]uit > ");
-        let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        std::io::stdin().read_line(&mut line)?;
-        match line.trim() {
-            "q" => return Ok(()),
-            "a" | "d" if !items.is_empty() => {
-                let id = items[0].get("id").and_then(|v| v.as_str()).unwrap_or("");
-                cmd_decision(state.clone(), Some(id), line.trim() == "a")?;
+    });
+    print_pending(&pending(&state)?)?;
+    print_inbox_prompt();
+    while let Ok(note) = rx.recv() {
+        match note {
+            InboxNote::Line(line) => {
+                let items = pending(&state).unwrap_or_default();
+                match line.trim() {
+                    "q" => return Ok(()),
+                    "a" | "d" if !items.is_empty() => {
+                        let id = items[0].get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        cmd_decision(state.clone(), Some(id), line.trim() == "a")?;
+                    }
+                    _ => {}
+                }
+                print_pending(&pending(&state)?)?;
+                print_inbox_prompt();
             }
-            _ => {}
+            InboxNote::Refresh => {
+                print_pending(&pending(&state)?)?;
+                print_inbox_prompt();
+            }
         }
     }
+    Ok(())
+}
+
+enum InboxNote {
+    Line(String),
+    Refresh,
+}
+
+fn pending(state: &std::path::Path) -> Result<Vec<Value>> {
+    let value = api(state, "GET", "/v1/approvals", None)?;
+    let parsed: Value = serde_json::from_str(&value).unwrap_or(Value::Null);
+    Ok(parsed
+        .get("approvals")
+        .and_then(|item| item.as_array())
+        .cloned()
+        .unwrap_or_default())
+}
+
+fn print_pending(items: &[Value]) -> Result<()> {
+    if items.is_empty() {
+        println!("no pending approvals");
+        return Ok(());
+    }
+    println!("pending approvals:");
+    for (index, item) in items.iter().enumerate() {
+        let sandbox = item
+            .get("sandbox_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        println!(
+            "  [{}] {}  {}  {}  {}",
+            index + 1,
+            item.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+            item.get("label").and_then(|v| v.as_str()).unwrap_or(""),
+            sandbox,
+            item.get("detail").and_then(|v| v.as_str()).unwrap_or("")
+        );
+    }
+    Ok(())
+}
+
+fn print_inbox_prompt() {
+    print!("[a]pprove first  [d]eny first  [r]efresh  [q]uit > ");
+    let _ = std::io::stdout().flush();
+}
+
+fn watch_approvals(state: &std::path::Path, tx: &std::sync::mpsc::Sender<InboxNote>) -> Result<()> {
+    let endpoint = fs::read_to_string(state.join("endpoint.json"))?;
+    let endpoint: Value = serde_json::from_str(&endpoint)?;
+    let api = endpoint
+        .get("api")
+        .and_then(|item| item.as_str())
+        .unwrap_or("");
+    let addr = api.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(None)?;
+    write!(
+        stream,
+        "GET /v1/events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut buf = [0u8; 4096];
+    let mut carry = String::new();
+    loop {
+        let n = stream.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        carry.push_str(&String::from_utf8_lossy(&buf[..n]));
+        while let Some(split) = carry.find("\n\n") {
+            let event = carry[..split].to_string();
+            carry = carry[split + 2..].to_string();
+            if event.contains("\"approval\"") && tx.send(InboxNote::Refresh).is_err() {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cmd_run(state: PathBuf, args: &[String]) -> Result<()> {
