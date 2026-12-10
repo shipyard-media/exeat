@@ -11,13 +11,19 @@ struct UnixSocketDaemon {
     }
 
     func send(method: String, path: String, body: Data?) async throws -> Data {
-        let request = DaemonHTTP.request(method: method, path: path, body: body)
-        let raw = try await Self.exchange(socketPath: self.path, request: request)
-        let split = DaemonHTTP.splitResponse(raw)
+        let split = try await sendRaw(method: method, path: path, body: body)
         guard (200..<300).contains(split.status) else {
             throw URLError(.badServerResponse)
         }
         return split.body
+    }
+
+    /// Status and body, whatever the status. Used where the daemon's error
+    /// text is shown to the user (starting and stopping a run).
+    func sendRaw(method: String, path: String, body: Data?) async throws -> (status: Int, body: Data) {
+        let request = DaemonHTTP.request(method: method, path: path, body: body)
+        let raw = try await Self.exchange(socketPath: self.path, request: request)
+        return DaemonHTTP.splitResponse(raw)
     }
 
     private static func exchange(socketPath: String, request: Data) async throws -> Data {

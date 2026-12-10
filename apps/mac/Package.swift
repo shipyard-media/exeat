@@ -35,9 +35,14 @@ package.targets.append(contentsOf: [
         name: "ExeatFFI",
         dependencies: ["CExeat"]
     ),
+    // SwiftUI views for the menu bar window. No Rust here.
+    .target(
+        name: "ExeatUI",
+        dependencies: ["ExeatClient"]
+    ),
     .executableTarget(
         name: "ExeatApp",
-        dependencies: ["ExeatClient", "ExeatFFI"],
+        dependencies: ["ExeatClient", "ExeatUI", "ExeatFFI"],
         resources: [
             .copy("Resources"),
         ]

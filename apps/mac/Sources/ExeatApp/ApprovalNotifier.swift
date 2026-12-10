@@ -68,10 +68,11 @@ enum ApprovalNotifier {
             return
         }
         let content = UNMutableNotificationContent()
-        let agent = NotificationBridge.shared.model?.sessions
-            .first { $0.id == approval.sandboxId }?.agent
+        let agent = NotificationBridge.shared.model?.snapshot.agentName(for: approval)
         content.title = ApprovalWording.title(for: approval)
-        content.body = ApprovalWording.body(for: approval, agent: agent)
+        // With push details: "claude wants to push 3 commits to origin/main"
+        // and the first commit subjects. Without: the plain-English body.
+        content.body = ApprovalWording.richBody(for: approval, agent: agent)
         content.categoryIdentifier = categoryIdentifier
         content.userInfo = ["id": approval.id]
         content.sound = .default
