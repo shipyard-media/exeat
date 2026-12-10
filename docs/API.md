@@ -45,7 +45,7 @@ Running and recently exited sandboxes started by this daemon.
 
 ## `POST /v1/sessions`
 
-What `exeat run` sends. `agent` names a profile in the loaded policy; without it, `image` and `command` are required. `mounts` is a list of `{source, target, readonly}`. `project` is a host folder mounted writable at `/work`, the sandbox's working directory, in place of the usual `/work` tmpfs. `model` is appended to the agent command as `--model NAME` and set as `OLLAMA_MODEL`, with `OLLAMA_HOST` and `CODEX_OSS_BASE_URL` pointing at `http://127.0.0.1:11434`. The response is the session record.
+What `exeat run` sends. `agent` names a profile in the loaded policy; without it, `image` and `command` are required. `mounts` is a list of `{source, target, readonly}`. `project` is a host folder mounted writable at `/work`, the sandbox's working directory, in place of the usual `/work` tmpfs. The sandbox also gets `safe.directory=/work` through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n`, and `GIT_CONFIG_VALUE_n` (appended after any existing entries), because Docker shows the mount with the host owner and git, running as uid 65534, would otherwise refuse it as "dubious ownership". Only `/work` is trusted. `model` is appended to the agent command as `--model NAME` and set as `OLLAMA_MODEL`, with `OLLAMA_HOST` and `CODEX_OSS_BASE_URL` pointing at `http://127.0.0.1:11434`. The response is the session record.
 
 A project folder must be an absolute path to an existing directory. `/`, your home folder, and any folder that holds or sits inside the exeat state directory (which holds `secrets.env`) are refused with `400`. A model name is letters, digits, and `._:/@-`, up to 128 characters.
 

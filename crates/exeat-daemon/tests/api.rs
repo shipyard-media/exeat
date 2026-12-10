@@ -267,6 +267,22 @@ fn the_app_starts_a_run_stops_it_and_counts_it() {
         assert!(!mount.readonly);
         let env = format!("{:?}", specs[0].env);
         assert!(!env.contains("sk-ant-placeholder-for-tests"));
+        // git in the sandbox trusts the mounted project, and only it.
+        let value = |key: &str| {
+            specs[0]
+                .env
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+        };
+        let count: usize = value("GIT_CONFIG_COUNT").unwrap().parse().unwrap();
+        let index = (0..count)
+            .find(|i| value(&format!("GIT_CONFIG_KEY_{i}")).as_deref() == Some("safe.directory"))
+            .expect("safe.directory entry");
+        assert_eq!(
+            value(&format!("GIT_CONFIG_VALUE_{index}")).as_deref(),
+            Some("/work")
+        );
     }
 
     let stopped = post(harness.api, &format!("/v1/sessions/{id}/stop"), "");
@@ -415,4 +431,20 @@ fn a_push_approval_carries_the_refs_from_the_request() {
     pusher.join().unwrap();
     let stats = json_body(&get(harness.api, "/v1/stats"));
     assert_eq!(stats["totals"]["pushes_denied"], 1, "{stats}");
+}
+
+#[test]
+fn without_a_project_git_trusts_nothing_extra() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(RUN_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let started = post(harness.api, "/v1/sessions", r#"{"agent":"claude"}"#);
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+    let specs = backend.specs.lock().unwrap();
+    assert!(!specs[0]
+        .env
+        .iter()
+        .any(|(name, value)| name.starts_with("GIT_CONFIG_") || value == "safe.directory"));
+    assert!(!specs[0].mounts.iter().any(|mount| mount.target == "/work"));
 }

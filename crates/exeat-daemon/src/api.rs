@@ -627,7 +627,7 @@ fn launch(
     let proxy = format!("http://{}:{}", network.gateway, network.proxy_port);
     let control = format!("http://{}:{}", network.gateway, network.control_port);
     let ca_file = format!("/tmp/{NAME}-ca.crt");
-    let mut env: Vec<(String, String)> = guest_environment(
+    let mut guest = guest_environment(
         &ctx.policy,
         &ctx.session,
         &GuestEndpoints {
@@ -635,9 +635,13 @@ fn launch(
             ca_file: &ca_file,
             control_url: &control,
         },
-    )
-    .into_iter()
-    .collect();
+    );
+    if project.is_some() {
+        // The mount keeps the host owner on Docker; git as 65534 would refuse
+        // it as dubious ownership. Trust /work only.
+        exeat_core::add_git_safe_directory(&mut guest, PROJECT_TARGET);
+    }
+    let mut env: Vec<(String, String)> = guest.into_iter().collect();
     env.push(("HOME".into(), "/tmp".into()));
     env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
     if !body.model.is_empty() {

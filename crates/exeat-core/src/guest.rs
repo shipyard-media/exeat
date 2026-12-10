@@ -38,6 +38,25 @@ pub fn guest_environment(
     env
 }
 
+/// Trust one mounted directory for git through the environment, so git in
+/// the sandbox (uid 65534) works in a project folder owned by another uid.
+/// Docker shows a bind mount with the host owner, and git then refuses it
+/// with "detected dubious ownership". Only `dir` is trusted, not `*`: the
+/// rest of the guest keeps git's ownership check.
+///
+/// The entry is appended after any `GIT_CONFIG_COUNT` entries already in
+/// `env`. A count that is not a number is replaced, along with nothing
+/// else, since git would reject the whole set anyway.
+pub fn add_git_safe_directory(env: &mut BTreeMap<String, String>, dir: &str) {
+    let index = env
+        .get("GIT_CONFIG_COUNT")
+        .and_then(|count| count.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    env.insert(format!("GIT_CONFIG_KEY_{index}"), "safe.directory".into());
+    env.insert(format!("GIT_CONFIG_VALUE_{index}"), dir.into());
+    env.insert("GIT_CONFIG_COUNT".into(), (index + 1).to_string());
+}
+
 pub fn environment_contains_secret(
     env: &BTreeMap<String, String>,
     secrets: &[impl AsRef<str>],
@@ -56,6 +75,27 @@ pub fn environment_contains_secret(
 mod tests {
     use super::*;
     use crate::policy::load_policy_str;
+
+    #[test]
+    fn safe_directory_is_appended_to_existing_git_config() {
+        let mut env = BTreeMap::new();
+        add_git_safe_directory(&mut env, "/work");
+        assert_eq!(env["GIT_CONFIG_COUNT"], "1");
+        assert_eq!(env["GIT_CONFIG_KEY_0"], "safe.directory");
+        assert_eq!(env["GIT_CONFIG_VALUE_0"], "/work");
+
+        let mut env = BTreeMap::new();
+        env.insert("GIT_CONFIG_COUNT".to_string(), "2".to_string());
+        env.insert("GIT_CONFIG_KEY_0".to_string(), "core.pager".to_string());
+        env.insert("GIT_CONFIG_VALUE_0".to_string(), "cat".to_string());
+        env.insert("GIT_CONFIG_KEY_1".to_string(), "user.name".to_string());
+        env.insert("GIT_CONFIG_VALUE_1".to_string(), "agent".to_string());
+        add_git_safe_directory(&mut env, "/work");
+        assert_eq!(env["GIT_CONFIG_COUNT"], "3");
+        assert_eq!(env["GIT_CONFIG_KEY_2"], "safe.directory");
+        assert_eq!(env["GIT_CONFIG_VALUE_2"], "/work");
+        assert_eq!(env["GIT_CONFIG_KEY_0"], "core.pager");
+    }
 
     #[test]
     fn guest_env_has_placeholder_only() {
