@@ -400,18 +400,7 @@ fn start_session(
         target: format!("/run/{NAME}/ca.crt"),
         readonly: true,
     }];
-    if backend.name() == "container" {
-        let hosts = ctx.state_dir.join("hosts");
-        let _ = std::fs::write(
-            &hosts,
-            "203.0.113.10 host.docker.internal gateway.docker.internal host.containers.internal host.container.internal\n",
-        );
-        mounts.push(Mount {
-            source: hosts,
-            target: "/etc/hosts".into(),
-            readonly: true,
-        });
-    }
+    let command = wrap_command(&command);
     for mount in body.mounts {
         mounts.push(Mount {
             source: PathBuf::from(mount.source),
@@ -423,8 +412,35 @@ fn start_session(
         "sbx_{}",
         exeat_core::policy::random_token(4).unwrap_or_else(|_| "demo".into())
     );
+    let exit_file = ctx.state_dir.join(format!("{id}.exit"));
+    let _ = std::fs::write(&exit_file, b"");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&exit_file, std::fs::Permissions::from_mode(0o600));
+    }
+    mounts.push(Mount {
+        source: exit_file.clone(),
+        target: "/run/exeat/exit".into(),
+        readonly: false,
+    });
+    let sandbox_name = format!("{NAME}-{id}");
+    if backend.name() == "container" {
+        let hosts = ctx.state_dir.join("hosts");
+        let _ = std::fs::write(
+            &hosts,
+            format!(
+                "127.0.0.1 localhost {sandbox_name}\n203.0.113.10 host.docker.internal gateway.docker.internal host.containers.internal host.container.internal\n"
+            ),
+        );
+        mounts.push(Mount {
+            source: hosts,
+            target: "/etc/hosts".into(),
+            readonly: true,
+        });
+    }
     let spec = SandboxSpec {
-        name: format!("{NAME}-{id}"),
+        name: sandbox_name,
         image,
         network: network.name.clone(),
         dns: Some(network.gateway.clone()),
@@ -463,10 +479,13 @@ fn start_session(
     let wait_backend = Arc::clone(backend);
     let wait_id = id.clone();
     let wait_container = container_id.clone();
+    let exit_path = exit_file;
     thread::spawn(move || {
-        let code = wait_backend.wait(&wait_container).ok();
+        let waited = wait_backend.wait(&wait_container);
+        let _ = logs.kill();
         let _ = logs.wait();
-        mark_exited(&wait_ctx, &wait_id, code);
+        let code = resolve_exit(read_exit_file(&exit_path), waited.ok());
+        mark_exited(&wait_ctx, &wait_id, Some(code));
         let _ = wait_backend.remove(&wait_container);
     });
     json_response(
@@ -510,6 +529,23 @@ fn write_events<S: Write>(stream: &mut S, ctx: &Shared) -> std::io::Result<()> {
     Ok(())
 }
 
+pub fn wrap_command(command: &[String]) -> Vec<String> {
+    let script =
+        "code=0; \"$@\" || code=$?; printf '%s\\n' \"$code\" > /run/exeat/exit; exit \"$code\"";
+    let mut wrapped = vec!["sh".into(), "-c".into(), script.into(), "exeat-run".into()];
+    wrapped.extend(command.iter().cloned());
+    wrapped
+}
+
+pub fn resolve_exit(file_code: Option<i32>, runtime: Option<i32>) -> i32 {
+    file_code.or(runtime).unwrap_or(1)
+}
+
+fn read_exit_file(path: &std::path::Path) -> Option<i32> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.trim().parse().ok()
+}
+
 pub fn mark_exited(ctx: &Shared, id: &str, code: Option<i32>) {
     if let Some(record) = ctx.sandboxes.lock().expect("sandboxes").get_mut(id) {
         record.status = "exited".into();
@@ -518,5 +554,23 @@ pub fn mark_exited(ctx: &Shared, id: &str, code: Option<i32>) {
     let mut active = ctx.active_sandbox.lock().expect("sandbox");
     if active.as_deref() == Some(id) {
         *active = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_exit_status_is_a_failure() {
+        assert_eq!(resolve_exit(Some(3), None), 3);
+        assert_eq!(resolve_exit(Some(0), Some(9)), 0);
+        assert_eq!(resolve_exit(None, Some(0)), 0);
+        assert_eq!(resolve_exit(None, None), 1);
+        let wrapped = wrap_command(&["sh".into(), "-c".into(), "exit 3".into()]);
+        assert_eq!(wrapped[0], "sh");
+        assert!(wrapped[2].contains("/run/exeat/exit"));
+        assert_eq!(wrapped[4], "sh");
+        assert_eq!(wrapped[6], "exit 3");
     }
 }
