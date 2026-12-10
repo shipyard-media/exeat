@@ -33,9 +33,9 @@ There is no `--add-host`. The agent bind-mounts an `/etc/hosts` that pins `host.
 
 `container run --mount type=bind` rejects a file. The hosts file and the CA certificate are mounted with `-v source:target:ro`.
 
-Apple container creates the host side of an `--internal` network, `bridge100` at `192.168.220.1`, only after a container is attached. The daemon starts the forwarder first, then waits up to 30 seconds for that address before it binds the channel. Binding earlier fails with `os error 49`.
+Apple container creates the host side of an `--internal` network, a `bridgeN` interface at `192.168.220.1`, only after a container is attached. The number is not fixed: it is `bridge100` when this is the first vmnet network up, and `bridge101` or higher when the `default` network or another VM got there first, or after a reboot. The daemon starts the forwarder first, then waits up to 30 seconds for that address before it binds the channel. Binding earlier fails with `os error 49`.
 
-The forwarder and the agent are separate VMs on this network. The forwarder dials `192.168.220.1:17332` with the same `EXEAT1 <token>` preamble the Docker Desktop channel uses. The port is fixed so the pf anchor can name it. The token is only in the forwarder's environment. The agent's `HTTP_PROXY`, `HTTPS_PROXY`, and `--dns` point at the forwarder's address on that network (ports 3128, 3129, and 53). The approval API stays on `127.0.0.1` and the Unix socket. Guest kernels are booted with `ipv6.disable=1`. The network is not given an IPv6 prefix. Link-local `fe80::` can still appear on the bridge, and that is what the interface-wide inet6 block is for.
+The forwarder and the agent are separate VMs on this network. The forwarder dials `192.168.220.1:17332` with the same `EXEAT1 <token>` preamble the Docker Desktop channel uses. The port is fixed so the pf anchor can name it. The token is only in the forwarder's environment, and it reaches `container run` through a 0600 `--env-file` that is deleted as soon as the container starts, so `ps` never shows it. The agent's `HTTP_PROXY`, `HTTPS_PROXY`, and `--dns` point at the forwarder's address on that network (ports 3128, 3129, and 53). The approval API stays on `127.0.0.1` and the Unix socket. Guest kernels are booted with `--kernel-arg ipv6.disable=1` (the flag is in 1.4.1 through 1.7.1; an older CLI that rejects it is retried without it and the daemon warns). The agent's wrapper checks `/proc/sys/net/ipv6` and reports IPv6 that is still on; the warning shows in `/v1/health` and the menu. The network is not given an IPv6 prefix. Link-local `fe80::` can still appear on the bridge, and that is what the interface-wide inet6 block is for.
 
 `container system dns create --localhost` is not used. That command redirects one address to every loopback port on the Mac, for every container.
 
@@ -57,9 +57,35 @@ The agent is `--user 65534:65534 --cap-drop ALL --read-only`. The forwarder is `
 2. **Public TCP when the Mac NATs the subnet.** [apple/container issue 2062](https://github.com/apple/container/issues/2062) is open and the fix is not in 1.7.1. If `net.inet.ip.forwarding` is 1 and a broad pf NAT rule covers the subnet, a literal public IP can leave. DNS still points at the forwarder, which does not recurse.
 3. **IPv6.** The runtime can assign an address even when no prefix was requested. This build requests `fd00:ea71::/64` and the anchor drops it.
 
-`sudo exeat setup-firewall` writes `/etc/pf.anchors/exeat`, adds `anchor "exeat"` to `/etc/pf.conf`, and loads it. It looks up the interface that has `192.168.220.1` and adds `block drop on <that interface> inet6 all` in both directions, which covers link-local `fe80::` as well as any ULA. The IPv4 rules still allow only TCP `17332` to the gateway and drop forwarding off `192.168.220.0/24`. If the bridge does not exist yet, the command refuses to call the anchor complete. Start a container, then run it again. An older anchor file that lacks `inet6 all` is stale: `exeat doctor` says so, and auto-select stays on Docker until you rerun setup. The daemon also tries `sudo -n` to reload the rule once the bridge appears. `sudo exeat remove-firewall` removes the anchor. Installing `container` turns on `net.inet.ip.forwarding` and `net.inet6.ip6.forwarding`. Doctor mentions that. Once the anchor is active the note is informational. Firewall drops that show up in the kernel log (`exeat-drop:` or `pflog`) are copied into the audit when `dmesg -W` can be read.
+`sudo exeat setup-firewall` looks up the interface that holds `192.168.220.1` and writes `/etc/pf.anchors/exeat`:
 
-Per-container VMs are the part that is stronger than Docker: the forwarder cannot route for the agent, and a process in the agent is not in the forwarder's network namespace. Dropped packets are not copied into the audit log. Reading them would require the daemon to hold root or `CAP_NET_ADMIN` for the life of the process. See `SECURITY.md`.
+```
+pass in quick inet proto tcp from 192.168.220.0/24 to 192.168.220.1 port 17332 flags S/SA keep state
+block drop log quick inet from 192.168.220.0/24 to 192.168.220.1
+block drop log quick inet from 192.168.220.0/24 to ! 192.168.220.0/24
+block drop log quick inet6 from fd00:ea71::/64 to any
+block drop log quick inet6 from any to fd00:ea71::/64
+block drop in log quick on bridge100 inet6 all
+block drop out log quick on bridge100 inet6 all
+```
+
+The last two lines cover link-local `fe80::` and any ULA on that bridge. pf.conf(5) wants action, direction, then `log`; the first build put `log` first and pf rejected the file. Before anything is written, the anchor and the merged `/etc/pf.conf` are parsed with `pfctl -nf`. A parse error stops the command with pfctl's message and leaves `/etc/pf.conf` alone. `exeat setup-firewall --print [--iface bridge101]` and `--print-conf` print both files without root.
+
+`anchor "exeat"` is inserted in `/etc/pf.conf` just above Apple's `anchor "com.apple/*"`, after the `nat-anchor` and `rdr-anchor` lines, so every exeat `quick` rule is evaluated before any `pass quick` in Apple's anchors or the main ruleset. The `load anchor` line goes at the end. Then the command reloads pf.conf, loads the anchor, enables pf with a reference (`pfctl -E`), and records the boot time and the rules pfctl shows in `/Library/Application Support/exeat/pf.status`.
+
+The anchor counts as active only when pf is enabled (`pfctl -s info`). pf starts disabled after a reboot unless something enables it, so when a normal user cannot run `pfctl -s info`, a status file from an earlier boot counts as inactive and auto-select stays on Docker until you run setup again. `exeat doctor` names the reason, and runs the same `pfctl -nf` parse check (reported as skipped when pfctl wants root even to parse).
+
+The inet6 rule is read from rule lines only; a comment or the `# exeat-inet6-interface:` marker never counts, and both directions must name the same interface. Each time the daemon starts the apple backend it compares the live bridge with that interface. When they differ it tries `sudo -n exeat setup-firewall` (which works only with a sudoers entry for that exact command), then prints what is wrong and waits `EXEAT_PF_WAIT_SECS` seconds, 60 by default when the backend was auto-selected, for you to run `sudo exeat setup-firewall` in another terminal. If the bridge is still uncovered, an auto-selected apple backend tears down and falls back to Docker; `--backend apple` keeps going and reports the gap in `/v1/health` and the menu.
+
+`sudo exeat remove-firewall` removes the anchor and the pf.conf lines. Installing `container` turns on `net.inet.ip.forwarding` and `net.inet6.ip6.forwarding`. Doctor mentions that; once the anchor is active it says this is expected.
+
+Every block rule has `log`. When `sudo -n -l /usr/sbin/tcpdump -n -e -l -i pflog0` succeeds (root, or a sudoers entry), the daemon follows pflog0, keeps lines from the `exeat` ruleset or the sandbox subnet, and writes one `firewall` audit event per source, destination, and port per 30 seconds. Without that entry nothing is started, so the daemon never waits on a password, and drops stay enforced but unaudited. The follower gets SIGTERM when the daemon stops.
+
+Per-container VMs are the part that is stronger than Docker: the forwarder cannot route for the agent, and a process in the agent is not in the forwarder's network namespace. See `SECURITY.md`.
+
+## Exit codes and logs
+
+`container inspect` in 1.7.1 has no exit code. The agent runs under a small `sh` wrapper that writes `ipv6=off|on` and `exit=<code>` to a status file mounted from a per-sandbox directory, and exits with the same code. A signal death is 128+n. `exeat run` exits with that code; with no status it reports the exit as unknown and exits 1. The daemon polls `container inspect` until the state is `stopped`, with no time limit. `container logs -f` never exits on its own, so three seconds after the stop it is killed and reaped, and anything it had not written yet is copied from `container logs` before the session is marked exited.
 
 ## Ollama
 
@@ -72,8 +98,10 @@ brew install container
 container system kernel set --recommended
 container system start
 container system status
+exeat setup-firewall --print --iface bridge100 > /tmp/exeat.anchor && sudo pfctl -nvf /tmp/exeat.anchor
 sudo exeat setup-firewall
 sudo pfctl -a exeat -sr
+sudo pfctl -s info | grep Status
 
 EXEAT_APPLE_INTEGRATION=1 cargo test -p exeat-daemon --test apple_integration -- --ignored --nocapture
 ```

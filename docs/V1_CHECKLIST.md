@@ -30,7 +30,10 @@ Packaging items below are **done** in this tree. They stay inert until the owner
 | `exeat doctor` reports loose socket and secrets modes | done | Mode `0600` / `0700` is the access control on the local API. Docker Desktop 4.25+ is named in the docker line |
 | Signed, notarized DMG | done | Identity is `Developer ID Application: Todd Williams (5JJZ666ZG4)`. `scripts/build-dmg.sh` signs when that identity is in the keychain and notarizes with the `exeat-notary` profile. No installer package. The tag is not cut |
 | Vulnerability reports | done | GitHub private vulnerability reporting on toddw/exeat. No email address. `SECURITY.md` is the threat model |
-| Apple `container` backend | done in tree, unproven on a Mac | Default only when `container system status` succeeds and the pf anchor from `sudo exeat setup-firewall` is active. Otherwise Docker. The ignored test checks a host port and a public IP |
+| Apple `container` backend | done in tree, audited on a Mac, fixes not yet re-run there | Default only when `container system status` succeeds, pf is enabled, and the anchor's inet6 block names the live bridge. A stale bridge falls back to Docker. The ignored test checks a host port, a public IP, and IPv6 link-local to the Mac |
+| pf rule syntax | done | `setup-firewall` runs `pfctl -nf` before changing anything; a unit test checks pf.conf(5) token order; macOS CI parses `--print` and `--print-conf` with `sudo pfctl -nvf` |
+| Exit codes and logs on Apple container | done in tree | Status file from the run wrapper, 128+n for signals, `exeat run` exits with it. The log follower is reaped and its missed tail recovered |
+| Firewall and DNS audit lines | done in tree | One event per key per 30 s with the sandbox id. pflog needs a passwordless `sudo -n -l` for tcpdump |
 | Podman firewall | needs owner | Best-effort. The rules assume Docker's `DOCKER-USER` chain |
 
 ## Trust the install
@@ -64,7 +67,7 @@ Packaging items below are **done** in this tree. They stay inert until the owner
 | README: one-line pitch, 60-second quickstart, diagram, threat-model link | done | |
 | `CHANGELOG.md`, `CONTRIBUTING.md`, GitHub issue templates | done | |
 | Static `site/` for exeat.dev, Workers static assets, no framework | done | GitHub link is github.com/toddw/exeat. Author is "a software engineer". `site/wrangler.jsonc` is assets-only |
-| Menu-bar app polish beyond what `docs/MAC_APP.md` already verified on a Mac | needs owner | This environment cannot run SwiftUI |
+| Menu-bar app polish beyond what `docs/MAC_APP.md` already verified on a Mac | needs owner | This environment cannot run SwiftUI. Notifications and the menu bar image were rewritten after the Mac audit and are uncompiled |
 
 ## Tests and CI
 
@@ -72,7 +75,7 @@ Packaging items below are **done** in this tree. They stay inert until the owner
 | --- | --- | --- |
 | `cargo test --workspace` and `apps/mac` `swift test` | done | Rust tests include the Apple container shim and the Ollama proxy check. The real Apple container test is ignored. Containment tests skip when Docker is absent |
 | Tests for doctor, init, the run-error hints, and the TCP channel with firewalls off | done | `EXEAT_CHANNEL=tcp` is the Linux stand-in for "sockets do not pass through" |
-| GitHub Actions: fmt, clippy, tests on Linux and macOS, Swift test | done | Workflows are inert until the repo is on GitHub |
+| GitHub Actions: fmt, clippy, tests on Linux and macOS, Swift test, pf parse on macOS | done | Workflows are inert until the repo is on GitHub |
 | Mac app DMG script signs with the Developer ID above and notarizes with `exeat-notary` | done | Also signs the `exeat` binary inside the bundle. Cannot be executed on Linux. `docs/RELEASING.md` |
 | A release that has actually been cut and installed on a clean Mac | needs owner | Changelog date is TBD. Do not tag until the notarized DMG exists |
 
