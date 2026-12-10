@@ -50,7 +50,7 @@ The sandbox has no useful route except the proxy. On Linux the proxy listens on 
 
 ## Mac app
 
-`apps/mac` is a SwiftUI menu-bar client under the MIT license. It watches `~/.exeat/exeat.sock` and shows sessions, the decision feed, and approval cards. The core stays Apache-2.0. `docs/MAC_APP.md` is how to build it. `scripts/build-dmg.sh` makes an unsigned disk image and signs it when `EXEAT_SIGN_IDENTITY` is set.
+`apps/mac` is a SwiftUI menu-bar client under the MIT license. It watches `~/.exeat/exeat.sock` and shows sessions, the decision feed, and approval cards. The core stays Apache-2.0. `docs/MAC_APP.md` is how to build it. `scripts/build-dmg.sh` builds the disk image. On a Mac whose keychain has `Developer ID Application: Todd Williams (5JJZ666ZG4)`, it signs the app and the `exeat` binary inside it, then notarizes with the `exeat-notary` keychain profile. `docs/RELEASING.md` is the release procedure. Source: [github.com/toddw/exeat](https://github.com/toddw/exeat).
 
 ## Develop
 

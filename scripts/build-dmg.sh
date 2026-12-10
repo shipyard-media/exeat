@@ -1,8 +1,12 @@
 #!/bin/sh
-# Build an unsigned Exeat.app disk image on macOS.
-# Set EXEAT_SIGN_IDENTITY to a Developer ID Application identity to sign.
-# Set EXEAT_NOTARY_PROFILE to a notarytool keychain profile to notarize.
+# Build Exeat.app and a disk image on macOS. There is no installer package.
+# When the keychain has the Developer ID Application identity below, the
+# script signs the CLI, the app executable, the bundle, and the DMG with
+# the hardened runtime and a secure timestamp, then notarizes with
+# `xcrun notarytool submit --keychain-profile ${EXEAT_NOTARY_PROFILE:-exeat-notary}`.
 set -eu
+
+DEFAULT_ID="Developer ID Application: Todd Williams (5JJZ666ZG4)"
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -13,6 +17,7 @@ if [ "$(uname -s)" != "Darwin" ]; then
 fi
 
 "$ROOT/scripts/build-xcframework.sh"
+cargo build --release -p exeat-cli --manifest-path "$ROOT/Cargo.toml"
 cd "$ROOT/apps/mac"
 swift build -c release --product ExeatApp
 cd "$ROOT"
@@ -28,7 +33,8 @@ APP="$STAGE/Exeat.app"
 rm -rf "$STAGE"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/ExeatApp"
-chmod 755 "$APP/Contents/MacOS/ExeatApp"
+cp "$ROOT/target/release/exeat" "$APP/Contents/MacOS/exeat"
+chmod 755 "$APP/Contents/MacOS/ExeatApp" "$APP/Contents/MacOS/exeat"
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -58,21 +64,37 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 </plist>
 EOF
 
-if [ -n "${EXEAT_SIGN_IDENTITY:-}" ]; then
-  codesign --force --options runtime --timestamp \
-    --sign "$EXEAT_SIGN_IDENTITY" "$APP"
-  echo "exeat: signed with ${EXEAT_SIGN_IDENTITY}"
-else
-  echo "exeat: unsigned. Set EXEAT_SIGN_IDENTITY to sign with a Developer ID."
+identity="${EXEAT_SIGN_IDENTITY:-}"
+if [ -z "$identity" ]; then
+  if security find-identity -p codesigning -v 2>/dev/null | grep -F "$DEFAULT_ID" >/dev/null; then
+    identity="$DEFAULT_ID"
+  fi
 fi
 
 DMG="$ROOT/dist/Exeat-0.1.0.dmg"
 rm -f "$DMG"
-hdiutil create -volname Exeat -srcfolder "$STAGE" -ov -format UDZO "$DMG"
-echo "exeat: wrote ${DMG}"
 
-if [ -n "${EXEAT_NOTARY_PROFILE:-}" ]; then
-  xcrun notarytool submit "$DMG" --keychain-profile "$EXEAT_NOTARY_PROFILE" --wait
-  xcrun stapler staple "$DMG"
-  echo "exeat: notarized"
+if [ -n "$identity" ]; then
+  # Inside out: the nested binaries, then the bundle.
+  codesign --force --options runtime --timestamp --sign "$identity" \
+    "$APP/Contents/MacOS/exeat"
+  codesign --force --options runtime --timestamp --sign "$identity" \
+    "$APP/Contents/MacOS/ExeatApp"
+  codesign --force --options runtime --timestamp --sign "$identity" "$APP"
+  echo "exeat: signed with ${identity}"
+  hdiutil create -volname Exeat -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+  codesign --force --timestamp --sign "$identity" "$DMG"
+  profile="${EXEAT_NOTARY_PROFILE:-exeat-notary}"
+  if xcrun notarytool history --keychain-profile "$profile" >/dev/null 2>&1; then
+    xcrun notarytool submit "$DMG" --keychain-profile "$profile" --wait
+    xcrun stapler staple "$DMG"
+    echo "exeat: notarized with ${profile}"
+  else
+    echo "exeat: signed, not notarized. The keychain profile ${profile} is missing."
+    echo "exeat: see docs/RELEASING.md for store-credentials."
+  fi
+else
+  echo "exeat: unsigned. ${DEFAULT_ID} is not in the keychain."
+  hdiutil create -volname Exeat -srcfolder "$STAGE" -ov -format UDZO "$DMG"
 fi
+echo "exeat: wrote ${DMG}"

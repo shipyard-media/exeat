@@ -1,5 +1,16 @@
 name: Release
 
+# Signing is optional. The job skips codesign and notarization when these
+# repository secrets are unset:
+#   APPLE_CERTIFICATE_P12_BASE64  Developer ID Application .p12, base64
+#   APPLE_CERTIFICATE_PASSWORD    password for that .p12
+#   APPLE_KEYCHAIN_PASSWORD       temporary keychain password for the runner
+#   APPLE_ID                      Apple ID used with notarytool
+#   APPLE_APP_PASSWORD            app-specific password for that Apple ID
+# The team ID is 5JJZ666ZG4. There is no Developer ID Installer certificate;
+# the Mac artifact is a signed DMG, not a pkg.
+# The local path, including the one-time notary keychain profile, is docs/RELEASING.md.
+
 on:
   push:
     tags: ["v*"]
@@ -37,6 +48,27 @@ jobs:
           printf '[target.aarch64-unknown-linux-gnu]\nlinker = "aarch64-linux-gnu-gcc"\n' >> .cargo/config.toml
       - name: build
         run: cargo build --release --target ${{ matrix.target }} -p exeat-cli
+      - name: Sign the macOS binary when the certificate secret is set
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_KEYCHAIN_PASSWORD: ${{ secrets.APPLE_KEYCHAIN_PASSWORD }}
+        run: |
+          if [ -z "${APPLE_CERTIFICATE_P12_BASE64}" ] || [ -z "${APPLE_CERTIFICATE_PASSWORD}" ] || [ -z "${APPLE_KEYCHAIN_PASSWORD}" ]; then
+            echo "Apple certificate secrets are unset. Skipping codesign."
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/exeat.keychain-db"
+          echo "$APPLE_CERTIFICATE_P12_BASE64" | base64 -d > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$APPLE_KEYCHAIN_PASSWORD" "$keychain"
+          security default-keychain -s "$keychain"
+          security unlock-keychain -p "$APPLE_KEYCHAIN_PASSWORD" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$APPLE_KEYCHAIN_PASSWORD" "$keychain"
+          codesign --force --options runtime --timestamp \
+            --sign "Developer ID Application: Todd Williams (5JJZ666ZG4)" \
+            "target/${{ matrix.target }}/release/exeat"
       - name: package
         run: |
           tag="${GITHUB_REF_NAME}"
@@ -56,9 +88,58 @@ jobs:
             exeat-*.tar.gz
             exeat-*.sha256
 
+  dmg:
+    name: dmg
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Import the Developer ID certificate when the secret is set
+        id: sign
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_KEYCHAIN_PASSWORD: ${{ secrets.APPLE_KEYCHAIN_PASSWORD }}
+        run: |
+          if [ -z "${APPLE_CERTIFICATE_P12_BASE64}" ] || [ -z "${APPLE_CERTIFICATE_PASSWORD}" ] || [ -z "${APPLE_KEYCHAIN_PASSWORD}" ]; then
+            echo "Apple certificate secrets are unset. The DMG will be unsigned."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/exeat.keychain-db"
+          echo "$APPLE_CERTIFICATE_P12_BASE64" | base64 -d > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$APPLE_KEYCHAIN_PASSWORD" "$keychain"
+          security default-keychain -s "$keychain"
+          security unlock-keychain -p "$APPLE_KEYCHAIN_PASSWORD" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$APPLE_KEYCHAIN_PASSWORD" "$keychain"
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+      - name: Store notary credentials when those secrets are set
+        if: steps.sign.outputs.enabled == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          if [ -z "${APPLE_ID}" ] || [ -z "${APPLE_APP_PASSWORD}" ]; then
+            echo "APPLE_ID or APPLE_APP_PASSWORD is unset. Skipping notarization."
+            exit 0
+          fi
+          xcrun notarytool store-credentials exeat-notary \
+            --apple-id "$APPLE_ID" \
+            --team-id 5JJZ666ZG4 \
+            --password "$APPLE_APP_PASSWORD"
+      - name: Build the disk image
+        run: sh scripts/build-dmg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Exeat-dmg
+          path: dist/Exeat-0.1.0.dmg
+
   publish:
     name: publish
-    needs: build
+    needs: [build, dmg]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -71,9 +152,13 @@ jobs:
           # Each job wrote "hash  filename". One file, stable order.
           cat *.sha256 | sort -k2 > SHA256SUMS
           rm -f *.sha256
+          if [ -f Exeat-0.1.0.dmg ]; then
+            sha256sum Exeat-0.1.0.dmg >> SHA256SUMS
+          fi
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/*.tar.gz
+            dist/*.dmg
             dist/SHA256SUMS
           generate_release_notes: true

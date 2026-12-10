@@ -28,8 +28,8 @@ Packaging items below are **done** in this tree. They stay inert until the owner
 | Container hardening (cap drop, no engine socket, read-only, no secrets mounts) | done | Docker backend |
 | Linux host-bridge firewall and Docker Desktop proxy-container mode | done | Desktop 4.25 failed the Unix-socket design. The TCP channel above replaces it. Linux host-bridge is unchanged |
 | `exeat doctor` reports loose socket and secrets modes | done | Mode `0600` / `0700` is the access control on the local API. Docker Desktop 4.25+ is named in the docker line |
-| Signed, notarized binaries and a reproducible-build claim | needs owner | Apple Developer ID, notarization credentials, and whether release binaries are signed at all |
-| Third-party security review or a vulnerability reporting mailbox | needs owner | `SECURITY.md` asks for a bypass description. There is no security contact address |
+| Signed, notarized DMG | done | Identity is `Developer ID Application: Todd Williams (5JJZ666ZG4)`. `scripts/build-dmg.sh` signs when that identity is in the keychain and notarizes with the `exeat-notary` profile. No installer package. The tag is not cut |
+| Vulnerability reports | done | GitHub private vulnerability reporting on toddw/exeat. No email address. `SECURITY.md` is the threat model |
 | Apple `container` backend and Podman firewall treated as supported | needs owner | Both are implemented and unproven. V1 should keep calling them experimental |
 
 ## Trust the install
@@ -37,11 +37,11 @@ Packaging items below are **done** in this tree. They stay inert until the owner
 | Item | Status | Notes |
 | --- | --- | --- |
 | Apache-2.0 core, MIT Mac app, copyright "a software engineer" | done | No employer in the license headers |
-| `install.sh` verifies a published checksum before it copies the binary | done | Default repo is `exeat/exeat`. Change `EXEAT_REPO` when the real GitHub path exists |
-| Tag-triggered release workflow, four targets, `SHA256SUMS` | done | macOS arm64 and x86_64, Linux x86_64 and arm64. Runs when the repo is on GitHub Actions |
-| Homebrew formula template | done | Checksums are `REPLACE_ON_RELEASE` until the first tag |
-| Which registries to publish to (crates.io, a Homebrew tap, GitHub Releases only) | needs owner | Workspace `publish = false`. V1 can be GitHub Releases plus the install script |
-| Publishing the git repo off Origin, and the domain `exeat.dev` | needs owner | Workflows and the site assume `github.com/exeat/exeat` and `exeat.dev` |
+| `install.sh` verifies a published checksum before it copies the binary | done | Default repo is `toddw/exeat`. `EXEAT_REPO` still overrides it |
+| Tag-triggered release workflow, four targets, `SHA256SUMS`, optional Apple signing | done | macOS arm64 and x86_64, Linux x86_64 and arm64, plus a DMG. Signing secrets are skipped when unset. `docs/RELEASING.md` |
+| Homebrew formula | done | Tap `toddw/homebrew-exeat`, install `brew install toddw/exeat/exeat`. Checksums stay `REPLACE_ON_RELEASE` until the tag |
+| Registries | done | GitHub Releases and the Homebrew tap. crates.io stays `publish = false` |
+| Publishing github.com/toddw/exeat and exeat.dev | needs owner | The URLs are set. The first push that includes `.github/workflows` needs SSH because the token has no `workflow` scope. The tag is not created |
 
 ## Install and first run
 
@@ -62,7 +62,7 @@ Packaging items below are **done** in this tree. They stay inert until the owner
 | `SECURITY.md`, API, architecture, Mac app, Docker Desktop, Apple container notes | done | Honest about untested backends |
 | README: one-line pitch, 60-second quickstart, diagram, threat-model link | done | |
 | `CHANGELOG.md`, `CONTRIBUTING.md`, GitHub issue templates | done | |
-| Static `site/` for exeat.dev, Workers static assets, no framework | done | GitHub link is a placeholder. Author is "a software engineer". `site/wrangler.jsonc` is assets-only |
+| Static `site/` for exeat.dev, Workers static assets, no framework | done | GitHub link is github.com/toddw/exeat. Author is "a software engineer". `site/wrangler.jsonc` is assets-only |
 | Menu-bar app polish beyond what `docs/MAC_APP.md` already verified on a Mac | needs owner | This environment cannot run SwiftUI |
 
 ## Tests and CI
@@ -72,8 +72,8 @@ Packaging items below are **done** in this tree. They stay inert until the owner
 | `cargo test --workspace` and `apps/mac` `swift test` | done | 36 Rust tests after the TCP channel and doctor tests. 4 Swift tests. Containment tests skip when Docker is absent |
 | Tests for doctor, init, the run-error hints, and the TCP channel with firewalls off | done | `EXEAT_CHANNEL=tcp` is the Linux stand-in for "sockets do not pass through" |
 | GitHub Actions: fmt, clippy, tests on Linux and macOS, Swift test | done | Workflows are inert until the repo is on GitHub |
-| Mac app DMG script, unsigned by default, signing and `notarytool` when env vars are set | done | `scripts/build-dmg.sh`. Cannot be executed here. `EXEAT_SIGN_IDENTITY` and `EXEAT_NOTARY_PROFILE` |
-| A release that has actually been cut and installed on a clean Mac | needs owner | Tag `v0.1.0` after the owner decides the GitHub repo |
+| Mac app DMG script signs with the Developer ID above and notarizes with `exeat-notary` | done | Also signs the `exeat` binary inside the bundle. Cannot be executed on Linux. `docs/RELEASING.md` |
+| A release that has actually been cut and installed on a clean Mac | needs owner | Changelog date is TBD. Do not tag until the notarized DMG exists |
 
 ## V1 is not
 

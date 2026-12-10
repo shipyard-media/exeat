@@ -12,7 +12,7 @@ exeat is a sandbox for a coding agent, not a claim that the host is safe from a 
 - **The sandbox cannot approve itself.** Approve and deny are served on `127.0.0.1` and the Unix socket. The control port reachable from the container can only create an approval and wait.
 - **Container hardening on Docker.** The sandbox is not privileged, drops all capabilities, sets `no-new-privileges`, gets a pid and memory limit, and has a read-only root. The engine socket and the secret file are rejected as mounts. IPv6 inside the container is turned off when the runtime accepts that sysctl.
 - **Firewall, Linux.** For each sandbox network the daemon inserts `iptables` rules (waiting at most two seconds for the xtables lock) that drop forwarded traffic from the sandbox subnet and drop traffic from that subnet to the host except the proxy, the control port, and DNS. If those rules cannot be installed, the daemon exits and does not start a sandbox.
-- **Firewall, Docker Desktop.** The bridge address is not on the Mac, and the Mac has no iptables. The agent joins an internal network whose only peer is a forwarder container. The forwarder has one interface, so it cannot route. It copies TCP to the host daemon over Unix sockets and relays DNS the same way. The host daemon still does allow, deny, ask, key injection, and the JSONL log. When the Mac has no iptables, the daemon installs the same subnet drop inside the Docker VM (a short-lived privileged container runs the VM's iptables). The agent container is never privileged. See `docs/DOCKER_DESKTOP.md`.
+- **Firewall, Docker Desktop.** The agent joins only an internal network. A forwarder on that network also joins a normal network so it can dial `host.docker.internal` on the Mac. Forwarding is off and the forwarder has no `NET_ADMIN`, so it cannot route. Each connection begins with a session token that is not placed in the agent. Linux dockerd still uses a Unix-socket mount instead of that dial. The daemon on the host still does allow, deny, ask, key injection, and the JSONL log. A helper image installs iptables inside the Docker VM when the kernel accepts it. The agent container is never privileged. See `docs/DOCKER_DESKTOP.md`.
 - **DNS.** The sandbox is pointed at a resolver that answers every name with TEST-NET `203.0.113.10` and does not recurse. Direct use of that address is dropped. Queries are audited as `deny` on the `dns` channel. In proxy-container mode the forwarder relays the query to that resolver; it does not answer from its own policy.
 
 ## Known limitations
@@ -35,4 +35,6 @@ These are real gaps. They are not blocked by the current code.
 
 ## Reporting
 
-This is an early codebase. If you find a bypass, describe the request the sandbox can make and where the secret or the packet ends up. Do not include a live key in the report.
+Report a vulnerability through GitHub private vulnerability reporting on [toddw/exeat](https://github.com/toddw/exeat/security): open the Security tab and choose Report a vulnerability. Do not open a public issue, and do not send the report to an email address.
+
+Describe the request the sandbox can make and where the secret or the packet ends up. Do not include a live key. The gaps already known are the list above.

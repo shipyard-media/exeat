@@ -13,3 +13,5 @@ edition = "2021"
 license = "Apache-2.0"
 publish = false
 authors = ["a software engineer"]
+repository = "https://github.com/toddw/exeat"
+homepage = "https://exeat.dev"
