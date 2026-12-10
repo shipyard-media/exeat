@@ -94,6 +94,9 @@ fn answer_stream(
 
 pub fn record_and_answer(audit: &AuditLog, session: &str, query: &[u8]) -> Vec<u8> {
     let name = qname(query).unwrap_or_else(|| "-".into());
+    if skip_dns_audit(&name) {
+        return sink_a(query);
+    }
     let mut event = AuditEvent::new(
         session,
         "deny",
@@ -103,6 +106,14 @@ pub fn record_and_answer(audit: &AuditLog, session: &str, query: &[u8]) -> Vec<u
     event.host = Some(name);
     audit.record(&event);
     sink_a(query)
+}
+
+fn skip_dns_audit(name: &str) -> bool {
+    let name = name.trim_end_matches('.');
+    name.is_empty()
+        || name.eq_ignore_ascii_case("localhost")
+        || !name.contains('.')
+        || name.to_ascii_lowercase().ends_with(".local")
 }
 
 fn qname(packet: &[u8]) -> Option<String> {

@@ -235,6 +235,25 @@ impl Firewall {
     }
 
     fn insert(&mut self, table: &str, chain: &str, spec: &[&str]) -> Result<()> {
+        self.insert_raw(table, chain, spec)?;
+        if spec.len() >= 2 && spec[spec.len() - 2] == "-j" && spec[spec.len() - 1] == "DROP" {
+            let mut logged = spec[..spec.len() - 2].to_vec();
+            logged.extend_from_slice(&[
+                "-j",
+                "LOG",
+                "--log-prefix",
+                "exeat-drop: ",
+                "--log-level",
+                "4",
+            ]);
+            if self.insert_raw(table, chain, &logged).is_err() {
+                eprintln!("exeat: iptables LOG is unavailable; drops stay enforced and are not copied to the audit");
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_raw(&mut self, table: &str, chain: &str, spec: &[&str]) -> Result<()> {
         let mut args = vec!["-t", table, "-I", chain, "1"];
         args.extend_from_slice(spec);
         self.run(&args)
@@ -295,6 +314,80 @@ fn iptables_bin() -> String {
     } else {
         "iptables".to_string()
     }
+}
+
+pub fn parse_drop_line(line: &str) -> Option<(String, String, String)> {
+    if !line.contains("exeat-drop:")
+        && !line.contains("pflog")
+        && !line.contains("rule ")
+        && !line.contains("SRC=")
+        && !line.contains(" > ")
+    {
+        return None;
+    }
+    if line.contains("SRC=") && line.contains("DST=") {
+        let src = field(line, "SRC=")?;
+        let dst = field(line, "DST=")?;
+        let port = field(line, "DPT=").unwrap_or_else(|| "-".into());
+        return Some((src, dst, port));
+    }
+    None
+}
+
+fn field(line: &str, key: &str) -> Option<String> {
+    let rest = line.split(key).nth(1)?;
+    Some(
+        rest.split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(':')
+            .to_string(),
+    )
+}
+
+pub fn spawn_drop_audit(
+    audit: std::sync::Arc<crate::auditlog::AuditLog>,
+    session: String,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let mut command = Command::new("dmesg");
+        command.args(["-W"]);
+        if !is_root() {
+            let mut sudo = Command::new("sudo");
+            sudo.arg("-n").arg("dmesg").arg("-W");
+            command = sudo;
+        }
+        let Ok(mut child) = command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let Some(stdout) = child.stdout.take() else {
+            return;
+        };
+        let reader = std::io::BufReader::new(stdout);
+        for line in std::io::BufRead::lines(reader) {
+            if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let Ok(line) = line else { break };
+            if let Some((src, dst, port)) = parse_drop_line(&line) {
+                let mut event = exeat_core::AuditEvent::new(
+                    &session,
+                    "deny",
+                    format!("firewall dropped {src} -> {dst}:{port}"),
+                    "firewall",
+                );
+                event.host = Some(dst);
+                audit.record(&event);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    });
 }
 
 pub fn iptables_present() -> bool {
@@ -434,6 +527,35 @@ impl VmFirewall {
     }
 
     fn insert(&mut self, table: &str, chain: &str, spec: &[&str]) -> Result<()> {
+        self.insert_raw(table, chain, spec)?;
+        if spec.len() >= 2 && spec[spec.len() - 2] == "-j" && spec[spec.len() - 1] == "DROP" {
+            let mut logged: Vec<String> = spec[..spec.len() - 2]
+                .iter()
+                .map(|part| (*part).to_string())
+                .collect();
+            for part in [
+                "-j",
+                "LOG",
+                "--log-prefix",
+                "exeat-drop: ",
+                "--log-level",
+                "4",
+            ] {
+                logged.push(part.into());
+            }
+            if self.insert_owned(table, chain, &logged).is_err() {
+                eprintln!("exeat: iptables LOG is unavailable; drops stay enforced and are not copied to the audit");
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_raw(&mut self, table: &str, chain: &str, spec: &[&str]) -> Result<()> {
+        let owned: Vec<String> = spec.iter().map(|part| (*part).to_string()).collect();
+        self.insert_owned(table, chain, &owned)
+    }
+
+    fn insert_owned(&mut self, table: &str, chain: &str, spec: &[String]) -> Result<()> {
         let mut args = vec![
             "-t".to_string(),
             table.into(),
@@ -441,11 +563,11 @@ impl VmFirewall {
             chain.into(),
             "1".into(),
         ];
-        args.extend(spec.iter().map(|part| (*part).to_string()));
+        args.extend(spec.iter().cloned());
         self.run(&args)
             .with_context(|| format!("vm iptables insert {chain}"))?;
         let mut delete = vec!["-t".into(), table.into(), "-D".into(), chain.into()];
-        delete.extend(spec.iter().map(|part| (*part).to_string()));
+        delete.extend(spec.iter().cloned());
         self.deletes.push(delete);
         Ok(())
     }
@@ -530,4 +652,18 @@ fn safe_iptables_token(value: &str) -> bool {
         && value
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '/' | ':' | '-' | '_'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_drop_line;
+
+    #[test]
+    fn a_kernel_drop_line_becomes_an_audit_target() {
+        let line = "exeat-drop: IN=br SRC=192.168.220.2 DST=1.1.1.1 PROTO=TCP SPT=1 DPT=443";
+        assert_eq!(
+            parse_drop_line(line),
+            Some(("192.168.220.2".into(), "1.1.1.1".into(), "443".into()))
+        );
+    }
 }

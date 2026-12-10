@@ -50,6 +50,7 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         .approval_timeout
         .unwrap_or_else(|| Duration::from_secs(policy.approval_timeout_secs.max(1)));
     fs::create_dir_all(&config.state_dir)?;
+    restrict_private_logs(&config.state_dir);
     let ctx = assemble(policy, secrets, config.state_dir.clone(), approval_timeout)?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let explicit = match config.backend {
@@ -192,6 +193,11 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         "apple-container".to_string()
     };
 
+    crate::firewall::spawn_drop_audit(
+        Arc::clone(&ctx.audit),
+        ctx.session.id.clone(),
+        Arc::clone(&shutdown),
+    );
     let backend: Arc<dyn Backend> = if apple_guard.is_some() {
         Arc::new(crate::backend::apple::AppleBackend::new())
     } else {
@@ -266,6 +272,24 @@ pub fn serve(config: ServeConfig) -> Result<()> {
     }
     eprintln!("{NAME}: stopped");
     Ok(())
+}
+
+fn restrict_private_logs(dir: &std::path::Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == "audit.jsonl" || name.ends_with(".log") || name.ends_with(".exit") {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
 }
 
 struct RemoveOnDrop(PathBuf);

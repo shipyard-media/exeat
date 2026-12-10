@@ -206,14 +206,22 @@ fn cmd_approvals(state: PathBuf) -> Result<()> {
         return Ok(());
     }
     for item in items {
-        println!(
+        emit(&format!(
             "{}\t{}\t{}",
             item.get("id").and_then(|v| v.as_str()).unwrap_or(""),
             item.get("label").and_then(|v| v.as_str()).unwrap_or(""),
             item.get("detail").and_then(|v| v.as_str()).unwrap_or("")
-        );
+        ))?;
     }
     Ok(())
+}
+
+fn emit(line: &str) -> Result<()> {
+    match writeln!(std::io::stdout(), "{line}") {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => std::process::exit(0),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn cmd_firewall(install: bool) -> Result<()> {
@@ -319,14 +327,14 @@ fn print_pending(items: &[Value]) -> Result<()> {
             .get("sandbox_id")
             .and_then(|value| value.as_str())
             .unwrap_or("");
-        println!(
+        emit(&format!(
             "  [{}] {}  {}  {}  {}",
             index + 1,
             item.get("id").and_then(|v| v.as_str()).unwrap_or(""),
             item.get("label").and_then(|v| v.as_str()).unwrap_or(""),
             sandbox,
             item.get("detail").and_then(|v| v.as_str()).unwrap_or("")
-        );
+        ))?;
     }
     Ok(())
 }
