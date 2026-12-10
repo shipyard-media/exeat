@@ -31,6 +31,10 @@ container network create --internal --subnet 192.168.220.0/24 exeat-int-…
 
 There is no `--add-host`. The agent bind-mounts an `/etc/hosts` that pins `host.docker.internal`, `gateway.docker.internal`, `host.containers.internal`, and `host.container.internal` to `203.0.113.10`.
 
+`container run --mount type=bind` rejects a file. The hosts file and the CA certificate are mounted with `-v source:target:ro`.
+
+Apple container creates the host side of an `--internal` network, `bridge100` at `192.168.220.1`, only after a container is attached. The daemon starts the forwarder first, then waits up to 30 seconds for that address before it binds the channel. Binding earlier fails with `os error 49`.
+
 The forwarder and the agent are separate VMs on this network. The forwarder dials `192.168.220.1:17332` with the same `EXEAT1 <token>` preamble the Docker Desktop channel uses. The port is fixed so the pf anchor can name it. The token is only in the forwarder's environment. The agent's `HTTP_PROXY`, `HTTPS_PROXY`, and `--dns` point at the forwarder's address on that network (ports 3128, 3129, and 53). The approval API stays on `127.0.0.1` and the Unix socket. The network is created with `--subnet-v6 fd00:ea71::/64` so the IPv6 prefix is one the anchor can block.
 
 `container system dns create --localhost` is not used. That command redirects one address to every loopback port on the Mac, for every container.
@@ -53,7 +57,7 @@ The agent is `--user 65534:65534 --cap-drop ALL --read-only`. The forwarder is `
 2. **Public TCP when the Mac NATs the subnet.** [apple/container issue 2062](https://github.com/apple/container/issues/2062) is open and the fix is not in 1.7.1. If `net.inet.ip.forwarding` is 1 and a broad pf NAT rule covers the subnet, a literal public IP can leave. DNS still points at the forwarder, which does not recurse.
 3. **IPv6.** The runtime can assign an address even when no prefix was requested. This build requests `fd00:ea71::/64` and the anchor drops it.
 
-`sudo exeat setup-firewall` writes `/etc/pf.anchors/exeat`, adds `anchor "exeat"` to `/etc/pf.conf`, and loads it. The rules allow TCP from `192.168.220.0/24` to `192.168.220.1:17332` only, drop every other protocol to that gateway, drop forwarding from the subnet to anywhere else, and drop `fd00:ea71::/64`. `exeat doctor` reports the anchor as active when `pfctl -a exeat -sr` shows those rules, or when the status file from setup is present and `pfctl` cannot be read without root. `sudo exeat uninstall-firewall` removes the anchor and the `pf.conf` lines.
+`sudo exeat setup-firewall` writes `/etc/pf.anchors/exeat`, adds `anchor "exeat"` to `/etc/pf.conf`, and loads it. The rules allow TCP from `192.168.220.0/24` to `192.168.220.1:17332` only, drop every other protocol to that gateway, drop forwarding from the subnet to anywhere else, and drop `fd00:ea71::/64`. `exeat doctor` reports the anchor as active when `pfctl -a exeat -sr` shows those rules, or when the status file from setup is present and `pfctl` cannot be read without root. `sudo exeat remove-firewall` removes the anchor and the `pf.conf` lines. Installing `container` turns on `net.inet.ip.forwarding` and `net.inet6.ip6.forwarding`. `exeat doctor` warns when either is on. The anchor is what stops the sandbox from using that forward path, including IPv6 on the bridge.
 
 Per-container VMs are the part that is stronger than Docker: the forwarder cannot route for the agent, and a process in the agent is not in the forwarder's network namespace. Dropped packets are not copied into the audit log. Reading them would require the daemon to hold root or `CAP_NET_ADMIN` for the life of the process. See `SECURITY.md`.
 
@@ -76,6 +80,6 @@ EXEAT_APPLE_INTEGRATION=1 cargo test -p exeat-daemon --test apple_integration --
 
 `pfctl -a exeat -sr` should show the pass for port 17332, the block to the gateway, the block from `192.168.220.0/24` to anywhere outside that subnet, and the IPv6 blocks. The test builds the forwarder and the demo image with `container build`, then checks denied egress through the proxy, a direct name that must fail, the pinned host alias, key injection, a fake approve that must return 404, a connection to `192.168.220.1:80` that must time out rather than be refused, and `http://1.1.1.1/`. If the anchor is missing the test stops and names `sudo exeat setup-firewall`.
 
-Remove it with `sudo exeat uninstall-firewall`.
+Remove it with `sudo exeat remove-firewall`.
 
 `cargo test` without `--ignored` does not run it. On Linux the same command panics with the install hint instead of passing.

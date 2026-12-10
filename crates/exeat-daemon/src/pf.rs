@@ -20,11 +20,13 @@ pub fn anchor_rules() -> String {
     format!(
         "\
 # exeat Apple container lockdown. Loaded by `sudo exeat setup-firewall`.
+# The pass is first and quick, so the token channel is the only host port.
 pass in quick inet proto tcp from {SUBNET} to {GATEWAY} port {CHANNEL_PORT} flags S/SA keep state
-block drop quick inet proto {{ tcp, udp, icmp }} from {SUBNET} to {GATEWAY}
+block drop quick inet from {SUBNET} to {GATEWAY}
 block drop quick inet from {SUBNET} to ! {SUBNET}
 block drop quick inet6 from {V6_PREFIX} to any
 block drop quick inet6 from any to {V6_PREFIX}
+block drop quick inet6 from fe80::/10 to {V6_PREFIX}
 "
     )
 }
@@ -173,6 +175,7 @@ mod tests {
         assert!(rules.contains("192.168.220.1 port 17332"));
         assert!(rules.contains("block drop quick inet from 192.168.220.0/24 to ! 192.168.220.0/24"));
         assert!(rules.contains("fd00:ea71::/64"));
-        assert!(rules.contains("block drop quick inet proto"));
+        assert!(rules.contains("block drop quick inet from 192.168.220.0/24 to 192.168.220.1"));
+        assert!(rules.contains("fe80::/10"));
     }
 }

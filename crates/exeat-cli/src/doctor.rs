@@ -43,6 +43,8 @@ pub struct Snapshot {
     pub apple_present: bool,
     pub apple_status_ok: bool,
     pub pf_anchor_ok: bool,
+    pub ip_forwarding: bool,
+    pub ip6_forwarding: bool,
     pub socket_listening: bool,
     pub os: String,
     pub arch: String,
@@ -72,6 +74,8 @@ impl Snapshot {
             apple_present: false,
             apple_status_ok: false,
             pf_anchor_ok: false,
+            ip_forwarding: false,
+            ip6_forwarding: false,
             socket_listening: false,
             os: "linux".into(),
             arch: "x86_64".into(),
@@ -147,6 +151,14 @@ pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
                     name: "apple-firewall",
                     status: Status::Warn,
                     detail: "Apple container is installed but the pf anchor is not active, so the default stays Docker. Without the anchor the bridge and public TCP are not blocked.".into(),
+                    fix: Some("`sudo exeat setup-firewall`".into()),
+                });
+            }
+            if snapshot.ip_forwarding || snapshot.ip6_forwarding {
+                findings.push(Finding {
+                    name: "forwarding",
+                    status: Status::Warn,
+                    detail: "net.inet.ip.forwarding or net.inet6.ip6.forwarding is on. Installing Apple container turns these on. The pf anchor is what stops the sandbox subnet from using that path.".into(),
                     fix: Some("`sudo exeat setup-firewall`".into()),
                 });
             }
@@ -500,6 +512,17 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
+fn sysctl_is_one(key: &str) -> bool {
+    Command::new("sysctl")
+        .args(["-n", key])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|text| text.trim() == "1")
+        .unwrap_or(false)
+}
+
 pub fn collect(state: &Path) -> Snapshot {
     let mut snapshot = Snapshot::unavailable();
     let docker = command_ok("docker", &["info"]);
@@ -519,6 +542,8 @@ pub fn collect(state: &Path) -> Snapshot {
     snapshot.apple_present = facts.apple_cli;
     snapshot.apple_status_ok = facts.apple_status_ok;
     snapshot.pf_anchor_ok = facts.pf_anchor_ok;
+    snapshot.ip_forwarding = sysctl_is_one("net.inet.ip.forwarding");
+    snapshot.ip6_forwarding = sysctl_is_one("net.inet6.ip6.forwarding");
     if facts.docker_ok {
         snapshot.docker_ok = true;
     }

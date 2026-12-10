@@ -47,7 +47,7 @@ fn run() -> Result<()> {
         Some("inbox") => cmd_inbox(state, args.iter().any(|arg| arg == "--once")),
         Some("run") => cmd_run(state, &args[1..]),
         Some("setup-firewall") => cmd_firewall(true),
-        Some("uninstall-firewall") => cmd_firewall(false),
+        Some("remove-firewall") | Some("uninstall-firewall") => cmd_firewall(false),
         Some("help") | Some("--help") | Some("-h") => {
             print_usage();
             Ok(())
@@ -71,7 +71,7 @@ fn print_usage() {
   {NAME} --version
   {NAME} inbox
   {NAME} setup-firewall
-  {NAME} uninstall-firewall
+  {NAME} remove-firewall
   {NAME} approvals
   {NAME} approve <id>
   {NAME} deny <id>

@@ -8,7 +8,7 @@ First release a developer can install and trust for a single machine.
 
 - Deny-by-default HTTP(S) proxy, host-scoped API key injection, approvals for `git push`, JSONL audit log.
 - Docker and Podman lifecycle. Linux keeps the host-bridge firewall. Docker Desktop uses an internal network and a forwarder so the Mac does not need iptables.
-- Apple container 1.7.1 is the Mac default only when `container system status` succeeds and `sudo exeat setup-firewall` has loaded pf anchor `exeat`. That anchor blocks the sandbox subnet from every host port except the token channel, blocks forwarding (apple/container issue 2062), and blocks the IPv6 prefix. Without it, the default stays Docker.
+- Apple container 1.7.1 is the Mac default only when `container system status` succeeds and `sudo exeat setup-firewall` has loaded pf anchor `exeat`. That anchor blocks the sandbox subnet from every host port except the token channel, including over IPv6, and blocks forwarding. The bridge address is bound only after a container is attached. File mounts use `-v`. Without the anchor, the default stays Docker. `exeat remove-firewall` uninstalls it. `exeat doctor` warns when IP forwarding is on.
 - A human approve or deny is one audit line. A denied or expired `git push` is a git report-status response, so git prints the reason instead of "the remote end hung up unexpectedly".
 - Audit events keep the daemon session id and add the sandbox id. `exeat --version` works. `exeat doctor` warns, and does not fail, when the daemon is not running. `exeat inbox` prints a line and refreshes from the event stream.
 - `policies/ollama.yaml` allows exactly `127.0.0.1:11434` through the proxy. The call is audited. No other host port is dialed. It works on Docker and on Apple container.
