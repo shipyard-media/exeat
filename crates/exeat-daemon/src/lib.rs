@@ -26,6 +26,7 @@ pub mod harness;
 pub mod httpx;
 pub mod mock;
 pub mod netmode;
+pub mod pf;
 pub mod proxy;
 pub mod secrets;
 pub mod serve;
@@ -34,4 +35,5 @@ pub mod state;
 pub use backend::select::{
     choose, current_facts, install_hint, Choice, ChosenBackend, Facts, APPLE_RELEASES,
 };
+pub use pf::{anchor_active, install as install_pf, uninstall as uninstall_pf, ANCHOR};
 pub use serve::{serve, BackendChoice, ServeConfig};

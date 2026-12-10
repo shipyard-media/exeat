@@ -42,6 +42,8 @@ pub struct Snapshot {
     pub podman_ok: bool,
     pub apple_present: bool,
     pub apple_status_ok: bool,
+    pub pf_anchor_ok: bool,
+    pub socket_listening: bool,
     pub os: String,
     pub arch: String,
     pub macos_major: u32,
@@ -69,6 +71,8 @@ impl Snapshot {
             podman_ok: false,
             apple_present: false,
             apple_status_ok: false,
+            pf_anchor_ok: false,
+            socket_listening: false,
             os: "linux".into(),
             arch: "x86_64".into(),
             macos_major: 0,
@@ -99,6 +103,7 @@ pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
         apple_cli: snapshot.apple_present,
         apple_status_ok: snapshot.apple_status_ok,
         docker_ok: snapshot.docker_ok || snapshot.podman_ok,
+        pf_anchor_ok: snapshot.pf_anchor_ok,
     };
     match exeat_daemon::choose(None, &facts) {
         Ok(choice) => {
@@ -126,10 +131,23 @@ pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
             });
             if choice.backend == exeat_daemon::ChosenBackend::Apple {
                 findings.push(Finding {
-                    name: "apple-net",
+                    name: "apple-firewall",
+                    status: Status::Ok,
+                    detail: "pf anchor exeat is active. It allows the sandbox subnet to reach only the token channel, blocks other host ports, blocks forwarding, and blocks the IPv6 prefix.".into(),
+                    fix: None,
+                });
+            } else if snapshot.os == "macos"
+                && snapshot.arch == "aarch64"
+                && snapshot.macos_major >= 26
+                && snapshot.apple_present
+                && snapshot.apple_status_ok
+                && !snapshot.pf_anchor_ok
+            {
+                findings.push(Finding {
+                    name: "apple-firewall",
                     status: Status::Warn,
-                    detail: "Designed against apple/container 1.7.1. --internal still routes to the host bridge, and public TCP can escape when the Mac NATs that subnet (apple/container issue 2062, not fixed in 1.7.1). The exeat API stays on 127.0.0.1. The proxy channel requires a session token.".into(),
-                    fix: Some("docs/APPLE_CONTAINER.md".into()),
+                    detail: "Apple container is installed but the pf anchor is not active, so the default stays Docker. Without the anchor the bridge and public TCP are not blocked.".into(),
+                    fix: Some("`sudo exeat setup-firewall`".into()),
                 });
             }
         }
@@ -244,33 +262,39 @@ pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
     } else {
         findings.push(Finding {
             name: "daemon",
-            status: Status::Fail,
-            detail: "daemon is not reachable".into(),
+            status: Status::Warn,
+            detail: format!("daemon not running (start with `{NAME} daemon`)"),
             fix: Some(format!(
                 "`{NAME} daemon --policy ~/.{NAME}/policies/claude.yaml --secrets ~/.{NAME}/secrets.env`"
             )),
         });
     }
 
-    if snapshot.socket_exists {
-        if snapshot.socket_mode & 0o077 != 0 {
-            findings.push(Finding {
-                name: "socket",
-                status: Status::Fail,
-                detail: format!("API socket mode is {:o}", snapshot.socket_mode),
-                fix: Some(
-                    "Stop the daemon and start it again. It creates the socket as mode 0600."
-                        .into(),
-                ),
-            });
-        } else {
-            findings.push(Finding {
-                name: "socket",
-                status: Status::Ok,
-                detail: "API socket is mode 0600".into(),
-                fix: None,
-            });
-        }
+    if snapshot.socket_exists && snapshot.socket_mode & 0o077 != 0 {
+        findings.push(Finding {
+            name: "socket",
+            status: Status::Fail,
+            detail: format!("API socket mode is {:o}", snapshot.socket_mode),
+            fix: Some(
+                "Stop the daemon and start it again. It creates the socket as mode 0600.".into(),
+            ),
+        });
+    } else if snapshot.socket_exists && !snapshot.socket_listening && !snapshot.daemon_reachable {
+        findings.push(Finding {
+            name: "socket",
+            status: Status::Warn,
+            detail: "stale socket; nothing is listening".into(),
+            fix: Some(
+                "Start the daemon again. It removes a leftover socket, and it removes the socket on SIGINT and SIGTERM.".into(),
+            ),
+        });
+    } else if snapshot.socket_exists {
+        findings.push(Finding {
+            name: "socket",
+            status: Status::Ok,
+            detail: "API socket is mode 0600".into(),
+            fix: None,
+        });
     } else if snapshot.daemon_reachable {
         findings.push(Finding {
             name: "socket",
@@ -494,6 +518,7 @@ pub fn collect(state: &Path) -> Snapshot {
     snapshot.macos_major = facts.macos_major;
     snapshot.apple_present = facts.apple_cli;
     snapshot.apple_status_ok = facts.apple_status_ok;
+    snapshot.pf_anchor_ok = facts.pf_anchor_ok;
     if facts.docker_ok {
         snapshot.docker_ok = true;
     }
@@ -519,6 +544,7 @@ pub fn collect(state: &Path) -> Snapshot {
     if socket.exists() {
         snapshot.socket_exists = true;
         snapshot.socket_mode = file_mode(&socket);
+        snapshot.socket_listening = std::os::unix::net::UnixStream::connect(&socket).is_ok();
     }
     if let Some((mode, health_ok)) = read_daemon(state) {
         snapshot.net_mode = mode;
@@ -641,23 +667,53 @@ mod tests {
     }
 
     #[test]
-    fn macos_selects_apple_container_and_warns_about_the_gaps() {
+    fn macos_selects_apple_container_when_the_anchor_is_active() {
         let mut snapshot = ready();
         snapshot.os = "macos".into();
         snapshot.arch = "aarch64".into();
         snapshot.macos_major = 27;
         snapshot.apple_present = true;
         snapshot.apple_status_ok = true;
+        snapshot.pf_anchor_ok = true;
         let findings = assess(&snapshot);
         assert!(findings
             .iter()
             .any(|finding| { finding.name == "backend" && finding.detail.contains("apple") }));
-        let gap = findings
+        let anchor = findings
             .iter()
-            .find(|finding| finding.name == "apple-net")
-            .expect("gap");
-        assert_eq!(gap.status, Status::Warn);
-        assert!(gap.detail.contains("2062"));
+            .find(|finding| finding.name == "apple-firewall")
+            .expect("anchor");
+        assert_eq!(anchor.status, Status::Ok);
+    }
+
+    #[test]
+    fn a_fresh_install_warns_that_the_daemon_is_not_running() {
+        let mut snapshot = ready();
+        snapshot.daemon_reachable = false;
+        snapshot.socket_exists = false;
+        snapshot.socket_listening = false;
+        let findings = assess(&snapshot);
+        assert!(!has_failure(&findings));
+        let daemon = findings
+            .iter()
+            .find(|finding| finding.name == "daemon")
+            .expect("daemon");
+        assert_eq!(daemon.status, Status::Warn);
+        assert!(daemon.detail.contains("daemon not running"));
+    }
+
+    #[test]
+    fn a_stale_socket_is_a_warning() {
+        let mut snapshot = ready();
+        snapshot.daemon_reachable = false;
+        snapshot.socket_exists = true;
+        snapshot.socket_listening = false;
+        snapshot.socket_mode = 0o600;
+        let findings = assess(&snapshot);
+        assert!(!has_failure(&findings));
+        assert!(findings.iter().any(|finding| {
+            finding.name == "socket" && finding.detail.contains("stale socket")
+        }));
     }
 
     #[test]
@@ -679,7 +735,10 @@ mod tests {
         assert!(names.contains(&"engine"));
         assert!(names.contains(&"secrets"));
         assert!(names.contains(&"socket"));
-        assert!(names.contains(&"daemon"));
+        assert!(!names.contains(&"daemon"));
+        assert!(findings
+            .iter()
+            .any(|finding| { finding.name == "daemon" && finding.status == Status::Warn }));
         assert!(render(&findings).contains("chmod 600"));
     }
 

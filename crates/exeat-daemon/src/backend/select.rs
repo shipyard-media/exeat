@@ -39,23 +39,32 @@ pub struct Facts {
     pub apple_cli: bool,
     pub apple_status_ok: bool,
     pub docker_ok: bool,
+    /// The macOS pf anchor from `sudo exeat setup-firewall` is loaded.
+    pub pf_anchor_ok: bool,
 }
 
 pub fn choose(explicit: Option<&str>, facts: &Facts) -> Result<Choice> {
     if let Some(value) = explicit.map(str::trim).filter(|value| !value.is_empty()) {
         return match value {
             "apple" | "container" => {
-                if facts.apple_ready() {
-                    Ok(Choice {
-                        backend: ChosenBackend::Apple,
-                        reason: "EXEAT_BACKEND requested apple container".into(),
-                    })
-                } else {
+                if !facts.apple_runtime() {
                     Err(anyhow!(
                         "apple container was requested but is not usable ({}). {}",
                         facts.apple_gap(),
                         install_hint()
                     ))
+                } else if facts.pf_anchor_ok {
+                    Ok(Choice {
+                        backend: ChosenBackend::Apple,
+                        reason:
+                            "EXEAT_BACKEND requested apple container and the pf anchor is active"
+                                .into(),
+                    })
+                } else {
+                    Ok(Choice {
+                        backend: ChosenBackend::Apple,
+                        reason: "EXEAT_BACKEND requested apple container WITHOUT the pf anchor. The bridge and public TCP are not blocked. Run `sudo exeat setup-firewall`.".into(),
+                    })
                 }
             }
             "docker" | "podman" => Ok(Choice {
@@ -70,7 +79,7 @@ pub fn choose(explicit: Option<&str>, facts: &Facts) -> Result<Choice> {
     if facts.apple_ready() {
         return Ok(Choice {
             backend: ChosenBackend::Apple,
-            reason: "macOS 26+ on Apple silicon and `container system status` succeeded".into(),
+            reason: "macOS 26+ on Apple silicon, `container system status` succeeded, and the pf anchor is active".into(),
         });
     }
     if facts.docker_ok {
@@ -79,16 +88,26 @@ pub fn choose(explicit: Option<&str>, facts: &Facts) -> Result<Choice> {
             reason: format!("docker is available ({})", facts.apple_gap()),
         });
     }
+    if facts.apple_runtime() {
+        return Err(anyhow!(
+            "Apple container is installed but the pf anchor is not active, and Docker is not available. The weaker lockdown is not the default. Run `sudo exeat setup-firewall`, or install Docker. {}",
+            install_hint()
+        ));
+    }
     Err(anyhow!("no container engine is usable. {}", install_hint()))
 }
 
 impl Facts {
-    pub fn apple_ready(&self) -> bool {
+    pub fn apple_runtime(&self) -> bool {
         self.os == "macos"
             && self.arch == "aarch64"
             && self.macos_major >= 26
             && self.apple_cli
             && self.apple_status_ok
+    }
+
+    pub fn apple_ready(&self) -> bool {
+        self.apple_runtime() && self.pf_anchor_ok
     }
 
     pub fn apple_gap(&self) -> String {
@@ -106,6 +125,9 @@ impl Facts {
         }
         if !self.apple_status_ok {
             return "`container system status` failed; run `container system start`".into();
+        }
+        if !self.pf_anchor_ok {
+            return "the pf anchor is not active; run `sudo exeat setup-firewall`".into();
         }
         "apple container is ready".into()
     }
@@ -152,6 +174,7 @@ pub fn current_facts() -> Facts {
         apple_cli,
         apple_status_ok,
         docker_ok,
+        pf_anchor_ok: cfg!(target_os = "macos") && crate::pf::anchor_active(),
     }
 }
 
@@ -193,6 +216,7 @@ mod tests {
             apple_cli: true,
             apple_status_ok: true,
             docker_ok: true,
+            pf_anchor_ok: true,
         }
     }
 
@@ -212,6 +236,7 @@ mod tests {
             apple_cli: false,
             apple_status_ok: false,
             docker_ok: true,
+            pf_anchor_ok: false,
         };
         assert_eq!(choose(None, &linux).unwrap().backend, ChosenBackend::Docker);
         let mut mac_no_cli = mac();
@@ -233,5 +258,26 @@ mod tests {
         let err = choose(Some("apple"), &down).unwrap_err();
         assert!(err.to_string().contains("container system start"));
         assert!(err.to_string().contains(APPLE_RELEASES));
+    }
+
+    #[test]
+    fn apple_without_the_pf_anchor_is_not_the_default() {
+        let mut facts = mac();
+        facts.pf_anchor_ok = false;
+        let choice = choose(None, &facts).unwrap();
+        assert_eq!(choice.backend, ChosenBackend::Docker);
+        assert!(choice.reason.contains("setup-firewall"));
+        facts.docker_ok = false;
+        let err = choose(None, &facts).unwrap_err();
+        assert!(err.to_string().contains("weaker lockdown"));
+        let forced = choose(Some("apple"), &mac_without_pf()).unwrap();
+        assert_eq!(forced.backend, ChosenBackend::Apple);
+        assert!(forced.reason.contains("WITHOUT the pf anchor"));
+    }
+
+    fn mac_without_pf() -> Facts {
+        let mut facts = mac();
+        facts.pf_anchor_ok = false;
+        facts
     }
 }

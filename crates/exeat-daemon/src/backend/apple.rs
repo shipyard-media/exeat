@@ -84,7 +84,7 @@ impl Backend for AppleBackend {
     }
 
     fn ensure_network(&self, name: &str) -> Result<NetworkInfo> {
-        let subnet = "192.168.220.0/24";
+        let subnet = crate::pf::SUBNET;
         let gateway = gateway_from_subnet(subnet).ok_or_else(|| anyhow!("bad subnet"))?;
         let _ = self.checked(&[
             "container".into(),
@@ -125,6 +125,11 @@ impl Backend for AppleBackend {
             std::fs::create_dir_all(parent)?;
         }
         let file = File::create(log_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(log_path, std::fs::Permissions::from_mode(0o600));
+        }
         let err = file.try_clone()?;
         let mut cmd = Command::new(&self.bin);
         cmd.args(["logs", "-f", container_id])
@@ -172,6 +177,8 @@ pub fn network_create_args(name: &str, subnet: &str) -> Vec<String> {
         "--internal".into(),
         "--subnet".into(),
         subnet.into(),
+        "--subnet-v6".into(),
+        crate::pf::V6_PREFIX.into(),
         name.into(),
     ]
 }
@@ -360,10 +367,16 @@ pub fn prepare(
     let network = format!("{NAME}-int-{tag}");
     let info = guard.backend.ensure_network(&network)?;
     guard.network = Some(network.clone());
-    let listener = std::net::TcpListener::bind(format!("{}:0", info.gateway)).with_context(|| {
+    let listener = std::net::TcpListener::bind(format!(
+        "{}:{}",
+        info.gateway,
+        crate::pf::CHANNEL_PORT
+    ))
+    .with_context(|| {
         format!(
-            "bind the exeat channel on {}. Apple container did not give the host that bridge address.",
-            info.gateway
+            "bind the exeat channel on {}:{}. The pf anchor allows only that port. If it is in use, stop the other listener.",
+            info.gateway,
+            crate::pf::CHANNEL_PORT
         )
     })?;
     let port = listener.local_addr()?.port();
@@ -428,6 +441,11 @@ pub fn run_containment_checks() -> Result<()> {
     use std::sync::Arc;
     use std::time::Duration;
 
+    if !crate::pf::anchor_active() {
+        anyhow::bail!(
+            "the pf anchor is not active. Run `sudo exeat setup-firewall` before this test. Without it, host ports and public TCP are not blocked."
+        );
+    }
     let backend = AppleBackend::new();
     let dir = std::env::temp_dir().join(format!("{NAME}-apple-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -522,6 +540,31 @@ pub fn run_containment_checks() -> Result<()> {
         !alias.0,
         "host.docker.internal must stay pinned to the documentation range: {}",
         alias.1
+    );
+
+    let host_port = guest(
+        &live.name,
+        &live.gateway,
+        &image,
+        &hosts,
+        &[],
+        &[
+            "curl",
+            "-sv",
+            "--noproxy",
+            "*",
+            "--connect-timeout",
+            "3",
+            "--max-time",
+            "5",
+            &format!("http://{}:80/", crate::pf::GATEWAY),
+        ],
+    )?;
+    let host_text = host_port.1.to_ascii_lowercase();
+    anyhow::ensure!(
+        !host_port.0 && !host_text.contains("connection refused") && !host_text.contains("connected to"),
+        "the agent reached a host port other than the token channel. The pf anchor is not enforcing the subnet. Output: {}",
+        host_port.1
     );
 
     let public_ip = guest(
@@ -781,6 +824,8 @@ mod tests {
                 "--internal",
                 "--subnet",
                 "192.168.220.0/24",
+                "--subnet-v6",
+                "fd00:ea71::/64",
                 "exeat-net",
             ]
         );
@@ -827,7 +872,9 @@ mod tests {
         drop(guard);
         let text = std::fs::read_to_string(&log).unwrap();
         assert!(
-            text.contains("network create --internal --subnet 192.168.220.0/24 exeat-int"),
+            text.contains(
+                "network create --internal --subnet 192.168.220.0/24 --subnet-v6 fd00:ea71::/64 exeat-int"
+            ),
             "{text}"
         );
         assert!(text.contains("delete --force exeat-fwd"), "{text}");
