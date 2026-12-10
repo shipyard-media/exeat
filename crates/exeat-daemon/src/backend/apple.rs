@@ -218,16 +218,30 @@ impl Backend for AppleBackend {
     /// treated as gone.
     fn wait(&self, container_id: &str) -> Result<Option<i32>> {
         let mut misses = 0u32;
+        let mut seen = false;
         loop {
-            let inspected = self
+            let output = self
                 .output(&["container".into(), "inspect".into(), container_id.into()])
-                .ok()
+                .ok();
+            let inspected = output
+                .as_ref()
                 .filter(|output| output.status.success())
                 .and_then(|output| parse_inspect(&String::from_utf8_lossy(&output.stdout)).ok());
+            let gone = output
+                .as_ref()
+                .filter(|output| !output.status.success())
+                .map(|output| inspect_says_gone(&String::from_utf8_lossy(&output.stderr)))
+                .unwrap_or(false);
             match inspected {
                 Some(info) if container_finished(&info.state) => return Ok(info.exit_code),
                 Some(info) if info.state == "unknown" => misses += 1,
-                Some(_) => misses = 0,
+                Some(_) => {
+                    seen = true;
+                    misses = 0;
+                }
+                // Deleted after it was seen: `container delete --force` (a
+                // stop) or another client. No runtime exit code exists.
+                None if seen && gone => return Ok(None),
                 None => misses += 1,
             }
             if misses >= 120 {
@@ -258,6 +272,12 @@ impl Backend for AppleBackend {
         ]);
         Ok(())
     }
+}
+
+/// `container inspect` on a deleted container fails with
+/// `container not found: <id>` (1.7.1, ContainerInspect.swift).
+pub fn inspect_says_gone(stderr: &str) -> bool {
+    stderr.to_ascii_lowercase().contains("not found")
 }
 
 /// swift-argument-parser prints `Error: Unknown option '--kernel-arg'`.
@@ -1475,6 +1495,15 @@ mod tests {
     use super::*;
     use crate::backend::{Mount, SandboxSpec};
     use std::path::PathBuf;
+
+    #[test]
+    fn a_deleted_container_is_recognised_from_inspect() {
+        assert!(inspect_says_gone(
+            "Error: container not found: exeat-sbx_ab12\n"
+        ));
+        assert!(!inspect_says_gone("Error: XPC connection interrupted"));
+        assert!(!inspect_says_gone(""));
+    }
 
     #[test]
     fn argv_matches_documented_cli_and_omits_secrets() {

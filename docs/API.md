@@ -74,7 +74,7 @@ Errors carry `command` too. An agent the loaded policy does not define is `404`,
 
 ## `POST /v1/sessions/{id}/stop`
 
-Force-removes the container. The session turns `exited` once its log is complete, as it does for an agent that exits on its own, and the audit log gets an `exit` line that reads "stopped by you". `404` for an unknown id, `409` when it is not running.
+Force-removes the container. The session turns `exited` within about two seconds, once its log is complete, and the audit log gets an `exit` line that reads "claude stopped by you". `exit_code` is what the engine reports; when it reports none (Apple container 1.7.1 deletes the container without a status), it is `137`, as `docker rm -f` gives. `404` for an unknown id, `409` when it is not running or a stop is already under way ("already stopping").
 
 ## `GET /v1/stats?since=today`
 

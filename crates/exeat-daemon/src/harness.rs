@@ -194,6 +194,7 @@ pub fn assemble(
         active_sandbox: Mutex::new(None),
         warnings: Mutex::new(Vec::new()),
         dedup: crate::auditlog::Dedup::new(Duration::from_secs(30)),
+        stop_signals: Mutex::new(BTreeMap::new()),
     }))
 }
 

@@ -49,6 +49,14 @@ pub struct SandboxRecord {
     pub stop_requested: bool,
 }
 
+/// What ends the wait for a sandbox: the backend saw it stop, or a human
+/// stopped it through `POST /v1/sessions/{id}/stop`.
+#[derive(Debug)]
+pub enum WaitEvent {
+    Exited(std::result::Result<Option<i32>, String>),
+    Stopped,
+}
+
 /// Tagged payload on `GET /v1/events`. The `type` field is `audit` or `approval`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -117,6 +125,10 @@ pub struct Shared {
     pub warnings: Mutex<Vec<String>>,
     /// Collapses repeated DNS lookups and firewall drops.
     pub dedup: crate::auditlog::Dedup,
+    /// One sender per running sandbox. `stop_session` sends `Stopped` after
+    /// it removes the container, so `finish_session` does not wait for a
+    /// backend that cannot tell a deletion from a slow inspect.
+    pub stop_signals: Mutex<BTreeMap<String, Sender<WaitEvent>>>,
 }
 
 impl Shared {

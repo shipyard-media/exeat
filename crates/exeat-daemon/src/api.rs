@@ -1,6 +1,6 @@
 use crate::backend::{Backend, Mount, SandboxSpec};
 use crate::httpx::{json_response, text_response, write_response, HttpRequest, IoBuf};
-use crate::state::{SandboxRecord, Shared};
+use crate::state::{SandboxRecord, Shared, WaitEvent};
 use exeat_core::{guest_environment, GuestEndpoints, NAME};
 use serde::Deserialize;
 use serde_json::json;
@@ -514,13 +514,26 @@ fn stop_session(
                 &json!({"error": format!("session {id} is {}", record.status)}).to_string(),
             );
         }
+        if record.stop_requested {
+            return json_response(
+                409,
+                &json!({"error": format!("session {id} is already stopping")}).to_string(),
+            );
+        }
         record.stop_requested = true;
         record.container_id.clone()
     };
-    // Removing the container ends the wait in `finish_session`, which keeps
-    // the log, records the exit, and cleans up the run directory.
     if let Err(err) = backend.remove(&container) {
+        if let Some(record) = ctx.sandboxes.lock().expect("sandboxes").get_mut(id) {
+            record.stop_requested = false;
+        }
         return json_response(500, &json!({"error": format!("{err:#}")}).to_string());
+    }
+    // The container is gone. Tell `finish_session` now: Apple container's
+    // inspect cannot tell a deleted container from a slow one, and its wait
+    // would otherwise poll for a minute.
+    if let Some(signal) = ctx.stop_signals.lock().expect("stop signals").get(id) {
+        let _ = signal.send(WaitEvent::Stopped);
     }
     let record = ctx.sandboxes.lock().expect("sandboxes").get(id).cloned();
     json_response(
@@ -751,10 +764,12 @@ fn launch(
     audit_session(ctx, &record, "start", start_reason(&record));
     let wait_ctx = Arc::clone(ctx);
     let wait_backend = Arc::clone(backend);
+    let events = session_channel(ctx, &id);
     thread::spawn(move || {
         finish_session(
             &wait_ctx,
-            wait_backend.as_ref(),
+            wait_backend,
+            events,
             &id,
             &container_id,
             logs,
@@ -983,6 +998,45 @@ pub fn missing_tail<'a>(have: &[u8], full: &'a [u8]) -> Option<&'a [u8]> {
     (full.len() > have.len() && full.starts_with(have)).then(|| &full[have.len()..])
 }
 
+/// `128 + SIGKILL`: what `docker rm -f` reports, and what a stopped Apple
+/// container records when the guest wrote no status of its own.
+pub const STOPPED_EXIT: i32 = 137;
+/// After a stop, how long to let the backend report the exit itself.
+pub const STOP_GRACE: Duration = Duration::from_secs(1);
+const STOPPED_LOG_DRAIN: Duration = Duration::from_millis(500);
+
+pub(crate) type SessionChannel = (
+    std::sync::mpsc::Sender<WaitEvent>,
+    std::sync::mpsc::Receiver<WaitEvent>,
+);
+
+/// A channel for one sandbox's wait, registered so `stop_session` can end it.
+pub(crate) fn session_channel(ctx: &Shared, id: &str) -> SessionChannel {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    ctx.stop_signals
+        .lock()
+        .expect("stop signals")
+        .insert(id.to_string(), sender.clone());
+    (sender, receiver)
+}
+
+/// The backend's exit, or a stop. After a stop, the backend gets `grace` to
+/// report a code (Docker does at once); otherwise the exit is unknown here
+/// and the caller fills in [`STOPPED_EXIT`]. Returns whether it was a stop.
+pub fn await_exit(
+    receiver: &std::sync::mpsc::Receiver<WaitEvent>,
+    grace: Duration,
+) -> (std::result::Result<Option<i32>, String>, bool) {
+    match receiver.recv() {
+        Ok(WaitEvent::Exited(result)) => (result, false),
+        Ok(WaitEvent::Stopped) => match receiver.recv_timeout(grace) {
+            Ok(WaitEvent::Exited(Ok(code))) => (Ok(code), true),
+            _ => (Ok(None), true),
+        },
+        Err(_) => (Err("the wait ended without a result".into()), false),
+    }
+}
+
 /// How long a log follower may take to drain after the container stops.
 /// `docker logs -f` exits on its own; `container logs -f` never does.
 const LOG_DRAIN: Duration = Duration::from_secs(3);
@@ -993,7 +1047,8 @@ const LOG_DRAIN: Duration = Duration::from_secs(3);
 /// that reads the log once more after seeing `exited` has every line.
 pub(crate) fn finish_session(
     ctx: &Shared,
-    backend: &dyn Backend,
+    backend: Arc<dyn Backend>,
+    events: SessionChannel,
     id: &str,
     container_id: &str,
     mut logs: std::process::Child,
@@ -1001,11 +1056,27 @@ pub(crate) fn finish_session(
     run_dir: &std::path::Path,
     status_path: &std::path::Path,
 ) {
-    let waited = backend.wait(container_id);
-    if let Err(err) = &waited {
-        eprintln!("{NAME}: waiting for {container_id}: {err:#}");
+    let (sender, receiver) = events;
+    {
+        let backend = Arc::clone(&backend);
+        let container = container_id.to_string();
+        thread::spawn(move || {
+            let waited = backend.wait(&container).map_err(|err| format!("{err:#}"));
+            let _ = sender.send(WaitEvent::Exited(waited));
+        });
     }
-    let deadline = std::time::Instant::now() + LOG_DRAIN;
+    let (waited, stopped) = await_exit(&receiver, STOP_GRACE);
+    if let Err(err) = &waited {
+        eprintln!("{NAME}: waiting for {container_id}: {err}");
+    }
+    // A stopped container is already gone; its log follower has nothing
+    // more to write.
+    let drain = if stopped {
+        STOPPED_LOG_DRAIN
+    } else {
+        LOG_DRAIN
+    };
+    let deadline = std::time::Instant::now() + drain;
     let mut exited_alone = false;
     while std::time::Instant::now() < deadline {
         if matches!(logs.try_wait(), Ok(Some(_))) {
@@ -1029,7 +1100,11 @@ pub(crate) fn finish_session(
         }
     }
     let guest = read_guest_status(status_path);
-    let code = resolve_exit(guest.exit, waited.ok().flatten());
+    let mut code = resolve_exit(guest.exit, waited.ok().flatten());
+    if code.is_none() && stopped {
+        // Force-removed: the same status Docker reports for `rm -f`.
+        code = Some(STOPPED_EXIT);
+    }
     if code.is_none() {
         eprintln!("{NAME}: {id} stopped without an exit status");
     }
@@ -1047,6 +1122,7 @@ pub(crate) fn finish_session(
 }
 
 pub fn mark_exited(ctx: &Shared, id: &str, code: Option<i32>) {
+    ctx.stop_signals.lock().expect("stop signals").remove(id);
     let exited = {
         let mut sandboxes = ctx.sandboxes.lock().expect("sandboxes");
         sandboxes.get_mut(id).map(|record| {
@@ -1233,9 +1309,9 @@ mod tests {
         let secrets = crate::secrets::SecretStore::load(&policy, None).unwrap();
         let ctx =
             crate::harness::assemble(policy, secrets, dir.clone(), Duration::from_secs(5)).unwrap();
-        let backend = StuckFollower {
+        let backend = Arc::new(StuckFollower {
             removed: Mutex::new(Vec::new()),
-        };
+        });
         let run = prepare_run_dir(&ctx.state_dir, "sbx_t", "exeat-sbx_t", true).unwrap();
         std::fs::write(&run.status, "ipv6=off\nexit=4\n").unwrap();
         let log_path = ctx.state_dir.join("sbx_t.log");
@@ -1259,9 +1335,11 @@ mod tests {
             },
         );
         let started = std::time::Instant::now();
+        let events = session_channel(&ctx, "sbx_t");
         finish_session(
             &ctx,
-            &backend,
+            backend.clone(),
+            events,
             "sbx_t",
             "c1",
             logs,
@@ -1285,5 +1363,154 @@ mod tests {
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
         let _ = pid;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Like Apple container 1.7.1: `wait` cannot tell that `remove` deleted
+    /// the container, so it blocks for as long as the real one polls.
+    struct SlowToNotice {
+        removed: Mutex<Vec<String>>,
+    }
+
+    impl Backend for SlowToNotice {
+        fn name(&self) -> &str {
+            "container"
+        }
+        fn tested(&self) -> bool {
+            false
+        }
+        fn ensure_network(&self, name: &str) -> anyhow::Result<NetworkInfo> {
+            Ok(NetworkInfo {
+                name: name.into(),
+                subnet: String::new(),
+                gateway: String::new(),
+            })
+        }
+        fn remove_network(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn run(&self, spec: &SandboxSpec) -> anyhow::Result<String> {
+            Ok(spec.name.clone())
+        }
+        fn logs_to_file(
+            &self,
+            _: &str,
+            log_path: &std::path::Path,
+        ) -> anyhow::Result<std::process::Child> {
+            let file = crate::auditlog::create_private(log_path, true)?;
+            Ok(std::process::Command::new("sh")
+                .args(["-c", "echo working; exec sleep 600"])
+                .stdout(file)
+                .spawn()?)
+        }
+        fn wait(&self, _: &str) -> anyhow::Result<Option<i32>> {
+            thread::sleep(Duration::from_secs(60));
+            Ok(None)
+        }
+        fn remove(&self, id: &str) -> anyhow::Result<()> {
+            self.removed.lock().unwrap().push(id.into());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_stopped_session_exits_at_once_and_a_second_stop_is_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "exeat-stop-{}-{}",
+            std::process::id(),
+            exeat_core::policy::random_token(4).unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy = exeat_core::load_policy_str("version: 1\ndefault: deny\n").unwrap();
+        let secrets = crate::secrets::SecretStore::load(&policy, None).unwrap();
+        let ctx =
+            crate::harness::assemble(policy, secrets, dir.clone(), Duration::from_secs(5)).unwrap();
+        let slow = Arc::new(SlowToNotice {
+            removed: Mutex::new(Vec::new()),
+        });
+        let backend: Arc<dyn Backend> = slow.clone();
+        let run = prepare_run_dir(&ctx.state_dir, "sbx_s", "exeat-sbx_s", true).unwrap();
+        let log_path = ctx.state_dir.join("sbx_s.log");
+        let logs = backend.logs_to_file("c9", &log_path).unwrap();
+        ctx.sandboxes.lock().unwrap().insert(
+            "sbx_s".into(),
+            SandboxRecord {
+                id: "sbx_s".into(),
+                container_id: "c9".into(),
+                status: "running".into(),
+                exit_code: None,
+                log_path: log_path.display().to_string(),
+                agent: Some("demo".into()),
+                guest_ipv6: None,
+                started: None,
+                project: None,
+                model: None,
+                backend: Some("apple".into()),
+                stop_requested: false,
+            },
+        );
+        let events = session_channel(&ctx, "sbx_s");
+        let waiter = {
+            let ctx = Arc::clone(&ctx);
+            let backend = Arc::clone(&backend);
+            let log_path = log_path.clone();
+            thread::spawn(move || {
+                finish_session(
+                    &ctx,
+                    backend,
+                    events,
+                    "sbx_s",
+                    "c9",
+                    logs,
+                    &log_path,
+                    &run.dir,
+                    &run.status,
+                )
+            })
+        };
+        let started = std::time::Instant::now();
+        let first = stop_session(&ctx, "/v1/sessions/sbx_s/stop", Some(&backend));
+        assert_eq!(first.status, 200);
+        let second = stop_session(&ctx, "/v1/sessions/sbx_s/stop", Some(&backend));
+        assert_eq!(second.status, 409);
+        assert!(String::from_utf8_lossy(&second.body).contains("already stopping"));
+        waiter.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "took {:?}",
+            started.elapsed()
+        );
+        let record = ctx.sandboxes.lock().unwrap().get("sbx_s").cloned().unwrap();
+        assert_eq!(record.status, "exited");
+        assert_eq!(record.exit_code, Some(STOPPED_EXIT));
+        assert!(ctx.stop_signals.lock().unwrap().is_empty());
+        let third = stop_session(&ctx, "/v1/sessions/sbx_s/stop", Some(&backend));
+        assert_eq!(third.status, 409);
+        let audit = std::fs::read_to_string(ctx.audit.path()).unwrap();
+        assert!(audit.contains("demo stopped by you"), "{audit}");
+        assert!(slow.removed.lock().unwrap().contains(&"c9".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stop_keeps_a_code_the_backend_reports_in_time() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender.send(WaitEvent::Stopped).unwrap();
+        sender.send(WaitEvent::Exited(Ok(Some(143)))).unwrap();
+        assert_eq!(
+            await_exit(&receiver, Duration::from_millis(50)),
+            (Ok(Some(143)), true)
+        );
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender.send(WaitEvent::Stopped).unwrap();
+        assert_eq!(
+            await_exit(&receiver, Duration::from_millis(50)),
+            (Ok(None), true)
+        );
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender.send(WaitEvent::Exited(Ok(Some(0)))).unwrap();
+        assert_eq!(
+            await_exit(&receiver, Duration::from_millis(50)),
+            (Ok(Some(0)), false)
+        );
     }
 }
