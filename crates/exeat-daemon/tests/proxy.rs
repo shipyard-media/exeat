@@ -343,3 +343,119 @@ fn git(dir: &std::path::Path, proxy: &str, args: &[&str]) -> Result<(), String> 
         ))
     }
 }
+
+fn ollama_policy(port: u16) -> String {
+    format!(
+        "version: 1\ndefault: deny\nhosts:\n  - host: 127.0.0.1\n    action: allow\n    upstream: ollama://127.0.0.1:{port}\n"
+    )
+}
+
+/// Reads one request, then behaves like Ollama's Go server: if the client
+/// half-closes, the request is cancelled.
+fn cancels_on_half_close() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match sock.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            sock.set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let half_closed = matches!(sock.read(&mut chunk), Ok(0));
+            let reply: &[u8] = if half_closed {
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 28\r\n\r\n{\"error\":\"context canceled\"}"
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"models\":[]}"
+            };
+            let _ = sock.write_all(reply);
+        }
+    });
+    port
+}
+
+#[test]
+fn ollama_is_not_cancelled_by_a_half_close() {
+    let port = cancels_on_half_close();
+    let harness = start(&ollama_policy(port), "").unwrap();
+    let reply = http(
+        harness.proxy,
+        &format!("GET http://127.0.0.1:{port}/api/tags HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(reply.contains("{\"models\":[]}"), "{reply}");
+    assert!(!reply.contains("context canceled"), "{reply}");
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    assert!(
+        audit.contains("\"decision\":\"allow\"") && audit.contains("/api/tags"),
+        "{audit}"
+    );
+}
+
+#[test]
+fn ollama_ndjson_streams_through_as_it_is_generated() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf);
+        sock.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .unwrap();
+        let first = b"{\"response\":\"Hel\",\"done\":false}\n";
+        sock.write_all(format!("{:x}\r\n", first.len()).as_bytes())
+            .unwrap();
+        sock.write_all(first).unwrap();
+        sock.write_all(b"\r\n").unwrap();
+        sock.flush().unwrap();
+        // The last line waits until the test has seen the first one
+        // through the proxy. A buffering proxy never delivers it.
+        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        let last = b"{\"response\":\"lo\",\"done\":true}\n";
+        sock.write_all(format!("{:x}\r\n", last.len()).as_bytes())
+            .unwrap();
+        sock.write_all(last).unwrap();
+        sock.write_all(b"\r\n0\r\n\r\n").unwrap();
+    });
+    let harness = start(&ollama_policy(port), "").unwrap();
+    let mut client = std::net::TcpStream::connect(harness.proxy).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let body = "{\"model\":\"llama3.1\",\"prompt\":\"hi\"}";
+    client
+        .write_all(
+            format!(
+                "POST http://127.0.0.1:{port}/api/generate HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !String::from_utf8_lossy(&seen).contains("\"Hel\"") {
+        let n = client
+            .read(&mut chunk)
+            .expect("the first line must arrive before the upstream finishes");
+        assert!(n > 0, "closed early: {}", String::from_utf8_lossy(&seen));
+        seen.extend_from_slice(&chunk[..n]);
+    }
+    let head = String::from_utf8_lossy(&seen).to_string();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(head.contains("Transfer-Encoding: chunked"), "{head}");
+    assert!(!head.contains("\"done\":true"));
+    release_tx.send(()).unwrap();
+    let _ = client.read_to_end(&mut seen);
+    let all = String::from_utf8_lossy(&seen);
+    assert!(all.contains("{\"response\":\"lo\",\"done\":true}"), "{all}");
+    assert!(all.ends_with("0\r\n\r\n"), "{all}");
+}

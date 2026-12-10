@@ -22,6 +22,36 @@ use std::time::Duration;
 
 static CLIENT: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 
+/// What goes back to the sandbox: a whole response, or a loopback response
+/// that is relayed as it arrives (see [`crate::relay`]).
+pub(crate) enum Reply {
+    Bytes(Vec<u8>),
+    Stream(Box<crate::relay::Streaming>),
+}
+
+impl From<Vec<u8>> for Reply {
+    fn from(bytes: Vec<u8>) -> Self {
+        Reply::Bytes(bytes)
+    }
+}
+
+/// Write `reply` to the client. A relay that fails after the head has
+/// already gone out ends the connection; the client sees a cut-off body.
+fn deliver(reply: Reply, client: &mut impl Write) -> Result<()> {
+    match reply {
+        Reply::Bytes(bytes) => {
+            client.write_all(&bytes)?;
+            client.flush()?;
+        }
+        Reply::Stream(streaming) => {
+            if let Err(err) = crate::relay::relay(*streaming, client) {
+                eprintln!("{NAME} proxy: relay ended early: {err:#}");
+            }
+        }
+    }
+    Ok(())
+}
+
 trait ProxyConn: Read + Write + Sized + Send + 'static {
     fn duplicate(&self) -> std::io::Result<Self>;
     fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()>;
@@ -109,8 +139,7 @@ fn handle_client<S: ProxyConn>(mut stream: S, ctx: Arc<Shared>) -> Result<()> {
     if request.method.eq_ignore_ascii_case("CONNECT") {
         handle_connect(stream, &request, &ctx)
     } else {
-        stream.write_all(&dispatch_absolute(&ctx, &request))?;
-        stream.flush()?;
+        deliver(dispatch_absolute(&ctx, &request), &mut stream)?;
         let _ = stream.shutdown_both();
         Ok(())
     }
@@ -207,16 +236,17 @@ fn handle_connect<S: ProxyConn>(mut stream: S, request: &HttpRequest, ctx: &Shar
             return Ok(());
         }
     };
-    let bytes = dispatch_origin(ctx, &host, port, &inner);
-    io.stream.write_all(&bytes)?;
-    io.stream.flush()?;
+    let reply = dispatch_origin(ctx, &host, port, &inner);
+    deliver(reply, io.stream)?;
     Ok(())
 }
 
-fn dispatch_absolute(ctx: &Shared, request: &HttpRequest) -> Vec<u8> {
+fn dispatch_absolute(ctx: &Shared, request: &HttpRequest) -> Reply {
     let (host, port, path, query, https) = match split_absolute_url(&request.target) {
         Ok(parts) => parts,
-        Err(err) => return response_bytes(&text_response(400, "Bad Request", &err.to_string())),
+        Err(err) => {
+            return response_bytes(&text_response(400, "Bad Request", &err.to_string())).into()
+        }
     };
     let header_name = request.header("host").map(host_header_name);
     let headers = request.lower_headers();
@@ -246,7 +276,7 @@ fn dispatch_absolute(ctx: &Shared, request: &HttpRequest) -> Vec<u8> {
     )
 }
 
-fn dispatch_origin(ctx: &Shared, host: &str, port: u16, request: &HttpRequest) -> Vec<u8> {
+fn dispatch_origin(ctx: &Shared, host: &str, port: u16, request: &HttpRequest) -> Reply {
     let (path, query) = match request.target.split_once('?') {
         Some((path, query)) => (path.to_string(), query.to_string()),
         None => (request.target.clone(), String::new()),
@@ -290,11 +320,11 @@ fn finish(
     method: &str,
     headers: Vec<(String, String)>,
     body: &[u8],
-) -> Vec<u8> {
+) -> Reply {
     match decision {
         Decision::Deny { reason } => {
             record(ctx, "deny", host, path, method, &reason, false, None, None);
-            response_bytes(&text_response(403, "Forbidden", &reason))
+            response_bytes(&text_response(403, "Forbidden", &reason)).into()
         }
         Decision::Ask {
             label,
@@ -335,7 +365,7 @@ fn finish(
                     id,
                     Some(label),
                 ),
-                Err(response) => response_bytes(&response),
+                Err(response) => response_bytes(&response).into(),
             }
         }
         Decision::Allow {
@@ -367,7 +397,8 @@ fn finish(
                             502,
                             "Bad Gateway",
                             "credential injection failed",
-                        ));
+                        ))
+                        .into();
                     }
                 }
             };
@@ -393,7 +424,7 @@ fn forward_and_audit(
     injected: bool,
     approval_id: Option<String>,
     label: Option<String>,
-) -> Vec<u8> {
+) -> Reply {
     match forward(
         ctx,
         host,
@@ -406,7 +437,7 @@ fn forward_and_audit(
         body,
         upstream.as_deref(),
     ) {
-        Ok(bytes) => {
+        Ok(reply) => {
             record(
                 ctx,
                 "allow",
@@ -422,7 +453,11 @@ fn forward_and_audit(
                 approval_id,
                 label,
             );
-            redact_http_response(&bytes, &ctx.secrets.needles())
+            match reply {
+                Reply::Bytes(bytes) => redact_http_response(&bytes, &ctx.secrets.needles()).into(),
+                // Redacted as it streams, in crate::relay.
+                stream @ Reply::Stream(_) => stream,
+            }
         }
         Err(err) => {
             record(
@@ -441,6 +476,7 @@ fn forward_and_audit(
                 "Bad Gateway",
                 "upstream request failed",
             ))
+            .into()
         }
     }
 }
@@ -528,7 +564,7 @@ fn forward(
     headers: &[(String, String)],
     body: &[u8],
     hint: Option<&str>,
-) -> Result<Vec<u8>> {
+) -> Result<Reply> {
     let path_and_query = if query.is_empty() {
         path.to_string()
     } else {
@@ -556,13 +592,24 @@ fn forward(
                 .map(|(_, value)| value.clone())
                 .unwrap_or_default();
             crate::git::handle(&ctx.git_root, method, path, query, &content_type, body)
+                .map(Reply::Bytes)
         }
-        Upstream::Mock(addr) | Upstream::Loopback(addr) => exchange_clear(&payload, addr),
+        Upstream::Mock(addr) => exchange_clear(&payload, addr).map(Reply::Bytes),
+        // Ollama and other host services named by a loopback hint: stream
+        // the response and wait as long as a model load takes.
+        Upstream::Loopback(addr) => crate::relay::open(
+            &payload,
+            addr,
+            crate::relay::LOOPBACK_IDLE,
+            method,
+            ctx.secrets.needles(),
+        )
+        .map(|streaming| Reply::Stream(Box::new(streaming))),
         Upstream::Dial => {
             if https {
-                exchange_tls(host, port, &payload)
+                exchange_tls(host, port, &payload).map(Reply::Bytes)
             } else {
-                exchange_clear(&payload, public_addr(host, port)?)
+                exchange_clear(&payload, public_addr(host, port)?).map(Reply::Bytes)
             }
         }
     }
@@ -607,7 +654,9 @@ fn exchange_clear(payload: &[u8], addr: SocketAddr) -> Result<Vec<u8>> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.write_all(payload)?;
     stream.flush()?;
-    let _ = stream.shutdown(Shutdown::Write);
+    // No half-close: the request carries Content-Length and
+    // `Connection: close`, and some servers (Go's net/http) cancel a
+    // request whose client shuts down its write side.
     read_http_response(&mut stream, MAX_BODY_BYTES)
 }
 

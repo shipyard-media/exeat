@@ -48,7 +48,7 @@ flowchart LR
 
 The sandbox has no useful route except the proxy. On Linux the proxy listens on the Docker bridge and iptables drops everything else. On Docker Desktop the agent sits on an internal network and a forwarder copies bytes to the daemon. On Apple container the agent and the forwarder share one host-only network, and the forwarder dials the bridge with a session token. That path is the default only after `sudo exeat setup-firewall` loads a pf anchor that blocks every other host port, forwarding off the subnet, and the IPv6 prefix. Without the anchor, the Mac stays on Docker. `docs/APPLE_CONTAINER.md` is the detail. The daemon holds the policy, the real keys, and the log. A placeholder such as `exeat-placeholder-…` is swapped for the real key only when the request host is the one bound to that secret.
 
-`policies/ollama.yaml` is the offline path. It allows exactly `127.0.0.1:11434` through the proxy, writes that call to the audit log, and denies every other port on the host. It works with Docker and with Apple container. No model traffic leaves the machine.
+`policies/ollama.yaml` is the offline path. It allows exactly `127.0.0.1:11434` through the proxy, writes that call to the audit log, and denies every other port on the host. It works with Docker and with Apple container. No model traffic leaves the machine. Responses stream through as Ollama generates them, and a slow model load can take up to ten minutes of silence before the proxy gives up.
 
 `SECURITY.md` is the threat model: what is enforced, and the gaps that are still real (literal redaction, clients that pin a public CA, the Apple container bridge and NAT gaps).
 

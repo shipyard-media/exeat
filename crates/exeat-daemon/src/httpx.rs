@@ -275,7 +275,9 @@ pub fn redact_http_response(raw: &[u8], needles: &[String]) -> Vec<u8> {
     })
 }
 
-fn parse_response_head(raw: &[u8]) -> Option<(usize, u16, String, Vec<(String, String)>)> {
+pub(crate) fn parse_response_head(
+    raw: &[u8],
+) -> Option<(usize, u16, String, Vec<(String, String)>)> {
     let header_end = find_header_end(raw)?;
     let mut slots = [httparse::EMPTY_HEADER; 64];
     let mut parsed = httparse::Response::new(&mut slots);

@@ -29,6 +29,7 @@ pub mod netmode;
 pub mod pf;
 pub mod proxy;
 pub mod pushinfo;
+pub mod relay;
 pub mod secrets;
 pub mod serve;
 pub mod setup;
