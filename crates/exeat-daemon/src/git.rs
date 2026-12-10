@@ -35,6 +35,59 @@ pub fn ensure_seed_repo(root: &Path) -> Result<PathBuf> {
     Ok(root.to_path_buf())
 }
 
+/// Git 2.43 treats a non-200 `git-receive-pack` response as a dropped sideband
+/// and prints "the remote end hung up unexpectedly". A 200 report-status body
+/// is what it prints: `remote unpack failed: <reason>` and
+/// `remote rejected … (<reason>)`.
+pub fn receive_pack_denied(reason: &str, body: &[u8]) -> crate::httpx::HttpResponse {
+    let mut inner = pkt_line(&format!("unpack {reason}\n"));
+    let refs = push_refs(body);
+    if refs.is_empty() {
+        inner.extend(pkt_line(&format!("ng refs/heads/main {reason}\n")));
+    } else {
+        for name in refs {
+            inner.extend(pkt_line(&format!("ng {name} {reason}\n")));
+        }
+    }
+    inner.extend(b"0000");
+    let mut wrapped = Vec::with_capacity(inner.len() + 1);
+    wrapped.push(1);
+    wrapped.extend(inner);
+    let mut payload = pkt_line_bytes(&wrapped);
+    payload.extend(b"0000");
+    crate::httpx::HttpResponse {
+        status: 200,
+        reason: "OK".into(),
+        headers: vec![(
+            "content-type".into(),
+            "application/x-git-receive-pack-result".into(),
+        )],
+        body: payload,
+    }
+}
+
+fn pkt_line(text: &str) -> Vec<u8> {
+    pkt_line_bytes(text.as_bytes())
+}
+
+fn pkt_line_bytes(payload: &[u8]) -> Vec<u8> {
+    let mut out = format!("{:04x}", payload.len() + 4).into_bytes();
+    out.extend_from_slice(payload);
+    out
+}
+
+fn push_refs(body: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(body);
+    let mut refs = Vec::new();
+    for token in text.split_whitespace() {
+        let name = token.split('\0').next().unwrap_or(token);
+        if name.starts_with("refs/") && !refs.iter().any(|existing| existing == name) {
+            refs.push(name.to_string());
+        }
+    }
+    refs
+}
+
 pub fn handle(
     root: &Path,
     method: &str,
@@ -146,4 +199,20 @@ fn git(cwd: &Path, args: &[&str]) -> Result<()> {
 
 fn git_in(dir: &Path, args: &[&str]) -> Result<()> {
     git(dir, args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_denied_push_is_a_report_status_git_will_print() {
+        let body = b"0000aaaa bbbb refs/heads/feature\0 report-status";
+        let response = receive_pack_denied("exeat: push denied by human", body);
+        assert_eq!(response.status, 200);
+        let text = String::from_utf8_lossy(&response.body);
+        assert!(text.contains("exeat: push denied by human"));
+        assert!(text.contains("refs/heads/feature"));
+        assert!(text.contains("unpack "));
+    }
 }

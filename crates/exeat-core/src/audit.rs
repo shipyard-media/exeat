@@ -4,7 +4,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuditEvent {
     pub ts: String,
+    /// Daemon session (`ses_…`). Stable for one `exeat daemon` process.
     pub session: String,
+    /// Sandbox that was current when this happened (`sbx_…`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
     /// allow, deny, ask, approve
     pub decision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -34,6 +38,7 @@ impl AuditEvent {
         Self {
             ts: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
             session: session.into(),
+            sandbox: None,
             decision: decision.into(),
             host: None,
             path: None,

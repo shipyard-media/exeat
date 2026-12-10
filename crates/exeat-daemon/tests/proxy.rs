@@ -166,7 +166,12 @@ fn git_push_is_an_approval_and_denial_blocks_the_update() {
         &format!("POST /v1/approvals/{id}/deny HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{{}}"),
     );
     assert!(deny.starts_with("HTTP/1.1 200"), "{deny}");
-    assert!(denied.join().unwrap().is_err(), "denied push should fail");
+    let denied_err = denied.join().unwrap().unwrap_err();
+    assert!(
+        denied_err.contains("exeat: push denied by human"),
+        "{denied_err}"
+    );
+    assert!(!denied_err.contains("hung up"), "{denied_err}");
 
     let repo_push = repo.clone();
     let proxy_push = proxy;
@@ -192,9 +197,53 @@ fn git_push_is_an_approval_and_denial_blocks_the_update() {
     assert!(audit.contains("\"decision\":\"ask\""));
     assert!(audit.contains("git push"));
     assert!(audit.contains("\"decision\":\"approve\""));
-    assert!(audit
+    let denies = audit
         .lines()
-        .any(|line| line.contains("\"decision\":\"deny\"") && line.contains("git push")));
+        .filter(|line| line.contains("\"decision\":\"deny\"") && line.contains("git push"))
+        .count();
+    let approves = audit
+        .lines()
+        .filter(|line| line.contains("\"decision\":\"approve\"") && line.contains("git push"))
+        .count();
+    assert_eq!(denies, 1, "{audit}");
+    assert_eq!(approves, 1, "{audit}");
+}
+
+#[test]
+fn an_expired_push_names_the_reason_once() {
+    let harness = exeat_daemon::harness::start_with_timeout(
+        include_str!("../../../policies/demo.yaml"),
+        &demo_secrets(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let work = harness.state.join("client");
+    std::fs::create_dir_all(&work).unwrap();
+    let proxy = format!("http://{}", harness.proxy);
+    git(
+        &work,
+        &proxy,
+        &["clone", "http://git.demo.exeat.test/repo.git", "repo"],
+    )
+    .unwrap();
+    let repo = work.join("repo");
+    git(&repo, &proxy, &["config", "user.email", "demo@example.com"]).unwrap();
+    git(&repo, &proxy, &["config", "user.name", "demo"]).unwrap();
+    std::fs::write(repo.join("demo.txt"), "one\n").unwrap();
+    git(&repo, &proxy, &["add", "demo.txt"]).unwrap();
+    git(&repo, &proxy, &["commit", "-m", "one"]).unwrap();
+    let err = git(&repo, &proxy, &["push", "origin", "HEAD:main"]).unwrap_err();
+    assert!(err.contains("exeat: approval expired"), "{err}");
+    assert!(!err.contains("hung up"), "{err}");
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    assert_eq!(
+        audit
+            .lines()
+            .filter(|line| line.contains("exeat: approval expired"))
+            .count(),
+        1,
+        "{audit}"
+    );
 }
 
 #[test]

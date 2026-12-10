@@ -92,6 +92,8 @@ pub struct Shared {
     pub session_allows: Mutex<BTreeSet<String>>,
     pub net_mode: Mutex<String>,
     pub backend_name: Mutex<String>,
+    /// `sbx_…` of the sandbox started most recently and not yet exited.
+    pub active_sandbox: Mutex<Option<String>>,
 }
 
 impl Shared {
@@ -122,11 +124,16 @@ impl Shared {
         });
     }
 
+    pub fn sandbox_id(&self) -> Option<String> {
+        self.active_sandbox.lock().expect("sandbox").clone()
+    }
+
     pub fn audit_approval(&self, approval: &Approval, decision: &str, reason: &str) {
         let mut event = AuditEvent::new(&approval.session_id, decision, reason, "approval");
         event.approval_id = Some(approval.id.clone());
         event.command = Some(approval.label.clone());
         event.host = approval.host.clone();
+        event.sandbox = approval.sandbox_id.clone().or_else(|| self.sandbox_id());
         self.publish_audit(&event);
     }
 }

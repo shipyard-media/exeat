@@ -13,7 +13,11 @@ pub enum ApprovalState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Approval {
     pub id: String,
+    /// Daemon session (`ses_…`).
     pub session_id: String,
+    /// Sandbox the ask came from (`sbx_…`), when one was running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_id: Option<String>,
     pub label: String,
     pub detail: String,
     pub created: String,
@@ -101,6 +105,7 @@ mod tests {
         inbox.submit(Approval {
             id: "ap_1".into(),
             session_id: "ses".into(),
+            sandbox_id: None,
             label: "git push".into(),
             detail: "POST /repo.git/git-receive-pack".into(),
             created: "2026-12-09T00:00:00Z".into(),
@@ -123,6 +128,7 @@ mod tests {
         inbox.submit(Approval {
             id: "ap_2".into(),
             session_id: "ses".into(),
+            sandbox_id: None,
             label: "git push".into(),
             detail: "wait".into(),
             created: "2026-12-09T00:00:00Z".into(),

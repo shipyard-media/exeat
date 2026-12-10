@@ -142,7 +142,7 @@ fn handle_connect<S: ProxyConn>(mut stream: S, request: &HttpRequest, ctx: &Shar
             reason,
             mitm,
             upstream,
-        } => match wait_approval(ctx, label, reason, &host, "", "CONNECT") {
+        } => match wait_approval(ctx, label, reason, &host, "", "CONNECT", &[]) {
             Ok(id) => Some((id, *mitm, upstream.clone())),
             Err(response) => {
                 write_response(&mut stream, &response)?;
@@ -319,7 +319,7 @@ fn finish(
                     Some(label),
                 );
             }
-            match wait_approval(ctx, &label, &reason, host, path, method) {
+            match wait_approval(ctx, &label, &reason, host, path, method, body) {
                 Ok(id) => forward_and_audit(
                     ctx,
                     host,
@@ -452,11 +452,13 @@ fn wait_approval(
     host: &str,
     path: &str,
     method: &str,
+    body: &[u8],
 ) -> std::result::Result<Option<String>, crate::httpx::HttpResponse> {
     let id = rid("ap");
     let approval = Approval {
         id: id.clone(),
         session_id: ctx.session.id.clone(),
+        sandbox_id: ctx.sandbox_id(),
         label: label.to_string(),
         detail: format!("{method} {path} host={host}"),
         created: chrono::Utc::now().to_rfc3339(),
@@ -479,29 +481,8 @@ fn wait_approval(
     ctx.publish_approval(&approval);
     eprintln!("{NAME}: approval {id} pending ({label})");
     match ctx.broker.wait(&id, ctx.approval_timeout) {
-        Ok(ApprovalState::Approved) => {
-            if let Some(resolved) = ctx.broker.get(&id) {
-                ctx.audit_approval(&resolved, "approve", "human approved");
-            }
-            Ok(Some(id))
-        }
-        Ok(ApprovalState::Denied) => {
-            if let Some(resolved) = ctx.broker.get(&id) {
-                ctx.audit_approval(&resolved, "deny", "human denied");
-            }
-            record(
-                ctx,
-                "deny",
-                host,
-                path,
-                method,
-                "approval denied",
-                false,
-                Some(id),
-                Some(label.to_string()),
-            );
-            Err(text_response(403, "Forbidden", "approval denied"))
-        }
+        Ok(ApprovalState::Approved) => Ok(Some(id)),
+        Ok(ApprovalState::Denied) => Err(rejection(path, body, "exeat: push denied by human")),
         Ok(ApprovalState::Pending) | Ok(ApprovalState::Expired) | Err(_) => {
             if let Some(expired) = ctx.broker.get(&id) {
                 ctx.publish_approval(&expired);
@@ -512,13 +493,21 @@ fn wait_approval(
                 host,
                 path,
                 method,
-                "approval timed out",
+                "exeat: approval expired",
                 false,
                 Some(id),
                 Some(label.to_string()),
             );
-            Err(text_response(403, "Forbidden", "approval timed out"))
+            Err(rejection(path, body, "exeat: approval expired"))
         }
+    }
+}
+
+fn rejection(path: &str, body: &[u8], reason: &str) -> crate::httpx::HttpResponse {
+    if path.contains("git-receive-pack") {
+        crate::git::receive_pack_denied(reason, body)
+    } else {
+        text_response(403, "Forbidden", reason)
     }
 }
 
@@ -714,6 +703,7 @@ fn record(
     event.secret_injected = injected;
     event.approval_id = approval_id;
     event.command = command;
+    event.sandbox = ctx.sandbox_id();
     ctx.publish_audit(&event);
     eprintln!("{NAME}: {decision} host={host} method={method} path={path} injected={injected}");
 }

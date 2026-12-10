@@ -234,7 +234,9 @@ fn recent_decisions(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpRe
             continue;
         }
         if let Ok(event) = serde_json::from_str::<exeat_core::AuditEvent>(line) {
-            events.push(event);
+            if event.session == ctx.session.id {
+                events.push(event);
+            }
         }
     }
     let start = events.len().saturating_sub(limit);
@@ -280,6 +282,7 @@ fn sandbox_submit(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpResp
     let approval = exeat_core::Approval {
         id: id.clone(),
         session_id: ctx.session.id.clone(),
+        sandbox_id: ctx.sandbox_id(),
         label: if ask.label.is_empty() {
             "command".into()
         } else {
@@ -455,6 +458,7 @@ fn start_session(
         .lock()
         .expect("sandboxes")
         .insert(id.clone(), record.clone());
+    *ctx.active_sandbox.lock().expect("sandbox") = Some(id.clone());
     let wait_ctx = Arc::clone(ctx);
     let wait_backend = Arc::clone(backend);
     let wait_id = id.clone();
@@ -510,5 +514,9 @@ pub fn mark_exited(ctx: &Shared, id: &str, code: Option<i32>) {
     if let Some(record) = ctx.sandboxes.lock().expect("sandboxes").get_mut(id) {
         record.status = "exited".into();
         record.exit_code = code;
+    }
+    let mut active = ctx.active_sandbox.lock().expect("sandbox");
+    if active.as_deref() == Some(id) {
+        *active = None;
     }
 }
