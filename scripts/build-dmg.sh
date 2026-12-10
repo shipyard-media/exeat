@@ -20,10 +20,17 @@ fi
 cargo build --release -p exeat-cli --manifest-path "$ROOT/Cargo.toml"
 cd "$ROOT/apps/mac"
 swift build -c release --product ExeatApp
+# Swift 6.4 prints the products directory. The last line is the path;
+# earlier lines are build progress when the cache is cold.
+BIN_DIR=$(swift build -c release --product ExeatApp --show-bin-path | tail -n 1)
 cd "$ROOT"
-
-BIN=$(find "$ROOT/apps/mac/.build" -type f -path '*/release/ExeatApp' | head -n 1)
-if [ -z "$BIN" ]; then
+BIN="${BIN_DIR%/}/ExeatApp"
+if [ ! -f "$BIN" ]; then
+  # swiftbuild uses .build/out/Products/Release, and .build/release is a
+  # symlink. find without -L skips it, and the directory name is capitalized.
+  BIN=$(find -L "$ROOT/apps/mac/.build" -type f -ipath '*/release/ExeatApp' 2>/dev/null | head -n 1 || true)
+fi
+if [ -z "${BIN:-}" ] || [ ! -f "$BIN" ]; then
   echo "exeat: swift build did not produce ExeatApp"
   exit 1
 fi
