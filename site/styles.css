@@ -1,0 +1,132 @@
+:root {
+  --ink: #1b1914;
+  --paper: #f3efe6;
+  --paper-2: #e7e1d4;
+  --green: #0c6b52;
+  --line: #1b1914;
+  color: var(--ink);
+  background: var(--paper);
+  font-family: "Iowan Old Style", Palatino, "Palatino Linotype", Georgia, serif;
+  font-size: 18px;
+  line-height: 1.5;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+a {
+  color: var(--green);
+}
+
+code, .cmd, .term, .mark {
+  font-family: "IBM Plex Mono", "ui-monospace", "SFMono-Regular", Menlo, Consolas, monospace;
+}
+
+.bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  padding: 1rem 1.5rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.mark {
+  color: var(--ink);
+  text-decoration: none;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+nav {
+  display: flex;
+  gap: 1rem;
+}
+
+nav a {
+  color: var(--ink);
+  text-decoration: none;
+  border-bottom: 1px solid var(--green);
+}
+
+main {
+  max-width: 42rem;
+  margin: 0 auto;
+  padding: 2.5rem 1.5rem 4rem;
+}
+
+.kicker {
+  margin: 0;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  font-size: 0.75rem;
+  color: var(--green);
+}
+
+h1 {
+  font-size: 2.6rem;
+  line-height: 1.1;
+  font-weight: 600;
+  margin: 0.4rem 0 1rem;
+}
+
+h2 {
+  font-size: 1.4rem;
+  margin: 0 0 0.6rem;
+}
+
+.lede {
+  font-size: 1.2rem;
+}
+
+.block {
+  margin-top: 2.5rem;
+}
+
+.cmd, .term {
+  background: var(--ink);
+  color: #f3efe6;
+  padding: 1rem 1.1rem;
+  overflow-x: auto;
+  border: 1px solid var(--green);
+}
+
+.cmd {
+  margin: 0.8rem 0;
+}
+
+.steps {
+  padding-left: 1.2rem;
+}
+
+.steps li {
+  margin: 0.8rem 0;
+}
+
+.term {
+  min-height: 16rem;
+  white-space: pre-wrap;
+}
+
+.cursor {
+  display: inline-block;
+  width: 0.6ch;
+  background: #f3efe6;
+}
+
+footer {
+  border-top: 1px solid var(--line);
+  padding: 1.2rem 1.5rem 2rem;
+  max-width: 42rem;
+  margin: 0 auto;
+  font-size: 0.95rem;
+}
+
+footer p {
+  margin: 0.3rem 0;
+}

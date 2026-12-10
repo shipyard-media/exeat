@@ -96,7 +96,10 @@ pub fn rewrite_headers(
                     plan.secret_id
                 ))
             })?;
-            out.push((plan.header.clone(), outgoing_credential(&plan.prefix, &real)));
+            out.push((
+                plan.header.clone(),
+                outgoing_credential(&plan.prefix, &real),
+            ));
             applied[idx] = true;
             let _ = value;
         } else {
@@ -113,7 +116,10 @@ pub fn rewrite_headers(
                 plan.secret_id
             ))
         })?;
-        out.push((plan.header.clone(), outgoing_credential(&plan.prefix, &real)));
+        out.push((
+            plan.header.clone(),
+            outgoing_credential(&plan.prefix, &real),
+        ));
     }
     Ok(out)
 }
@@ -352,13 +358,17 @@ fn fallback_decision(policy: &Policy, host: &str) -> Decision {
 }
 
 fn best_host_rule<'a>(policy: &'a Policy, host: &str) -> Option<&'a crate::policy::HostRule> {
-    policy.hosts.iter().find(|rule| rule.host == host).or_else(|| {
-        policy
-            .hosts
-            .iter()
-            .filter(|rule| rule.host.starts_with("*.") && host_matches(&rule.host, host))
-            .min_by_key(|rule| std::cmp::Reverse(rule.host.len()))
-    })
+    policy
+        .hosts
+        .iter()
+        .find(|rule| rule.host == host)
+        .or_else(|| {
+            policy
+                .hosts
+                .iter()
+                .filter(|rule| rule.host.starts_with("*.") && host_matches(&rule.host, host))
+                .min_by_key(|rule| std::cmp::Reverse(rule.host.len()))
+        })
 }
 
 fn best_route<'a>(
@@ -414,7 +424,10 @@ fn placeholder_misuse(
         }
         let expected = expected_presented(&secret.prefix, placeholder);
         let bound = bound_secret == Some(secret.id.as_str())
-            && secret.hosts.iter().any(|pattern| host_matches(pattern, host));
+            && secret
+                .hosts
+                .iter()
+                .any(|pattern| host_matches(pattern, host));
         for (name, value) in headers {
             if !value_carries_placeholder(value, placeholder, &expected) {
                 continue;
@@ -593,7 +606,9 @@ commands:
         assert_eq!(out[0].1, "Bearer demo-real-key");
         assert_eq!(out[1].1, "application/json");
         let wrong = rewrite_headers(&headers, &[], &lookup).unwrap();
-        assert!(wrong.iter().all(|(_, value)| value != "Bearer demo-real-key"));
+        assert!(wrong
+            .iter()
+            .all(|(_, value)| value != "Bearer demo-real-key"));
     }
 
     #[test]

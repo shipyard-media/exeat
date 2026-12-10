@@ -25,6 +25,7 @@ impl SecretStore {
         if let Some(path) = file {
             let text = fs::read_to_string(path)
                 .with_context(|| format!("read secrets file {}", path.display()))?;
+            warn_if_secrets_are_loose(path);
             for (idx, line) in text.lines().enumerate() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with('#') {
@@ -43,10 +44,10 @@ impl SecretStore {
                 .cloned()
                 .or_else(|| std::env::var(&secret.env).ok())
                 .ok_or_else(|| {
+                    let name = exeat_core::NAME;
                     anyhow!(
-                        "missing host secret for '{}' (environment variable {})",
-                        secret.id,
-                        secret.env
+                        "missing host secret for '{}' (environment variable {}). Add it to the secrets file as {}=..., mode 0600. `{name} init` creates that file.",
+                        secret.id, secret.env, secret.env
                     )
                 })?;
             if value.is_empty() {
@@ -70,7 +71,10 @@ impl SecretStore {
     }
 
     pub fn needles(&self) -> Vec<String> {
-        self.by_id.values().map(|value| value.as_str().to_string()).collect()
+        self.by_id
+            .values()
+            .map(|value| value.as_str().to_string())
+            .collect()
     }
 
     pub fn ensure_session_placeholders(
@@ -94,5 +98,23 @@ impl SecretStore {
             }
         }
         Ok(())
+    }
+}
+
+fn warn_if_secrets_are_loose(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = fs::metadata(path) else {
+            return;
+        };
+        if meta.permissions().mode() & 0o077 != 0 {
+            eprintln!(
+                "{}: secrets file {} is readable by group or other (mode {:o}). Run chmod 600 on it.",
+                exeat_core::NAME,
+                path.display(),
+                meta.permissions().mode() & 0o777
+            );
+        }
     }
 }

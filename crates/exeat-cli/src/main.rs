@@ -1,4 +1,7 @@
+mod doctor;
+
 use anyhow::{anyhow, Context, Result};
+use doctor::{explain_run_error, init_state, resolve_policy};
 use exeat_core::NAME;
 use exeat_daemon::{serve, BackendChoice, ServeConfig};
 use serde_json::Value;
@@ -25,9 +28,11 @@ fn run() -> Result<()> {
     let state = take_state(&mut args);
     match args.first().map(String::as_str) {
         Some("version") => {
-            println!("{NAME} 0.1.0");
+            println!("{NAME} {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        Some("init") => cmd_init(&state),
+        Some("doctor") => cmd_doctor(&state),
         Some("daemon") => cmd_daemon(&args[1..], state),
         Some("health") => {
             println!("{}", api(&state, "GET", "/v1/health", None)?);
@@ -52,7 +57,9 @@ fn print_usage() {
         "\
 {NAME} — a sandbox for coding agents
 
-  {NAME} daemon --policy policies/claude.yaml --secrets ~/.{NAME}/secrets.env [--net-mode host-bridge|proxy-container]
+  {NAME} init
+  {NAME} doctor
+  {NAME} daemon [--policy ~/.{NAME}/policies/claude.yaml] [--secrets ~/.{NAME}/secrets.env]
   {NAME} run claude
   {NAME} run codex
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
@@ -62,7 +69,8 @@ fn print_usage() {
   {NAME} deny <id>
   {NAME} health
 
-The product name is the constant exeat_core::NAME."
+`init` writes a private state directory, the Claude and Codex policies, and a secrets file.
+`doctor` checks Docker, the daemon, socket permissions, and the agent images."
     );
 }
 
@@ -125,6 +133,7 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
         }
         index += 2;
     }
+    let policy_path = resolve_policy(policy.as_deref(), &state).map_err(|err| anyhow!(err))?;
     let backend = match backend.as_str() {
         "docker" => BackendChoice::Docker,
         "podman" => BackendChoice::Podman,
@@ -132,7 +141,7 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
         other => return Err(anyhow!("unknown backend {other}")),
     };
     serve(ServeConfig {
-        policy_path: policy.ok_or_else(|| anyhow!("--policy is required"))?,
+        policy_path,
         secrets_path: secrets,
         state_dir: state,
         api_addr: api_addr.parse().context("parse --api")?,
@@ -141,6 +150,27 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
         approval_timeout: Duration::from_secs(120),
         net_mode,
     })
+}
+
+fn cmd_init(state: &std::path::Path) -> Result<()> {
+    let notes = init_state(state)?;
+    for note in notes {
+        println!("{note}");
+    }
+    println!(
+        "Next: edit {} and add a key, then `{NAME} doctor`.",
+        state.join("secrets.env").display()
+    );
+    Ok(())
+}
+
+fn cmd_doctor(state: &std::path::Path) -> Result<()> {
+    let findings = doctor::assess(&doctor::collect(state));
+    print!("{}", doctor::render(&findings));
+    if doctor::has_failure(&findings) {
+        return Err(anyhow!("doctor found a problem"));
+    }
+    Ok(())
 }
 
 fn cmd_approvals(state: PathBuf) -> Result<()> {
@@ -259,6 +289,7 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<()> {
             "readonly": mode != "rw",
         }));
     }
+    let agent_name = agent.clone();
     let body = if let Some(agent) = agent {
         serde_json::json!({"agent": agent, "command": command, "mounts": mount_json})
     } else {
@@ -268,7 +299,12 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<()> {
         }
         serde_json::json!({"image": image, "command": command, "mounts": mount_json})
     };
-    let value = api(&state, "POST", "/v1/sessions", Some(&body.to_string()))?;
+    let value = api(&state, "POST", "/v1/sessions", Some(&body.to_string())).map_err(|err| {
+        anyhow!(
+            "{}",
+            explain_run_error(&format!("{err:#}"), agent_name.as_deref())
+        )
+    })?;
     let parsed: Value = serde_json::from_str(&value)?;
     if parsed.get("error").is_some() {
         return Err(anyhow!("{value}"));
@@ -294,15 +330,14 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<()> {
                 }
             }
         }
-        let status: Value = serde_json::from_str(&api(
-            &state,
-            "GET",
-            &format!("/v1/sessions/{id}"),
-            None,
-        )?)
-        .unwrap_or(Value::Null);
+        let status: Value =
+            serde_json::from_str(&api(&state, "GET", &format!("/v1/sessions/{id}"), None)?)
+                .unwrap_or(Value::Null);
         if status.get("status").and_then(|item| item.as_str()) == Some("exited") {
-            let code = status.get("exit_code").and_then(|item| item.as_i64()).unwrap_or(1);
+            let code = status
+                .get("exit_code")
+                .and_then(|item| item.as_i64())
+                .unwrap_or(1);
             if code != 0 {
                 return Err(anyhow!("sandbox exited {code}"));
             }

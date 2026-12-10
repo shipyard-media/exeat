@@ -36,7 +36,10 @@ impl Broker {
 
     pub fn resolve(&self, id: &str, approve: bool) -> Result<Approval, String> {
         let mut guard = self.inner.lock().expect("inbox");
-        let item = guard.resolve(id, approve).map_err(|err| err.to_string())?.clone();
+        let item = guard
+            .resolve(id, approve)
+            .map_err(|err| err.to_string())?
+            .clone();
         self.cv.notify_all();
         Ok(item)
     }

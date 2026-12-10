@@ -20,26 +20,16 @@ fn body(response: &str) -> &str {
 
 #[test]
 fn host_api_lists_sessions_decisions_and_session_allows() {
-    let yaml = r#"
-version: 1
-default: deny
-hosts:
-  - host: hooks.example.test
-    action: ask
-    upstream: http://127.0.0.1:9
-"#;
-    // The loopback port is replaced after the recorder binds.
+    // The loopback port is filled in after the recorder binds.
     let recorder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = recorder.local_addr().unwrap().port();
     thread::spawn(move || {
-        for conn in recorder.incoming() {
-            if let Ok(mut sock) = conn {
-                let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf);
-                let _ = sock.write_all(
-                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-            }
+        for mut sock in recorder.incoming().flatten() {
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
         }
     });
     let yaml = format!(
@@ -54,7 +44,10 @@ hosts:
     );
     let harness = start(&yaml, "").expect("harness");
 
-    let sessions = http(harness.api, "GET /v1/sessions HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let sessions = http(
+        harness.api,
+        "GET /v1/sessions HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
     assert!(sessions.starts_with("HTTP/1.1 200"), "{sessions}");
     assert!(body(&sessions).contains("\"sessions\":[]"));
 

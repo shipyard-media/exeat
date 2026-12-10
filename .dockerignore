@@ -1,0 +1,6 @@
+.git
+target
+dist
+apps/mac/.build
+**/*.log
+.DS_Store

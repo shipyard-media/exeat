@@ -53,7 +53,11 @@ impl Backend for AppleBackend {
         Ok(spec.name.clone())
     }
 
-    fn logs_to_file(&self, container_id: &str, _log_path: &std::path::Path) -> Result<std::process::Child> {
+    fn logs_to_file(
+        &self,
+        container_id: &str,
+        _log_path: &std::path::Path,
+    ) -> Result<std::process::Child> {
         Err(anyhow!(
             "Apple container log streaming is untested; the documented command is `container logs {container_id}`"
         ))
@@ -136,7 +140,11 @@ pub fn gateway_from_subnet(subnet: &str) -> Option<String> {
     if prefix > 32 {
         return None;
     }
-    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
     Some(Ipv4Addr::from((u32::from(ip) & mask) + 1).to_string())
 }
 
@@ -147,7 +155,10 @@ fn run_on_mac(args: &[&str]) -> Result<()> {
             args.join(" ")
         ));
     }
-    let status = Command::new(args[0]).args(&args[1..]).stdin(Stdio::null()).status()?;
+    let status = Command::new(args[0])
+        .args(&args[1..])
+        .stdin(Stdio::null())
+        .status()?;
     if status.success() {
         Ok(())
     } else {

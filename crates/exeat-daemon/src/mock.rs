@@ -32,9 +32,17 @@ fn handle(stream: TcpStream, expected: Arc<String>) -> std::io::Result<()> {
     } else if auth == expected.as_str() {
         text_response(200, "OK", "{\"ok\":true,\"auth\":\"accepted\"}\n")
     } else if auth.contains("exeat-placeholder") {
-        text_response(401, "Unauthorized", "{\"ok\":false,\"auth\":\"placeholder\"}\n")
+        text_response(
+            401,
+            "Unauthorized",
+            "{\"ok\":false,\"auth\":\"placeholder\"}\n",
+        )
     } else {
-        text_response(401, "Unauthorized", "{\"ok\":false,\"auth\":\"rejected\"}\n")
+        text_response(
+            401,
+            "Unauthorized",
+            "{\"ok\":false,\"auth\":\"rejected\"}\n",
+        )
     };
     write_response(&mut stream, &response).map_err(std::io::Error::other)?;
     let _ = stream.flush();

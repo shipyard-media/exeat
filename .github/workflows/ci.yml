@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  rust:
+    name: rust ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: test
+        run: cargo test --workspace
+      - name: install script parses
+        run: sh -n install.sh && cmp install.sh site/install.sh
+
+  swift:
+    name: swift
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.0.3"
+      - name: test the JSON client
+        working-directory: apps/mac
+        run: swift test
+
+  swift-macos:
+    name: swift macos
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: static library for the host arch
+        run: |
+          cargo build --release -p exeat-ffi
+          mkdir -p dist
+          cp target/release/libexeat_ffi.a dist/libexeat_ffi.a
+      - name: build and test
+        working-directory: apps/mac
+        run: swift test

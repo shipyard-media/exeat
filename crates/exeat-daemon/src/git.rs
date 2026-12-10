@@ -10,13 +10,7 @@ pub fn ensure_seed_repo(root: &Path) -> Result<PathBuf> {
     if !bare.join("HEAD").exists() {
         git(
             root,
-            &[
-                "init",
-                "--bare",
-                "-b",
-                "main",
-                bare.to_str().unwrap(),
-            ],
+            &["init", "--bare", "-b", "main", bare.to_str().unwrap()],
         )?;
         git(
             root,

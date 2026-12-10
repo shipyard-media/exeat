@@ -37,7 +37,8 @@ use std::fs;
 use std::path::Path;
 
 pub fn load_policy_file(path: &Path) -> Result<Policy> {
-    let text = fs::read_to_string(path).map_err(|e| Error::new(format!("read {}: {e}", path.display())))?;
+    let text = fs::read_to_string(path)
+        .map_err(|e| Error::new(format!("read {}: {e}", path.display())))?;
     let mut policy = load_policy_str(&text)?;
     policy.source = Some(path.display().to_string());
     Ok(policy)

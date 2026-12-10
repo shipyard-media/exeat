@@ -245,9 +245,9 @@ pub fn read_http_response(stream: &mut impl Read, limit: usize) -> Result<Vec<u8
 }
 
 pub fn redact_http_response(raw: &[u8], needles: &[String]) -> Vec<u8> {
-    let contains = needles
-        .iter()
-        .any(|needle| !needle.is_empty() && raw.windows(needle.len()).any(|w| w == needle.as_bytes()));
+    let contains = needles.iter().any(|needle| {
+        !needle.is_empty() && raw.windows(needle.len()).any(|w| w == needle.as_bytes())
+    });
     let Some((head_len, status, reason, headers)) = parse_response_head(raw) else {
         if contains {
             return response_bytes(&text_response(

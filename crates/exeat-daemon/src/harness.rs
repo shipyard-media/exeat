@@ -35,7 +35,11 @@ pub fn start(policy_yaml: &str, secrets_env: &str) -> Result<Harness> {
     start_with_timeout(policy_yaml, secrets_env, Duration::from_secs(20))
 }
 
-pub fn start_with_timeout(policy_yaml: &str, secrets_env: &str, timeout: Duration) -> Result<Harness> {
+pub fn start_with_timeout(
+    policy_yaml: &str,
+    secrets_env: &str,
+    timeout: Duration,
+) -> Result<Harness> {
     let policy = exeat_core::load_policy_str(policy_yaml)?;
     let dir = std::env::temp_dir().join(format!(
         "{NAME}-test-{}/{}",
@@ -82,7 +86,10 @@ pub fn assemble(
 ) -> Result<Arc<Shared>> {
     let session = Session::materialize(&policy, format!("ses_{}", std::process::id()))?;
     secrets.ensure_session_placeholders(&policy, &session)?;
-    let audit = Arc::new(AuditLog::open(state.join("audit.jsonl"), secrets.needles())?);
+    let audit = Arc::new(AuditLog::open(
+        state.join("audit.jsonl"),
+        secrets.needles(),
+    )?);
     let ca = CertificateAuthority::generate()?;
     ca.write_files(&state)?;
     let mut upstreams = BTreeMap::new();

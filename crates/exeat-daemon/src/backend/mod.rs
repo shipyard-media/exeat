@@ -36,7 +36,11 @@ pub trait Backend: Send + Sync {
     fn ensure_network(&self, name: &str) -> Result<NetworkInfo>;
     fn remove_network(&self, name: &str) -> Result<()>;
     fn run(&self, spec: &SandboxSpec) -> Result<String>;
-    fn logs_to_file(&self, container_id: &str, log_path: &std::path::Path) -> Result<std::process::Child>;
+    fn logs_to_file(
+        &self,
+        container_id: &str,
+        log_path: &std::path::Path,
+    ) -> Result<std::process::Child>;
     fn wait(&self, container_id: &str) -> Result<i32>;
     fn remove(&self, container_id: &str) -> Result<()>;
 }

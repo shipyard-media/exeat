@@ -61,7 +61,11 @@ impl Inbox {
             .collect()
     }
 
-    pub fn resolve(&mut self, id: &str, approve: bool) -> std::result::Result<&Approval, InboxError> {
+    pub fn resolve(
+        &mut self,
+        id: &str,
+        approve: bool,
+    ) -> std::result::Result<&Approval, InboxError> {
         let item = self.items.get_mut(id).ok_or(InboxError::NotFound)?;
         if item.state != ApprovalState::Pending {
             return Err(InboxError::AlreadyResolved);

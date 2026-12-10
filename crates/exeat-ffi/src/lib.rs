@@ -5,11 +5,12 @@
 
 use exeat_core::{decide_network, load_policy_str, NetworkRequest, Policy, Session, NAME};
 use serde::Deserialize;
-use std::ffi::{c_char, CStr};
+use std::ffi::c_char;
 use std::os::raw::c_int;
 use std::ptr;
 
 /// Opaque policy handle. The Swift side never looks inside it.
+#[allow(non_camel_case_types)]
 pub enum exeat_policy {}
 
 struct PolicyHandle {
@@ -263,7 +264,8 @@ mod tests {
         let handle = parse(yaml);
         assert!(!handle.is_null());
         let mut out = [0u8; 1024];
-        let rc = unsafe { exeat_policy_summary(handle, out.as_mut_ptr() as *mut c_char, out.len()) };
+        let rc =
+            unsafe { exeat_policy_summary(handle, out.as_mut_ptr() as *mut c_char, out.len()) };
         assert_eq!(rc, 0);
         let summary = unsafe { CStr::from_ptr(out.as_ptr() as *const c_char) }
             .to_string_lossy()

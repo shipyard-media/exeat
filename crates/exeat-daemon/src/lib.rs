@@ -4,6 +4,14 @@
 //! UI process.
 
 #![forbid(unsafe_code)]
+// The proxy's request path takes the decision, the host, and the audit fields
+// as separate arguments. Folding them into a struct is a behavior-neutral
+// refactor left out of the V1 cut.
+#![allow(
+    clippy::too_many_arguments,
+    clippy::new_without_default,
+    clippy::type_complexity
+)]
 
 pub mod api;
 pub mod auditlog;
@@ -11,13 +19,13 @@ pub mod backend;
 pub mod broker;
 pub mod ca;
 pub mod containment;
-pub mod netmode;
 pub mod dns;
 pub mod firewall;
 pub mod git;
 pub mod harness;
 pub mod httpx;
 pub mod mock;
+pub mod netmode;
 pub mod proxy;
 pub mod secrets;
 pub mod serve;

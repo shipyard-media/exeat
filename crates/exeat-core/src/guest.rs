@@ -38,7 +38,10 @@ pub fn guest_environment(
     env
 }
 
-pub fn environment_contains_secret(env: &BTreeMap<String, String>, secrets: &[impl AsRef<str>]) -> bool {
+pub fn environment_contains_secret(
+    env: &BTreeMap<String, String>,
+    secrets: &[impl AsRef<str>],
+) -> bool {
     let flat = env
         .iter()
         .map(|(key, value)| format!("{key}={value}"))

@@ -1,0 +1,30 @@
+name: Bug
+description: Something exeat did that it should not have done
+title: ""
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Include the command, the net mode (`exeat doctor`), and the error text. Do not paste secrets.env or a live API key.
+    validations:
+      required: true
+  - type: textarea
+    id: expect
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where
+      options:
+        - Linux dockerd
+        - macOS Docker Desktop
+        - Podman
+        - Apple container
+        - The menu-bar app
+    validations:
+      required: true

@@ -83,7 +83,9 @@ fn denies_unknown_https_and_injects_only_for_the_matching_host() {
     let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
     assert!(!audit.contains(REAL_KEY), "{audit}");
     assert!(audit.contains("example.com"));
-    assert!(audit.lines().any(|line| line.contains("\"decision\":\"deny\"")));
+    assert!(audit
+        .lines()
+        .any(|line| line.contains("\"decision\":\"deny\"")));
     assert!(audit.lines().any(|line| {
         line.contains("\"decision\":\"allow\"") && line.contains("\"secret_injected\":true")
     }));
@@ -156,7 +158,8 @@ fn git_push_is_an_approval_and_denial_blocks_the_update() {
 
     let repo_push = repo.clone();
     let proxy_push = proxy.clone();
-    let denied = thread::spawn(move || git(&repo_push, &proxy_push, &["push", "origin", "HEAD:main"]));
+    let denied =
+        thread::spawn(move || git(&repo_push, &proxy_push, &["push", "origin", "HEAD:main"]));
     let id = wait_approval(&harness);
     let deny = http(
         harness.api,
@@ -167,7 +170,8 @@ fn git_push_is_an_approval_and_denial_blocks_the_update() {
 
     let repo_push = repo.clone();
     let proxy_push = proxy;
-    let allowed = thread::spawn(move || git(&repo_push, &proxy_push, &["push", "origin", "HEAD:main"]));
+    let allowed =
+        thread::spawn(move || git(&repo_push, &proxy_push, &["push", "origin", "HEAD:main"]));
     let id = wait_approval(&harness);
     let approve = http(
         harness.api,
@@ -196,7 +200,10 @@ fn git_push_is_an_approval_and_denial_blocks_the_update() {
 fn wait_approval(harness: &exeat_daemon::harness::Harness) -> String {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let body = http(harness.api, "GET /v1/approvals HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let body = http(
+            harness.api,
+            "GET /v1/approvals HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
         if let Some(id) = body
             .split("\"id\":\"")
             .nth(1)
