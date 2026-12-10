@@ -31,7 +31,7 @@
 
     <section id="install" class="block">
       <h2>Install</h2>
-      <p>Two minutes, if Docker is already running. The script checks the release checksum before it copies the binary.</p>
+      <p>Two minutes. On a Mac, Apple container is the default when it is installed and <code>container system status</code> succeeds. Linux uses Docker, and so does a Mac that cannot run Apple container. The script checks the release checksum before it copies the binary.</p>
       <pre class="cmd"><code>curl -fsSL https://exeat.dev/install.sh | sh
 exeat init
 exeat doctor
@@ -47,7 +47,7 @@ exeat run claude</code></pre>
       <ol class="steps">
         <li>
           <strong>The container has no useful route.</strong>
-          On Linux, iptables drops every packet that is not the proxy. On Docker Desktop, the agent sits on an internal network and a forwarder copies bytes to the daemon on your machine.
+          On Linux, iptables drops every packet that is not the proxy. On a Mac, Apple container is the default: the agent and a forwarder share one host-only network. Docker Desktop is the fallback. Two Apple container gaps are named in the docs: other listeners on the bridge address, and public TCP if the Mac NATs that subnet.
         </li>
         <li>
           <strong>The real key stays on the host.</strong>
@@ -55,7 +55,7 @@ exeat run claude</code></pre>
         </li>
         <li>
           <strong>You approve the risky part.</strong>
-          A push, or any host marked ask, waits. Deny returns 403. The JSONL log records allow, deny, and ask.
+          A push, or any host marked ask, waits. Deny returns 403. The JSONL log records allow, deny, and ask. A local Ollama model is one allow rule, <code>127.0.0.1:11434</code>, and that call is logged too. Nothing else on the host is reachable. It stays on the machine.
         </li>
       </ol>
     </section>

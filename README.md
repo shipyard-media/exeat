@@ -6,7 +6,7 @@ Pronounced EK-see-at. Latin for the permission slip that lets a student leave th
 
 ## 60 seconds
 
-You need Docker. The binary install does not need a compiler.
+On a Mac, Apple container is the default when `container system status` succeeds (Apple silicon, macOS 26 or later). Linux, and a Mac that cannot run it, use Docker. The binary install does not need a compiler. Install hints are in `docs/APPLE_CONTAINER.md`.
 
 ```sh
 curl -fsSL https://exeat.dev/install.sh | sh
@@ -38,15 +38,17 @@ flowchart LR
   you[You]
 
   agent -->|"HTTP proxy and DNS only"| fwd
-  fwd -->|Unix socket| daemon
+  fwd -->|token channel or Unix socket| daemon
   daemon -->|allow| net
   daemon -->|ask| you
   daemon -->|JSONL| audit[Audit log]
 ```
 
-The sandbox has no useful route except the proxy. On Linux the proxy listens on the Docker bridge and iptables drops everything else. On Docker Desktop the agent sits on an internal network and a forwarder copies bytes to the daemon. The daemon holds the policy, the real keys, and the log. A placeholder such as `exeat-placeholder-…` is swapped for the real key only when the request host is the one bound to that secret.
+The sandbox has no useful route except the proxy. On Linux the proxy listens on the Docker bridge and iptables drops everything else. On Docker Desktop the agent sits on an internal network and a forwarder copies bytes to the daemon. On Apple container the agent and the forwarder share one host-only network, and the forwarder dials the bridge with a session token. Two gaps remain on that path: the agent can still TCP to other listeners on the bridge address, and a public IP can leave if the Mac NATs the subnet. `docs/APPLE_CONTAINER.md` states both. The daemon holds the policy, the real keys, and the log. A placeholder such as `exeat-placeholder-…` is swapped for the real key only when the request host is the one bound to that secret.
 
-`SECURITY.md` is the threat model: what is enforced, and the gaps that are still real (literal redaction, clients that pin a public CA, the untested Apple `container` backend).
+`policies/ollama.yaml` is the offline path. It allows exactly `127.0.0.1:11434` through the proxy, writes that call to the audit log, and denies every other port on the host. It works with Docker and with Apple container. No model traffic leaves the machine.
+
+`SECURITY.md` is the threat model: what is enforced, and the gaps that are still real (literal redaction, clients that pin a public CA, the Apple container bridge and NAT gaps).
 
 ## Mac app
 

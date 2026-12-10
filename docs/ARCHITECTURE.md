@@ -32,5 +32,5 @@ The menu-bar app links that library only for policy validation. The inbox and th
 ## Still open, in agent time
 
 - Compiling the SwiftUI target and the xcframework on a Mac, then fixing whatever the socket layer or the linker reports: a few hours.
-- Running the Apple `container` backend on a Mac: a few hours once the machine is available, longer if an internal network cannot reach a host proxy.
+- Run the ignored Apple container test on a Mac after `container system start`. The design is in the tree; this environment cannot execute `container`.
 - Transparent redirect so connections that skip the proxy are logged as well as dropped.

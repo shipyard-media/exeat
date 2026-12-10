@@ -1,5 +1,7 @@
 # Docker Desktop
 
+Apple container is the default on a Mac that can run it. This page is the Docker Desktop fallback, and the path `EXEAT_BACKEND=docker` forces.
+
 `exeat daemon` on a Mac with Docker Desktop used to die at startup:
 
 ```text

@@ -30,7 +30,8 @@ Packaging items below are **done** in this tree. They stay inert until the owner
 | `exeat doctor` reports loose socket and secrets modes | done | Mode `0600` / `0700` is the access control on the local API. Docker Desktop 4.25+ is named in the docker line |
 | Signed, notarized DMG | done | Identity is `Developer ID Application: Todd Williams (5JJZ666ZG4)`. `scripts/build-dmg.sh` signs when that identity is in the keychain and notarizes with the `exeat-notary` profile. No installer package. The tag is not cut |
 | Vulnerability reports | done | GitHub private vulnerability reporting on toddw/exeat. No email address. `SECURITY.md` is the threat model |
-| Apple `container` backend and Podman firewall treated as supported | needs owner | Both are implemented and unproven. V1 should keep calling them experimental |
+| Apple `container` backend | done in tree, unproven on a Mac | Default on macOS 26+ arm64 when `container system status` succeeds. Designed against 1.7.1. Bridge TCP and issue 2062 are warnings in `exeat doctor`. The containment test is ignored until the Mac runs it |
+| Podman firewall | needs owner | Best-effort. The rules assume Docker's `DOCKER-USER` chain |
 
 ## Trust the install
 
@@ -59,7 +60,7 @@ Packaging items below are **done** in this tree. They stay inert until the owner
 
 | Item | Status | Notes |
 | --- | --- | --- |
-| `SECURITY.md`, API, architecture, Mac app, Docker Desktop, Apple container notes | done | Honest about untested backends |
+| `SECURITY.md`, API, architecture, Mac app, Docker Desktop, Apple container notes | done | Apple container gaps are named, not folded into the Docker claim |
 | README: one-line pitch, 60-second quickstart, diagram, threat-model link | done | |
 | `CHANGELOG.md`, `CONTRIBUTING.md`, GitHub issue templates | done | |
 | Static `site/` for exeat.dev, Workers static assets, no framework | done | GitHub link is github.com/toddw/exeat. Author is "a software engineer". `site/wrangler.jsonc` is assets-only |
@@ -69,7 +70,7 @@ Packaging items below are **done** in this tree. They stay inert until the owner
 
 | Item | Status | Notes |
 | --- | --- | --- |
-| `cargo test --workspace` and `apps/mac` `swift test` | done | 36 Rust tests after the TCP channel and doctor tests. 4 Swift tests. Containment tests skip when Docker is absent |
+| `cargo test --workspace` and `apps/mac` `swift test` | done | Rust tests include the Apple container shim and the Ollama proxy check. The real Apple container test is ignored. Containment tests skip when Docker is absent |
 | Tests for doctor, init, the run-error hints, and the TCP channel with firewalls off | done | `EXEAT_CHANNEL=tcp` is the Linux stand-in for "sockets do not pass through" |
 | GitHub Actions: fmt, clippy, tests on Linux and macOS, Swift test | done | Workflows are inert until the repo is on GitHub |
 | Mac app DMG script signs with the Developer ID above and notarizes with `exeat-notary` | done | Also signs the `exeat` binary inside the bundle. Cannot be executed on Linux. `docs/RELEASING.md` |
@@ -78,7 +79,7 @@ Packaging items below are **done** in this tree. They stay inert until the owner
 ## V1 is not
 
 - App Store distribution.
-- A claim that the Apple `container` backend or Podman is production-ready.
+- A claim that Apple container matches the Docker iptables model. The differences are in `docs/APPLE_CONTAINER.md`. Podman is still best-effort.
 - Transparent redirection of non-proxy traffic into the audit log.
 - Perfect redaction of transformed secrets.
 - Hosting the daemon for someone else. The trust boundary is the person who starts it.
