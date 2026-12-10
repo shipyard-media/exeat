@@ -1205,6 +1205,20 @@ mod tests {
         assert!(!AppleBackend::new().tested());
     }
 
+    /// A shim written a moment ago can fail to exec with ETXTBSY while
+    /// another test thread's fork still holds the write descriptor.
+    fn retry_busy<T>(f: impl Fn() -> Result<T>) -> Result<T> {
+        for _ in 0..50 {
+            match f() {
+                Err(err) if format!("{err:#}").contains("os error 26") => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => return other,
+            }
+        }
+        f()
+    }
+
     #[test]
     fn an_old_cli_without_kernel_arg_is_retried_without_it() {
         assert!(rejects_kernel_arg(
@@ -1255,7 +1269,7 @@ mod tests {
             command: vec!["true".into()],
             forbidden_substrings: vec![],
         };
-        assert_eq!(backend.run(&spec).unwrap(), "exeat-sbx");
+        assert_eq!(retry_busy(|| backend.run(&spec)).unwrap(), "exeat-sbx");
         let warnings = backend.take_warnings();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("inet6 block"));
@@ -1328,7 +1342,7 @@ mod tests {
             network: Some("exeat-int".into()),
             container: Some("exeat-fwd".into()),
         };
-        guard.backend.ensure_network("exeat-int").unwrap();
+        retry_busy(|| guard.backend.ensure_network("exeat-int")).unwrap();
         drop(guard);
         let text = std::fs::read_to_string(&log).unwrap();
         assert!(
