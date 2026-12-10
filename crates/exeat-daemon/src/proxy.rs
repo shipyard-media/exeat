@@ -26,6 +26,8 @@ pub fn proxy_loop(listener: TcpListener, ctx: Arc<Shared>, shutdown: Arc<AtomicB
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
+                // BSD accept() inherits O_NONBLOCK from the listener. Linux does not.
+                stream.set_nonblocking(false).ok();
                 let ctx = Arc::clone(&ctx);
                 thread::spawn(move || {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));

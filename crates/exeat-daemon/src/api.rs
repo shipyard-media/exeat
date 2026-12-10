@@ -31,7 +31,11 @@ pub fn api_tcp_loop(
     listener.set_nonblocking(true).ok();
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _)) => spawn(stream, Arc::clone(&ctx), surface, backend.clone()),
+            Ok((stream, _)) => {
+                // BSD accept() inherits O_NONBLOCK from the listener. Linux does not.
+                stream.set_nonblocking(false).ok();
+                spawn(stream, Arc::clone(&ctx), surface, backend.clone())
+            }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(40));
             }
@@ -49,7 +53,10 @@ pub fn api_unix_loop(
     listener.set_nonblocking(true).ok();
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _)) => spawn(stream, Arc::clone(&ctx), Surface::Host, backend.clone()),
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).ok();
+                spawn(stream, Arc::clone(&ctx), Surface::Host, backend.clone())
+            }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(40));
             }
