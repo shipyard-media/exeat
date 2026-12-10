@@ -30,7 +30,7 @@ block drop log quick inet6 from any to {V6_PREFIX}
     );
     if let Some(iface) = iface.filter(|name| valid_iface(name)) {
         rules.push_str(&format!(
-            "block drop log in quick on {iface} inet6 all\nblock drop log out quick on {iface} inet6 all\n# exeat-inet6-interface: {iface}\n"
+            "block drop in log quick on {iface} inet6 all\nblock drop out log quick on {iface} inet6 all\n# exeat-inet6-interface: {iface}\n"
         ));
     } else {
         rules.push_str("# exeat-inet6-interface: unset\n");
