@@ -44,4 +44,76 @@ pub trait Backend: Send + Sync {
     ) -> Result<std::process::Child>;
     fn wait(&self, container_id: &str) -> Result<i32>;
     fn remove(&self, container_id: &str) -> Result<()>;
+    /// Degraded protections noticed while starting containers.
+    fn take_warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// `--env-file` contents for values that must not appear in `ps` output,
+/// such as the forwarder's channel token. The file is 0600, created with
+/// O_EXCL under a private directory, and removed on drop; the container CLI
+/// reads it before `run` returns.
+pub struct EnvFile(PathBuf);
+
+impl EnvFile {
+    pub fn write(dir: &std::path::Path, stem: &str, pairs: &[(&str, &str)]) -> Result<Self> {
+        use std::io::Write;
+        let mut text = String::new();
+        for (key, value) in pairs {
+            if key.contains(['=', '\n', '\r']) || value.contains(['\n', '\r']) {
+                return Err(anyhow::anyhow!("refusing a multi-line env value for {key}"));
+            }
+            text.push_str(&format!("{key}={value}\n"));
+        }
+        std::fs::create_dir_all(dir)?;
+        let suffix = exeat_core::policy::random_token(8)?;
+        let path = dir.join(format!("{stem}-{suffix}.env"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        file.write_all(text.as_bytes())?;
+        Ok(Self(path))
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for EnvFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EnvFile;
+
+    #[test]
+    fn env_files_are_private_and_removed() {
+        let dir = std::env::temp_dir().join(format!("exeat-envfile-{}", std::process::id()));
+        let file = EnvFile::write(&dir, "fwd", &[("EXEAT_TOKEN", "placeholder-token")]).unwrap();
+        let path = file.path().to_path_buf();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "EXEAT_TOKEN=placeholder-token\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        drop(file);
+        assert!(!path.exists());
+        assert!(EnvFile::write(&dir, "fwd", &[("A", "x\nB=y")]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

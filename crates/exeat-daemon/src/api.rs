@@ -158,6 +158,7 @@ fn health(ctx: &Shared) -> crate::httpx::HttpResponse {
             "socket": ctx.state_dir.join(exeat_core::brand::socket_file_name()),
             "net_mode": ctx.net_mode.lock().expect("mode").clone(),
             "backend": ctx.backend_name.lock().expect("backend").clone(),
+            "warnings": ctx.warnings.lock().expect("warnings").clone(),
         })
         .to_string(),
     )

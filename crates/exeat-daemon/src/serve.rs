@@ -58,8 +58,8 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         BackendChoice::Apple => Some("apple"),
         BackendChoice::Docker | BackendChoice::Podman => Some("docker"),
     };
-    let choice =
-        crate::backend::select::choose(explicit, &crate::backend::select::current_facts())?;
+    let facts = crate::backend::select::current_facts();
+    let choice = crate::backend::select::choose(explicit, &facts)?;
     *ctx.backend_name.lock().expect("backend") = choice.backend.as_str().to_string();
     eprintln!(
         "{NAME}: backend {} ({})",
@@ -70,12 +70,26 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         *ctx.net_mode.lock().expect("mode") = "apple-container".into();
         eprintln!("{NAME}: network mode apple-container");
         if config.prepare_network {
-            Some(crate::backend::apple::prepare(
+            let auto = config.backend == BackendChoice::Auto;
+            match crate::backend::apple::prepare(
                 crate::backend::apple::AppleBackend::new(),
                 Arc::clone(&ctx),
                 Arc::clone(&shutdown),
                 &ctx.session.id.replace('_', "-"),
-            )?)
+                auto,
+            ) {
+                Ok(guard) => Some(guard),
+                Err(err) if auto && facts.docker_ok => {
+                    // The guard inside prepare already removed the forwarder
+                    // and the network. Docker gets the session instead.
+                    eprintln!("{NAME}: apple container is not safe to use right now: {err:#}");
+                    eprintln!("{NAME}: falling back to docker");
+                    *ctx.backend_name.lock().expect("backend") = "docker".into();
+                    *ctx.network.lock().expect("network") = None;
+                    None
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             None
         }

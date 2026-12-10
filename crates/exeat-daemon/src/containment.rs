@@ -109,6 +109,7 @@ impl ProxyPlane {
                     &upstream,
                     &token,
                     tag,
+                    &ctx.state_dir,
                 ) {
                     Ok(id) => {
                         sweep.track_container(&id);
@@ -426,8 +427,17 @@ fn start_forwarder_tcp(
     upstream: &str,
     token: &str,
     tag: &str,
+    env_dir: &std::path::Path,
 ) -> Result<String> {
     let name = format!("{NAME}-fwd-{tag}");
+    // The token goes through a 0600 env file, not argv, so `ps` on the host
+    // does not show it.
+    let env_file = crate::backend::EnvFile::write(
+        env_dir,
+        "fwd",
+        &[("EXEAT_UPSTREAM", upstream), ("EXEAT_TOKEN", token)],
+    )?;
+    let env_path = env_file.path().display().to_string();
     let _ = backend.command().args(["rm", "-f", &name]).output();
     let image = image_ref();
     // Start on the egress network so the default route can reach the host.
@@ -455,10 +465,8 @@ fn start_forwarder_tcp(
         "net.ipv6.conf.all.forwarding=0".into(),
         "--sysctl".into(),
         "net.ipv6.conf.all.disable_ipv6=1".into(),
-        "-e".into(),
-        format!("EXEAT_UPSTREAM={upstream}"),
-        "-e".into(),
-        format!("EXEAT_TOKEN={token}"),
+        "--env-file".into(),
+        env_path.clone(),
         image.clone(),
     ];
     let mut output = backend
@@ -485,10 +493,8 @@ fn start_forwarder_tcp(
                 "--read-only".into(),
                 "--sysctl".into(),
                 "net.ipv6.conf.all.disable_ipv6=1".into(),
-                "-e".into(),
-                format!("EXEAT_UPSTREAM={upstream}"),
-                "-e".into(),
-                format!("EXEAT_TOKEN={token}"),
+                "--env-file".into(),
+                env_path.clone(),
                 image,
             ];
             output = backend

@@ -94,6 +94,9 @@ pub struct Shared {
     pub backend_name: Mutex<String>,
     /// `sbx_…` of the sandbox started most recently and not yet exited.
     pub active_sandbox: Mutex<Option<String>>,
+    /// Degraded protections the human should know about. Shown by
+    /// `/v1/health` and printed once on stderr.
+    pub warnings: Mutex<Vec<String>>,
 }
 
 impl Shared {
@@ -122,6 +125,15 @@ impl Shared {
         self.events.publish(&WireEvent::Approval {
             approval: approval.clone(),
         });
+    }
+
+    pub fn warn(&self, message: impl Into<String>) {
+        let message = message.into();
+        let mut warnings = self.warnings.lock().expect("warnings");
+        if !warnings.contains(&message) {
+            eprintln!("{}: warning: {message}", exeat_core::NAME);
+            warnings.push(message);
+        }
     }
 
     pub fn sandbox_id(&self) -> Option<String> {

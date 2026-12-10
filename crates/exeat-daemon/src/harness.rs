@@ -141,6 +141,7 @@ pub fn assemble(
         net_mode: Mutex::new("host-bridge".into()),
         backend_name: Mutex::new("docker".into()),
         active_sandbox: Mutex::new(None),
+        warnings: Mutex::new(Vec::new()),
     }))
 }
 

@@ -19,18 +19,38 @@ use std::time::Duration;
 
 pub struct AppleBackend {
     bin: PathBuf,
+    warnings: std::sync::Mutex<Vec<String>>,
 }
 
 impl AppleBackend {
     pub fn new() -> Self {
-        Self {
-            bin: PathBuf::from("container"),
-        }
+        Self::from_bin("container")
     }
 
     /// Test double. `bin` is invoked instead of `container` on any OS.
     pub fn from_bin(bin: impl Into<PathBuf>) -> Self {
-        Self { bin: bin.into() }
+        Self {
+            bin: bin.into(),
+            warnings: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// `container run` with `--kernel-arg ipv6.disable=1`. A CLI too old for
+    /// `--kernel-arg` gets the same command without it and a warning; the
+    /// pf inet6 block on the bridge still applies.
+    fn run_container(&self, args: &[String]) -> Result<String> {
+        match self.checked(args) {
+            Ok(out) => Ok(out),
+            Err(err) if rejects_kernel_arg(&format!("{err:#}")) => {
+                let retry = without_kernel_args(args);
+                let out = self.checked(&retry)?;
+                self.warnings.lock().expect("warnings").push(
+                    "this container CLI has no --kernel-arg, so the guest kernel keeps IPv6. The pf anchor's inet6 block on the bridge is the only IPv6 barrier. Update Apple container.".into(),
+                );
+                Ok(out)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn output(&self, args: &[String]) -> Result<std::process::Output> {
@@ -112,8 +132,12 @@ impl Backend for AppleBackend {
 
     fn run(&self, spec: &SandboxSpec) -> Result<String> {
         super::docker::validate_spec(spec)?;
-        self.checked(&run_args(spec))?;
+        self.run_container(&run_args(spec))?;
         Ok(spec.name.clone())
+    }
+
+    fn take_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut *self.warnings.lock().expect("warnings"))
     }
 
     fn logs_to_file(
@@ -165,6 +189,35 @@ impl Backend for AppleBackend {
         ]);
         Ok(())
     }
+}
+
+/// swift-argument-parser prints `Error: Unknown option '--kernel-arg'`.
+pub fn rejects_kernel_arg(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("kernel-arg")
+        && (lower.contains("unknown option")
+            || lower.contains("unexpected argument")
+            || lower.contains("unknown argument"))
+}
+
+pub fn without_kernel_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut skip = false;
+    for arg in args {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if arg == "--kernel-arg" {
+            skip = true;
+            continue;
+        }
+        if arg.starts_with("--kernel-arg=") {
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
 }
 
 pub fn network_create_args(name: &str, subnet: &str) -> Vec<String> {
@@ -314,12 +367,13 @@ impl Drop for AppleGuard {
     }
 }
 
+/// The upstream and the channel token come from `env_file` so the token is
+/// not in the `container run` argv that `ps` shows to every local user.
 pub fn forwarder_args(
     name: &str,
     network: &str,
     gateway: &str,
-    upstream: &str,
-    token: &str,
+    env_file: &std::path::Path,
     image: &str,
 ) -> Vec<String> {
     vec![
@@ -339,10 +393,8 @@ pub fn forwarder_args(
         "ipv6.disable=1".into(),
         "--dns".into(),
         gateway.into(),
-        "--env".into(),
-        format!("EXEAT_UPSTREAM={upstream}"),
-        "--env".into(),
-        format!("EXEAT_TOKEN={token}"),
+        "--env-file".into(),
+        env_file.display().to_string(),
         image.into(),
     ]
 }
@@ -354,6 +406,7 @@ pub fn prepare(
     ctx: std::sync::Arc<crate::state::Shared>,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tag: &str,
+    strict: bool,
 ) -> Result<AppleGuard> {
     use crate::containment::channel_loop;
     use crate::state::LiveNetwork;
@@ -376,15 +429,24 @@ pub fn prepare(
     // The host address on an --internal network (bridge100, 192.168.220.1)
     // appears only after a container is attached. Start the forwarder first.
     // It dials the channel when an agent connects, not at process start.
-    guard.backend.checked(&forwarder_args(
+    let env_file = super::EnvFile::write(
+        &ctx.state_dir,
+        "fwd",
+        &[("EXEAT_UPSTREAM", &upstream), ("EXEAT_TOKEN", &token)],
+    )?;
+    let started = guard.backend.run_container(&forwarder_args(
         &name,
         &network,
         &info.gateway,
-        &upstream,
-        &token,
+        env_file.path(),
         &image,
-    ))?;
+    ));
+    drop(env_file);
+    started?;
     guard.container = Some(name.clone());
+    for warning in guard.backend.take_warnings() {
+        ctx.warn(warning);
+    }
     let listener = wait_for_channel(&format!("{}:{port}", info.gateway))?;
     {
         let ctx = std::sync::Arc::clone(&ctx);
@@ -416,13 +478,78 @@ pub fn prepare(
     eprintln!(
         "{NAME}: apple container network, agent proxy http://{proxy_ip}:3128, forwarder dials {upstream} ({DESIGNED_AGAINST})"
     );
-    if !crate::pf::inet6_rule_present() {
-        match crate::pf::try_refresh(&info.gateway) {
-            Ok(iface) => eprintln!("{NAME}: pf blocks inet6 on {iface}"),
+    ensure_inet6_block(&ctx, &info.gateway, strict)?;
+    Ok(guard)
+}
+
+/// Stale-anchor message for a bridge the anchor does not cover.
+pub fn describe_gap(coverage: &crate::pf::Coverage) -> String {
+    match coverage {
+        crate::pf::Coverage::Covered(iface) => format!("pf blocks inet6 on {iface}"),
+        crate::pf::Coverage::Stale {
+            live,
+            anchored: Some(anchored),
+        } => format!(
+            "the pf anchor blocks IPv6 on {anchored}, but this sandbox bridge is {live}. Link-local IPv6 (fe80::) on {live} can reach services on this Mac. Run `sudo exeat setup-firewall` while the daemon is up."
+        ),
+        crate::pf::Coverage::Stale {
+            live,
+            anchored: None,
+        } => format!(
+            "the pf anchor has no IPv6 block for the sandbox bridge {live}. Link-local IPv6 (fe80::) on {live} can reach services on this Mac. Run `sudo exeat setup-firewall` while the daemon is up."
+        ),
+        crate::pf::Coverage::NoBridge => format!(
+            "no interface holds {}, so the IPv6 block could not be checked",
+            crate::pf::GATEWAY
+        ),
+    }
+}
+
+/// The bridge name changes (bridge100, bridge101) when vmnet networks are
+/// created in another order or after a reboot. Compare it with the anchor.
+/// When they differ: try `sudo -n exeat setup-firewall`, then give the human
+/// `EXEAT_PF_WAIT_SECS` (default 60 when auto-selected) to run it. An
+/// auto-selected backend that is still uncovered fails so the caller can fall
+/// back to Docker. An explicit `--backend apple` keeps going with a warning.
+fn ensure_inet6_block(ctx: &crate::state::Shared, gateway: &str, strict: bool) -> Result<()> {
+    use crate::pf::{live_coverage, try_refresh, Coverage};
+    use exeat_core::NAME;
+    let coverage = live_coverage(gateway);
+    if let Coverage::Covered(iface) = &coverage {
+        eprintln!("{NAME}: pf blocks inet6 on {iface}");
+        return Ok(());
+    }
+    if matches!(coverage, Coverage::Stale { .. }) {
+        match try_refresh(gateway) {
+            Ok(iface) => {
+                eprintln!("{NAME}: pf reloaded; it blocks inet6 on {iface}");
+                return Ok(());
+            }
             Err(err) => eprintln!("{NAME}: {err:#}"),
         }
     }
-    Ok(guard)
+    let wait = std::env::var("EXEAT_PF_WAIT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(if strict { 60 } else { 0 });
+    if wait > 0 && matches!(coverage, Coverage::Stale { .. }) {
+        eprintln!("{NAME}: {} Waiting up to {wait}s.", describe_gap(&coverage));
+        let deadline = std::time::Instant::now() + Duration::from_secs(wait);
+        while std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_secs(1));
+            if let Coverage::Covered(iface) = live_coverage(gateway) {
+                eprintln!("{NAME}: pf blocks inet6 on {iface}");
+                return Ok(());
+            }
+        }
+    }
+    let message = describe_gap(&live_coverage(gateway));
+    if strict {
+        Err(anyhow!("{message}"))
+    } else {
+        ctx.warn(message);
+        Ok(())
+    }
 }
 
 /// Apple container returns os error 49 until the bridge address exists.
@@ -473,7 +600,7 @@ pub fn run_containment_checks() -> Result<()> {
     let ctx = assemble(policy, secrets, dir.clone(), Duration::from_secs(40))?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let tag = format!("a{}", std::process::id());
-    let guard = prepare(backend, Arc::clone(&ctx), Arc::clone(&shutdown), &tag)?;
+    let guard = prepare(backend, Arc::clone(&ctx), Arc::clone(&shutdown), &tag, true)?;
     let live = ctx
         .network
         .lock()
@@ -1057,6 +1184,88 @@ mod tests {
             Some("192.168.220.1")
         );
         assert!(!AppleBackend::new().tested());
+    }
+
+    #[test]
+    fn an_old_cli_without_kernel_arg_is_retried_without_it() {
+        assert!(rejects_kernel_arg(
+            "container run failed: Error: Unknown option '--kernel-arg'\nUsage: container run"
+        ));
+        assert!(!rejects_kernel_arg("Error: image not found"));
+        assert!(!rejects_kernel_arg("Error: Unknown option '--frobnicate'"));
+        let args: Vec<String> = [
+            "container",
+            "run",
+            "--kernel-arg",
+            "ipv6.disable=1",
+            "--kernel-arg=quiet",
+            "--read-only",
+            "img",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            without_kernel_args(&args),
+            vec!["container", "run", "--read-only", "img"]
+        );
+
+        let dir = std::env::temp_dir().join(format!("exeat-apple-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("argv.log");
+        let bin = dir.join("container");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in *--kernel-arg*) echo \"Error: Unknown option '--kernel-arg'\" >&2; exit 64;; esac\necho started\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let backend = AppleBackend::from_bin(&bin);
+        let spec = SandboxSpec {
+            name: "exeat-sbx".into(),
+            image: "alpine:3.20".into(),
+            network: "exeat-net".into(),
+            dns: None,
+            env: vec![],
+            mounts: vec![],
+            command: vec!["true".into()],
+            forbidden_substrings: vec![],
+        };
+        assert_eq!(backend.run(&spec).unwrap(), "exeat-sbx");
+        let warnings = backend.take_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("inet6 block"));
+        let text = std::fs::read_to_string(&log).unwrap();
+        let calls: Vec<&str> = text.lines().collect();
+        assert_eq!(calls.len(), 2, "{text}");
+        assert!(calls[0].contains("--kernel-arg ipv6.disable=1"));
+        assert!(!calls[1].contains("--kernel-arg"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_forwarder_token_is_not_in_argv() {
+        let env = std::path::Path::new("/private/state/fwd-abc.env");
+        let args = forwarder_args("exeat-fwd", "exeat-int", "192.168.220.1", env, "img");
+        let joined = args.join(" ");
+        assert!(joined.contains("--env-file /private/state/fwd-abc.env"));
+        assert!(!joined.contains("EXEAT_TOKEN"));
+        assert!(joined.contains("--kernel-arg ipv6.disable=1"));
+    }
+
+    #[test]
+    fn a_stale_anchor_names_both_bridges() {
+        let text = describe_gap(&crate::pf::Coverage::Stale {
+            live: "bridge101".into(),
+            anchored: Some("bridge100".into()),
+        });
+        assert!(text.contains("bridge100") && text.contains("bridge101"));
+        assert!(text.contains("setup-firewall"));
     }
 
     #[test]
