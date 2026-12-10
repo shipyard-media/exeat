@@ -1,0 +1,14 @@
+# Local Ollama only. The proxy dials 127.0.0.1:11434 and nothing else on the host.
+# The agent still has no direct route; this host is reached through the exeat proxy.
+version: 1
+default: deny
+hosts:
+  - host: 127.0.0.1
+    action: allow
+    upstream: ollama
+    description: Ollama on the host. Only port 11434 is dialed.
+commands:
+  - argv0: git
+    args_prefix: ["push"]
+    action: ask
+    label: git push

@@ -124,6 +124,38 @@ pub fn rewrite_headers(
     Ok(out)
 }
 
+/// `ollama` is exactly 127.0.0.1:11434. `ollama://127.0.0.1:port` is that one port.
+fn ollama_endpoint(upstream: &str) -> Option<u16> {
+    if upstream == "ollama" {
+        return Some(11434);
+    }
+    let rest = upstream.strip_prefix("ollama://")?;
+    let (host, port) = rest.rsplit_once(':')?;
+    if host != "127.0.0.1" && host != "localhost" {
+        return None;
+    }
+    port.parse().ok()
+}
+
+fn ollama_rejection(upstream: Option<&str>, port: u16) -> Option<String> {
+    let upstream = upstream?;
+    if upstream != "ollama" && !upstream.starts_with("ollama://") {
+        return None;
+    }
+    match ollama_endpoint(upstream) {
+        Some(allowed) if port == allowed => None,
+        Some(allowed) => Some(format!(
+            "ollama policy allows only 127.0.0.1:{allowed} (got port {port})"
+        )),
+        None => Some("ollama upstream must be 127.0.0.1".into()),
+    }
+}
+
+fn ollama_loopback(upstream: Option<&str>) -> Option<String> {
+    let port = ollama_endpoint(upstream?)?;
+    Some(format!("http://127.0.0.1:{port}"))
+}
+
 pub fn decide_network(policy: &Policy, session: &Session, req: &NetworkRequest<'_>) -> Decision {
     let host = req
         .destination_host
@@ -146,13 +178,20 @@ pub fn decide_network(policy: &Policy, session: &Session, req: &NetworkRequest<'
 
     if is_ip_host(&host) {
         return match policy.hosts.iter().find(|rule| rule.host == host) {
-            Some(rule) if rule.action == Action::Allow => Decision::Allow {
-                mitm: rule.mitm,
-                injections: Vec::new(),
-                upstream: rule.upstream.clone(),
-                reason: format!("allow listed ip {host}"),
-                label: None,
-            },
+            Some(rule) if rule.action == Action::Allow => {
+                if let Some(reason) =
+                    ollama_rejection(rule.upstream.as_deref(), req.destination_port)
+                {
+                    return Decision::Deny { reason };
+                }
+                Decision::Allow {
+                    mitm: rule.mitm,
+                    injections: Vec::new(),
+                    upstream: ollama_loopback(rule.upstream.as_deref()).or(rule.upstream.clone()),
+                    reason: format!("allow listed ip {host}"),
+                    label: None,
+                }
+            }
             Some(rule) if rule.action == Action::Ask => Decision::Ask {
                 label: format!("connect {host}"),
                 reason: "ip literal requires approval".into(),
@@ -516,6 +555,67 @@ commands:
             .iter()
             .map(|(k, v)| ((*k).to_ascii_lowercase(), (*v).to_string()))
             .collect()
+    }
+
+    #[test]
+    fn ollama_is_only_one_loopback_port() {
+        let policy = load_policy_str(
+            r#"
+version: 1
+default: deny
+hosts:
+  - host: 127.0.0.1
+    action: allow
+    upstream: ollama
+"#,
+        )
+        .unwrap();
+        let session = Session::materialize(&policy, "ses").unwrap();
+        let empty = Vec::new();
+        let allow = decide_network(
+            &policy,
+            &session,
+            &NetworkRequest {
+                destination_host: "127.0.0.1",
+                destination_port: 11434,
+                method: "POST",
+                path: "/api/chat",
+                host_header: None,
+                headers: &empty,
+            },
+        );
+        match allow {
+            Decision::Allow { upstream, .. } => {
+                assert_eq!(upstream.as_deref(), Some("http://127.0.0.1:11434"));
+            }
+            other => panic!("expected allow, got {other:?}"),
+        }
+        let other_port = decide_network(
+            &policy,
+            &session,
+            &NetworkRequest {
+                destination_host: "127.0.0.1",
+                destination_port: 22,
+                method: "CONNECT",
+                path: "",
+                host_header: None,
+                headers: &empty,
+            },
+        );
+        assert!(other_port.reason().contains("11434"));
+        let other_host = decide_network(
+            &policy,
+            &session,
+            &NetworkRequest {
+                destination_host: "10.0.0.1",
+                destination_port: 11434,
+                method: "CONNECT",
+                path: "",
+                host_header: None,
+                headers: &empty,
+            },
+        );
+        assert!(matches!(other_host, Decision::Deny { .. }));
     }
 
     #[test]

@@ -197,6 +197,56 @@ fn git_push_is_an_approval_and_denial_blocks_the_update() {
         .any(|line| line.contains("\"decision\":\"deny\"") && line.contains("git push")));
 }
 
+#[test]
+fn ollama_policy_reaches_one_loopback_port_and_audits_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf);
+        let _ = sock.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+        );
+    });
+    let yaml = format!(
+        r#"
+version: 1
+default: deny
+hosts:
+  - host: 127.0.0.1
+    action: allow
+    upstream: ollama://127.0.0.1:{port}
+"#
+    );
+    let harness = start(&yaml, "").unwrap();
+    let allowed = http(
+        harness.proxy,
+        &format!("GET http://127.0.0.1:{port}/api/tags HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
+    assert!(allowed.contains("\"ok\":true"), "{allowed}");
+    let other = http(
+        harness.proxy,
+        "GET http://127.0.0.1:22/ HTTP/1.1\r\nHost: 127.0.0.1:22\r\n\r\n",
+    );
+    assert!(other.starts_with("HTTP/1.1 403"), "{other}");
+    assert!(other.contains(&port.to_string()), "{other}");
+    let foreign = http(
+        harness.proxy,
+        "GET http://10.0.0.1/ HTTP/1.1\r\nHost: 10.0.0.1\r\n\r\n",
+    );
+    assert!(foreign.starts_with("HTTP/1.1 403"), "{foreign}");
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    assert!(
+        audit.contains("\"decision\":\"allow\"") && audit.contains("/api/tags"),
+        "{audit}"
+    );
+    assert!(
+        audit.contains("\"decision\":\"deny\"") && audit.contains("22"),
+        "{audit}"
+    );
+}
+
 fn wait_approval(harness: &exeat_daemon::harness::Harness) -> String {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
