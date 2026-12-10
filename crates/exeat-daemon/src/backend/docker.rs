@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+#[derive(Clone)]
 pub struct DockerBackend {
     bin: String,
     sudo: bool,

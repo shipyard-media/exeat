@@ -462,6 +462,7 @@ fn wait_approval(
         created: chrono::Utc::now().to_rfc3339(),
         state: ApprovalState::Pending,
         host: Some(host.to_string()),
+        expires: Some((chrono::Utc::now() + ctx.approval_timeout).to_rfc3339()),
     };
     ctx.broker.submit(approval.clone());
     record(
@@ -501,7 +502,10 @@ fn wait_approval(
             );
             Err(text_response(403, "Forbidden", "approval denied"))
         }
-        Ok(ApprovalState::Pending) | Err(_) => {
+        Ok(ApprovalState::Pending) | Ok(ApprovalState::Expired) | Err(_) => {
+            if let Some(expired) = ctx.broker.get(&id) {
+                ctx.publish_approval(&expired);
+            }
             record(
                 ctx,
                 "deny",

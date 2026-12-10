@@ -36,7 +36,8 @@ pub struct ServeConfig {
     pub api_addr: SocketAddr,
     pub backend: BackendChoice,
     pub prepare_network: bool,
-    pub approval_timeout: Duration,
+    /// When set, overrides `approval_timeout_secs` in the policy.
+    pub approval_timeout: Option<Duration>,
     /// `host-bridge`, `proxy-container`, or empty for automatic detection.
     pub net_mode: Option<String>,
 }
@@ -44,13 +45,11 @@ pub struct ServeConfig {
 pub fn serve(config: ServeConfig) -> Result<()> {
     let policy = load_policy_file(&config.policy_path)?;
     let secrets = SecretStore::load(&policy, config.secrets_path.as_deref())?;
+    let approval_timeout = config
+        .approval_timeout
+        .unwrap_or_else(|| Duration::from_secs(policy.approval_timeout_secs.max(1)));
     fs::create_dir_all(&config.state_dir)?;
-    let ctx = assemble(
-        policy,
-        secrets,
-        config.state_dir.clone(),
-        config.approval_timeout,
-    )?;
+    let ctx = assemble(policy, secrets, config.state_dir.clone(), approval_timeout)?;
     let shutdown = Arc::new(AtomicBool::new(false));
     if config.backend == BackendChoice::Apple {
         return Err(anyhow!(
@@ -180,9 +179,9 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         config.state_dir.join("endpoint.json"),
         serde_json::to_vec_pretty(&endpoint)?,
     )?;
-    // The daemon often runs as root so it can install firewall rules. The
-    // human CLI, running as the user, still needs to read this file.
-    let _ = fs::set_permissions(&config.state_dir, fs::Permissions::from_mode(0o755));
+    // The directory stays private. The files the CLI reads are mode 0644,
+    // and the owner of the daemon can traverse a 0700 directory.
+    let _ = fs::set_permissions(&config.state_dir, fs::Permissions::from_mode(0o700));
     let _ = fs::set_permissions(
         config.state_dir.join("endpoint.json"),
         fs::Permissions::from_mode(0o644),

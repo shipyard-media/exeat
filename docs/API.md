@@ -42,7 +42,7 @@ Running and recently exited sandboxes started by this daemon.
 
 ## `GET /v1/approvals`
 
-Pending approval requests only.
+Pending approval requests only. When the wait elapses, the approval becomes `expired`, leaves this list, and is published on `GET /v1/events` with `"state":"expired"`. The wait is `approval_timeout_secs` in the policy (default 600) or `--approval-timeout`.
 
 ```json
 {

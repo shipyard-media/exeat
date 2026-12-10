@@ -24,6 +24,8 @@ cleanup() {
   set +e
   if [ -f "$STATE/daemon.pid" ]; then
     pid=$(cat "$STATE/daemon.pid")
+    # sudo keeps a parent; kill its children before the parent.
+    pkill -INT -P "$pid" 2>/dev/null
     kill -INT "$pid" 2>/dev/null
     i=0
     while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 25 ]; do
@@ -31,7 +33,9 @@ cleanup() {
       i=$((i + 1))
     done
     kill -TERM "$pid" 2>/dev/null
+    pkill -TERM -P "$pid" 2>/dev/null
     sleep 0.2
+    pkill -KILL -P "$pid" 2>/dev/null
     kill -KILL "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
   fi
@@ -56,20 +60,30 @@ printf 'DEMO_API_KEY=%s\n' "$REAL_KEY" > "$STATE/secrets.env"
 chmod 600 "$STATE/secrets.env"
 
 echo "Starting the daemon (proxy, audit log, approval API, mock API, local git)"
-as_root "$BIN" --state "$STATE" daemon \
-  --policy "$ROOT/policies/demo.yaml" \
-  --secrets "$STATE/secrets.env" \
-  --api 127.0.0.1:17331 \
-  --backend docker \
-  > "$STATE/daemon.log" 2>&1 &
+# Background the binary itself so $! is the daemon, not a shell function.
+if docker info >/dev/null 2>&1; then
+  "$BIN" --state "$STATE" daemon \
+    --policy "$ROOT/policies/demo.yaml" \
+    --secrets "$STATE/secrets.env" \
+    --api 127.0.0.1:17331 \
+    --backend docker \
+    > "$STATE/daemon.log" 2>&1 &
+else
+  sudo -n "$BIN" --state "$STATE" daemon \
+    --policy "$ROOT/policies/demo.yaml" \
+    --secrets "$STATE/secrets.env" \
+    --api 127.0.0.1:17331 \
+    --backend docker \
+    > "$STATE/daemon.log" 2>&1 &
+fi
 echo $! > "$STATE/daemon.pid"
 
 ready=0
 i=0
 while [ "$i" -lt 50 ]; do
-  if [ -f "$STATE/endpoint.json" ]; then
-    sudo chmod a+rX "$STATE" 2>/dev/null || true
-    sudo chmod a+r "$STATE/endpoint.json" "$STATE/audit.jsonl" "$STATE/ca.crt" 2>/dev/null || true
+  if [ -f "$STATE/endpoint.json" ] && [ ! -r "$STATE/endpoint.json" ]; then
+    sudo -n chmod a+rX "$STATE" 2>/dev/null || true
+    sudo -n chmod a+r "$STATE/endpoint.json" "$STATE/audit.jsonl" "$STATE/ca.crt" 2>/dev/null || true
   fi
   if "$BIN" --state "$STATE" health >/dev/null 2>&1; then
     ready=1

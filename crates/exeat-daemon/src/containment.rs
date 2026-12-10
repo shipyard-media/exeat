@@ -67,17 +67,21 @@ impl ProxyPlane {
         let socket_dir = ctx.state_dir.join("fwd");
         ensure_image(&backend)?;
         let network_name = format!("{NAME}-int-{tag}");
+        let mut sweep = Sweep::new(backend.clone());
         let info = backend.create_internal_network(&network_name)?;
+        sweep.track_network(&network_name);
         let (forwarder_id, egress, channel_host, channel_port) = match link {
             ForwarderLink::Unix => {
                 listen_unix(&socket_dir, Arc::clone(&ctx), Arc::clone(&shutdown))?;
                 let id = start_forwarder_unix(&backend, &network_name, &socket_dir, tag)?;
+                sweep.track_container(&id);
                 (id, None, None, 0)
             }
             ForwarderLink::TcpLoopback | ForwarderLink::TcpGateway => {
                 let token = exeat_core::policy::random_token(32).context("channel token")?;
                 let egress_name = format!("{NAME}-egr-{tag}");
                 let egress_info = backend.create_egress_network(&egress_name)?;
+                sweep.track_network(&egress_name);
                 let bind_ip = match link {
                     ForwarderLink::TcpLoopback => "127.0.0.1".to_string(),
                     ForwarderLink::TcpGateway => egress_info.gateway.clone(),
@@ -106,7 +110,10 @@ impl ProxyPlane {
                     &token,
                     tag,
                 ) {
-                    Ok(id) => id,
+                    Ok(id) => {
+                        sweep.track_container(&id);
+                        id
+                    }
                     Err(err) => {
                         let _ = backend
                             .command()
@@ -172,6 +179,7 @@ impl ProxyPlane {
                 socket_dir.display()
             ),
         }
+        std::mem::forget(sweep);
         Ok(Self {
             backend,
             network: network_name,
@@ -184,6 +192,47 @@ impl ProxyPlane {
             firewall,
             vm_firewall,
         })
+    }
+}
+
+/// Removes networks and containers if `bring_up` returns early or panics.
+/// Disarmed with `mem::forget` only after `ProxyPlane` owns the same names.
+struct Sweep {
+    backend: DockerBackend,
+    networks: Vec<String>,
+    containers: Vec<String>,
+}
+
+impl Sweep {
+    fn new(backend: DockerBackend) -> Self {
+        Self {
+            backend,
+            networks: Vec::new(),
+            containers: Vec::new(),
+        }
+    }
+
+    fn track_network(&mut self, name: &str) {
+        self.networks.push(name.to_string());
+    }
+
+    fn track_container(&mut self, id: &str) {
+        self.containers.push(id.to_string());
+    }
+}
+
+impl Drop for Sweep {
+    fn drop(&mut self) {
+        for id in &self.containers {
+            let _ = self.backend.command().args(["rm", "-f", id]).output();
+        }
+        for name in &self.networks {
+            let _ = self
+                .backend
+                .command()
+                .args(["network", "rm", name])
+                .output();
+        }
     }
 }
 
@@ -584,7 +633,6 @@ fn tokens_match(got: &str, expect: &str) -> bool {
 mod tests {
     use super::*;
     use crate::harness::assemble;
-    use crate::netmode::ForwarderLink;
     use crate::secrets::SecretStore;
     use exeat_core::load_policy_str;
     use std::sync::atomic::AtomicBool;
@@ -653,12 +701,18 @@ mod tests {
         *ctx.net_mode.lock().unwrap() = "proxy-container".into();
         let shutdown = Arc::new(AtomicBool::new(false));
         let tag = format!("t{}", std::process::id());
+        let link = crate::netmode::select_link(
+            None,
+            crate::netmode::host_os(),
+            &backend.operating_system(),
+        )
+        .expect("link");
         let plane = ProxyPlane::bring_up(
             DockerBackend::detect(),
             Arc::clone(&ctx),
             shutdown,
             &tag,
-            ForwarderLink::Unix,
+            link,
             true,
         )
         .expect("proxy plane");
@@ -1023,12 +1077,18 @@ mod tests {
         .unwrap();
         let shutdown = Arc::new(AtomicBool::new(false));
         let tag = format!("p{}", std::process::id());
+        let link = crate::netmode::select_link(
+            Some("tcp"),
+            crate::netmode::host_os(),
+            &backend.operating_system(),
+        )
+        .expect("tcp link");
         let plane = ProxyPlane::bring_up(
             DockerBackend::detect(),
             Arc::clone(&ctx),
             shutdown,
             &tag,
-            ForwarderLink::TcpGateway,
+            link,
             false,
         )
         .expect("tcp proxy plane");

@@ -13,7 +13,9 @@ Audited at `d502e3a`, then updated after a Mac run of proxy-container mode on Do
 | `demo.sh` left the daemon, forwarder, and networks behind after a failed approval | done | EXIT trap always kills the daemon, then removes `exeat-fwd-*`, `exeat-sbx*`, `exeat-int-*`, and `exeat-egr-*` |
 | VM iptables test passed when `alpine:3.20` was not pulled | done | Missing image is a failed build of `exeat-iptables:1`, not a skip. No docker is still an explicit SKIP line |
 
-The owner's re-test on that Mac is still **needs owner**. Commands are at the bottom of `docs/DOCKER_DESKTOP.md`.
+The Mac re-test of `demo.sh` at `c20435d` passed (tcp-loopback, VM firewall helper, approval, audit). Follow-up polish: tests pick the host link, leaked networks are swept, timed-out approvals become `expired`, the approval wait defaults to 10 minutes, the demo kills its daemon, and `exeat run` / `exeat daemon` initialize `~/.exeat` at mode 0700.
+
+The owner's live `exeat run claude` against Anthropic is still **needs owner**.
 
 Packaging items below are **done** in this tree. They stay inert until the owner publishes the repo and cuts a tag.
 

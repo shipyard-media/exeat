@@ -28,13 +28,14 @@ public struct Approval: Codable, Equatable, Identifiable {
     public var created: String
     public var state: String
     public var host: String?
+    public var expires: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, label, detail, created, state, host
+        case id, label, detail, created, state, host, expires
         case sessionId = "session_id"
     }
 
-    public init(id: String, sessionId: String, label: String, detail: String, created: String, state: String, host: String?) {
+    public init(id: String, sessionId: String, label: String, detail: String, created: String, state: String, host: String?, expires: String? = nil) {
         self.id = id
         self.sessionId = sessionId
         self.label = label
@@ -42,6 +43,44 @@ public struct Approval: Codable, Equatable, Identifiable {
         self.created = created
         self.state = state
         self.host = host
+        self.expires = expires
+    }
+
+    public var isPending: Bool { state == "pending" }
+
+    public var expiresDate: Date? {
+        guard let expires else { return nil }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: expires) {
+            return date
+        }
+        return ISO8601DateFormatter().date(from: expires)
+    }
+}
+
+public enum ApprovalList {
+    /// Pending approvals stay. Any other state, including `expired`, drops the card.
+    public static func apply(_ approval: Approval, to approvals: inout [Approval]) {
+        if approval.isPending {
+            if let index = approvals.firstIndex(where: { $0.id == approval.id }) {
+                approvals[index] = approval
+            } else {
+                approvals.append(approval)
+            }
+        } else {
+            approvals.removeAll { $0.id == approval.id }
+        }
+    }
+}
+
+public enum ApprovalTiming {
+    public static func remaining(until expires: Date, now: Date) -> String {
+        let seconds = Int(expires.timeIntervalSince(now))
+        if seconds <= 0 {
+            return "expired"
+        }
+        return String(format: "%d:%02d left", seconds / 60, seconds % 60)
     }
 }
 

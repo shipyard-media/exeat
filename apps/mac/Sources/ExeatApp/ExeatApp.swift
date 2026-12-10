@@ -64,7 +64,25 @@ final class AppModel: ObservableObject {
             return
         }
         ApprovalNotifier.install(model: self)
-        Task { await refresh() }
+        Task {
+            while !Task.isCancelled {
+                await refresh()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+    }
+
+    func ingest(_ item: FeedItem) {
+        switch item {
+        case .approval(let approval):
+            let wasNew = approval.isPending && !approvals.contains { $0.id == approval.id }
+            ApprovalList.apply(approval, to: &approvals)
+            if wasNew, let current = approvals.first(where: { $0.id == approval.id }), notified.insert(current.id).inserted {
+                ApprovalNotifier.post(current)
+            }
+        case .audit(let event):
+            feed.insert(event, at: 0)
+        }
     }
 
     func refresh() async {

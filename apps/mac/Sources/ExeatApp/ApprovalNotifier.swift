@@ -43,7 +43,8 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
             detail: "",
             created: "",
             state: "pending",
-            host: nil
+            host: nil,
+            expires: nil
         )
         switch response.actionIdentifier {
         case "approve":

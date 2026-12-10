@@ -1,7 +1,7 @@
 mod doctor;
 
 use anyhow::{anyhow, Context, Result};
-use doctor::{explain_run_error, init_state, resolve_policy};
+use doctor::{ensure_initialized, explain_run_error, init_state, resolve_policy};
 use exeat_core::NAME;
 use exeat_daemon::{serve, BackendChoice, ServeConfig};
 use serde_json::Value;
@@ -59,7 +59,7 @@ fn print_usage() {
 
   {NAME} init
   {NAME} doctor
-  {NAME} daemon [--policy ~/.{NAME}/policies/claude.yaml] [--secrets ~/.{NAME}/secrets.env]
+  {NAME} daemon [--policy ~/.{NAME}/policies/claude.yaml] [--secrets ~/.{NAME}/secrets.env] [--approval-timeout 600]
   {NAME} run claude
   {NAME} run codex
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
@@ -103,6 +103,7 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
     let mut api_addr = "127.0.0.1:17331".to_string();
     let mut backend = "docker".to_string();
     let mut net_mode = std::env::var("EXEAT_NET_MODE").ok();
+    let mut approval_timeout = None;
     let mut index = 0;
     while index < args.len() {
         let value = args.get(index + 1).map(String::as_str);
@@ -129,9 +130,22 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
                     net_mode = Some(value.to_string());
                 }
             }
+            "--approval-timeout" => {
+                let secs = value
+                    .ok_or_else(|| anyhow!("--approval-timeout needs a number of seconds"))?
+                    .parse::<u64>()
+                    .context("--approval-timeout")?;
+                if secs == 0 {
+                    return Err(anyhow!("--approval-timeout must be at least 1 second"));
+                }
+                approval_timeout = Some(Duration::from_secs(secs));
+            }
             other => return Err(anyhow!("unknown daemon flag {other}")),
         }
         index += 2;
+    }
+    if policy.is_none() {
+        ensure_initialized(&state)?;
     }
     let policy_path = resolve_policy(policy.as_deref(), &state).map_err(|err| anyhow!(err))?;
     let backend = match backend.as_str() {
@@ -147,7 +161,7 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
         api_addr: api_addr.parse().context("parse --api")?,
         backend,
         prepare_network: true,
-        approval_timeout: Duration::from_secs(120),
+        approval_timeout,
         net_mode,
     })
 }
@@ -248,6 +262,7 @@ fn cmd_inbox(state: PathBuf, once: bool) -> Result<()> {
 }
 
 fn cmd_run(state: PathBuf, args: &[String]) -> Result<()> {
+    ensure_initialized(&state)?;
     let mut image = None;
     let mut agent = None;
     let mut mounts = Vec::new();

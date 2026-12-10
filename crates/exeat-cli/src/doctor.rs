@@ -146,9 +146,9 @@ pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
         findings.push(Finding {
             name: "policy",
             status: Status::Fail,
-            detail: "Claude policy is not in the state directory".into(),
+            detail: format!("no Claude policy under {}", state_hint()),
             fix: Some(format!(
-                "`{NAME} init` writes policies/claude.yaml and policies/codex.yaml"
+                "run `{NAME} init`. It writes ~/.{NAME}/policies/claude.yaml and a mode 0600 secrets file"
             )),
         });
     } else {
@@ -310,6 +310,10 @@ pub fn has_failure(findings: &[Finding]) -> bool {
         .any(|finding| finding.status == Status::Fail)
 }
 
+fn state_hint() -> String {
+    format!("~/.{NAME}")
+}
+
 pub fn render(findings: &[Finding]) -> String {
     let mut out = String::new();
     for finding in findings {
@@ -381,6 +385,23 @@ pub fn explain_run_error(message: &str, agent: Option<&str>) -> String {
         ));
     }
     out
+}
+
+/// First `exeat run` and `exeat daemon` call this when the Claude policy
+/// is not in the state directory yet. An existing secrets file is kept.
+pub fn ensure_initialized(state: &Path) -> Result<()> {
+    if state.join("policies/claude.yaml").is_file() {
+        return Ok(());
+    }
+    let notes = init_state(state)?;
+    for note in &notes {
+        eprintln!("{NAME}: {note}");
+    }
+    eprintln!(
+        "{NAME}: add a key to {}, then `{NAME} doctor`",
+        state.join("secrets.env").display()
+    );
+    Ok(())
 }
 
 pub fn init_state(state: &Path) -> Result<Vec<String>> {

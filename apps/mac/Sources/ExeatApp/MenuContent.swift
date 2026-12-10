@@ -122,6 +122,13 @@ struct ApprovalCard: View {
             Text(sessionLine)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if let expires = approval.expiresDate {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Text(ApprovalTiming.remaining(until: expires, now: context.date))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
             HStack {
                 Button("Deny") { Task { await model.deny(approval) } }
                 Button("Approve") { Task { await model.approve(approval, always: false) } }

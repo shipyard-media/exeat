@@ -56,6 +56,24 @@ final class DaemonDecodingTests: XCTestCase {
         XCTAssertEqual(split.body, Data("{}".utf8))
     }
 
+    func testExpiredApprovalDropsTheCard() throws {
+        let json = """
+        {"id":"ap_9","session_id":"s","label":"git push","detail":"push","created":"2026-12-10T00:00:00Z","state":"expired","host":"github.com","expires":"2026-12-10T00:10:00Z"}
+        """
+        let approval = try JSONDecoder().decode(Approval.self, from: Data(json.utf8))
+        XCTAssertEqual(approval.state, "expired")
+        XCTAssertFalse(approval.isPending)
+        XCTAssertNotNil(approval.expiresDate)
+        var list = [approval]
+        list[0].state = "pending"
+        ApprovalList.apply(approval, to: &list)
+        XCTAssertTrue(list.isEmpty)
+
+        let expires = approval.expiresDate!
+        XCTAssertEqual(ApprovalTiming.remaining(until: expires, now: expires.addingTimeInterval(-125)), "2:05 left")
+        XCTAssertEqual(ApprovalTiming.remaining(until: expires, now: expires.addingTimeInterval(5)), "expired")
+    }
+
     func testMissingSecretInjectedDefaultsToFalse() throws {
         let json = """
         {"decisions":[{"ts":"t","session":"s","decision":"deny","reason":"no","channel":"proxy"}]}

@@ -111,8 +111,16 @@ pub struct Policy {
     pub hosts: Vec<HostRule>,
     #[serde(default)]
     pub commands: Vec<CommandRule>,
+    /// How long an ask waits for a person, in seconds. Git receives a 403
+    /// when this elapses, so the push does not hang past it.
+    #[serde(default = "default_approval_timeout")]
+    pub approval_timeout_secs: u64,
     #[serde(skip)]
     pub source: Option<String>,
+}
+
+fn default_approval_timeout() -> u64 {
+    600
 }
 
 fn one() -> u32 {

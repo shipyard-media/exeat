@@ -57,6 +57,8 @@ impl Broker {
             }
             let now = Instant::now();
             if now >= deadline {
+                let _ = guard.expire(id);
+                self.cv.notify_all();
                 return Err("approval timed out".into());
             }
             let (next, wait) = self
@@ -66,7 +68,12 @@ impl Broker {
             guard = next;
             if wait.timed_out() {
                 return match guard.get(id).map(|item| item.state) {
-                    Some(ApprovalState::Pending) | None => Err("approval timed out".into()),
+                    Some(ApprovalState::Pending) => {
+                        let _ = guard.expire(id);
+                        self.cv.notify_all();
+                        Err("approval timed out".into())
+                    }
+                    None => Err("approval timed out".into()),
                     Some(other) => Ok(other),
                 };
             }

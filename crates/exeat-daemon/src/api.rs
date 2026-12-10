@@ -288,6 +288,7 @@ fn sandbox_submit(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpResp
         created: chrono::Utc::now().to_rfc3339(),
         state: exeat_core::ApprovalState::Pending,
         host: None,
+        expires: Some((chrono::Utc::now() + ctx.approval_timeout).to_rfc3339()),
     };
     ctx.broker.submit(approval.clone());
     ctx.publish_approval(&approval);
@@ -304,7 +305,12 @@ fn sandbox_wait(ctx: &Shared, path: &str) -> crate::httpx::HttpResponse {
             200,
             &json!({"id": id, "state": format!("{state:?}").to_ascii_lowercase()}).to_string(),
         ),
-        Err(err) => json_response(408, &json!({"error": err}).to_string()),
+        Err(err) => {
+            if let Some(expired) = ctx.broker.get(id) {
+                ctx.publish_approval(&expired);
+            }
+            json_response(408, &json!({"error": err}).to_string())
+        }
     }
 }
 
