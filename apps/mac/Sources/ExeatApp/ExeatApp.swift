@@ -11,9 +11,7 @@ struct ExeatApp: App {
             MenuContent()
                 .environmentObject(model)
         } label: {
-            DoorwayMark()
-                .fill(.primary, style: FillStyle(eoFill: true))
-                .frame(width: 18, height: 18)
+            Image(systemName: "door.left.hand.open")
                 .accessibilityLabel("exeat")
             if !model.approvals.isEmpty {
                 Text("\(model.approvals.count)")
