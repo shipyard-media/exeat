@@ -42,8 +42,15 @@ pub trait Backend: Send + Sync {
         container_id: &str,
         log_path: &std::path::Path,
     ) -> Result<std::process::Child>;
-    fn wait(&self, container_id: &str) -> Result<i32>;
+    /// Block until the container stops. `Ok(None)` means it stopped but the
+    /// runtime has no exit code for it (Apple container 1.7.1 never does).
+    fn wait(&self, container_id: &str) -> Result<Option<i32>>;
     fn remove(&self, container_id: &str) -> Result<()>;
+    /// The whole log so far, without following. Used to recover lines a
+    /// killed follower had not written yet.
+    fn logs_snapshot(&self, _container_id: &str) -> Result<Vec<u8>> {
+        Err(anyhow::anyhow!("no log snapshot for this backend"))
+    }
     /// Degraded protections noticed while starting containers.
     fn take_warnings(&self) -> Vec<String> {
         Vec::new()

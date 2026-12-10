@@ -45,7 +45,13 @@ fn run() -> Result<()> {
         Some("approve") => cmd_decision(state, args.get(1).map(String::as_str), true),
         Some("deny") => cmd_decision(state, args.get(1).map(String::as_str), false),
         Some("inbox") => cmd_inbox(state, args.iter().any(|arg| arg == "--once")),
-        Some("run") => cmd_run(state, &args[1..]),
+        Some("run") => {
+            let code = cmd_run(state, &args[1..])?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Some("setup-firewall") => cmd_firewall(true, &args[1..]),
         Some("remove-firewall") | Some("uninstall-firewall") => cmd_firewall(false, &[]),
         Some("help") | Some("--help") | Some("-h") => {
@@ -418,7 +424,7 @@ fn watch_approvals(state: &std::path::Path, tx: &std::sync::mpsc::Sender<InboxNo
     Ok(())
 }
 
-fn cmd_run(state: PathBuf, args: &[String]) -> Result<()> {
+fn cmd_run(state: PathBuf, args: &[String]) -> Result<i32> {
     ensure_initialized(&state)?;
     let mut image = None;
     let mut agent = None;
@@ -490,32 +496,78 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<()> {
         .and_then(|item| item.as_str())
         .unwrap_or("")
         .to_string();
-    println!("{NAME}: session {id}");
-    let mut offset = 0usize;
+    eprintln!("{NAME}: session {id}");
+    let mut log = LogTail::new(&log_path);
     loop {
-        if !log_path.is_empty() {
-            if let Ok(bytes) = fs::read(&log_path) {
-                if bytes.len() > offset {
-                    let _ = std::io::stdout().write_all(&bytes[offset..]);
-                    let _ = std::io::stdout().flush();
-                    offset = bytes.len();
-                }
-            }
-        }
+        log.pump();
         let status: Value =
             serde_json::from_str(&api(&state, "GET", &format!("/v1/sessions/{id}"), None)?)
                 .unwrap_or(Value::Null);
         if status.get("status").and_then(|item| item.as_str()) == Some("exited") {
-            let code = status
-                .get("exit_code")
-                .and_then(|item| item.as_i64())
-                .unwrap_or(1);
-            if code != 0 {
-                return Err(anyhow!("sandbox exited {code}"));
+            // The daemon marks the session exited only after the log is
+            // complete, so one more read gets the last lines.
+            log.pump();
+            let code = status.get("exit_code").and_then(|item| item.as_i64());
+            if code.is_none() {
+                eprintln!("{NAME}: session {id} stopped without an exit status");
+            } else if code != Some(0) {
+                eprintln!("{NAME}: session {id} exited {}", code.unwrap_or(1));
             }
-            return Ok(());
+            return Ok(process_exit_code(code));
         }
         std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Exit status for `exeat run`: the sandbox's own code when it fits in a
+/// process status (signal deaths arrive as 128+n), 1 when it is unknown or
+/// out of range.
+pub fn process_exit_code(code: Option<i64>) -> i32 {
+    match code {
+        Some(code) if (0..=255).contains(&code) => code as i32,
+        _ => 1,
+    }
+}
+
+/// Copies new bytes of the sandbox log to stdout. Reads from the last offset
+/// rather than the whole file each time.
+struct LogTail {
+    path: String,
+    offset: u64,
+}
+
+impl LogTail {
+    fn new(path: &str) -> Self {
+        Self {
+            path: path.to_string(),
+            offset: 0,
+        }
+    }
+
+    fn pump(&mut self) {
+        use std::io::{Seek, SeekFrom};
+        if self.path.is_empty() {
+            return;
+        }
+        let Ok(mut file) = fs::File::open(&self.path) else {
+            return;
+        };
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() || buf.is_empty() {
+            return;
+        }
+        self.offset += buf.len() as u64;
+        let mut out = std::io::stdout();
+        if let Err(err) = out.write_all(&buf).and_then(|_| out.flush()) {
+            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                // `exeat run ... | head`: the reader left. Stop printing; the
+                // sandbox keeps running until it exits on its own.
+                self.path.clear();
+            }
+        }
     }
 }
 
@@ -548,4 +600,34 @@ fn api(state: &std::path::Path, method: &str, path: &str, body: Option<&str>) ->
         return Err(anyhow!("{body}"));
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_codes_pass_through_and_unknown_is_a_failure() {
+        assert_eq!(process_exit_code(Some(0)), 0);
+        assert_eq!(process_exit_code(Some(3)), 3);
+        assert_eq!(process_exit_code(Some(137)), 137);
+        assert_eq!(process_exit_code(Some(255)), 255);
+        assert_eq!(process_exit_code(Some(-1)), 1);
+        assert_eq!(process_exit_code(Some(256)), 1);
+        assert_eq!(process_exit_code(None), 1);
+    }
+
+    #[test]
+    fn the_log_tail_reads_only_new_bytes() {
+        let path = std::env::temp_dir().join(format!("exeat-tail-{}", std::process::id()));
+        fs::write(&path, "one\n").unwrap();
+        let mut tail = LogTail::new(path.to_str().unwrap());
+        tail.pump();
+        assert_eq!(tail.offset, 4);
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"two\n").unwrap();
+        tail.pump();
+        assert_eq!(tail.offset, 8);
+        let _ = fs::remove_file(&path);
+    }
 }

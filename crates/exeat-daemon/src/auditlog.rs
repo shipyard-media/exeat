@@ -60,6 +60,42 @@ impl AuditLog {
     }
 }
 
+/// Open `path` for writing as mode 0600 from the first byte. A file that
+/// already exists is narrowed to 0600 too. `truncate` picks truncate or append.
+pub fn create_private(path: &Path, truncate: bool) -> std::io::Result<fs::File> {
+    if let Some(parent) = path.parent() {
+        create_private_dir(parent)?;
+    }
+    let mut options = OpenOptions::new();
+    options.create(true);
+    if truncate {
+        options.write(true).truncate(true);
+    } else {
+        options.append(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    restrict(path);
+    Ok(file)
+}
+
+/// Create `dir` (and parents) and make the leaf 0700.
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    if !dir.exists() {
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
 fn restrict(path: &Path) {
     #[cfg(unix)]
     {

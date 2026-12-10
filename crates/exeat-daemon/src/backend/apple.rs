@@ -145,15 +145,7 @@ impl Backend for AppleBackend {
         container_id: &str,
         log_path: &std::path::Path,
     ) -> Result<std::process::Child> {
-        if let Some(parent) = log_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = File::create(log_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(log_path, std::fs::Permissions::from_mode(0o600));
-        }
+        let file: File = crate::auditlog::create_private(log_path, true)?;
         let err = file.try_clone()?;
         let mut cmd = Command::new(&self.bin);
         cmd.args(["logs", "-f", container_id])
@@ -163,21 +155,42 @@ impl Backend for AppleBackend {
         cmd.spawn().context("container logs")
     }
 
-    fn wait(&self, container_id: &str) -> Result<i32> {
-        for _ in 0..600 {
-            let output =
-                self.output(&["container".into(), "inspect".into(), container_id.into()])?;
-            if output.status.success() {
-                let info = parse_inspect(&String::from_utf8_lossy(&output.stdout))?;
-                if info.state != "running" && info.state != "starting" {
-                    return info.exit_code.ok_or_else(|| {
-                        anyhow!("container {container_id} stopped without an exit code")
-                    });
-                }
+    /// Poll `container inspect` until the container stops. There is no
+    /// time limit: agents run for hours. 1.7.1 has no exit code in inspect,
+    /// so this returns `Ok(None)` and the caller reads the status file. A
+    /// container that inspect cannot find (or reports `unknown`) for a minute is
+    /// treated as gone.
+    fn wait(&self, container_id: &str) -> Result<Option<i32>> {
+        let mut misses = 0u32;
+        loop {
+            let inspected = self
+                .output(&["container".into(), "inspect".into(), container_id.into()])
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| parse_inspect(&String::from_utf8_lossy(&output.stdout)).ok());
+            match inspected {
+                Some(info) if container_finished(&info.state) => return Ok(info.exit_code),
+                Some(info) if info.state == "unknown" => misses += 1,
+                Some(_) => misses = 0,
+                None => misses += 1,
+            }
+            if misses >= 120 {
+                return Ok(None);
             }
             thread::sleep(Duration::from_millis(500));
         }
-        Err(anyhow!("timed out waiting for container {container_id}"))
+    }
+
+    fn logs_snapshot(&self, container_id: &str) -> Result<Vec<u8>> {
+        let output = self.output(&["container".into(), "logs".into(), container_id.into()])?;
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            Err(anyhow!(
+                "container logs {container_id}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
     }
 
     fn remove(&self, container_id: &str) -> Result<()> {
@@ -218,6 +231,11 @@ pub fn without_kernel_args(args: &[String]) -> Vec<String> {
         out.push(arg.clone());
     }
     out
+}
+
+/// RuntimeStatus in 1.7.1 is unknown, stopped, running, or stopping.
+pub fn container_finished(state: &str) -> bool {
+    state == "stopped"
 }
 
 pub fn network_create_args(name: &str, subnet: &str) -> Vec<String> {
@@ -266,13 +284,14 @@ pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
     for mount in &spec.mounts {
         // `container run --mount type=bind` rejects a file source. `-v` accepts
         // the CA cert and the hosts file, and `:ro` is read-only on 1.7.1.
-        let mode = if mount.readonly { "ro" } else { "rw" };
+        // 1.7.1 passes any third field through as a mount option, so a
+        // writable mount has none rather than `rw`.
         args.push("-v".into());
-        args.push(format!(
-            "{}:{}:{mode}",
-            mount.source.display(),
-            mount.target
-        ));
+        if mount.readonly {
+            args.push(format!("{}:{}:ro", mount.source.display(), mount.target));
+        } else {
+            args.push(format!("{}:{}", mount.source.display(), mount.target));
+        }
     }
     args.push(spec.image.clone());
     args.extend(spec.command.iter().cloned());
@@ -1275,6 +1294,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.state, "running");
+        assert!(!container_finished(&parsed.state));
+        assert!(!container_finished("stopping"));
+        assert!(container_finished("stopped"));
+        let stopped = parse_inspect(
+            r#"[{"id":"x","configuration":{},"status":{"state":"stopped","networks":[]}}]"#,
+        )
+        .unwrap();
+        assert_eq!(stopped.state, "stopped");
+        assert_eq!(stopped.exit_code, None);
         assert_eq!(parsed.ipv4.as_deref(), Some("192.168.220.2"));
         assert_eq!(parsed.gateway.as_deref(), Some("192.168.220.1"));
         assert!(parsed.ipv6);

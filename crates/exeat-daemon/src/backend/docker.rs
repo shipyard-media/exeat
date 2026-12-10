@@ -240,34 +240,31 @@ impl Backend for DockerBackend {
     }
 
     fn logs_to_file(&self, container_id: &str, log_path: &Path) -> Result<std::process::Child> {
-        if let Some(parent) = log_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = std::fs::File::create(log_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(log_path, std::fs::Permissions::from_mode(0o600));
-        }
+        let file = crate::auditlog::create_private(log_path, true)?;
         let err = file.try_clone()?;
         self.command()
             .args(["logs", "-f", container_id])
+            .stdin(Stdio::null())
             .stdout(Stdio::from(file))
             .stderr(Stdio::from(err))
             .spawn()
             .context("container logs")
     }
 
-    fn wait(&self, container_id: &str) -> Result<i32> {
+    fn wait(&self, container_id: &str) -> Result<Option<i32>> {
         let output = self
             .command()
             .args(["wait", container_id])
+            .stdin(Stdio::null())
             .output()
             .context("container wait")?;
-        String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse::<i32>()
-            .context("parse container wait status")
+        if !output.status.success() {
+            return Err(anyhow!(
+                "docker wait {container_id}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(parse_wait_status(&String::from_utf8_lossy(&output.stdout)))
     }
 
     fn remove(&self, container_id: &str) -> Result<()> {
@@ -374,6 +371,11 @@ fn ensure_clean(value: &str, forbidden: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `docker wait` prints the exit code. 128+n is a signal death.
+pub fn parse_wait_status(stdout: &str) -> Option<i32> {
+    stdout.trim().lines().last()?.trim().parse().ok()
+}
+
 fn parse_id(stdout: &[u8]) -> Result<String> {
     let id = String::from_utf8_lossy(stdout).trim().to_string();
     if id.is_empty() {
@@ -396,6 +398,14 @@ fn command_ok(bin: &str, args: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_wait_output_is_the_exit_code() {
+        assert_eq!(parse_wait_status("0\n"), Some(0));
+        assert_eq!(parse_wait_status("137\n"), Some(137));
+        assert_eq!(parse_wait_status(""), None);
+        assert_eq!(parse_wait_status("Error: No such container"), None);
+    }
 
     #[test]
     fn rejects_secret_in_the_sandbox_env() {

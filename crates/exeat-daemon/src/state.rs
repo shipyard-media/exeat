@@ -29,6 +29,9 @@ pub struct SandboxRecord {
     pub log_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// What the in-guest check reported: true means IPv6 was enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_ipv6: Option<bool>,
 }
 
 /// Tagged payload on `GET /v1/events`. The `type` field is `audit` or `approval`.

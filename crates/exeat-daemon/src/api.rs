@@ -396,12 +396,29 @@ fn start_session(
     .collect();
     env.push(("HOME".into(), "/tmp".into()));
     env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+    let id = format!(
+        "sbx_{}",
+        exeat_core::policy::random_token(4).unwrap_or_else(|_| "demo".into())
+    );
+    let sandbox_name = format!("{NAME}-{id}");
+    // Everything mounted from the host lives in a directory of its own. A
+    // file mount can share its parent directory with the sandbox VM, and the
+    // state directory also holds secrets.env and the CA key.
+    let run_dir = match prepare_run_dir(
+        &ctx.state_dir,
+        &id,
+        &sandbox_name,
+        backend.name() == "container",
+    ) {
+        Ok(dir) => dir,
+        Err(err) => return json_response(500, &json!({"error": format!("{err:#}")}).to_string()),
+    };
     let mut mounts = vec![Mount {
-        source: ctx.state_dir.join("ca.crt"),
+        source: run_dir.ca,
         target: format!("/run/{NAME}/ca.crt"),
         readonly: true,
     }];
-    let command = wrap_command(&command);
+    let command = wrap_command(&command, GUEST_STATUS_PATH);
     for mount in body.mounts {
         mounts.push(Mount {
             source: PathBuf::from(mount.source),
@@ -409,31 +426,12 @@ fn start_session(
             readonly: mount.readonly,
         });
     }
-    let id = format!(
-        "sbx_{}",
-        exeat_core::policy::random_token(4).unwrap_or_else(|_| "demo".into())
-    );
-    let exit_file = ctx.state_dir.join(format!("{id}.exit"));
-    let _ = std::fs::write(&exit_file, b"");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&exit_file, std::fs::Permissions::from_mode(0o600));
-    }
     mounts.push(Mount {
-        source: exit_file.clone(),
-        target: "/run/exeat/exit".into(),
+        source: run_dir.status.clone(),
+        target: GUEST_STATUS_PATH.into(),
         readonly: false,
     });
-    let sandbox_name = format!("{NAME}-{id}");
-    if backend.name() == "container" {
-        let hosts = ctx.state_dir.join("hosts");
-        let _ = std::fs::write(
-            &hosts,
-            format!(
-                "127.0.0.1 localhost {sandbox_name}\n203.0.113.10 host.docker.internal gateway.docker.internal host.containers.internal host.container.internal\n"
-            ),
-        );
+    if let Some(hosts) = run_dir.hosts {
         mounts.push(Mount {
             source: hosts,
             target: "/etc/hosts".into(),
@@ -452,12 +450,22 @@ fn start_session(
     };
     let container_id = match backend.run(&spec) {
         Ok(id) => id,
-        Err(err) => return json_response(500, &json!({"error": err.to_string()}).to_string()),
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&run_dir.dir);
+            return json_response(500, &json!({"error": err.to_string()}).to_string());
+        }
     };
+    for warning in backend.take_warnings() {
+        ctx.warn(warning);
+    }
     let log_path = ctx.state_dir.join(format!("{id}.log"));
-    let mut logs = match backend.logs_to_file(&container_id, &log_path) {
+    let logs = match backend.logs_to_file(&container_id, &log_path) {
         Ok(child) => child,
-        Err(err) => return json_response(500, &json!({"error": err.to_string()}).to_string()),
+        Err(err) => {
+            let _ = backend.remove(&container_id);
+            let _ = std::fs::remove_dir_all(&run_dir.dir);
+            return json_response(500, &json!({"error": err.to_string()}).to_string());
+        }
     };
     let record = SandboxRecord {
         id: id.clone(),
@@ -470,6 +478,7 @@ fn start_session(
         } else {
             Some(body.agent.clone())
         },
+        guest_ipv6: None,
     };
     ctx.sandboxes
         .lock()
@@ -478,16 +487,17 @@ fn start_session(
     *ctx.active_sandbox.lock().expect("sandbox") = Some(id.clone());
     let wait_ctx = Arc::clone(ctx);
     let wait_backend = Arc::clone(backend);
-    let wait_id = id.clone();
-    let wait_container = container_id.clone();
-    let exit_path = exit_file;
     thread::spawn(move || {
-        let waited = wait_backend.wait(&wait_container);
-        let _ = logs.kill();
-        let _ = logs.wait();
-        let code = resolve_exit(read_exit_file(&exit_path), waited.ok());
-        mark_exited(&wait_ctx, &wait_id, Some(code));
-        let _ = wait_backend.remove(&wait_container);
+        finish_session(
+            &wait_ctx,
+            wait_backend.as_ref(),
+            &id,
+            &container_id,
+            logs,
+            &log_path,
+            &run_dir.dir,
+            &run_dir.status,
+        );
     });
     json_response(
         200,
@@ -530,21 +540,198 @@ fn write_events<S: Write>(stream: &mut S, ctx: &Shared) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn wrap_command(command: &[String]) -> Vec<String> {
-    let script =
-        "code=0; \"$@\" || code=$?; printf '%s\\n' \"$code\" > /run/exeat/exit; exit \"$code\"";
-    let mut wrapped = vec!["sh".into(), "-c".into(), script.into(), "exeat-run".into()];
+/// Where the wrapper writes the exit status inside the sandbox.
+pub const GUEST_STATUS_PATH: &str = "/run/exeat/exit";
+
+/// Run `command` under `sh` and record the result in `status_path`:
+/// `ipv6=off|on` first, then `exit=<code>` when the command returns. A signal
+/// death is `128+n`, as `$?` reports it. Apple container 1.7.1 does not put
+/// an exit code in `container inspect`, so this file is the only record once
+/// the container stops. The wrapper also checks that IPv6 is off in the
+/// guest: no `/proc/sys/net/ipv6` (ipv6.disable=1) or every non-loopback
+/// `disable_ipv6` is 1.
+pub fn wrap_command(command: &[String], status_path: &str) -> Vec<String> {
+    let script = format!(
+        "v6=off; for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do [ -r \"$f\" ] || continue; case \"$f\" in */lo/*) continue;; esac; [ \"$(cat \"$f\")\" = 1 ] || v6=on; done; \
+[ \"$v6\" = on ] && echo 'exeat: warning: IPv6 is enabled inside this sandbox' >&2; \
+printf 'ipv6=%s\\n' \"$v6\" > '{status_path}' 2>/dev/null; \
+code=0; \"$@\" || code=$?; \
+printf 'ipv6=%s\\nexit=%s\\n' \"$v6\" \"$code\" > '{status_path}' 2>/dev/null; \
+exit \"$code\""
+    );
+    let mut wrapped = vec!["sh".into(), "-c".into(), script, "exeat-run".into()];
     wrapped.extend(command.iter().cloned());
     wrapped
 }
 
-pub fn resolve_exit(file_code: Option<i32>, runtime: Option<i32>) -> i32 {
-    file_code.or(runtime).unwrap_or(1)
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GuestStatus {
+    pub exit: Option<i32>,
+    /// Some(true) when the in-guest check found IPv6 enabled.
+    pub ipv6: Option<bool>,
 }
 
-fn read_exit_file(path: &std::path::Path) -> Option<i32> {
-    let text = std::fs::read_to_string(path).ok()?;
-    text.trim().parse().ok()
+/// Parse the status file. The sandbox can write it, so anything odd is
+/// ignored rather than trusted, and only the first 4 KiB are read.
+pub fn parse_guest_status(text: &str) -> GuestStatus {
+    let mut status = GuestStatus::default();
+    for line in text.lines().take(16) {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("exit=") {
+            status.exit = value.parse().ok();
+        } else if let Some(value) = line.strip_prefix("ipv6=") {
+            status.ipv6 = match value {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+        } else if let Ok(code) = line.parse::<i32>() {
+            status.exit = Some(code);
+        }
+    }
+    status
+}
+
+fn read_guest_status(path: &std::path::Path) -> GuestStatus {
+    use std::io::Read as _;
+    let mut text = String::new();
+    if let Ok(file) = std::fs::File::open(path) {
+        let _ = file.take(4096).read_to_string(&mut text);
+    }
+    parse_guest_status(&text)
+}
+
+/// The runtime's code wins when there is one (Docker reports it; it is the
+/// wrapper's own exit). Apple container has none, so the status file is
+/// next. With neither, the exit is unknown.
+pub fn resolve_exit(file_code: Option<i32>, runtime: Option<i32>) -> Option<i32> {
+    runtime.or(file_code)
+}
+
+struct RunDir {
+    dir: PathBuf,
+    ca: PathBuf,
+    status: PathBuf,
+    hosts: Option<PathBuf>,
+}
+
+fn prepare_run_dir(
+    state_dir: &std::path::Path,
+    id: &str,
+    sandbox_name: &str,
+    with_hosts: bool,
+) -> anyhow::Result<RunDir> {
+    use anyhow::Context as _;
+    let dir = state_dir.join("run").join(id);
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            state_dir.join("run"),
+            std::fs::Permissions::from_mode(0o700),
+        );
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let ca = dir.join("ca.crt");
+    std::fs::copy(state_dir.join("ca.crt"), &ca).context("copy the CA certificate")?;
+    let status = dir.join("status");
+    std::fs::write(&status, b"").context("create the status file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&ca, std::fs::Permissions::from_mode(0o644));
+        // The sandbox user (65534) writes this through a bind mount. The
+        // directories above it are 0700, so no other host user reaches it.
+        let _ = std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o666));
+    }
+    let hosts = if with_hosts {
+        let hosts = dir.join("hosts");
+        std::fs::write(
+            &hosts,
+            format!(
+                "127.0.0.1 localhost {sandbox_name}\n203.0.113.10 host.docker.internal gateway.docker.internal host.containers.internal host.container.internal\n"
+            ),
+        )?;
+        Some(hosts)
+    } else {
+        None
+    };
+    Ok(RunDir {
+        dir,
+        ca,
+        status,
+        hosts,
+    })
+}
+
+/// Bytes the full log has beyond what the follower already wrote, when the
+/// follower's file is a prefix of it.
+pub fn missing_tail<'a>(have: &[u8], full: &'a [u8]) -> Option<&'a [u8]> {
+    (full.len() > have.len() && full.starts_with(have)).then(|| &full[have.len()..])
+}
+
+/// How long a log follower may take to drain after the container stops.
+/// `docker logs -f` exits on its own; `container logs -f` never does.
+const LOG_DRAIN: Duration = Duration::from_secs(3);
+
+/// Runs on its own thread for each sandbox: wait for the container, stop and
+/// reap the log follower, copy any tail it missed, then publish the exit.
+/// The record flips to `exited` only after the log is complete, so a client
+/// that reads the log once more after seeing `exited` has every line.
+pub(crate) fn finish_session(
+    ctx: &Shared,
+    backend: &dyn Backend,
+    id: &str,
+    container_id: &str,
+    mut logs: std::process::Child,
+    log_path: &std::path::Path,
+    run_dir: &std::path::Path,
+    status_path: &std::path::Path,
+) {
+    let waited = backend.wait(container_id);
+    if let Err(err) = &waited {
+        eprintln!("{NAME}: waiting for {container_id}: {err:#}");
+    }
+    let deadline = std::time::Instant::now() + LOG_DRAIN;
+    let mut exited_alone = false;
+    while std::time::Instant::now() < deadline {
+        if matches!(logs.try_wait(), Ok(Some(_))) {
+            exited_alone = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if !exited_alone {
+        let _ = logs.kill();
+    }
+    let _ = logs.wait();
+    if !exited_alone {
+        if let Ok(full) = backend.logs_snapshot(container_id) {
+            let have = std::fs::read(log_path).unwrap_or_default();
+            if let Some(tail) = missing_tail(&have, &full) {
+                if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(log_path) {
+                    let _ = file.write_all(tail);
+                }
+            }
+        }
+    }
+    let guest = read_guest_status(status_path);
+    let code = resolve_exit(guest.exit, waited.ok().flatten());
+    if code.is_none() {
+        eprintln!("{NAME}: {id} stopped without an exit status");
+    }
+    if guest.ipv6 == Some(true) {
+        ctx.warn(format!(
+            "sandbox {id} reported IPv6 enabled in the guest. The pf inet6 block is the only IPv6 barrier for it."
+        ));
+    }
+    if let Some(record) = ctx.sandboxes.lock().expect("sandboxes").get_mut(id) {
+        record.guest_ipv6 = guest.ipv6;
+    }
+    mark_exited(ctx, id, code);
+    let _ = backend.remove(container_id);
+    let _ = std::fs::remove_dir_all(run_dir);
 }
 
 pub fn mark_exited(ctx: &Shared, id: &str, code: Option<i32>) {
@@ -561,17 +748,185 @@ pub fn mark_exited(ctx: &Shared, id: &str, code: Option<i32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::NetworkInfo;
+    use std::sync::Mutex;
 
     #[test]
-    fn an_unknown_exit_status_is_a_failure() {
-        assert_eq!(resolve_exit(Some(3), None), 3);
-        assert_eq!(resolve_exit(Some(0), Some(9)), 0);
-        assert_eq!(resolve_exit(None, Some(0)), 0);
-        assert_eq!(resolve_exit(None, None), 1);
-        let wrapped = wrap_command(&["sh".into(), "-c".into(), "exit 3".into()]);
-        assert_eq!(wrapped[0], "sh");
-        assert!(wrapped[2].contains("/run/exeat/exit"));
-        assert_eq!(wrapped[4], "sh");
-        assert_eq!(wrapped[6], "exit 3");
+    fn the_runtime_code_wins_and_an_unknown_status_stays_unknown() {
+        assert_eq!(resolve_exit(Some(3), None), Some(3));
+        assert_eq!(resolve_exit(Some(0), Some(137)), Some(137));
+        assert_eq!(resolve_exit(None, Some(0)), Some(0));
+        assert_eq!(resolve_exit(None, None), None);
+        assert_eq!(
+            parse_guest_status("ipv6=off\nexit=143\n"),
+            GuestStatus {
+                exit: Some(143),
+                ipv6: Some(false)
+            }
+        );
+        assert_eq!(parse_guest_status("ipv6=on\n").exit, None);
+        assert_eq!(parse_guest_status("ipv6=on\n").ipv6, Some(true));
+        assert_eq!(parse_guest_status("7\n").exit, Some(7));
+        assert_eq!(parse_guest_status("exit=lots\nipv6=maybe").exit, None);
+        assert_eq!(parse_guest_status("").exit, None);
+    }
+
+    fn run_wrapped(command: &[&str]) -> (i32, GuestStatus) {
+        let dir = std::env::temp_dir().join(format!(
+            "exeat-wrap-{}-{}",
+            std::process::id(),
+            exeat_core::policy::random_token(4).unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = dir.join("status");
+        let owned: Vec<String> = command.iter().map(|part| part.to_string()).collect();
+        let wrapped = wrap_command(&owned, status.to_str().unwrap());
+        let out = std::process::Command::new(&wrapped[0])
+            .args(&wrapped[1..])
+            .output()
+            .unwrap();
+        let code = out.status.code().unwrap_or(-1);
+        let guest = read_guest_status(&status);
+        let _ = std::fs::remove_dir_all(&dir);
+        (code, guest)
+    }
+
+    #[test]
+    fn the_wrapper_keeps_exit_codes_and_signal_deaths() {
+        let (code, guest) = run_wrapped(&["sh", "-c", "exit 3"]);
+        assert_eq!(code, 3);
+        assert_eq!(guest.exit, Some(3));
+        assert!(guest.ipv6.is_some());
+        let (code, guest) = run_wrapped(&["true"]);
+        assert_eq!((code, guest.exit), (0, Some(0)));
+        // A command killed by SIGTERM is 128+15 to the shell.
+        let (code, guest) = run_wrapped(&["sh", "-c", "kill -TERM $$"]);
+        assert_eq!((code, guest.exit), (143, Some(143)));
+        // Arguments with spaces and quotes reach the command unchanged.
+        let (code, _) = run_wrapped(&["sh", "-c", "[ \"$1\" = \"a b'c\" ]", "x", "a b'c"]);
+        assert_eq!(code, 0);
+        let (code, guest) = run_wrapped(&["/nonexistent/agent"]);
+        assert_eq!(code, 127);
+        assert_eq!(guest.exit, Some(127));
+    }
+
+    #[test]
+    fn only_a_matching_prefix_gets_a_tail() {
+        assert_eq!(missing_tail(b"a\n", b"a\nb\n"), Some(&b"b\n"[..]));
+        assert_eq!(missing_tail(b"a\nb\n", b"a\nb\n"), None);
+        assert_eq!(missing_tail(b"x\n", b"a\nb\n"), None);
+        assert_eq!(missing_tail(b"", b"a\n"), Some(&b"a\n"[..]));
+    }
+
+    /// Stands in for `container`: the follower never exits on its own, the
+    /// container stops after a moment with no runtime exit code, and the
+    /// full log has a line the follower never wrote.
+    struct StuckFollower {
+        removed: Mutex<Vec<String>>,
+    }
+
+    impl Backend for StuckFollower {
+        fn name(&self) -> &str {
+            "container"
+        }
+        fn tested(&self) -> bool {
+            false
+        }
+        fn ensure_network(&self, name: &str) -> anyhow::Result<NetworkInfo> {
+            Ok(NetworkInfo {
+                name: name.into(),
+                subnet: String::new(),
+                gateway: String::new(),
+            })
+        }
+        fn remove_network(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn run(&self, spec: &SandboxSpec) -> anyhow::Result<String> {
+            Ok(spec.name.clone())
+        }
+        fn logs_to_file(
+            &self,
+            _: &str,
+            log_path: &std::path::Path,
+        ) -> anyhow::Result<std::process::Child> {
+            let file = crate::auditlog::create_private(log_path, true)?;
+            Ok(std::process::Command::new("sh")
+                .args(["-c", "echo first; exec sleep 600"])
+                .stdout(file)
+                .spawn()?)
+        }
+        fn wait(&self, _: &str) -> anyhow::Result<Option<i32>> {
+            thread::sleep(Duration::from_millis(300));
+            Ok(None)
+        }
+        fn remove(&self, id: &str) -> anyhow::Result<()> {
+            self.removed.lock().unwrap().push(id.into());
+            Ok(())
+        }
+        fn logs_snapshot(&self, _: &str) -> anyhow::Result<Vec<u8>> {
+            Ok(b"first\nlast line\n".to_vec())
+        }
+    }
+
+    #[test]
+    fn a_follower_that_never_exits_is_reaped_and_the_tail_is_kept() {
+        let dir = std::env::temp_dir().join(format!(
+            "exeat-finish-{}-{}",
+            std::process::id(),
+            exeat_core::policy::random_token(4).unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy = exeat_core::load_policy_str("version: 1\ndefault: deny\n").unwrap();
+        let secrets = crate::secrets::SecretStore::load(&policy, None).unwrap();
+        let ctx =
+            crate::harness::assemble(policy, secrets, dir.clone(), Duration::from_secs(5)).unwrap();
+        let backend = StuckFollower {
+            removed: Mutex::new(Vec::new()),
+        };
+        let run = prepare_run_dir(&ctx.state_dir, "sbx_t", "exeat-sbx_t", true).unwrap();
+        std::fs::write(&run.status, "ipv6=off\nexit=4\n").unwrap();
+        let log_path = ctx.state_dir.join("sbx_t.log");
+        let logs = backend.logs_to_file("c1", &log_path).unwrap();
+        let pid = logs.id();
+        ctx.sandboxes.lock().unwrap().insert(
+            "sbx_t".into(),
+            SandboxRecord {
+                id: "sbx_t".into(),
+                container_id: "c1".into(),
+                status: "running".into(),
+                exit_code: None,
+                log_path: log_path.display().to_string(),
+                agent: None,
+                guest_ipv6: None,
+            },
+        );
+        let started = std::time::Instant::now();
+        finish_session(
+            &ctx,
+            &backend,
+            "sbx_t",
+            "c1",
+            logs,
+            &log_path,
+            &run.dir,
+            &run.status,
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(
+            std::fs::read_to_string(&log_path).unwrap(),
+            "first\nlast line\n"
+        );
+        let record = ctx.sandboxes.lock().unwrap().get("sbx_t").cloned().unwrap();
+        assert_eq!(record.status, "exited");
+        assert_eq!(record.exit_code, Some(4));
+        assert_eq!(record.guest_ipv6, Some(false));
+        assert_eq!(*backend.removed.lock().unwrap(), vec!["c1".to_string()]);
+        assert!(!run.dir.exists());
+        // The follower was reaped: no process with that pid is left.
+        #[cfg(target_os = "linux")]
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        let _ = pid;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
