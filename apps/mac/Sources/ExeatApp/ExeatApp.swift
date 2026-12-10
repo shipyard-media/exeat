@@ -1,4 +1,5 @@
 import ExeatClient
+import ExeatFFI
 import SwiftUI
 
 @main

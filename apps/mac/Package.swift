@@ -25,6 +25,10 @@ package.targets.append(contentsOf: [
         publicHeadersPath: "include",
         linkerSettings: [
             .linkedLibrary("exeat_ffi"),
+            // dist/ is where scripts/build-xcframework.sh writes the universal
+            // libexeat_ffi.a. On macOS `swift test` builds ExeatApp too, so the
+            // search path has to be here rather than only on the command line.
+            .unsafeFlags(["-L", Context.packageDirectory + "/../../dist"]),
         ]
     ),
     .target(
