@@ -153,6 +153,8 @@ struct ExeatSnapshots {
 
 /// The four status item images side by side on a menu-bar-like strip.
 struct MenuBarStrip: View {
+    /// Not running (slashed closed door), Ready (closed door), running
+    /// (open door), and needs you (open door with the count).
     let states: [MenuBarState] = [.disconnected, .idle, .running(agents: 2), .needsYou(pending: 3)]
 
     var body: some View {

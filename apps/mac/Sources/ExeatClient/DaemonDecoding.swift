@@ -29,9 +29,9 @@ public enum DaemonDecoding {
         try decoder.decode(StartRunResponse.self, from: data)
     }
 
-    /// The `error` field of a non-2xx body, or nil.
+    /// The `error` field of a non-2xx body, sentence-cased, or nil.
     public static func errorMessage(_ data: Data) -> String? {
-        (try? decoder.decode(ErrorBody.self, from: data))?.error
+        (try? decoder.decode(ErrorBody.self, from: data)).map { DisplayText.sentence($0.error) }
     }
 
     /// `/v1/stats?since=` for local midnight of `now`, as RFC3339 UTC.

@@ -21,14 +21,23 @@ public enum MenuBarState: Equatable {
     }
 
     /// SF Symbols to try in order. The app falls back to a bundled image
-    /// and then a drawn doorway if none exists on this macOS.
+    /// and then a drawn doorway if none exists on this macOS. The open door
+    /// is the brand mark: it stays for running and for needs-you, where the
+    /// count is drawn next to it.
     public var symbolNames: [String] {
         switch self {
-        case .disconnected: return ["door.left.hand.closed", "lock"]
+        case .disconnected: return ["door.left.hand.closed", "door.left.hand.open"]
         case .idle: return ["door.left.hand.closed", "door.left.hand.open"]
-        case .running: return ["door.left.hand.open", "figure.walk"]
-        case .needsYou: return ["hand.raised.fill", "exclamationmark.circle.fill"]
+        case .running: return ["door.left.hand.open", "door.left.hand.closed"]
+        case .needsYou: return ["door.left.hand.open", "door.left.hand.closed"]
         }
+    }
+
+    /// Disconnected draws a diagonal slash over the closed door, so it never
+    /// looks like Ready. SF Symbols 5 has no slashed door, so the slash is
+    /// drawn into the same template image.
+    public var isSlashed: Bool {
+        self == .disconnected
     }
 
     /// Number drawn next to the symbol.
@@ -276,7 +285,7 @@ public enum SetupChecklist {
             case .active: detail = "Active. The sandbox can only reach the exeat proxy."
             case .stale: detail = "Out of date. Run setup again so it covers the current bridge."
             case .missing: detail = "Not installed. Apple container sandboxes cannot start without it."
-            case .notNeeded, .unknown: detail = firewall.detail
+            case .notNeeded, .unknown: detail = DisplayText.sentence(firewall.detail)
             }
             rows.append(SetupRow(
                 id: "firewall",
@@ -389,14 +398,32 @@ public struct AppSnapshot: Equatable {
         running.isEmpty && (stats?.totals.sessions ?? 0) == 0 && sessions.isEmpty
     }
 
+    /// Daemon warnings, sentence-cased for display and without repeats.
     public var warnings: [String] {
         let fromSetup = setup?.warnings ?? []
         let fromHealth = health?.warnings ?? []
         var seen = Set<String>()
-        return (fromSetup + fromHealth).filter { seen.insert($0).inserted }
+        return (fromSetup + fromHealth)
+            .map(DisplayText.sentence)
+            .filter { seen.insert($0).inserted }
     }
 
     public func agentName(for approval: Approval) -> String? {
         sessions.first { $0.id == approval.sandboxId }?.agent
+    }
+}
+
+// MARK: - Display text
+
+public enum DisplayText {
+    /// Daemon reasons are written to follow a colon ("the sandbox bridge is
+    /// now bridge101, …"). Shown on their own they start with a capital.
+    /// The lowercase brand name and text starting with a symbol or a
+    /// backtick are left alone.
+    public static func sentence(_ text: String) -> String {
+        let trimmed = text.drop { $0.isWhitespace }
+        guard let first = trimmed.first, first.isLowercase else { return String(trimmed) }
+        if trimmed.hasPrefix("exeat") { return String(trimmed) }
+        return first.uppercased() + trimmed.dropFirst()
     }
 }

@@ -78,7 +78,7 @@ final class FixtureTests: XCTestCase {
     func testErrorBodiesAndTheStatsPath() {
         XCTAssertEqual(
             DaemonDecoding.errorMessage(Data(#"{"error":"choose a project folder","command":"exeat run claude"}"#.utf8)),
-            "choose a project folder"
+            "Choose a project folder"
         )
         XCTAssertNil(DaemonDecoding.errorMessage(Data("not json".utf8)))
         var calendar = Calendar(identifier: .gregorian)
@@ -216,6 +216,22 @@ final class FeedPhrasingTests: XCTestCase {
     }
 }
 
+final class DisplayTextTests: XCTestCase {
+    func testDaemonReasonsStartWithACapital() {
+        XCTAssertEqual(
+            DisplayText.sentence("the sandbox bridge is now bridge101, but the firewall protects bridge100."),
+            "The sandbox bridge is now bridge101, but the firewall protects bridge100."
+        )
+        XCTAssertEqual(DisplayText.sentence("  pf is disabled"), "Pf is disabled")
+        XCTAssertEqual(DisplayText.sentence("Already capitalized"), "Already capitalized")
+        XCTAssertEqual(DisplayText.sentence("exeat: push denied"), "exeat: push denied")
+        XCTAssertEqual(DisplayText.sentence("`container system status` failed"), "`container system status` failed")
+        XCTAssertEqual(DisplayText.sentence(""), "")
+        let snapshot = ExeatFixtures.snapshot(.setupProblems)
+        XCTAssertEqual(snapshot.warnings, ["The sandbox bridge is now bridge101, but the firewall protects bridge100."])
+    }
+}
+
 final class StateTests: XCTestCase {
     private func session(_ id: String, _ status: String) -> SandboxSession {
         SandboxSession(id: id, containerId: "c", status: status, exitCode: nil, logPath: "", agent: "claude")
@@ -239,8 +255,19 @@ final class StateTests: XCTestCase {
         XCTAssertEqual(MenuBarState.derive(connected: false, sessions: [], approvals: [approval("1")]), .needsYou(pending: 1))
         for state in [MenuBarState.disconnected, .idle, .running(agents: 1), .needsYou(pending: 1)] {
             XCTAssertGreaterThanOrEqual(state.symbolNames.count, 2)
+            XCTAssertTrue(state.symbolNames.allSatisfy { $0.hasPrefix("door.left.hand.") }, "the door stays the mark")
         }
+        // The brand mark: the open door while agents run, and with the count when you are needed.
+        XCTAssertEqual(MenuBarState.running(agents: 1).symbolNames.first, "door.left.hand.open")
+        XCTAssertEqual(MenuBarState.needsYou(pending: 1).symbolNames.first, "door.left.hand.open")
+        XCTAssertEqual(MenuBarState.idle.symbolNames.first, "door.left.hand.closed")
+        // Not connected must not look like Ready.
+        XCTAssertTrue(MenuBarState.disconnected.isSlashed)
+        XCTAssertFalse(MenuBarState.idle.isSlashed)
+        XCTAssertFalse(MenuBarState.needsYou(pending: 1).isSlashed)
+        XCTAssertNotEqual(MenuBarState.disconnected.accessibilityLabel, MenuBarState.idle.accessibilityLabel)
         XCTAssertNil(MenuBarState.idle.badge)
+        XCTAssertNil(MenuBarState.disconnected.badge)
     }
 
     func testProtectionTallyPrefersStatsAndFallsBackToEvents() {

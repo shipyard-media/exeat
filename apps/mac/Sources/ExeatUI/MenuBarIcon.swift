@@ -4,13 +4,51 @@ import ExeatClient
 /// The status item image. Always a template image, so the menu bar tints
 /// it for light, dark, and highlighted states, and never empty: the state's
 /// SF Symbols in order, then the bundled PNG, then a doorway drawn in code.
+/// The open door is the brand mark (running, and needs-you with a count);
+/// Ready is the closed door; daemon-not-running is the closed door slashed.
 public enum MenuBarIcon {
     public static let side: CGFloat = 18
 
     public static func image(for state: MenuBarState) -> NSImage {
-        let base = baseImage(for: state)
+        var base = baseImage(for: state)
+        if state.isSlashed {
+            base = slashed(base, description: state.accessibilityLabel)
+        }
         guard let badge = state.badge else { return base }
         return badged(base, text: badge, description: state.accessibilityLabel)
+    }
+
+    /// The icon with a diagonal slash, as SF Symbols draws `.slash`
+    /// variants: a clear gap on each side of the stroke so the slash reads
+    /// at 18 points. Used for "daemon not running", so it never looks like
+    /// the closed door of Ready.
+    public static func slashed(_ base: NSImage, description: String) -> NSImage {
+        let size = base.size
+        let image = NSImage(size: size, flipped: false) { rect in
+            base.draw(in: rect)
+            // Symbol images can draw in a non-black color outside a status
+            // item. Paint what was drawn black so the template mask is exact.
+            NSColor.black.set()
+            rect.fill(using: .sourceAtop)
+            let inset = rect.width * 0.1
+            let slash = NSBezierPath()
+            slash.move(to: NSPoint(x: rect.minX + inset, y: rect.maxY - inset))
+            slash.line(to: NSPoint(x: rect.maxX - inset, y: rect.minY + inset))
+            slash.lineCapStyle = .round
+            guard let context = NSGraphicsContext.current else { return true }
+            context.saveGraphicsState()
+            context.compositingOperation = .destinationOut
+            slash.lineWidth = 3.6
+            slash.stroke()
+            context.restoreGraphicsState()
+            slash.lineWidth = 1.6
+            NSColor.black.setStroke()
+            slash.stroke()
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = description
+        return image
     }
 
     public static func baseImage(for state: MenuBarState) -> NSImage {

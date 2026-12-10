@@ -28,7 +28,7 @@ After the first run, the idle window shows a compact Start row, the setup check 
 
 **Daemon not running.** The window says so, explains that the daemon holds the keys and the queue, and shows `exeat daemon` to copy.
 
-**Menu bar icon.** One template image per state, so the menu bar tints it: `door.left.hand.closed` when idle or disconnected, `door.left.hand.open` while agents run, and `hand.raised.fill` with the count when requests wait for you. Each state lists a fallback symbol; then the bundled `MenuBarIcon.png`; then a doorway drawn in code. The accessibility label says the state in words ("exeat, 2 requests waiting for you").
+**Menu bar icon.** One template image per state, so the menu bar tints it. `door.left.hand.open` is the brand mark: it shows while agents run, and with the count drawn beside it when requests wait for you. Ready is `door.left.hand.closed`. When the daemon is not running, the closed door gets a diagonal slash drawn into the same image (SF Symbols 5 has no slashed door), so it never looks like Ready. Each state lists a fallback symbol; then the bundled `MenuBarIcon.png`; then a doorway drawn in code, slashed the same way when disconnected. The accessibility label says the state in words ("exeat, 2 requests waiting for you").
 
 Every control has an accessibility label; counts and countdowns are read as words ("4 minutes 10 seconds left").
 
