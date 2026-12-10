@@ -20,10 +20,12 @@ In another terminal, from the project the agent may edit:
 
 ```sh
 docker build -f images/Dockerfile.claude -t exeat-claude:local .
-exeat run claude
+exeat run --project . claude
 ```
 
-Codex is the backup coder. Put `OPENAI_API_KEY` in the same secrets file, build `images/Dockerfile.codex` as `exeat-codex:local`, and run `exeat run codex`. `exeat inbox` approves or denies the pending `git push`.
+`--project` mounts that folder writable at `/work`, the agent's working directory. Without it the agent works in an empty scratch folder. The Mac app's Start button does the same.
+
+Codex is the backup coder. Put `OPENAI_API_KEY` in the same secrets file, build `images/Dockerfile.codex` as `exeat-codex:local`, start the daemon with `exeat daemon --policy ~/.exeat/policies/codex.yaml`, and run `exeat run --project . codex`. `exeat inbox` approves or denies the pending `git push`.
 
 Building the agent image downloads the CLI and is separate from the two-minute binary install. From a git checkout, `./demo/demo.sh` runs the same story against a mock API and a local git repo, with no real key.
 
@@ -52,7 +54,7 @@ The sandbox has no useful route except the proxy. On Linux the proxy listens on 
 
 ## Mac app
 
-`apps/mac` is a SwiftUI menu-bar client under the MIT license. It watches `~/.exeat/exeat.sock` and shows sessions, the decision feed, and approval cards. The core stays Apache-2.0. `docs/MAC_APP.md` is how to build it. `scripts/build-dmg.sh` builds the disk image. On a Mac whose keychain has `Developer ID Application: Todd Williams (5JJZ666ZG4)`, it signs the app and the `exeat` binary inside it, then notarizes with the `exeat-notary` keychain profile. `docs/RELEASING.md` is the release procedure. Source: [github.com/toddw/exeat](https://github.com/toddw/exeat).
+`apps/mac` is a SwiftUI menu-bar client under the MIT license. It talks to the daemon on `~/.exeat/exeat.sock`. Start an agent on a project folder without Terminal, watch what it reaches and what exeat blocks in plain English, see how many times your keys were added without entering the sandbox, and approve or deny a `git push` with its commits and files in front of you. `scripts/app-screenshots.sh` renders every screen on a Mac. The core stays Apache-2.0. `docs/MAC_APP.md` is how to build it. `scripts/build-dmg.sh` builds the disk image. On a Mac whose keychain has `Developer ID Application: Todd Williams (5JJZ666ZG4)`, it signs the app and the `exeat` binary inside it, then notarizes with the `exeat-notary` keychain profile. `docs/RELEASING.md` is the release procedure. Source: [github.com/toddw/exeat](https://github.com/toddw/exeat).
 
 ## Develop
 

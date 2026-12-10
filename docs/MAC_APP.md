@@ -2,14 +2,55 @@
 
 `apps/mac` is the reference menu-bar client. The app directory is MIT licensed. The Rust core it links stays Apache-2.0.
 
-This tree was written on Linux. On macOS 27.2 with Xcode and Swift 6.4, `swift test`, `swift build`, and a headless `xcodebuild build` pass, and the Unix-socket client and `ExeatPolicyCheck` were exercised from a command-line harness. The SwiftUI windows, notifications, and the launch agent / SMAppService paths have **not been run**. The launch-time start, the notification changes, and the menu bar image below were written after that pass and have not been compiled on a Mac yet. The Codable and HTTP helpers in `ExeatClient` have unit tests that also run with the Swift toolchain on Linux.
+This tree was written on Linux. On macOS 27.2 with Xcode and Swift 6.4, `swift test`, `swift build`, and a headless `xcodebuild build` passed for an earlier version, and the Unix-socket client and `ExeatPolicyCheck` were exercised from a command-line harness. The redesigned window (`ExeatUI`), the rewired `AppModel`, and `ExeatSnapshots` described below have **not been compiled on a Mac yet**; they were parse-checked with the Linux Swift 6.2.3 toolchain and reviewed against the macOS 14 SDK. Everything they display is computed in `ExeatClient`, which builds and is unit-tested on Linux.
 
-## What the app does
+## What the app is for
 
-- Menu-bar doorway. The status item is one template image: the `door.left.hand.open` SF Symbol, or the bundled `MenuBarIcon.png` if the symbol is missing, or a doorway drawn in code. The pending count is drawn into the same image, so the item is never empty and tints with the menu bar.
-- Polling of the daemon starts at launch (an app delegate calls `AppModel.start()`), so notifications arrive before the menu is ever opened. Opening the menu does not start a second poll.
-- Popover lists agent sessions and a live feed of allow, deny, and ask decisions, including whether a key was injected. Warnings from `/v1/health` (for example a pf anchor that covers a different bridge) show at the top in an orange bordered box.
-- An approval card offers Approve, Deny, and Always allow for this session. A notification carries the same actions.
+Your AI agent is working; exeat keeps it on a leash; you stay in control. The window answers three questions in that order: does anything need me, what is the agent doing right now, and what did exeat stop or protect today.
+
+## The window
+
+The menu bar window is 400 points wide and grows with its content up to 640 points, then scrolls. It uses system fonts, SF Symbols, and semantic colors, so it follows light and dark mode. Cards are rounded rectangles with a fill and a full hairline border (orange-tinted for a request that needs you). Nothing has a one-sided accent stripe.
+
+**Needs you.** Each pending approval is a card at the top. For a `git push` it reads "claude wants to push 3 commits to origin/main", then the branch, tags for a new branch, rewritten history, or a delete, up to five commit subjects with short hashes, and the number of files changed with the first three paths. A countdown shows how long until the request is refused, red under a minute. Approve and Deny are large buttons; on the first card, ⌘↩ approves and ⌘⌫ denies. "Always allow github.com until the daemon restarts" is a smaller link under them. Push details come from the daemon's `push` field (`docs/API.md`); without them the card shows the request line.
+
+**Running.** A protection strip counts, for today: requests allowed, requests blocked, keys kept out (requests where the daemon added the real key on the way out), and requests awaiting you. Under it, one card per sandbox shows the agent, the project folder, elapsed time (ticking every second), the engine, and Stop. The feed below reads in plain English, newest first: "Blocked claude from reaching pastebin.com", "Added your Anthropic key for api.anthropic.com — never visible to the agent", "claude wants to push 3 commits to origin/main", "You stopped claude". "Audit log" opens the JSONL file. "Start another" in the footer opens the Start form.
+
+**First run and idle.** With no agent run today, the window opens with "Run AI coding agents in a sandbox. Your keys stay out. Risky actions wait for you." and three short promises, then **Start an agent**. The form takes a project folder (an open panel; the choice is kept in the app model, so it survives the window closing while the panel is up, and the last folder is remembered), an agent (Claude, Codex, or a local Ollama model with a model name), and starts it through `POST /v1/runs`. The equivalent Terminal command, such as `exeat run --project /Users/me/code/app claude`, is shown with a Copy button. If the running daemon's policy has no profile for the chosen agent, the form says so and offers the `exeat daemon --policy …` command that has one. A setup check sits beside it:
+
+- Sandbox engine: Apple container or Docker, running or not. The fix is a Start button (`container system start`) or Open Docker.
+- Firewall, on Apple container only: active, stale (installed but not covering the bridge in use, pf disabled, or a restart since setup), or missing, with `sudo exeat setup-firewall` to copy.
+- Keys: which providers have a key configured, by name only. With none, a button opens `~/.exeat/secrets.env`.
+
+After the first run, the idle window shows a compact Start row, the setup check only when something is wrong, and the day's summary.
+
+**What exeat did today.** A sentence ("Today exeat ran 4 sessions, let 212 requests through, and blocked 9. Your keys were added 180 times and never entered a sandbox. You approved 2 of 3 pushes.") and six counts: sessions, allowed, blocked, keys added, pushes approved, pushes refused. It comes from `GET /v1/stats?since=<local midnight>`.
+
+**Daemon not running.** The window says so, explains that the daemon holds the keys and the queue, and shows `exeat daemon` to copy.
+
+**Menu bar icon.** One template image per state, so the menu bar tints it: `door.left.hand.closed` when idle or disconnected, `door.left.hand.open` while agents run, and `hand.raised.fill` with the count when requests wait for you. Each state lists a fallback symbol; then the bundled `MenuBarIcon.png`; then a doorway drawn in code. The accessibility label says the state in words ("exeat, 2 requests waiting for you").
+
+Every control has an accessibility label; counts and countdowns are read as words ("4 minutes 10 seconds left").
+
+## How it is built
+
+- `ExeatClient` (Foundation only, builds on Linux): models and decoding for every endpoint, `FeedPhrasing` (audit event → sentence), `ProtectionTally`, `TodaySummary`, `MenuBarState`, `SetupChecklist`, countdown and elapsed formatting, `RunCommand` (the `exeat run` line, quoted like the daemon quotes it), `StartRunForm`, and `AppSnapshot`, which bundles one poll. `ExeatFixtures` has recorded JSON for every state and `ExeatFixtures.snapshot(_:)` builds an `AppSnapshot` for each. `swift test` covers all of it.
+- `ExeatUI` (macOS): the SwiftUI views. They take an `AppSnapshot`, a binding to the form, and a `PopoverActions` value of closures, so they hold no daemon state and render the same in the app, in Xcode previews, and in the snapshot tool. An environment value (`exeatFixedNow`) pins the clock for previews and snapshots. `Previews.swift` has a `#Preview` for each state.
+- `ExeatApp`: the `App`, `AppModel` (polls health, sessions, approvals, decisions, and stats every 2 seconds and setup every 30), notifications, settings, and the Unix-socket client. It is the only target that links `ExeatFFI`.
+- `ExeatSnapshots`: renders the states to PNG. It depends on `ExeatUI` and `ExeatClient` only, so it builds without `dist/libexeat_ffi.a`.
+
+## Screenshots
+
+On a Mac with macOS 14 or later:
+
+```sh
+scripts/app-screenshots.sh            # writes ./app-screenshots
+scripts/app-screenshots.sh /tmp/shots
+```
+
+It runs `swift run -c release ExeatSnapshots <outdir>` in `apps/mac` and writes `<state>-light@2x.png` and `<state>-dark@2x.png` for `first-run`, `first-run-start`, `setup-problems`, `running`, `needs-approval`, `today`, `disconnected`, and `menu-bar-icons`. Each view is hosted in an offscreen window at 400 points and cached at twice its size, which draws AppKit-backed controls. `--image-renderer` uses SwiftUI's `ImageRenderer` instead; it draws buttons, pickers, and text fields as placeholders. On Linux the script exits 2 and points at `swift test`.
+
+`EXEAT_MOCK=<state>` (for example `EXEAT_MOCK=today swift run ExeatApp`) fills the live window from the same fixtures without a daemon; any other value, such as `1`, shows `needs-approval`.
 
 ## Notifications
 
@@ -18,14 +59,11 @@ This tree was written on Linux. On macOS 27.2 with Xcode and Swift 6.4, `swift t
 - asks for `.alert` and `.sound` at launch,
 - registers category `exeat.approval` with Approve and Always allow (both require unlocking the Mac) and Deny (destructive), which call the daemon over the Unix socket,
 - sets itself as delegate, so actions work and banners show while Exeat is frontmost,
-- posts one notification per approval id, with the id as the request identifier, and removes it once the approval is approved, denied, or expired.
+- posts one notification per approval id, with the id as the request identifier, and removes it once the approval is approved, denied, or expired. The title is "Approve git push?"; for a push with details the body is the same headline as the card plus the first three commit subjects.
 
 Outside a bundle (`swift run`), or when notifications are turned off, a new approval plays the Glass sound and the menu bar count is the signal. Settings → Notifications → Send test notification posts a sample banner, or says why it cannot.
-- Settings stores the policy path and socket path, validates the policy through `exeat-ffi`, opens the audit log, and installs or removes the launch agent.
 
-The popover uses system materials and SF Symbols. Cards are filled rounded rectangles. Status is a separate symbol, not a one-sided stripe on a rounded card.
-
-`EXEAT_MOCK=1` fills the popover from `ExeatFixtures` so SwiftUI previews and a local run can be inspected without a daemon.
+Settings stores the policy path and socket path, validates the policy through `exeat-ffi`, opens the audit log, and installs or removes the launch agent.
 
 ## Build the C library
 
@@ -66,12 +104,12 @@ xcodebuild -scheme ExeatApp -destination 'platform=macOS' \
 2. `./scripts/build-xcframework.sh` writes `dist/ExeatFFI.xcframework`. `lipo -info dist/libexeat_ffi.a` lists `x86_64` and `arm64`.
 3. `cd apps/mac && swift test` passes.
 4. `swift build` of `ExeatApp` with the linker path above succeeds.
-5. Start a daemon: `exeat daemon --policy policies/claude.yaml --secrets ~/.exeat/secrets.env`. On Apple silicon with macOS 26 or later, Apple container is selected when `container system status` succeeds. Otherwise Docker Desktop selects proxy-container mode. The menu-bar status line shows the backend from `/v1/health`. `docs/APPLE_CONTAINER.md` and `docs/DOCKER_DESKTOP.md` cover the two network designs.
-6. `EXEAT_MOCK=1 swift run ExeatApp` shows the fixture session, the git-push card, and the three feed rows. Approve and Deny only change the preview list.
-7. Run it again without `EXEAT_MOCK`. The menu bar connects to `~/.exeat/exeat.sock`. `curl --unix-socket ~/.exeat/exeat.sock http://exeat/v1/health` matches the status line.
-8. Build `Exeat.app` with `scripts/build-dmg.sh` and launch it from `dist/dmg-root`. Allow notifications when asked. Without opening the menu, trigger `git push` from a sandbox: a banner with Approve, Always allow, and Deny appears once. Approve from the banner (it asks to unlock first if the screen is locked) and the push finishes; the banner goes away. Settings → Send test notification shows a banner while Exeat is frontmost. With notifications turned off for Exeat in System Settings, a new approval plays a sound instead. `swift run ExeatApp` must not crash; it plays the sound.
-9. The status item shows the doorway with no approvals and the doorway plus a number while one waits, in light and dark menu bars.
-10. From a sandbox, trigger `git push`. The card and a notification appear. Approve lets the push finish. Always allow makes a second push to that host proceed without a new card. Deny returns a 403 to the agent.
+5. Start a daemon: `exeat daemon --policy policies/claude.yaml --secrets ~/.exeat/secrets.env`. On Apple silicon with macOS 26 or later, Apple container is selected when `container system status` succeeds. Otherwise Docker Desktop selects proxy-container mode. The setup check names the engine from `/v1/setup`, and each session card shows it. `docs/APPLE_CONTAINER.md` and `docs/DOCKER_DESKTOP.md` cover the two network designs.
+6. `scripts/app-screenshots.sh` writes 16 PNGs without `dist/libexeat_ffi.a`. Open them: every state is legible in light and dark, buttons and the segmented agent picker are drawn (not placeholders), and no card has a one-sided colored edge.
+7. `EXEAT_MOCK=first-run swift run ExeatApp`, then `running`, `needs-approval`, `today`, `setup-problems`, `disconnected`: each matches its screenshot, elapsed times and countdowns tick, and Approve or Deny removes the mock card. ⌘↩ and ⌘⌫ act on the first card.
+8. Run it without `EXEAT_MOCK` against a daemon. The window connects to `~/.exeat/exeat.sock`, and `curl --unix-socket ~/.exeat/exeat.sock http://exeat/v1/setup` matches the setup check. Start an agent: choose a folder (the window closes behind the panel and reopens with the folder filled in), pick Claude, Start. A session card appears with the folder and a ticking time; `exeat run --project … claude` in the window matches what `/v1/runs` returned. Stop removes it and the feed says "You stopped claude".
+9. Build `Exeat.app` with `scripts/build-dmg.sh` and launch it from `dist/dmg-root`. Allow notifications when asked. Without opening the menu, commit twice in the project folder from inside the sandbox and `git push`: a banner "Approve git push?" with "claude wants to push 2 commits to origin/main" and the subjects appears once, and the card shows the same with the files. Approve from the banner (it asks to unlock first if the screen is locked) and the push finishes; the banner goes away. With notifications turned off for Exeat, a new approval plays a sound instead. `swift run ExeatApp` must not crash; it plays the sound.
+10. From a sandbox, trigger `git push`. The card and a notification appear. Approve lets the push finish. "Always allow github.com until the daemon restarts" makes a second push to that host proceed without a new card. Deny makes git print `exeat: push denied by human`. The protection strip's "Awaiting you" goes to 1 and back to 0, and the today summary counts the push.
 11. Settings → Validate policy on `policies/claude.yaml` prints a JSON summary from `exeat_policy_summary` (`"name":"exeat"`). A file with `version: 99` shows the parse error.
 12. Settings → Install launch agent copies `com.exeat.daemon.plist` into `~/Library/LaunchAgents` and bootstraps it. Remove unloads it. If you later embed the plist at `Contents/Library/LaunchAgents` inside an app bundle, Install uses `SMAppService` instead. Confirm with `launchctl print gui/$UID/com.exeat.daemon`.
 
