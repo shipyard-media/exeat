@@ -54,7 +54,7 @@ xcodebuild -scheme ExeatApp -destination 'platform=macOS' \
 2. `./scripts/build-xcframework.sh` writes `dist/ExeatFFI.xcframework`. `lipo -info dist/libexeat_ffi.a` lists `x86_64` and `arm64`.
 3. `cd apps/mac && swift test` passes.
 4. `swift build` of `ExeatApp` with the linker path above succeeds.
-5. Start a daemon: `exeat daemon --policy policies/claude.yaml --secrets ~/.exeat/secrets.env`.
+5. Start a daemon: `exeat daemon --policy policies/claude.yaml --secrets ~/.exeat/secrets.env`. On Docker Desktop this selects proxy-container mode by itself. `docs/DOCKER_DESKTOP.md` covers the network design and a demo that ends in a git-push approval.
 6. `EXEAT_MOCK=1 swift run ExeatApp` shows the fixture session, the git-push card, and the three feed rows. Approve and Deny only change the preview list.
 7. Run it again without `EXEAT_MOCK`. The menu bar connects to `~/.exeat/exeat.sock`. `curl --unix-socket ~/.exeat/exeat.sock http://exeat/v1/health` matches the status line.
 8. From a sandbox, trigger `git push`. The card and a notification appear. Approve lets the push finish. Always allow makes a second push to that host proceed without a new card. Deny returns a 403 to the agent.

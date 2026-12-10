@@ -1,0 +1,340 @@
+/* Byte pipe for the agent sandbox.
+ *
+ * Listens on TCP 3128 (proxy), TCP 3129 (sandbox control API), and UDP 53
+ * inside an internal Docker network. TCP connections are copied to Unix
+ * sockets that only this container can see. DNS queries are handed to the
+ * host daemon on a third socket so the audit log stays there; if that socket
+ * is down, the query is answered locally with TEST-NET 203.0.113.10 and is
+ * never forwarded. This process has no secrets and no policy.
+ */
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#define PROXY_PORT 3128
+#define CONTROL_PORT 3129
+#define DNS_PORT 53
+#define SOCK_PATH "/run/exeat/proxy.sock"
+#define CONTROL_PATH "/run/exeat/control.sock"
+#define DNS_PATH "/run/exeat/dns.sock"
+
+static int write_all(int fd, const char *buf, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, buf + off, n - off);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (w == 0) {
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+static int read_full(int fd, unsigned char *buf, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        ssize_t r = read(fd, buf + off, n - off);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (r == 0) {
+            return -1;
+        }
+        off += (size_t)r;
+    }
+    return 0;
+}
+
+static void disable_forwarding(void) {
+    FILE *file = fopen("/proc/sys/net/ipv4/ip_forward", "w");
+    if (file) {
+        fputs("0\n", file);
+        fclose(file);
+    }
+    file = fopen("/proc/sys/net/ipv6/conf/all/forwarding", "w");
+    if (file) {
+        fputs("0\n", file);
+        fclose(file);
+    }
+    file = fopen("/proc/sys/net/ipv6/conf/all/disable_ipv6", "w");
+    if (file) {
+        fputs("1\n", file);
+        fclose(file);
+    }
+}
+
+static int listen_tcp(int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int one = 1;
+    struct sockaddr_in addr;
+    if (fd < 0) {
+        return -1;
+    }
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((unsigned short)port);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 64) < 0) {
+        perror("tcp listen");
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int listen_udp(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in addr;
+    if (fd < 0) {
+        return -1;
+    }
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(DNS_PORT);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        perror("udp listen");
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int connect_unix(const char *path) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un addr;
+    if (fd < 0) {
+        return -1;
+    }
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void splice_loop(int left, int right) {
+    char buf[8192];
+    for (;;) {
+        fd_set fds;
+        int maxfd = left > right ? left : right;
+        FD_ZERO(&fds);
+        FD_SET(left, &fds);
+        FD_SET(right, &fds);
+        if (select(maxfd + 1, &fds, NULL, NULL, NULL) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (FD_ISSET(left, &fds)) {
+            ssize_t n = read(left, buf, sizeof(buf));
+            if (n <= 0 || write_all(right, buf, (size_t)n) < 0) {
+                break;
+            }
+        }
+        if (FD_ISSET(right, &fds)) {
+            ssize_t n = read(right, buf, sizeof(buf));
+            if (n <= 0 || write_all(left, buf, (size_t)n) < 0) {
+                break;
+            }
+        }
+    }
+}
+
+static void build_sink(const unsigned char *query, int n, unsigned char *out, int *out_len) {
+    int end = 12;
+    int i;
+    if (n < 12) {
+        *out_len = 0;
+        return;
+    }
+    while (end < n) {
+        int len = query[end];
+        if (len == 0) {
+            end += 1;
+            break;
+        }
+        if ((len & 0xC0) == 0xC0) {
+            end += 2;
+            break;
+        }
+        end += 1 + len;
+        if (end > n) {
+            *out_len = 0;
+            return;
+        }
+    }
+    end += 4;
+    if (end > n) {
+        end = n;
+    }
+    if (end > 1500 - 16) {
+        *out_len = 0;
+        return;
+    }
+    memcpy(out, query, (size_t)end);
+    out[2] = (unsigned char)(0x84 | (query[2] & 0x01));
+    out[3] = 0x00;
+    out[6] = 0;
+    out[7] = 1;
+    out[8] = 0;
+    out[9] = 0;
+    out[10] = 0;
+    out[11] = 0;
+    i = end;
+    out[i++] = 0xC0;
+    out[i++] = 0x0C;
+    out[i++] = 0x00;
+    out[i++] = 0x01;
+    out[i++] = 0x00;
+    out[i++] = 0x01;
+    out[i++] = 0x00;
+    out[i++] = 0x00;
+    out[i++] = 0x00;
+    out[i++] = 0x05;
+    out[i++] = 0x00;
+    out[i++] = 0x04;
+    out[i++] = 203;
+    out[i++] = 0;
+    out[i++] = 113;
+    out[i++] = 10;
+    *out_len = i;
+}
+
+/* Ask the host daemon to answer and audit. Fall back to a local sink. */
+static void handle_dns(int udp) {
+    unsigned char query[1500];
+    unsigned char out[1500];
+    struct sockaddr_in peer;
+    socklen_t peer_len = sizeof(peer);
+    ssize_t n = recvfrom(udp, query, sizeof(query), 0, (struct sockaddr *)&peer, &peer_len);
+    int out_len = 0;
+    int fd;
+    unsigned char lenb[2];
+    if (n < 12) {
+        return;
+    }
+    fd = connect_unix(DNS_PATH);
+    if (fd >= 0) {
+        lenb[0] = (unsigned char)((n >> 8) & 0xff);
+        lenb[1] = (unsigned char)(n & 0xff);
+        if (write_all(fd, (char *)lenb, 2) == 0 && write_all(fd, (char *)query, (size_t)n) == 0 &&
+            read_full(fd, lenb, 2) == 0) {
+            int rlen = (lenb[0] << 8) | lenb[1];
+            if (rlen >= 12 && rlen <= (int)sizeof(out) && read_full(fd, out, (size_t)rlen) == 0) {
+                out_len = rlen;
+            }
+        }
+        close(fd);
+    }
+    if (out_len == 0) {
+        fprintf(stderr, "dns relay unavailable, answering locally\n");
+        build_sink(query, (int)n, out, &out_len);
+    }
+    if (out_len > 0) {
+        sendto(udp, out, (size_t)out_len, 0, (struct sockaddr *)&peer, peer_len);
+    }
+}
+
+static void handle_client(int client, const char *path) {
+    int upstream = connect_unix(path);
+    if (upstream < 0) {
+        perror(path);
+        close(client);
+        return;
+    }
+    splice_loop(client, upstream);
+    close(client);
+    close(upstream);
+}
+
+static void accept_tcp(int listen_fd, int other, int udp, const char *path) {
+    int client = accept(listen_fd, NULL, NULL);
+    pid_t pid;
+    if (client < 0) {
+        return;
+    }
+    pid = fork();
+    if (pid == 0) {
+        close(listen_fd);
+        close(other);
+        close(udp);
+        handle_client(client, path);
+        _exit(0);
+    }
+    close(client);
+}
+
+int main(void) {
+    int proxy;
+    int control;
+    int udp;
+    disable_forwarding();
+    signal(SIGCHLD, SIG_IGN);
+    proxy = listen_tcp(PROXY_PORT);
+    control = listen_tcp(CONTROL_PORT);
+    udp = listen_udp();
+    if (proxy < 0 || control < 0 || udp < 0) {
+        return 1;
+    }
+    fprintf(
+        stderr,
+        "exeat-forward listening tcp %d %d udp %d -> %s\n",
+        PROXY_PORT,
+        CONTROL_PORT,
+        DNS_PORT,
+        SOCK_PATH
+    );
+    for (;;) {
+        fd_set fds;
+        int maxfd = proxy;
+        FD_ZERO(&fds);
+        FD_SET(proxy, &fds);
+        FD_SET(control, &fds);
+        FD_SET(udp, &fds);
+        if (control > maxfd) {
+            maxfd = control;
+        }
+        if (udp > maxfd) {
+            maxfd = udp;
+        }
+        if (select(maxfd + 1, &fds, NULL, NULL, NULL) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            perror("select");
+            return 1;
+        }
+        if (FD_ISSET(udp, &fds)) {
+            handle_dns(udp);
+        }
+        if (FD_ISSET(proxy, &fds)) {
+            accept_tcp(proxy, control, udp, SOCK_PATH);
+        }
+        if (FD_ISSET(control, &fds)) {
+            accept_tcp(control, proxy, udp, CONTROL_PATH);
+        }
+    }
+}

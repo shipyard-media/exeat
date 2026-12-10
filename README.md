@@ -62,6 +62,8 @@ exeat run claude
 
 Codex is the same shape with `policies/codex.yaml`, `OPENAI_API_KEY`, and `exeat run codex`.
 
+On macOS with Docker Desktop the daemon uses proxy-container mode instead of binding the proxy to the bridge address. `docs/DOCKER_DESKTOP.md` is the design and the commands to check an approval. Linux dockerd is unchanged.
+
 `exeat inbox` is the terminal approval UI: it lists pending requests and asks you to approve or deny the first one. `exeat approve <id>` and `exeat deny <id>` do the same without a prompt. `GET /v1/events` on the local API is the live stream a Mac app would subscribe to.
 
 The default policies allow the model API, package registries, and read-only GitHub content. `git push` to `github.com` over HTTPS is `ask`. Telemetry hosts are not listed, so they are denied. Extend the YAML when a real session needs another host. Unknown keys in the file are rejected.

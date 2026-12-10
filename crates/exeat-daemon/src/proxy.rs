@@ -12,14 +12,45 @@ use exeat_core::{
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConnection, StreamOwned};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 static CLIENT: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+
+trait ProxyConn: Read + Write + Sized + Send + 'static {
+    fn duplicate(&self) -> std::io::Result<Self>;
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()>;
+    fn shutdown_both(&self) -> std::io::Result<()>;
+}
+
+impl ProxyConn for TcpStream {
+    fn duplicate(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        TcpStream::set_read_timeout(self, timeout)
+    }
+    fn shutdown_both(&self) -> std::io::Result<()> {
+        self.shutdown(Shutdown::Both)
+    }
+}
+
+impl ProxyConn for UnixStream {
+    fn duplicate(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        UnixStream::set_read_timeout(self, timeout)
+    }
+    fn shutdown_both(&self) -> std::io::Result<()> {
+        self.shutdown(Shutdown::Both)
+    }
+}
 
 pub fn proxy_loop(listener: TcpListener, ctx: Arc<Shared>, shutdown: Arc<AtomicBool>) {
     listener.set_nonblocking(true).ok();
@@ -44,8 +75,30 @@ pub fn proxy_loop(listener: TcpListener, ctx: Arc<Shared>, shutdown: Arc<AtomicB
     }
 }
 
-fn handle_client(mut stream: TcpStream, ctx: Arc<Shared>) -> Result<()> {
-    let mut io = IoBuf::new(stream.try_clone()?);
+pub fn proxy_unix_loop(listener: UnixListener, ctx: Arc<Shared>, shutdown: Arc<AtomicBool>) {
+    listener.set_nonblocking(true).ok();
+    while !shutdown.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).ok();
+                let ctx = Arc::clone(&ctx);
+                thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                    if let Err(err) = handle_client(stream, ctx) {
+                        eprintln!("{NAME} proxy: {err:#}");
+                    }
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => thread::sleep(Duration::from_millis(40)),
+        }
+    }
+}
+
+fn handle_client<S: ProxyConn>(mut stream: S, ctx: Arc<Shared>) -> Result<()> {
+    let mut io = IoBuf::new(stream.duplicate()?);
     let request = io.read_request()?;
     stream.set_read_timeout(None).ok();
     if request.method.eq_ignore_ascii_case("CONNECT") {
@@ -53,12 +106,12 @@ fn handle_client(mut stream: TcpStream, ctx: Arc<Shared>) -> Result<()> {
     } else {
         stream.write_all(&dispatch_absolute(&ctx, &request))?;
         stream.flush()?;
-        let _ = stream.shutdown(Shutdown::Both);
+        let _ = stream.shutdown_both();
         Ok(())
     }
 }
 
-fn handle_connect(mut stream: TcpStream, request: &HttpRequest, ctx: &Shared) -> Result<()> {
+fn handle_connect<S: ProxyConn>(mut stream: S, request: &HttpRequest, ctx: &Shared) -> Result<()> {
     let (host, port) = split_host_port(&request.target, 443)?;
     let empty = Vec::new();
     let decision = decide_network(
@@ -574,8 +627,8 @@ fn is_public(ip: IpAddr) -> bool {
     }
 }
 
-fn tunnel(mut client: TcpStream, mut remote: TcpStream) {
-    let Ok(mut from_client) = client.try_clone() else {
+fn tunnel<S: ProxyConn>(mut client: S, mut remote: TcpStream) {
+    let Ok(mut from_client) = client.duplicate() else {
         return;
     };
     let Ok(mut to_remote) = remote.try_clone() else {
@@ -586,7 +639,7 @@ fn tunnel(mut client: TcpStream, mut remote: TcpStream) {
         let _ = to_remote.shutdown(Shutdown::Write);
     });
     let _ = std::io::copy(&mut remote, &mut client);
-    let _ = client.shutdown(Shutdown::Both);
+    let _ = client.shutdown_both();
 }
 
 fn record(

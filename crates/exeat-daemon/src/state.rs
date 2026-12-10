@@ -90,6 +90,7 @@ pub struct Shared {
     pub state_dir: PathBuf,
     /// Hosts the human marked "always allow" for this daemon process.
     pub session_allows: Mutex<BTreeSet<String>>,
+    pub net_mode: Mutex<String>,
 }
 
 impl Shared {

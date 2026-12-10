@@ -10,6 +10,8 @@ pub mod auditlog;
 pub mod backend;
 pub mod broker;
 pub mod ca;
+pub mod containment;
+pub mod netmode;
 pub mod dns;
 pub mod firewall;
 pub mod git;

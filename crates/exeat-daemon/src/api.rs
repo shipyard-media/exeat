@@ -47,6 +47,7 @@ pub fn api_tcp_loop(
 pub fn api_unix_loop(
     listener: UnixListener,
     ctx: Arc<Shared>,
+    surface: Surface,
     backend: Option<Arc<dyn Backend>>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -55,7 +56,7 @@ pub fn api_unix_loop(
         match listener.accept() {
             Ok((stream, _)) => {
                 stream.set_nonblocking(false).ok();
-                spawn(stream, Arc::clone(&ctx), Surface::Host, backend.clone())
+                spawn(stream, Arc::clone(&ctx), surface, backend.clone())
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(40));
@@ -148,6 +149,7 @@ fn health(ctx: &Shared) -> crate::httpx::HttpResponse {
             "audit": ctx.audit.path(),
             "policy": ctx.policy.source,
             "socket": ctx.state_dir.join(exeat_core::brand::socket_file_name()),
+            "net_mode": ctx.net_mode.lock().expect("mode").clone(),
         })
         .to_string(),
     )

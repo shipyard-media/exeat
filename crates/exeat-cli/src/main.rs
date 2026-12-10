@@ -52,7 +52,7 @@ fn print_usage() {
         "\
 {NAME} — a sandbox for coding agents
 
-  {NAME} daemon --policy policies/claude.yaml --secrets ~/.{NAME}/secrets.env
+  {NAME} daemon --policy policies/claude.yaml --secrets ~/.{NAME}/secrets.env [--net-mode host-bridge|proxy-container]
   {NAME} run claude
   {NAME} run codex
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
@@ -94,6 +94,7 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
     let mut secrets = None;
     let mut api_addr = "127.0.0.1:17331".to_string();
     let mut backend = "docker".to_string();
+    let mut net_mode = std::env::var("EXEAT_NET_MODE").ok();
     let mut index = 0;
     while index < args.len() {
         let value = args.get(index + 1).map(String::as_str);
@@ -115,6 +116,11 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
                     state = PathBuf::from(value);
                 }
             }
+            "--net-mode" => {
+                if let Some(value) = value {
+                    net_mode = Some(value.to_string());
+                }
+            }
             other => return Err(anyhow!("unknown daemon flag {other}")),
         }
         index += 2;
@@ -133,6 +139,7 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
         backend,
         prepare_network: true,
         approval_timeout: Duration::from_secs(120),
+        net_mode,
     })
 }
 

@@ -131,6 +131,7 @@ pub fn assemble(
         network: Mutex::new(None),
         state_dir: state,
         session_allows: Mutex::new(BTreeSet::new()),
+        net_mode: Mutex::new("host-bridge".into()),
     }))
 }
 

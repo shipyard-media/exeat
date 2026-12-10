@@ -11,7 +11,54 @@ pub struct Firewall {
 }
 
 impl Firewall {
-    pub fn install(
+    /// Drop packets from the sandbox subnet except the ones between the agent
+    /// and the forwarder. Container-to-container traffic on a Docker bridge
+    /// still traverses DOCKER-USER when bridge netfilter is on, so a blanket
+    /// drop would also drop the agent-to-forwarder path and the forwarder's
+    /// replies (its address is inside the subnet). The forwarder is the only
+    /// host the agent may talk to. Traffic to the bridge gateway is dropped
+    /// on both INPUT and DOCKER-USER.
+    pub fn isolate_subnet(subnet: &str, proxy_ip: &str, tag: &str) -> Result<Self> {
+        let bin = iptables_bin();
+        let mut fw = Self {
+            bin,
+            use_sudo: !is_root(),
+            deletes: Vec::new(),
+        };
+        let comment = tag.to_string();
+        fw.insert(
+            "filter",
+            "INPUT",
+            &["-s", subnet, "-m", "comment", "--comment", &comment, "-j", "DROP"],
+        )?;
+        fw.ensure_docker_user()?;
+        // Insert the drop first. Each later insert lands at the head, so the
+        // accepts end up above it.
+        fw.insert(
+            "filter",
+            "DOCKER-USER",
+            &["-s", subnet, "-m", "comment", "--comment", &comment, "-j", "DROP"],
+        )?;
+        fw.insert(
+            "filter",
+            "DOCKER-USER",
+            &[
+                "-s", proxy_ip, "-d", subnet, "-m", "comment", "--comment", &comment, "-j",
+                "ACCEPT",
+            ],
+        )?;
+        fw.insert(
+            "filter",
+            "DOCKER-USER",
+            &[
+                "-s", subnet, "-d", proxy_ip, "-m", "comment", "--comment", &comment, "-j",
+                "ACCEPT",
+            ],
+        )?;
+        Ok(fw)
+    }
+
+pub fn install(
         subnet: &str,
         gateway: &str,
         proxy_port: u16,
@@ -20,11 +67,7 @@ impl Firewall {
         redirect_dns: bool,
         tag: &str,
     ) -> Result<Self> {
-        let bin = if Path::new("/usr/sbin/iptables").exists() {
-            "/usr/sbin/iptables".to_string()
-        } else {
-            "iptables".to_string()
-        };
+        let bin = iptables_bin();
         let mut fw = Self {
             bin,
             use_sudo: !is_root(),
@@ -155,6 +198,26 @@ impl Drop for Firewall {
     }
 }
 
+fn iptables_bin() -> String {
+    if Path::new("/usr/sbin/iptables").exists() {
+        "/usr/sbin/iptables".to_string()
+    } else {
+        "iptables".to_string()
+    }
+}
+
+pub fn iptables_present() -> bool {
+    Command::new(iptables_bin())
+        .arg("-w")
+        .arg("2")
+        .arg("-V")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
 fn is_root() -> bool {
     Command::new("id")
         .arg("-u")
@@ -163,4 +226,180 @@ fn is_root() -> bool {
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .map(|text| text.trim() == "0")
         .unwrap_or(false)
+}
+
+/// iptables inside the Docker VM. macOS has no iptables, but Docker Desktop's
+/// Linux VM does, and that is where the bridge lives. A short-lived privileged
+/// container enters the VM's namespaces and installs the same drop rules the
+/// Linux host would. The agent container is never that container.
+pub struct VmFirewall {
+    docker: crate::backend::docker::DockerBackend,
+    bin: String,
+    deletes: Vec<Vec<String>>,
+}
+
+impl VmFirewall {
+    pub fn isolate_subnet(
+        docker: crate::backend::docker::DockerBackend,
+        subnet: &str,
+        proxy_ip: &str,
+        tag: &str,
+    ) -> Result<Self> {
+        for value in [subnet, proxy_ip, tag] {
+            if !safe_iptables_token(value) {
+                return Err(anyhow!("refusing to pass '{value}' to iptables"));
+            }
+        }
+        let bin = which_vm_iptables(&docker)?;
+        let mut fw = Self {
+            docker,
+            bin,
+            deletes: Vec::new(),
+        };
+        let comment = tag.to_string();
+        fw.ensure_docker_user()?;
+        fw.insert(
+            "filter",
+            "INPUT",
+            &["-s", subnet, "-m", "comment", "--comment", &comment, "-j", "DROP"],
+        )?;
+        fw.insert(
+            "filter",
+            "DOCKER-USER",
+            &["-s", subnet, "-m", "comment", "--comment", &comment, "-j", "DROP"],
+        )?;
+        fw.insert(
+            "filter",
+            "DOCKER-USER",
+            &[
+                "-s", proxy_ip, "-d", subnet, "-m", "comment", "--comment", &comment, "-j",
+                "ACCEPT",
+            ],
+        )?;
+        fw.insert(
+            "filter",
+            "DOCKER-USER",
+            &[
+                "-s", subnet, "-d", proxy_ip, "-m", "comment", "--comment", &comment, "-j",
+                "ACCEPT",
+            ],
+        )?;
+        Ok(fw)
+    }
+
+    fn ensure_docker_user(&mut self) -> Result<()> {
+        let _ = self.run_strs(&["-t", "filter", "-N", "DOCKER-USER"]);
+        if self
+            .run_strs(&["-t", "filter", "-C", "FORWARD", "-j", "DOCKER-USER"])
+            .is_err()
+        {
+            self.run_strs(&["-t", "filter", "-I", "FORWARD", "1", "-j", "DOCKER-USER"])
+                .context("link DOCKER-USER inside the Docker VM")?;
+        }
+        Ok(())
+    }
+
+    fn run_strs(&self, args: &[&str]) -> Result<()> {
+        self.run(&args.iter().map(|part| (*part).to_string()).collect::<Vec<_>>())
+    }
+
+    fn insert(&mut self, table: &str, chain: &str, spec: &[&str]) -> Result<()> {
+        let mut args = vec!["-t".to_string(), table.into(), "-I".into(), chain.into(), "1".into()];
+        args.extend(spec.iter().map(|part| (*part).to_string()));
+        self.run(&args)
+            .with_context(|| format!("vm iptables insert {chain}"))?;
+        let mut delete = vec!["-t".into(), table.into(), "-D".into(), chain.into()];
+        delete.extend(spec.iter().map(|part| (*part).to_string()));
+        self.deletes.push(delete);
+        Ok(())
+    }
+
+    fn run(&self, iptables_args: &[String]) -> Result<()> {
+        let mut cmd = self.docker.command();
+        cmd.args([
+            "run",
+            "--rm",
+            "--privileged",
+            "--pid",
+            "host",
+            "--network",
+            "host",
+            "alpine:3.20",
+            "nsenter",
+            "-t",
+            "1",
+            "-m",
+            "-n",
+            "--",
+            &self.bin,
+            "-w",
+            "2",
+        ]);
+        cmd.args(iptables_args);
+        let output = cmd.output().context("run iptables in the Docker VM")?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "vm iptables {} failed: {}",
+                iptables_args.join(" "),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
+    }
+
+    fn clear(&mut self) {
+        while let Some(args) = self.deletes.pop() {
+            let _ = self.run(&args);
+        }
+    }
+}
+
+impl Drop for VmFirewall {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn which_vm_iptables(docker: &crate::backend::docker::DockerBackend) -> Result<String> {
+    for candidate in ["/usr/sbin/iptables", "/sbin/iptables"] {
+        let mut cmd = docker.command();
+        cmd.args([
+            "run",
+            "--rm",
+            "--privileged",
+            "--pid",
+            "host",
+            "--network",
+            "host",
+            "alpine:3.20",
+            "nsenter",
+            "-t",
+            "1",
+            "-m",
+            "-n",
+            "--",
+            candidate,
+            "-w",
+            "2",
+            "-V",
+        ]);
+        if cmd
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+        {
+            return Ok(candidate.to_string());
+        }
+    }
+    Err(anyhow!(
+        "the Docker VM has no iptables at /usr/sbin/iptables or /sbin/iptables"
+    ))
+}
+
+fn safe_iptables_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().all(|ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '.' | '/' | ':' | '-' | '_')
+        })
 }

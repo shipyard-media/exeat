@@ -1,10 +1,11 @@
 use crate::api::{api_tcp_loop, api_unix_loop, Surface};
-use crate::backend::apple::AppleBackend;
 use crate::backend::docker::DockerBackend;
 use crate::backend::Backend;
+use crate::containment::ProxyPlane;
 use crate::dns;
 use crate::firewall::Firewall;
 use crate::harness::assemble;
+use crate::netmode::{self, NetMode};
 use crate::proxy::proxy_loop;
 use crate::secrets::SecretStore;
 use crate::state::LiveNetwork;
@@ -36,6 +37,8 @@ pub struct ServeConfig {
     pub backend: BackendChoice,
     pub prepare_network: bool,
     pub approval_timeout: Duration,
+    /// `host-bridge`, `proxy-container`, or empty for automatic detection.
+    pub net_mode: Option<String>,
 }
 
 pub fn serve(config: ServeConfig) -> Result<()> {
@@ -49,21 +52,35 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         config.approval_timeout,
     )?;
     let shutdown = Arc::new(AtomicBool::new(false));
-    let backend: Arc<dyn Backend> = match config.backend {
-        BackendChoice::Apple => Arc::new(AppleBackend::new()),
-        BackendChoice::Docker | BackendChoice::Podman => Arc::new(DockerBackend::detect()),
-    };
     if config.backend == BackendChoice::Apple {
         return Err(anyhow!(
             "the Apple container backend is implemented but untested; see docs/APPLE_CONTAINER.md. Refusing to prepare a network with it on this host."
         ));
     }
+    let docker = DockerBackend::detect();
+    let mode = netmode::select(
+        config.net_mode.as_deref(),
+        netmode::host_os(),
+        &docker.operating_system(),
+    )?;
+    *ctx.net_mode.lock().expect("mode") = mode.as_str().to_string();
+    eprintln!("{NAME}: network mode {}", mode.as_str());
 
     let mut firewall = None;
     let mut network_name = None;
+    let mut plane = None;
     if config.prepare_network {
         let net_name = format!("{NAME}-{}", ctx.session.id.replace('_', "-"));
-        let info = backend.ensure_network(&net_name)?;
+        if mode == NetMode::ProxyContainer {
+            plane = Some(ProxyPlane::bring_up(
+                DockerBackend::detect(),
+                Arc::clone(&ctx),
+                Arc::clone(&shutdown),
+                &ctx.session.id.replace('_', "-"),
+            )?);
+        }
+        if mode == NetMode::HostBridge {
+        let info = docker.ensure_network(&net_name)?;
         let proxy_listener = std::net::TcpListener::bind(format!("{}:0", info.gateway))
             .with_context(|| format!("bind proxy on {}", info.gateway))?;
         let control_listener = std::net::TcpListener::bind(format!("{}:0", info.gateway))
@@ -128,8 +145,10 @@ pub fn serve(config: ServeConfig) -> Result<()> {
             "{NAME}: sandbox proxy http://{gateway}:{proxy_port} (control {control_port}, dns {})",
             dns_addr
         );
+        }
     }
 
+    let backend: Arc<dyn Backend> = Arc::new(DockerBackend::detect());
     let api_listener = std::net::TcpListener::bind(config.api_addr).context("bind host api")?;
     let api_addr = api_listener.local_addr()?;
     let socket_path = config.state_dir.join(exeat_core::brand::socket_file_name());
@@ -144,6 +163,7 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         "ca_cert": config.state_dir.join("ca.crt"),
         "session": ctx.session.id,
         "network": ctx.network.lock().expect("net").clone(),
+        "net_mode": mode.as_str(),
     });
     fs::write(
         config.state_dir.join("endpoint.json"),
@@ -173,7 +193,9 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         let ctx = Arc::clone(&ctx);
         let backend = Arc::clone(&backend);
         let shutdown = Arc::clone(&shutdown);
-        std::thread::spawn(move || api_unix_loop(unix_listener, ctx, Some(backend), shutdown));
+        std::thread::spawn(move || {
+            api_unix_loop(unix_listener, ctx, Surface::Host, Some(backend), shutdown)
+        });
     }
 
     let (tx, rx) = mpsc::channel();
@@ -186,6 +208,7 @@ pub fn serve(config: ServeConfig) -> Result<()> {
     if let Some(fw) = firewall.take() {
         fw.remove();
     }
+    drop(plane);
     if let Some(name) = network_name {
         let _ = backend.remove_network(&name);
     }

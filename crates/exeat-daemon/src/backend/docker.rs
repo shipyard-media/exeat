@@ -22,7 +22,7 @@ impl DockerBackend {
         }
     }
 
-    fn command(&self) -> Command {
+    pub(crate) fn command(&self) -> Command {
         if self.sudo {
             let mut cmd = Command::new("sudo");
             cmd.arg("-n").arg(&self.bin);
@@ -30,6 +30,102 @@ impl DockerBackend {
         } else {
             Command::new(&self.bin)
         }
+    }
+}
+
+impl DockerBackend {
+    pub(crate) fn output(&self, args: &[&str]) -> Result<std::process::Output> {
+        self.command().args(args).output().context("docker command")
+    }
+
+    pub(crate) fn operating_system(&self) -> String {
+        self.output(&["info", "--format", "{{.OperatingSystem}}"])
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn create_internal_network(&self, name: &str) -> Result<NetworkInfo> {
+        self.create_network(name, true)
+    }
+
+    fn create_network(&self, name: &str, internal: bool) -> Result<NetworkInfo> {
+        let _ = self.command().args(["network", "rm", name]).output();
+        let mut args = vec!["network", "create", "--ipv6=false"];
+        if internal {
+            args.push("--internal");
+        }
+        args.push(name);
+        let create = self.command().args(&args).output().context("create network")?;
+        if !create.status.success() {
+            return Err(anyhow!(
+                "network create failed: {}",
+                String::from_utf8_lossy(&create.stderr)
+            ));
+        }
+        self.inspect_network(name)
+    }
+
+    pub(crate) fn inspect_network(&self, name: &str) -> Result<NetworkInfo> {
+        let inspect = self
+            .command()
+            .args(["network", "inspect", name, "-f", "{{json .IPAM.Config}}"])
+            .output()
+            .context("inspect network")?;
+        if !inspect.status.success() {
+            return Err(anyhow!(
+                "network inspect failed: {}",
+                String::from_utf8_lossy(&inspect.stderr)
+            ));
+        }
+        let value: Value = serde_json::from_str(String::from_utf8_lossy(&inspect.stdout).trim())
+            .context("parse network inspect")?;
+        let config = value
+            .as_array()
+            .and_then(|items| items.first())
+            .ok_or_else(|| anyhow!("network has no IPAM config"))?;
+        Ok(NetworkInfo {
+            name: name.into(),
+            subnet: config
+                .get("Subnet")
+                .and_then(|item| item.as_str())
+                .ok_or_else(|| anyhow!("network subnet missing"))?
+                .to_string(),
+            gateway: config
+                .get("Gateway")
+                .and_then(|item| item.as_str())
+                .ok_or_else(|| anyhow!("network gateway missing"))?
+                .to_string(),
+        })
+    }
+
+    pub(crate) fn container_ipv4(&self, id: &str, network: &str) -> Result<String> {
+        let inspect = self
+            .command()
+            .args([
+                "inspect",
+                id,
+                "-f",
+                "{{json .NetworkSettings.Networks}}",
+            ])
+            .output()
+            .context("inspect container networks")?;
+        if !inspect.status.success() {
+            return Err(anyhow!(
+                "container inspect failed: {}",
+                String::from_utf8_lossy(&inspect.stderr)
+            ));
+        }
+        let value: Value = serde_json::from_str(String::from_utf8_lossy(&inspect.stdout).trim())
+            .context("parse container networks")?;
+        value
+            .get(network)
+            .and_then(|net| net.get("IPAddress"))
+            .and_then(|ip| ip.as_str())
+            .filter(|ip| !ip.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("container {id} has no IPv4 on {network}"))
     }
 }
 
@@ -179,6 +275,16 @@ pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
     if let Some(dns) = &spec.dns {
         args.push("--dns".into());
         args.push(dns.clone());
+        // Docker Desktop injects these names into /etc/hosts, which bypasses
+        // --dns. Pin them to the non-routable sink so they cannot name the host.
+        for host in [
+            "host.docker.internal",
+            "gateway.docker.internal",
+            "host.containers.internal",
+        ] {
+            args.push("--add-host".into());
+            args.push(format!("{host}:203.0.113.10"));
+        }
     }
     for (key, value) in &spec.env {
         args.push("-e".into());
@@ -268,10 +374,12 @@ mod tests {
         assert!(validate_spec(&spec).is_err());
         let args = run_args(&SandboxSpec {
             env: vec![("DEMO_API_KEY".into(), "exeat-placeholder-demo".into())],
+            dns: Some("172.21.0.2".into()),
             ..spec
         });
         let joined = args.join(" ");
         assert!(joined.contains("exeat-placeholder-demo"));
         assert!(!joined.contains("demo-real-key-not-in-sandbox"));
+        assert!(joined.contains("--add-host host.docker.internal:203.0.113.10"));
     }
 }

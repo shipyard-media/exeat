@@ -1,8 +1,12 @@
 use crate::auditlog::AuditLog;
 use exeat_core::AuditEvent;
+use std::io::{Read, Write};
 use std::net::UdpSocket;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 /// Non-recursive sink. Every name gets TEST-NET 203.0.113.10. The server
 /// never forwards a query, and the host firewall drops traffic to that address.
@@ -19,19 +23,69 @@ pub fn spawn(bind: &str, audit: Arc<AuditLog>, session: String) -> std::io::Resu
                 continue;
             }
             let query = &buf[..n];
-            let name = qname(query).unwrap_or_else(|| "-".into());
-            let mut event = AuditEvent::new(
-                &session,
-                "deny",
-                format!("dns query for {name} answered with a non-routable sink address"),
-                "dns",
-            );
-            event.host = Some(name);
-            audit.record(&event);
-            let _ = socket.send_to(&sink_a(query), peer);
+            let _ = socket.send_to(&record_and_answer(&audit, &session, query), peer);
         }
     });
     Ok(addr)
+}
+
+/// One DNS query from the forwarder. The framing is a big-endian length
+/// followed by the raw query, then the same framing for the answer. The
+/// forwarder never recurses; this process writes the audit line.
+pub fn dns_unix_loop(
+    listener: UnixListener,
+    audit: Arc<AuditLog>,
+    session: String,
+    shutdown: Arc<AtomicBool>,
+) {
+    listener.set_nonblocking(true).ok();
+    while !shutdown.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                stream.set_nonblocking(false).ok();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                let audit = Arc::clone(&audit);
+                let session = session.clone();
+                thread::spawn(move || {
+                    let _ = answer_stream(&mut stream, &audit, &session);
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => thread::sleep(Duration::from_millis(40)),
+        }
+    }
+}
+
+fn answer_stream(stream: &mut UnixStream, audit: &AuditLog, session: &str) -> std::io::Result<()> {
+    let mut len_buf = [0u8; 2];
+    stream.read_exact(&mut len_buf)?;
+    let len = u16::from_be_bytes(len_buf) as usize;
+    if !(12..=1500).contains(&len) {
+        return Ok(());
+    }
+    let mut query = vec![0u8; len];
+    stream.read_exact(&mut query)?;
+    let answer = record_and_answer(audit, session, &query);
+    let n = u16::try_from(answer.len()).unwrap_or(0);
+    stream.write_all(&n.to_be_bytes())?;
+    stream.write_all(&answer)?;
+    stream.flush()?;
+    Ok(())
+}
+
+pub fn record_and_answer(audit: &AuditLog, session: &str, query: &[u8]) -> Vec<u8> {
+    let name = qname(query).unwrap_or_else(|| "-".into());
+    let mut event = AuditEvent::new(
+        session,
+        "deny",
+        format!("dns query for {name} answered with a non-routable sink address"),
+        "dns",
+    );
+    event.host = Some(name);
+    audit.record(&event);
+    sink_a(query)
 }
 
 fn qname(packet: &[u8]) -> Option<String> {

@@ -141,4 +141,4 @@ curl --unix-socket ~/.exeat/exeat.sock \
   http://exeat/v1/approvals/ap_1/approve
 ```
 
-The sandbox control port, bound only on the container bridge, accepts `POST /v1/sandbox/approvals` and `GET /v1/sandbox/approvals/{id}/wait`. It does not serve approve, deny, sessions, or decisions.
+The sandbox control port accepts `POST /v1/sandbox/approvals` and `GET /v1/sandbox/approvals/{id}/wait`. It does not serve approve, deny, sessions, or decisions. On Linux that port is bound on the container bridge. In proxy-container mode the forwarder carries it to the daemon on a separate socket from the proxy, and a request from the sandbox to approve still gets 404.

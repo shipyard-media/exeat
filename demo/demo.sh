@@ -1,6 +1,9 @@
 #!/bin/sh
 # Scripted demo. After the image is cached, the sandbox part is about a minute.
-# Docker and passwordless sudo are required so the daemon can install firewall rules.
+#
+# Linux dockerd uses host-bridge mode and needs passwordless sudo for iptables.
+# macOS and Docker Desktop use proxy-container mode (docs/DOCKER_DESKTOP.md)
+# and run the daemon as the user when `docker info` works without sudo.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
@@ -8,6 +11,14 @@ STATE=${TMPDIR:-/tmp}/exeat-demo-$$
 REAL_KEY=demo-real-key-not-in-sandbox
 BIN="$ROOT/target/debug/exeat"
 mkdir -p "$STATE"
+
+if docker info >/dev/null 2>&1; then
+  docker_cmd() { docker "$@"; }
+  as_root() { "$@"; }
+else
+  docker_cmd() { sudo -n docker "$@"; }
+  as_root() { sudo -n "$@"; }
+fi
 cleanup() {
   if [ -f "$STATE/daemon.pid" ]; then
     kill "$(cat "$STATE/daemon.pid")" 2>/dev/null || true
@@ -18,13 +29,13 @@ trap cleanup EXIT INT TERM
 
 echo "Building exeat and the demo image"
 cargo build -p exeat-cli --manifest-path "$ROOT/Cargo.toml"
-sudo docker build -t exeat-demo:local -f "$ROOT/demo/Dockerfile" "$ROOT/demo"
+docker_cmd build -t exeat-demo:local -f "$ROOT/demo/Dockerfile" "$ROOT/demo"
 
 printf 'DEMO_API_KEY=%s\n' "$REAL_KEY" > "$STATE/secrets.env"
 chmod 600 "$STATE/secrets.env"
 
 echo "Starting the daemon (proxy, audit log, approval API, mock API, local git)"
-sudo -n "$BIN" --state "$STATE" daemon \
+as_root "$BIN" --state "$STATE" daemon \
   --policy "$ROOT/policies/demo.yaml" \
   --secrets "$STATE/secrets.env" \
   --api 127.0.0.1:17331 \
@@ -51,6 +62,10 @@ if [ "$ready" -ne 1 ]; then
   cat "$STATE/daemon.log" || true
   exit 1
 fi
+python3 - "$STATE/endpoint.json" <<'PY'
+import json, sys
+print("network mode:", json.load(open(sys.argv[1])).get("net_mode"))
+PY
 
 START=$(date +%s)
 echo "Running the sandbox"
@@ -63,9 +78,9 @@ RUN_PID=$!
 inspected=0
 i=0
 while [ "$i" -lt 50 ]; do
-  CID=$(sudo docker ps -q --filter name=exeat | head -n 1 || true)
+  CID=$(docker_cmd ps -q --filter name=exeat-sbx | head -n 1 || true)
   if [ -n "$CID" ]; then
-    sudo docker inspect "$CID" > "$STATE/inspect.json"
+    docker_cmd inspect "$CID" > "$STATE/inspect.json"
     inspected=1
     break
   fi

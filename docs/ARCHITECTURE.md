@@ -21,7 +21,7 @@ The daemon is the long-running process. On a Mac it is meant to be a launchd age
 
 The same routes are on `127.0.0.1`. The socket file is mode `0600`.
 
-A second listener, bound only to the sandbox bridge address, accepts approval *requests* from inside the container. It does not expose approve or deny.
+A second listener accepts approval *requests* from inside the container. On Linux it is bound to the sandbox bridge address. In proxy-container mode the forwarder carries it on its own port. It does not expose approve or deny. `docs/DOCKER_DESKTOP.md` is that mode.
 
 ## C ABI
 
