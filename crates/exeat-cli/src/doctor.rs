@@ -49,6 +49,9 @@ pub struct Snapshot {
     pub pf_gap: String,
     /// `pfctl -nf` on the anchor setup-firewall would write. None off macOS.
     pub pf_syntax: Option<exeat_daemon::pf::SyntaxCheck>,
+    /// The same bridge check an apple sandbox start runs. None off macOS or
+    /// without Apple container.
+    pub bridge: Option<exeat_daemon::pf::BridgeCheck>,
     pub ip_forwarding: bool,
     pub ip6_forwarding: bool,
     pub socket_listening: bool,
@@ -84,6 +87,7 @@ impl Snapshot {
             pf_inet6_ok: false,
             pf_gap: String::new(),
             pf_syntax: None,
+            bridge: None,
             ip_forwarding: false,
             ip6_forwarding: false,
             socket_listening: false,
@@ -205,6 +209,38 @@ pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
                     detail,
                     fix,
                 });
+            }
+            match &snapshot.bridge {
+                Some(exeat_daemon::pf::BridgeCheck::Covered(iface)) => findings.push(Finding {
+                    name: "apple-bridge",
+                    status: Status::Ok,
+                    detail: format!(
+                        "{iface} holds 192.168.220.1 and the loaded anchor blocks IPv6 on it"
+                    ),
+                    fix: None,
+                }),
+                // No sandbox is up, so there is no bridge to compare. The
+                // daemon runs this check again at every apple sandbox start.
+                Some(exeat_daemon::pf::BridgeCheck::NoBridge {
+                    protected: Some(iface),
+                }) => findings.push(Finding {
+                    name: "apple-bridge",
+                    status: Status::Ok,
+                    detail: format!(
+                        "no sandbox bridge is up now. The firewall protects {iface}; each apple sandbox start checks that the bridge is still {iface}"
+                    ),
+                    fix: None,
+                }),
+                Some(other) => findings.push(Finding {
+                    name: "apple-bridge",
+                    status: Status::Warn,
+                    detail: format!(
+                        "apple sandboxes will be refused: {}",
+                        other.message()
+                    ),
+                    fix: Some("`sudo exeat setup-firewall`".into()),
+                }),
+                None => {}
             }
             match &snapshot.pf_syntax {
                 Some(exeat_daemon::pf::SyntaxCheck::Ok) => findings.push(Finding {
@@ -624,6 +660,9 @@ pub fn collect(state: &Path) -> Snapshot {
         snapshot.pf_anchor_file = report.anchor_file;
         snapshot.pf_inet6_ok = report.iface.is_some();
         snapshot.pf_gap = report.gap();
+        if snapshot.apple_present {
+            snapshot.bridge = Some(exeat_daemon::pf::live_bridge_check());
+        }
         snapshot.pf_syntax = Some(exeat_daemon::pf::syntax_check(
             &exeat_daemon::pf::current_rules(None),
         ));
@@ -927,6 +966,26 @@ mod tests {
             anchor.detail
         );
         assert!(has_failure(&findings));
+
+        snapshot.bridge = Some(exeat_daemon::pf::BridgeCheck::Mismatch {
+            live: "bridge101".into(),
+            protected: "bridge100".into(),
+        });
+        let findings = assess(&snapshot);
+        let bridge = findings.iter().find(|f| f.name == "apple-bridge").unwrap();
+        assert_eq!(bridge.status, Status::Warn);
+        assert!(bridge.detail.contains("now bridge101"), "{}", bridge.detail);
+        assert!(
+            bridge.detail.contains("protects bridge100"),
+            "{}",
+            bridge.detail
+        );
+        snapshot.bridge = Some(exeat_daemon::pf::BridgeCheck::NoBridge {
+            protected: Some("bridge100".into()),
+        });
+        let findings = assess(&snapshot);
+        let bridge = findings.iter().find(|f| f.name == "apple-bridge").unwrap();
+        assert_eq!(bridge.status, Status::Ok);
 
         let mut linux = ready();
         linux.os = "linux".into();

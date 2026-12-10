@@ -12,6 +12,8 @@ pub const ANCHOR: &str = "exeat";
 pub const SUBNET: &str = "192.168.220.0/24";
 pub const GATEWAY: &str = "192.168.220.1";
 pub const CHANNEL_PORT: u16 = 17332;
+/// The ULA prefix exeat asks for on its network. Not a protection by itself:
+/// a network created without it got fdb9:e44c:4855:63cc::/64 on a real Mac.
 pub const V6_PREFIX: &str = "fd00:ea71::/64";
 pub const ANCHOR_PATH: &str = "/etc/pf.anchors/exeat";
 pub const STATUS_PATH: &str = "/Library/Application Support/exeat/pf.status";
@@ -21,6 +23,8 @@ pub fn anchor_rules(iface: Option<&str>) -> String {
         "\
 # exeat Apple container lockdown. Loaded by `sudo exeat setup-firewall`.
 # The pass is first and quick, so the token channel is the only host port.
+# The fd00:ea71::/64 lines are belt and braces: Apple container can give a
+# network another ULA prefix. The per-interface inet6 lines are the IPv6 barrier.
 pass in quick inet proto tcp from {SUBNET} to {GATEWAY} port {CHANNEL_PORT} flags S/SA keep state
 block drop log quick inet from {SUBNET} to {GATEWAY}
 block drop log quick inet from {SUBNET} to ! {SUBNET}
@@ -71,54 +75,163 @@ pub fn blocks_inet6(rules: &str) -> bool {
     inet6_block_iface(rules).is_some()
 }
 
-/// Whether the inet6 block covers the bridge the sandbox is on right now.
+/// The interface named by the `# exeat-inet6-interface:` marker in the
+/// anchor file. `unset` (setup ran before any bridge existed) is None.
+pub fn marker_iface(anchor_file: &str) -> Option<String> {
+    anchor_file.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("# exeat-inet6-interface:")?.trim();
+        (value != "unset" && valid_iface(value)).then(|| value.to_string())
+    })
+}
+
+/// The rules exeat can see, most authoritative first.
+///
+/// - `loaded`: `pfctl -a exeat -sr`, what pf enforces now. Needs root or a
+///   passwordless `sudo -n`. When it can be read, nothing else is consulted.
+/// - `status`: the same `pfctl -sr` output, captured by `setup-firewall`
+///   when it loaded the anchor (`pf.status`). Readable by anyone.
+/// - `anchor_file`: `/etc/pf.anchors/exeat`, what pf.conf loads at boot.
+///   Only used when neither of the above exists, and only when its marker
+///   agrees with its rule lines.
+///
+/// pfctl output has no comments, so the interface always comes from the two
+/// `block drop in|out log quick on <iface> inet6 all` rule lines.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RulesView<'a> {
+    pub loaded: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub anchor_file: Option<&'a str>,
+}
+
+/// The interface the firewall protects, or None when the best source has
+/// no complete anchor. The fd00:ea71::/64 rules never count on their own.
+pub fn protected_iface(rules: &RulesView) -> Option<String> {
+    if let Some(loaded) = rules.loaded {
+        return rules_complete(loaded)
+            .then(|| inet6_block_iface(loaded))
+            .flatten();
+    }
+    if let Some(status) = rules.status.filter(|text| text.starts_with("active")) {
+        return rules_complete(status)
+            .then(|| inet6_block_iface(status))
+            .flatten();
+    }
+    let file = rules.anchor_file?;
+    let iface = rules_complete(file)
+        .then(|| inet6_block_iface(file))
+        .flatten()?;
+    (marker_iface(file).as_deref() == Some(iface.as_str())).then_some(iface)
+}
+
+/// Whether an apple sandbox may start: the interface that holds the gateway
+/// right now must be the one the loaded anchor blocks inet6 on, and pf must
+/// be enforcing it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Coverage {
-    /// The anchor blocks inet6 on the live bridge.
+pub enum BridgeCheck {
     Covered(String),
-    /// The anchor names another interface, or none. Apple container picks the
-    /// next free bridgeN when a network is created, so this happens after a
-    /// reboot or when another vmnet network took bridge100 first.
-    Stale {
+    Mismatch {
         live: String,
-        anchored: Option<String>,
+        protected: String,
     },
-    /// No interface holds the gateway, so there is nothing to compare.
-    NoBridge,
+    NoBridge {
+        protected: Option<String>,
+    },
+    NotLoaded {
+        live: Option<String>,
+    },
+    PfDisabled,
+    /// pf state needs root to read, and setup ran before the last boot.
+    PfUnconfirmed,
 }
 
-pub fn coverage(live: Option<&str>, anchored: Option<&str>) -> Coverage {
-    match (live, anchored) {
-        (None, _) => Coverage::NoBridge,
-        (Some(live), Some(anchored)) if live == anchored => Coverage::Covered(live.to_string()),
-        (Some(live), anchored) => Coverage::Stale {
-            live: live.to_string(),
-            anchored: anchored.map(str::to_string),
-        },
+impl BridgeCheck {
+    pub fn ok(&self) -> bool {
+        matches!(self, BridgeCheck::Covered(_))
     }
-}
 
-/// The interface the loaded anchor blocks inet6 on. `pfctl -sr` needs root,
-/// so a normal user falls back to the status file `setup-firewall` wrote
-/// (it holds the rules pfctl showed then), then to the anchor file.
-pub fn anchored_iface() -> Option<String> {
-    if let Some(rules) = pfctl_anchor_rules() {
-        return inet6_block_iface(&rules);
-    }
-    if let Ok(status) = fs::read_to_string(STATUS_PATH) {
-        if let Some(iface) = inet6_block_iface(&status) {
-            return Some(iface);
+    pub fn message(&self) -> String {
+        let fix = "Run `sudo exeat setup-firewall`.";
+        match self {
+            BridgeCheck::Covered(iface) => {
+                format!("the sandbox bridge {iface} holds {GATEWAY}, and the firewall blocks IPv6 on it")
+            }
+            BridgeCheck::Mismatch { live, protected } => format!(
+                "the sandbox bridge is now {live}, but the firewall protects {protected}. Link-local IPv6 on {live} would reach this Mac. {fix}"
+            ),
+            BridgeCheck::NoBridge { protected } => format!(
+                "no interface holds {GATEWAY}, so the sandbox bridge cannot be matched with the firewall (it protects {}). {fix}",
+                protected.as_deref().unwrap_or("no interface")
+            ),
+            BridgeCheck::NotLoaded { live } => format!(
+                "the sandbox bridge is {}, but the loaded pf anchor has no inet6 block for any interface. The {V6_PREFIX} rules alone do not protect it. {fix}",
+                live.as_deref().unwrap_or("not up")
+            ),
+            BridgeCheck::PfDisabled => {
+                format!("pf is disabled, so the exeat anchor protects nothing. {fix}")
+            }
+            BridgeCheck::PfUnconfirmed => format!(
+                "pf cannot be queried without root and the Mac restarted since setup-firewall, so pf may be disabled. {fix}"
+            ),
         }
     }
-    fs::read_to_string(ANCHOR_PATH)
-        .ok()
-        .and_then(|text| inet6_block_iface(&text))
 }
 
-pub fn live_coverage(gateway: &str) -> Coverage {
-    coverage(
-        bridge_interface(gateway).as_deref(),
-        anchored_iface().as_deref(),
+/// Pure: `ifconfig -a` output, the rules exeat can see, pf's state, and
+/// whether `setup-firewall` ran during this boot.
+pub fn check_bridge(
+    ifconfig: &str,
+    rules: &RulesView,
+    pf: PfState,
+    same_boot: Option<bool>,
+) -> BridgeCheck {
+    if pf == PfState::Disabled {
+        return BridgeCheck::PfDisabled;
+    }
+    if pf == PfState::Unknown && rules.loaded.is_none() && same_boot != Some(true) {
+        return BridgeCheck::PfUnconfirmed;
+    }
+    let live = parse_bridge_interface(ifconfig, GATEWAY);
+    let Some(protected) = protected_iface(rules) else {
+        return BridgeCheck::NotLoaded { live };
+    };
+    match live {
+        None => BridgeCheck::NoBridge {
+            protected: Some(protected),
+        },
+        Some(live) if live == protected => BridgeCheck::Covered(live),
+        Some(live) => BridgeCheck::Mismatch { live, protected },
+    }
+}
+
+fn ifconfig_text() -> String {
+    Command::new("ifconfig")
+        .arg("-a")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+/// [`check_bridge`] on this Mac, now. Run at every apple sandbox start.
+pub fn live_bridge_check() -> BridgeCheck {
+    let loaded = pfctl_anchor_rules();
+    let status = fs::read_to_string(STATUS_PATH).ok();
+    let anchor_file = fs::read_to_string(ANCHOR_PATH).ok();
+    let same_boot = match (status.as_deref().and_then(status_boot), boot_time()) {
+        (Some(recorded), Some(now)) => Some(recorded == now),
+        _ => None,
+    };
+    check_bridge(
+        &ifconfig_text(),
+        &RulesView {
+            loaded: loaded.as_deref(),
+            status: status.as_deref(),
+            anchor_file: anchor_file.as_deref(),
+        },
+        pf_state(),
+        same_boot,
     )
 }
 
@@ -218,11 +331,7 @@ pub fn parse_bridge_interface(ifconfig: &str, gateway: &str) -> Option<String> {
 }
 
 pub fn bridge_interface(gateway: &str) -> Option<String> {
-    let output = Command::new("ifconfig").arg("-a").output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_bridge_interface(&String::from_utf8_lossy(&output.stdout), gateway)
+    parse_bridge_interface(&ifconfig_text(), gateway)
 }
 
 pub fn link_locals(ifconfig: &str, iface: &str) -> Vec<String> {
@@ -265,7 +374,15 @@ fn addresses_on(ifconfig: &str, iface: &str, pred: impl Fn(&str) -> bool) -> Vec
 }
 
 pub fn inet6_rule_present() -> bool {
-    anchored_iface().is_some()
+    let loaded = pfctl_anchor_rules();
+    let status = fs::read_to_string(STATUS_PATH).ok();
+    let anchor_file = fs::read_to_string(ANCHOR_PATH).ok();
+    protected_iface(&RulesView {
+        loaded: loaded.as_deref(),
+        status: status.as_deref(),
+        anchor_file: anchor_file.as_deref(),
+    })
+    .is_some()
 }
 
 pub fn anchor_file_has_subnet() -> bool {
@@ -624,39 +741,7 @@ pub fn install_for(iface: Option<String>) -> Result<String> {
     ))
 }
 
-/// After a container attaches, the bridge exists and can be named. A
-/// non-root daemon asks `sudo -n exeat setup-firewall`, which computes the
-/// interface itself as root, so nothing the daemon passes ends up in the
-/// rules. Without a sudoers entry for that exact command this fails fast.
-pub fn try_refresh(gateway: &str) -> Result<String> {
-    let iface = bridge_interface(gateway).ok_or_else(|| anyhow!("no interface has {gateway}"))?;
-    if is_root() {
-        install_for(Some(iface.clone()))?;
-        return Ok(iface);
-    }
-    let exe = std::env::current_exe().context("locate the exeat binary")?;
-    if exe.file_name().and_then(|name| name.to_str()) != Some("exeat") {
-        return Err(anyhow!(
-            "run `sudo exeat setup-firewall` so link-local IPv6 on {iface} is blocked"
-        ));
-    }
-    let output = Command::new("sudo")
-        .arg("-n")
-        .arg(&exe)
-        .arg("setup-firewall")
-        .stdin(Stdio::null())
-        .output()
-        .context("sudo -n exeat setup-firewall")?;
-    if output.status.success() && anchored_iface().as_deref() == Some(iface.as_str()) {
-        Ok(iface)
-    } else {
-        Err(anyhow!(
-            "could not reload the anchor for {iface} without a password. Run `sudo exeat setup-firewall` so link-local IPv6 on that bridge is blocked."
-        ))
-    }
-}
-
-fn is_root() -> bool {
+pub fn is_root() -> bool {
     Command::new("id")
         .arg("-u")
         .stdin(Stdio::null())
@@ -879,27 +964,190 @@ block drop out log quick on bridge101 inet6 all
         assert!(rules_complete(shown));
     }
 
+    fn ifconfig_with(bridge: &str) -> String {
+        format!(
+            "en0: flags=8863<UP> mtu 1500\n\tinet 192.168.1.20 netmask 0xffffff00\n{bridge}: flags=8863<UP> mtu 1500\n\tinet 192.168.220.1 netmask 0xffffff00 broadcast 192.168.220.255\n\tinet6 fe80::1%{bridge} prefixlen 64 scopeid 0x15\n"
+        )
+    }
+
+    fn shown(iface: &str) -> String {
+        format!(
+            "pass in quick inet proto tcp from 192.168.220.0/24 to 192.168.220.1 port = 17332 flags S/SA keep state\nblock drop log quick inet from 192.168.220.0/24 to 192.168.220.1\nblock drop log quick inet from 192.168.220.0/24 to ! 192.168.220.0/24\nblock drop log quick inet6 from fd00:ea71::/64 to any\nblock drop log quick inet6 from any to fd00:ea71::/64\nblock drop in log quick on {iface} inet6 all\nblock drop out log quick on {iface} inet6 all\n"
+        )
+    }
+
+    fn loaded(text: &str) -> RulesView<'_> {
+        RulesView {
+            loaded: Some(text),
+            ..RulesView::default()
+        }
+    }
+
     #[test]
-    fn a_renamed_bridge_makes_the_anchor_stale() {
-        assert_eq!(
-            coverage(Some("bridge100"), Some("bridge100")),
-            Coverage::Covered("bridge100".into())
+    fn the_live_bridge_must_match_the_loaded_anchor() {
+        let rules = shown("bridge100");
+        let check = check_bridge(
+            &ifconfig_with("bridge100"),
+            &loaded(&rules),
+            PfState::Enabled,
+            None,
+        );
+        assert_eq!(check, BridgeCheck::Covered("bridge100".into()));
+        assert!(check.ok());
+    }
+
+    #[test]
+    fn a_renamed_bridge_is_refused_with_both_names() {
+        let rules = shown("bridge100");
+        let check = check_bridge(
+            &ifconfig_with("bridge101"),
+            &loaded(&rules),
+            PfState::Enabled,
+            None,
         );
         assert_eq!(
-            coverage(Some("bridge101"), Some("bridge100")),
-            Coverage::Stale {
+            check,
+            BridgeCheck::Mismatch {
                 live: "bridge101".into(),
-                anchored: Some("bridge100".into())
+                protected: "bridge100".into()
             }
         );
+        assert!(!check.ok());
+        let message = check.message();
+        assert!(
+            message.contains("the sandbox bridge is now bridge101"),
+            "{message}"
+        );
+        assert!(
+            message.contains("the firewall protects bridge100"),
+            "{message}"
+        );
+        assert!(message.contains("sudo exeat setup-firewall"), "{message}");
+    }
+
+    #[test]
+    fn a_missing_bridge_is_refused() {
+        let rules = shown("bridge100");
+        let check = check_bridge(
+            "en0: flags=8863<UP> mtu 1500\n\tinet 192.168.1.20 netmask 0xffffff00\n",
+            &loaded(&rules),
+            PfState::Enabled,
+            None,
+        );
         assert_eq!(
-            coverage(Some("bridge101"), None),
-            Coverage::Stale {
-                live: "bridge101".into(),
-                anchored: None
+            check,
+            BridgeCheck::NoBridge {
+                protected: Some("bridge100".into())
             }
         );
-        assert_eq!(coverage(None, Some("bridge100")), Coverage::NoBridge);
+        assert!(!check.ok());
+        assert!(check.message().contains("bridge100"));
+    }
+
+    #[test]
+    fn an_unset_marker_or_only_the_ula_rules_is_not_protection() {
+        // setup ran before any bridge existed: no interface lines, marker unset.
+        let unset = anchor_rules(None);
+        assert_eq!(marker_iface(&unset), None);
+        let file_only = RulesView {
+            anchor_file: Some(&unset),
+            ..RulesView::default()
+        };
+        let check = check_bridge(
+            &ifconfig_with("bridge100"),
+            &file_only,
+            PfState::Enabled,
+            None,
+        );
+        assert_eq!(
+            check,
+            BridgeCheck::NotLoaded {
+                live: Some("bridge100".into())
+            }
+        );
+        assert!(check
+            .message()
+            .contains("fd00:ea71::/64 rules alone do not protect"));
+        // Loaded rules with the fd00 lines and no interface lines are not enough.
+        let ula_only: String = shown("bridge100")
+            .lines()
+            .filter(|line| !line.contains(" on bridge100 "))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert!(ula_only.contains("fd00:ea71::/64"));
+        assert!(!check_bridge(
+            &ifconfig_with("bridge100"),
+            &loaded(&ula_only),
+            PfState::Enabled,
+            None
+        )
+        .ok());
+        // A file whose marker disagrees with its rule lines is not trusted.
+        let edited = anchor_rules(Some("bridge100")).replace(
+            "# exeat-inet6-interface: bridge100",
+            "# exeat-inet6-interface: unset",
+        );
+        assert_eq!(
+            protected_iface(&RulesView {
+                anchor_file: Some(&edited),
+                ..RulesView::default()
+            }),
+            None
+        );
+        let good = anchor_rules(Some("bridge100"));
+        assert_eq!(marker_iface(&good).as_deref(), Some("bridge100"));
+        assert_eq!(
+            protected_iface(&RulesView {
+                anchor_file: Some(&good),
+                ..RulesView::default()
+            })
+            .as_deref(),
+            Some("bridge100")
+        );
+    }
+
+    #[test]
+    fn a_disabled_or_unconfirmed_pf_is_refused() {
+        let rules = shown("bridge100");
+        let ifconfig = ifconfig_with("bridge100");
+        assert_eq!(
+            check_bridge(&ifconfig, &loaded(&rules), PfState::Disabled, Some(true)),
+            BridgeCheck::PfDisabled
+        );
+        // Without root: the status snapshot counts only from this boot.
+        let status = format!("active\nboot 1\niface bridge100\n{rules}");
+        let view = RulesView {
+            status: Some(&status),
+            ..RulesView::default()
+        };
+        assert_eq!(
+            check_bridge(&ifconfig, &view, PfState::Unknown, Some(false)),
+            BridgeCheck::PfUnconfirmed
+        );
+        assert_eq!(
+            check_bridge(&ifconfig, &view, PfState::Unknown, Some(true)),
+            BridgeCheck::Covered("bridge100".into())
+        );
+    }
+
+    #[test]
+    fn loaded_rules_win_over_the_files() {
+        let loaded_text = shown("bridge101");
+        let status = format!("active\nboot 1\n{}", shown("bridge100"));
+        let file = anchor_rules(Some("bridge100"));
+        let view = RulesView {
+            loaded: Some(&loaded_text),
+            status: Some(&status),
+            anchor_file: Some(&file),
+        };
+        assert_eq!(protected_iface(&view).as_deref(), Some("bridge101"));
+        // Loaded but flushed (empty) is not covered, whatever the files say.
+        let empty = RulesView {
+            loaded: Some(""),
+            status: Some(&status),
+            anchor_file: Some(&file),
+        };
+        assert_eq!(protected_iface(&empty), None);
     }
 
     #[test]

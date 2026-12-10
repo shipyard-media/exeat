@@ -81,19 +81,28 @@ pub fn serve(config: ServeConfig) -> Result<()> {
                 Arc::clone(&ctx),
                 Arc::clone(&shutdown),
                 &ctx.session.id.replace('_', "-"),
-                auto,
             ) {
                 Ok(guard) => Some(guard),
+                // Auto-selected: Docker gets the session. The guard inside
+                // prepare already removed the forwarder and the network.
+                // Forced with --backend apple or EXEAT_BACKEND=apple: the
+                // error below stops the daemon with the same message.
                 Err(err) if auto && facts.docker_ok => {
-                    // The guard inside prepare already removed the forwarder
-                    // and the network. Docker gets the session instead.
-                    eprintln!("{NAME}: apple container is not safe to use right now: {err:#}");
-                    eprintln!("{NAME}: falling back to docker");
+                    eprintln!("{NAME}: {err:#}");
+                    eprintln!("{NAME}: falling back to docker for this run");
                     *ctx.backend_name.lock().expect("backend") = "docker".into();
                     *ctx.network.lock().expect("network") = None;
                     None
                 }
-                Err(err) => return Err(err),
+                Err(err) if auto => {
+                    return Err(err
+                        .context("apple container was auto-selected and Docker is not available"))
+                }
+                Err(err) => {
+                    return Err(err.context(
+                        "apple container was requested with --backend apple or EXEAT_BACKEND=apple",
+                    ))
+                }
             }
         } else {
             None

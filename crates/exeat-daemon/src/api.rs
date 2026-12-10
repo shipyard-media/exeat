@@ -400,6 +400,19 @@ fn start_session(
     .collect();
     env.push(("HOME".into(), "/tmp".into()));
     env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+    // Every apple sandbox start re-checks that the bridge still matches the
+    // loaded pf anchor and that pf is enforcing it. A Docker fallback is not
+    // possible mid-daemon, so the start is refused.
+    if backend.name() == "container" && cfg!(target_os = "macos") {
+        let check = crate::pf::live_bridge_check();
+        if !check.ok() {
+            return json_response(
+                503,
+                &json!({"error": format!("apple container refused: {}", check.message())})
+                    .to_string(),
+            );
+        }
+    }
     let id = format!(
         "sbx_{}",
         exeat_core::policy::random_token(4).unwrap_or_else(|_| "demo".into())

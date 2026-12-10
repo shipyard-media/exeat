@@ -112,7 +112,7 @@ impl Backend for AppleBackend {
             "delete".into(),
             name.into(),
         ]);
-        self.checked(&network_create_args(name, subnet))?;
+        create_network(self, name)?;
         Ok(NetworkInfo {
             name: name.into(),
             subnet: subnet.into(),
@@ -205,12 +205,34 @@ impl Backend for AppleBackend {
 }
 
 /// swift-argument-parser prints `Error: Unknown option '--kernel-arg'`.
-pub fn rejects_kernel_arg(stderr: &str) -> bool {
+pub fn rejects_option(stderr: &str, option: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
-    lower.contains("kernel-arg")
+    lower.contains(option)
         && (lower.contains("unknown option")
             || lower.contains("unexpected argument")
             || lower.contains("unknown argument"))
+}
+
+pub fn rejects_kernel_arg(stderr: &str) -> bool {
+    rejects_option(stderr, "--kernel-arg")
+}
+
+/// Drop `option` and the value after it.
+pub fn without_option(args: &[String], option: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut skip = false;
+    for arg in args {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if arg == option {
+            skip = true;
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
 }
 
 pub fn without_kernel_args(args: &[String]) -> Vec<String> {
@@ -238,6 +260,8 @@ pub fn container_finished(state: &str) -> bool {
     state == "stopped"
 }
 
+/// `--subnet-v6` pins the ULA so the fd00:ea71::/64 rules match this
+/// network. That is belt and braces only; the interface rule protects.
 pub fn network_create_args(name: &str, subnet: &str) -> Vec<String> {
     vec![
         "container".into(),
@@ -246,8 +270,24 @@ pub fn network_create_args(name: &str, subnet: &str) -> Vec<String> {
         "--internal".into(),
         "--subnet".into(),
         subnet.into(),
+        "--subnet-v6".into(),
+        crate::pf::V6_PREFIX.into(),
         name.into(),
     ]
+}
+
+/// Create the exeat host-only network. A CLI without `--subnet-v6` gets
+/// the command again without it.
+pub fn create_network(backend: &AppleBackend, name: &str) -> Result<()> {
+    let args = network_create_args(name, crate::pf::SUBNET);
+    match backend.checked(&args) {
+        Ok(_) => Ok(()),
+        Err(err) if rejects_option(&format!("{err:#}"), "--subnet-v6") => {
+            backend.checked(&without_option(&args, "--subnet-v6"))?;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
@@ -425,7 +465,6 @@ pub fn prepare(
     ctx: std::sync::Arc<crate::state::Shared>,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tag: &str,
-    strict: bool,
 ) -> Result<AppleGuard> {
     use crate::containment::channel_loop;
     use crate::state::LiveNetwork;
@@ -467,6 +506,14 @@ pub fn prepare(
         ctx.warn(warning);
     }
     let listener = wait_for_channel(&format!("{}:{port}", info.gateway))?;
+    // The bridge exists now. It must be the interface the loaded anchor
+    // blocks IPv6 on, with pf enforcing it, or this backend is refused for
+    // the run. The caller falls back to Docker unless apple was forced.
+    let check = crate::pf::live_bridge_check();
+    if !check.ok() {
+        return Err(anyhow!("apple container refused: {}", check.message()));
+    }
+    eprintln!("{NAME}: {}", check.message());
     {
         let ctx = std::sync::Arc::clone(&ctx);
         let shutdown = std::sync::Arc::clone(&shutdown);
@@ -482,9 +529,10 @@ pub fn prepare(
         .ipv4
         .ok_or_else(|| anyhow!("forwarder has no IPv4"))?;
     if inspected.ipv6 {
+        // The ULA prefix is not stable across networks, so the fd00 rules are
+        // not what protects this. The per-interface inet6 block checked above is.
         eprintln!(
-            "{NAME}: this container has IPv6. The pf anchor drops {prefix}. Without `sudo exeat setup-firewall` that path reaches the Mac.",
-            prefix = crate::pf::V6_PREFIX
+            "{NAME}: the forwarder has an IPv6 address; the pf inet6 block on the bridge drops it"
         );
     }
     *ctx.network.lock().expect("network") = Some(LiveNetwork {
@@ -497,78 +545,7 @@ pub fn prepare(
     eprintln!(
         "{NAME}: apple container network, agent proxy http://{proxy_ip}:3128, forwarder dials {upstream} ({DESIGNED_AGAINST})"
     );
-    ensure_inet6_block(&ctx, &info.gateway, strict)?;
     Ok(guard)
-}
-
-/// Stale-anchor message for a bridge the anchor does not cover.
-pub fn describe_gap(coverage: &crate::pf::Coverage) -> String {
-    match coverage {
-        crate::pf::Coverage::Covered(iface) => format!("pf blocks inet6 on {iface}"),
-        crate::pf::Coverage::Stale {
-            live,
-            anchored: Some(anchored),
-        } => format!(
-            "the pf anchor blocks IPv6 on {anchored}, but this sandbox bridge is {live}. Link-local IPv6 (fe80::) on {live} can reach services on this Mac. Run `sudo exeat setup-firewall` while the daemon is up."
-        ),
-        crate::pf::Coverage::Stale {
-            live,
-            anchored: None,
-        } => format!(
-            "the pf anchor has no IPv6 block for the sandbox bridge {live}. Link-local IPv6 (fe80::) on {live} can reach services on this Mac. Run `sudo exeat setup-firewall` while the daemon is up."
-        ),
-        crate::pf::Coverage::NoBridge => format!(
-            "no interface holds {}, so the IPv6 block could not be checked",
-            crate::pf::GATEWAY
-        ),
-    }
-}
-
-/// The bridge name changes (bridge100, bridge101) when vmnet networks are
-/// created in another order or after a reboot. Compare it with the anchor.
-/// When they differ: try `sudo -n exeat setup-firewall`, then give the human
-/// `EXEAT_PF_WAIT_SECS` (default 60 when auto-selected) to run it. An
-/// auto-selected backend that is still uncovered fails so the caller can fall
-/// back to Docker. An explicit `--backend apple` keeps going with a warning.
-fn ensure_inet6_block(ctx: &crate::state::Shared, gateway: &str, strict: bool) -> Result<()> {
-    use crate::pf::{live_coverage, try_refresh, Coverage};
-    use exeat_core::NAME;
-    let coverage = live_coverage(gateway);
-    if let Coverage::Covered(iface) = &coverage {
-        eprintln!("{NAME}: pf blocks inet6 on {iface}");
-        return Ok(());
-    }
-    if matches!(coverage, Coverage::Stale { .. }) {
-        match try_refresh(gateway) {
-            Ok(iface) => {
-                eprintln!("{NAME}: pf reloaded; it blocks inet6 on {iface}");
-                return Ok(());
-            }
-            Err(err) => eprintln!("{NAME}: {err:#}"),
-        }
-    }
-    let wait = std::env::var("EXEAT_PF_WAIT_SECS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(if strict { 60 } else { 0 });
-    if wait > 0 && matches!(coverage, Coverage::Stale { .. }) {
-        eprintln!("{NAME}: {} Waiting up to {wait}s.", describe_gap(&coverage));
-        let deadline = std::time::Instant::now() + Duration::from_secs(wait);
-        while std::time::Instant::now() < deadline {
-            thread::sleep(Duration::from_secs(1));
-            if let Coverage::Covered(iface) = live_coverage(gateway) {
-                eprintln!("{NAME}: pf blocks inet6 on {iface}");
-                return Ok(());
-            }
-        }
-    }
-    let message = describe_gap(&live_coverage(gateway));
-    if strict {
-        Err(anyhow!("{message}"))
-    } else {
-        ctx.warn(message);
-        Ok(())
-    }
 }
 
 /// Apple container returns os error 49 until the bridge address exists.
@@ -619,7 +596,7 @@ pub fn run_containment_checks() -> Result<()> {
     let ctx = assemble(policy, secrets, dir.clone(), Duration::from_secs(40))?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let tag = format!("a{}", std::process::id());
-    let guard = prepare(backend, Arc::clone(&ctx), Arc::clone(&shutdown), &tag, true)?;
+    let guard = prepare(backend, Arc::clone(&ctx), Arc::clone(&shutdown), &tag)?;
     let live = ctx
         .network
         .lock()
@@ -1195,6 +1172,8 @@ mod tests {
                 "--internal",
                 "--subnet",
                 "192.168.220.0/24",
+                "--subnet-v6",
+                "fd00:ea71::/64",
                 "exeat-net",
             ]
         );
@@ -1292,16 +1271,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_anchor_names_both_bridges() {
-        let text = describe_gap(&crate::pf::Coverage::Stale {
-            live: "bridge101".into(),
-            anchored: Some("bridge100".into()),
-        });
-        assert!(text.contains("bridge100") && text.contains("bridge101"));
-        assert!(text.contains("setup-firewall"));
-    }
-
-    #[test]
     fn inspect_reads_the_1_7_1_shape_and_a_shim_cleans_up() {
         let parsed = parse_inspect(
             r#"[{"status":{"state":"running","networks":[{"ipv4Address":"192.168.220.2/24","ipv4Gateway":"192.168.220.1","ipv6Address":"fd00::2/64"}]}}]"#,
@@ -1346,7 +1315,9 @@ mod tests {
         drop(guard);
         let text = std::fs::read_to_string(&log).unwrap();
         assert!(
-            text.contains("network create --internal --subnet 192.168.220.0/24 exeat-int"),
+            text.contains(
+                "network create --internal --subnet 192.168.220.0/24 --subnet-v6 fd00:ea71::/64 exeat-int"
+            ),
             "{text}"
         );
         assert!(text.contains("delete --force exeat-fwd"), "{text}");
