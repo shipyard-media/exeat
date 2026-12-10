@@ -21,8 +21,8 @@ lipo -create \
   target/x86_64-apple-darwin/release/libexeat_ffi.a \
   -output dist/libexeat_ffi.a
 rm -rf dist/ExeatFFI.xcframework
+# One macOS slice per xcframework: pass the universal library, not each arch.
 xcodebuild -create-xcframework \
-  -library target/aarch64-apple-darwin/release/libexeat_ffi.a -headers crates/exeat-ffi/include \
-  -library target/x86_64-apple-darwin/release/libexeat_ffi.a -headers crates/exeat-ffi/include \
+  -library dist/libexeat_ffi.a -headers crates/exeat-ffi/include \
   -output dist/ExeatFFI.xcframework
 echo "Wrote dist/libexeat_ffi.a and dist/ExeatFFI.xcframework"
