@@ -93,4 +93,35 @@ final class DaemonDecodingTests: XCTestCase {
         XCTAssertFalse(decisions[0].keyWasInjected)
         XCTAssertNil(decisions[0].host)
     }
+
+    func testApprovalNotificationReadsAsPlainEnglish() {
+        let push = Approval(
+            id: "ap_1", sessionId: "ses_1", label: "git push",
+            detail: "POST /repo.git/git-receive-pack host=git.demo.exeat.test",
+            created: "", state: "pending", host: "git.demo.exeat.test", sandboxId: "sbx_ab12"
+        )
+        XCTAssertEqual(ApprovalWording.title(for: push), "Approve git push?")
+        XCTAssertEqual(
+            ApprovalWording.body(for: push, agent: "claude"),
+            "claude in sbx_ab12 wants to push to git.demo.exeat.test/repo"
+        )
+        XCTAssertEqual(
+            ApprovalWording.body(for: push, agent: nil),
+            "The agent in sbx_ab12 wants to push to git.demo.exeat.test/repo"
+        )
+        var force = push
+        force.label = "git push --force"
+        XCTAssertEqual(ApprovalWording.title(for: force), "Approve force push?")
+        let other = Approval(
+            id: "ap_2", sessionId: "ses_1", label: "upload",
+            detail: "PUT /v1/files host=api.example.com",
+            created: "", state: "pending", host: "api.example.com", sandboxId: nil
+        )
+        XCTAssertEqual(ApprovalWording.title(for: other), "Approve upload?")
+        XCTAssertEqual(
+            ApprovalWording.body(for: other, agent: "codex"),
+            "codex in its sandbox wants to send PUT to api.example.com/v1/files"
+        )
+        XCTAssertFalse(ApprovalWording.body(for: push, agent: "claude").contains("host="))
+    }
 }

@@ -225,6 +225,12 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         None
     };
     let mut drop_audit = drop_source.and_then(|source| {
+        if source == crate::firewall::DropSource::Pflog && !crate::pf::pflog_present() {
+            eprintln!(
+                "{NAME}: firewall drops are enforced but not copied to the audit log: pflog0 does not exist. `sudo {NAME} setup-firewall` creates it."
+            );
+            return None;
+        }
         let follower =
             crate::firewall::spawn_drop_audit(Arc::clone(&ctx), source, Arc::clone(&shutdown));
         if follower.is_none() {

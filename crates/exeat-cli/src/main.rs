@@ -281,6 +281,13 @@ fn cmd_firewall(install: bool, args: &[String]) -> Result<()> {
         }
         index += 1;
     }
+    if let Some(name) = iface.as_deref() {
+        if !exeat_daemon::pf::valid_iface(name) {
+            return Err(anyhow!(
+                "--iface '{name}' is not an interface name (like bridge100)"
+            ));
+        }
+    }
     // --print and --print-conf need no root. CI parses their output with pfctl -nf.
     if print {
         emit_raw(&exeat_daemon::pf::current_rules(iface.as_deref()))?;

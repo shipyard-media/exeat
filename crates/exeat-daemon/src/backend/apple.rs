@@ -106,10 +106,17 @@ impl AppleBackend {
         }
     }
 
+    /// See [`crate::backend::select::apple_service_ok`]: `system status`
+    /// alone fails from a Background launchd session such as tmux.
     pub fn system_status_ok(&self) -> bool {
-        self.output(&["container".into(), "system".into(), "status".into()])
-            .map(|output| output.status.success())
-            .unwrap_or(false)
+        let ok = |args: &[&str]| {
+            let mut full = vec!["container".to_string()];
+            full.extend(args.iter().map(|arg| arg.to_string()));
+            self.output(&full)
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        };
+        ok(&["system", "status"]) || ok(&["list", "--all", "--quiet"])
     }
 }
 
@@ -124,18 +131,44 @@ impl Backend for AppleBackend {
         false
     }
 
+    /// Reuse the exeat network when it already holds the sandbox subnet,
+    /// and create it otherwise. Only one network can hold 192.168.220.0/24
+    /// (1.7.1 refuses an overlapping subnet), so a second, per-session
+    /// network would fail whenever the first is still there. Leftover exeat
+    /// networks on the subnet from earlier builds are deleted first.
     fn ensure_network(&self, name: &str) -> Result<NetworkInfo> {
         let subnet = crate::pf::SUBNET;
         let gateway = gateway_from_subnet(subnet).ok_or_else(|| anyhow!("bad subnet"))?;
-        // A probe left by `exeat prepare-network` holds the same subnet.
-        remove_bridge_probe(self);
-        let _ = self.checked(&[
+        let listed = self.checked(&[
             "container".into(),
             "network".into(),
-            "delete".into(),
-            name.into(),
-        ]);
-        create_network(self, name)?;
+            "list".into(),
+            "--format".into(),
+            "json".into(),
+        ])?;
+        let entries = parse_network_list(&listed)?;
+        match plan_network(&entries, name, subnet) {
+            NetworkPlan::Reuse => {}
+            NetworkPlan::Create => create_network(self, name)?,
+            NetworkPlan::Replace(stale) => {
+                for old in &stale {
+                    if old == LEGACY_SETUP_NETWORK {
+                        remove_bridge_probe(self);
+                    }
+                    self.checked(&[
+                        "container".into(),
+                        "network".into(),
+                        "delete".into(),
+                        old.clone(),
+                    ])
+                    .with_context(|| {
+                        format!("network {old} holds {subnet}, and exeat needs that subnet for {name}; stop what uses {old}")
+                    })?;
+                }
+                create_network(self, name)?;
+            }
+            NetworkPlan::Refuse(why) => return Err(anyhow!(why)),
+        }
         Ok(NetworkInfo {
             name: name.into(),
             subnet: subnet.into(),
@@ -328,9 +361,14 @@ pub fn container_bin() -> PathBuf {
     PathBuf::from("container")
 }
 
-/// Network and container setup-firewall and prepare-network use to make the
-/// bridge appear. The daemon removes both before it creates its own network.
-pub const SETUP_NETWORK: &str = "exeat-int-setup";
+/// The one host-only network every apple sandbox and the bridge probe
+/// use. It persists between runs, so the bridge the pf anchor protects is
+/// the bridge sandboxes attach to, and nothing else can take the subnet.
+pub const NETWORK: &str = "exeat-int";
+/// Setup network of earlier builds. Deleted when found on the subnet.
+pub const LEGACY_SETUP_NETWORK: &str = "exeat-int-setup";
+/// Label on the network exeat creates.
+pub const NETWORK_LABEL: &str = "com.exeat.role=sandbox-network";
 pub const PROBE_NAME: &str = "exeat-bridge-probe";
 /// Any small image with `sleep`. `EXEAT_PROBE_IMAGE` overrides it.
 pub const PROBE_IMAGE: &str = "alpine:3.20";
@@ -347,7 +385,7 @@ pub fn probe_run_args(image: &str, seconds: u32) -> Vec<String> {
         "--name",
         PROBE_NAME,
         "--network",
-        SETUP_NETWORK,
+        NETWORK,
         "--kernel-arg",
         "ipv6.disable=1",
         "--cap-drop",
@@ -382,6 +420,8 @@ pub fn wait_for<T>(
     }
 }
 
+/// Remove the probe container, and the setup network of earlier builds.
+/// The exeat network itself stays.
 fn remove_bridge_probe(backend: &AppleBackend) {
     let _ = backend.checked(&[
         "container".into(),
@@ -393,8 +433,101 @@ fn remove_bridge_probe(backend: &AppleBackend) {
         "container".into(),
         "network".into(),
         "delete".into(),
-        SETUP_NETWORK.into(),
+        LEGACY_SETUP_NETWORK.into(),
     ]);
+}
+
+/// One row of `container network list --format json` (1.7.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkEntry {
+    pub name: String,
+    pub subnet: Option<String>,
+    pub host_only: bool,
+}
+
+/// 1.7.1 prints `[{"id":..,"configuration":{"name","mode","ipv4Subnet"},
+/// "status":{"ipv4Subnet",..}}]`. Empty output is an empty list.
+pub fn parse_network_list(json: &str) -> Result<Vec<NetworkEntry>> {
+    if json.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(json).context("parse `container network list --format json`")?;
+    let items = value
+        .as_array()
+        .ok_or_else(|| anyhow!("`container network list` did not print a JSON array"))?;
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            let config = item.get("configuration");
+            let name = config
+                .and_then(|c| c.get("name"))
+                .or_else(|| item.get("id"))
+                .and_then(|v| v.as_str())?
+                .to_string();
+            let subnet = item
+                .get("status")
+                .and_then(|s| s.get("ipv4Subnet"))
+                .or_else(|| config.and_then(|c| c.get("ipv4Subnet")))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let host_only = config
+                .and_then(|c| c.get("mode"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|mode| mode == "hostOnly");
+            Some(NetworkEntry {
+                name,
+                subnet,
+                host_only,
+            })
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkPlan {
+    Reuse,
+    Create,
+    /// Delete these exeat networks, then create.
+    Replace(Vec<String>),
+    Refuse(String),
+}
+
+/// What to do so `name` is the host-only network on `subnet`.
+pub fn plan_network(entries: &[NetworkEntry], name: &str, subnet: &str) -> NetworkPlan {
+    let holders: Vec<&NetworkEntry> = entries
+        .iter()
+        .filter(|entry| entry.subnet.as_deref() == Some(subnet))
+        .collect();
+    if let Some(foreign) = holders
+        .iter()
+        .find(|entry| entry.name != name && !entry.name.starts_with("exeat-"))
+    {
+        return NetworkPlan::Refuse(format!(
+            "network {} already uses {subnet}, which exeat's firewall protects. Delete it (`container network delete {}`) or move it to another subnet.",
+            foreign.name, foreign.name
+        ));
+    }
+    let ours = entries.iter().find(|entry| entry.name == name);
+    if let Some(ours) = ours {
+        if ours.subnet.as_deref() == Some(subnet) && ours.host_only && holders.len() == 1 {
+            return NetworkPlan::Reuse;
+        }
+    }
+    let mut stale: Vec<String> = holders
+        .iter()
+        .filter(|entry| entry.name != name)
+        .map(|entry| entry.name.clone())
+        .collect();
+    if ours.is_some() {
+        // Wrong subnet or not --internal: it cannot be the sandbox network.
+        stale.push(name.to_string());
+    }
+    if stale.is_empty() {
+        NetworkPlan::Create
+    } else {
+        NetworkPlan::Replace(stale)
+    }
 }
 
 /// A probe container holding the bridge up. Dropping it removes the
@@ -420,7 +553,7 @@ impl Drop for BridgeProbe {
     }
 }
 
-/// Make the sandbox bridge exist: create the setup network, start a probe
+/// Make the sandbox bridge exist: ensure the exeat network, start a probe
 /// on it, and wait up to `timeout` for an interface to hold 192.168.220.1.
 pub fn bring_up_bridge(
     backend: AppleBackend,
@@ -429,7 +562,8 @@ pub fn bring_up_bridge(
 ) -> Result<BridgeProbe> {
     let gateway = crate::pf::GATEWAY;
     remove_bridge_probe(&backend);
-    create_network(&backend, SETUP_NETWORK)
+    backend
+        .ensure_network(NETWORK)
         .context("create the exeat network to bring up its bridge")?;
     let mut probe = BridgeProbe {
         backend,
@@ -466,6 +600,8 @@ pub fn network_create_args(name: &str, subnet: &str) -> Vec<String> {
         "network".into(),
         "create".into(),
         "--internal".into(),
+        "--label".into(),
+        NETWORK_LABEL.into(),
         "--subnet".into(),
         subnet.into(),
         "--subnet-v6".into(),
@@ -674,9 +810,9 @@ pub fn prepare(
     };
     *ctx.backend_name.lock().expect("backend") = "apple".into();
     *ctx.net_mode.lock().expect("mode") = "apple-container".into();
-    let network = format!("{NAME}-int-{tag}");
+    // The network outlives the session; only the forwarder is removed.
+    let network = NETWORK.to_string();
     let info = guard.backend.ensure_network(&network)?;
-    guard.network = Some(network.clone());
     let port = crate::pf::CHANNEL_PORT;
     let token = exeat_core::policy::random_token(32).context("channel token")?;
     let image = build_forwarder(&guard.backend)?;
@@ -789,6 +925,13 @@ pub fn run_containment_checks() -> Result<()> {
         dir.join("secrets.env"),
         "DEMO_API_KEY=demo-real-key-not-in-sandbox\n",
     )?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            dir.join("secrets.env"),
+            std::fs::Permissions::from_mode(0o600),
+        )?;
+    }
     let policy = load_policy_str(include_str!("../../../../policies/demo.yaml"))?;
     let secrets = SecretStore::load(&policy, Some(&dir.join("secrets.env")))?;
     let ctx = assemble(policy, secrets, dir.clone(), Duration::from_secs(40))?;
@@ -1368,6 +1511,8 @@ mod tests {
                 "network",
                 "create",
                 "--internal",
+                "--label",
+                "com.exeat.role=sandbox-network",
                 "--subnet",
                 "192.168.220.0/24",
                 "--subnet-v6",
@@ -1481,10 +1626,10 @@ mod tests {
     }
 
     #[test]
-    fn the_probe_is_a_locked_down_sleep_on_the_setup_network() {
+    fn the_probe_is_a_locked_down_sleep_on_the_exeat_network() {
         let joined = probe_run_args("alpine:3.20", 120).join(" ");
         assert!(joined.starts_with("container run --detach --rm --name exeat-bridge-probe"));
-        assert!(joined.contains("--network exeat-int-setup"));
+        assert!(joined.contains("--network exeat-int "));
         assert!(joined.contains("--kernel-arg ipv6.disable=1"));
         assert!(joined.contains("--cap-drop ALL --read-only"));
         assert!(joined.ends_with("alpine:3.20 sleep 120"));
@@ -1515,10 +1660,10 @@ mod tests {
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         // run_as only changes the program; argv after the binary is the same.
         let backend = AppleBackend::from_bin(&bin);
-        retry_busy(|| create_network(&backend, SETUP_NETWORK)).unwrap();
+        retry_busy(|| create_network(&backend, NETWORK)).unwrap();
         let text = std::fs::read_to_string(&log).unwrap();
         assert!(
-            text.contains("network create --internal --subnet 192.168.220.0/24 --subnet-v6 fd00:ea71::/64 exeat-int-setup"),
+            text.contains("network create --internal --label com.exeat.role=sandbox-network --subnet 192.168.220.0/24 --subnet-v6 fd00:ea71::/64 exeat-int"),
             "{text}"
         );
         let as_user = AppleBackend::for_user(&ProbeUser::AsUser("todd".into()));
@@ -1582,12 +1727,57 @@ mod tests {
         let text = std::fs::read_to_string(&log).unwrap();
         assert!(
             text.contains(
-                "network create --internal --subnet 192.168.220.0/24 --subnet-v6 fd00:ea71::/64 exeat-int"
+                "network create --internal --label com.exeat.role=sandbox-network --subnet 192.168.220.0/24 --subnet-v6 fd00:ea71::/64 exeat-int"
             ),
             "{text}"
         );
         assert!(text.contains("delete --force exeat-fwd"), "{text}");
         assert!(text.contains("network delete exeat-int"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_sandbox_network_is_reused_not_duplicated() {
+        // Captured from `container network list --format json` on 1.7.1.
+        let listed = r#"[{"configuration":{"creationDate":"2026-12-10T18:01:16Z","labels":{"com.apple.container.resource.role":"builtin"},"mode":"nat","name":"default","options":{},"plugin":"container-network-vmnet"},"id":"default","status":{"ipv4Gateway":"192.168.64.1","ipv4Subnet":"192.168.64.0/24","ipv6Subnet":"fd30:2966:ac9d:71c3::/64"}},{"configuration":{"creationDate":"2026-12-10T21:02:11Z","ipv4Subnet":"192.168.220.0/24","labels":{},"mode":"hostOnly","name":"exeat-int","options":{},"plugin":"container-network-vmnet"},"id":"exeat-int","status":{"ipv4Gateway":"192.168.220.1","ipv4Subnet":"192.168.220.0/24","ipv6Subnet":"fdb9:e44c:4855:63cc::/64"}}]"#;
+        let entries = parse_network_list(listed).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[1].host_only && !entries[0].host_only);
+        let subnet = "192.168.220.0/24";
+        assert_eq!(plan_network(&entries, NETWORK, subnet), NetworkPlan::Reuse);
+        assert_eq!(
+            plan_network(&entries[..1], NETWORK, subnet),
+            NetworkPlan::Create
+        );
+        assert_eq!(parse_network_list("").unwrap(), Vec::new());
+
+        let entry = |name: &str, subnet: &str, host_only: bool| NetworkEntry {
+            name: name.into(),
+            subnet: Some(subnet.into()),
+            host_only,
+        };
+        // A per-session network from an earlier build holds the subnet.
+        let legacy = [entry("exeat-int-ses-1a2b", subnet, true)];
+        assert_eq!(
+            plan_network(&legacy, NETWORK, subnet),
+            NetworkPlan::Replace(vec!["exeat-int-ses-1a2b".into()])
+        );
+        // exeat-int exists but is NAT or on another subnet.
+        let nat = [entry(NETWORK, subnet, false)];
+        assert_eq!(
+            plan_network(&nat, NETWORK, subnet),
+            NetworkPlan::Replace(vec![NETWORK.into()])
+        );
+        let moved = [entry(NETWORK, "192.168.221.0/24", true)];
+        assert_eq!(
+            plan_network(&moved, NETWORK, subnet),
+            NetworkPlan::Replace(vec![NETWORK.into()])
+        );
+        // Someone else's network on the subnet is never deleted.
+        let foreign = [entry("lab", subnet, true)];
+        match plan_network(&foreign, NETWORK, subnet) {
+            NetworkPlan::Refuse(why) => assert!(why.contains("network lab already uses"), "{why}"),
+            other => panic!("{other:?}"),
+        }
     }
 }

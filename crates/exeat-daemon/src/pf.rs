@@ -301,7 +301,7 @@ pub fn status_boot(status: &str) -> Option<u64> {
         .and_then(|value| value.trim().parse().ok())
 }
 
-fn valid_iface(name: &str) -> bool {
+pub fn valid_iface(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
         && name.len() < 16
@@ -701,6 +701,9 @@ pub fn install_for(iface: Option<String>) -> Result<String> {
     // -E takes a reference on pf, so it stays enabled when another tool
     // releases its own reference.
     run_pfctl(&["-E"]).ok();
+    if let Err(err) = ensure_pflog() {
+        eprintln!("exeat: {err:#}. Blocking still works; drops are not copied to the audit log.");
+    }
     let shown = pfctl_anchor_rules().unwrap_or_default();
     if !shown.contains(SUBNET) {
         return Err(anyhow!(
@@ -739,6 +742,44 @@ pub fn install_for(iface: Option<String>) -> Result<String> {
     Ok(format!(
         "pf anchor \"{ANCHOR}\" is active on {iface}. It allows {SUBNET} to reach {GATEWAY}:{CHANNEL_PORT} only, blocks other host ports and forwarding, and blocks all inet6 on that bridge."
     ))
+}
+
+/// The interface pf copies `log` rules to. macOS does not create it at
+/// boot, and without it `tcpdump -i pflog0` fails with "No such device",
+/// so the daemon cannot copy drops into the audit log.
+pub const PFLOG_IFACE: &str = "pflog0";
+
+/// pflog0 exists. `ifconfig pflog0` needs no root.
+pub fn pflog_present() -> bool {
+    Command::new("/sbin/ifconfig")
+        .arg(PFLOG_IFACE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// Create pflog0 when it is missing (root). It lasts until the next
+/// restart, which also needs `setup-firewall` again for pf itself.
+pub fn ensure_pflog() -> Result<()> {
+    if pflog_present() {
+        return Ok(());
+    }
+    let output = Command::new("/sbin/ifconfig")
+        .args([PFLOG_IFACE, "create"])
+        .stdin(Stdio::null())
+        .output()
+        .context("run ifconfig pflog0 create")?;
+    if output.status.success() && pflog_present() {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "ifconfig {PFLOG_IFACE} create failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
 }
 
 pub fn is_root() -> bool {

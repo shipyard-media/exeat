@@ -42,6 +42,8 @@ pub struct Snapshot {
     pub podman_ok: bool,
     pub apple_present: bool,
     pub apple_status_ok: bool,
+    /// macOS: pflog0 exists (None when not checked).
+    pub pflog_present: Option<bool>,
     pub pf_anchor_ok: bool,
     pub pf_anchor_file: bool,
     pub pf_inet6_ok: bool,
@@ -82,6 +84,7 @@ impl Snapshot {
             podman_ok: false,
             apple_present: false,
             apple_status_ok: false,
+            pflog_present: None,
             pf_anchor_ok: false,
             pf_anchor_file: false,
             pf_inet6_ok: false,
@@ -124,6 +127,16 @@ fn facts_of(snapshot: &Snapshot) -> exeat_daemon::Facts {
     }
 }
 
+const APPLE_FIREWALL_OK: &str = "pf anchor exeat is active. It allows the sandbox subnet to reach only the token channel, blocks other host ports and forwarding, and blocks all IPv6 on the sandbox bridge.";
+
+/// macOS 26+ on Apple silicon with the container CLI installed.
+fn apple_host(snapshot: &Snapshot) -> bool {
+    snapshot.os == "macos"
+        && snapshot.arch == "aarch64"
+        && snapshot.macos_major >= 26
+        && snapshot.apple_present
+}
+
 pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
     let mut findings = Vec::new();
     let mut image_tool = "docker";
@@ -157,29 +170,56 @@ pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
                 findings.push(Finding {
                     name: "apple-firewall",
                     status: Status::Ok,
-                    detail: "pf anchor exeat is active. It allows the sandbox subnet to reach only the token channel, blocks other host ports, blocks forwarding, and blocks the IPv6 prefix.".into(),
+                    detail: APPLE_FIREWALL_OK.into(),
                     fix: None,
                 });
-            } else if snapshot.os == "macos"
-                && snapshot.arch == "aarch64"
-                && snapshot.macos_major >= 26
-                && snapshot.apple_present
-                && snapshot.apple_status_ok
-                && !snapshot.pf_anchor_ok
-            {
-                let detail = if snapshot.pf_anchor_file && !snapshot.pf_gap.is_empty() {
-                    format!(
-                        "Apple container is installed but the default stays Docker: {}.",
-                        snapshot.pf_gap
-                    )
+            } else if apple_host(snapshot) {
+                // The firewall verdict does not depend on whether the
+                // container service answered: a broken anchor matters
+                // either way, and a good one should say so.
+                if !snapshot.apple_status_ok {
+                    findings.push(Finding {
+                        name: "apple-service",
+                        status: Status::Warn,
+                        detail: "the container CLI is installed but its API server did not answer `container system status` or `container list`, so apple sandboxes cannot start".into(),
+                        fix: Some("`container system start`".into()),
+                    });
+                }
+                if snapshot.pf_anchor_ok {
+                    findings.push(Finding {
+                        name: "apple-firewall",
+                        status: Status::Ok,
+                        detail: APPLE_FIREWALL_OK.into(),
+                        fix: None,
+                    });
                 } else {
-                    "Apple container is installed but the pf anchor is not active, so the default stays Docker.".into()
-                };
+                    let fallback = if snapshot.docker_ok || snapshot.podman_ok {
+                        "the default stays Docker"
+                    } else {
+                        "apple sandboxes are refused"
+                    };
+                    let detail = if snapshot.pf_anchor_file && !snapshot.pf_gap.is_empty() {
+                        format!(
+                            "Apple container is installed but {fallback}: {}.",
+                            snapshot.pf_gap
+                        )
+                    } else {
+                        format!("Apple container is installed but the pf anchor is not active, so {fallback}.")
+                    };
+                    findings.push(Finding {
+                        name: "apple-firewall",
+                        status: Status::Warn,
+                        detail,
+                        fix: Some("`sudo exeat setup-firewall`".into()),
+                    });
+                }
+            }
+            if snapshot.pf_anchor_ok && snapshot.pflog_present == Some(false) {
                 findings.push(Finding {
-                    name: "apple-firewall",
+                    name: "pflog",
                     status: Status::Warn,
-                    detail,
-                    fix: Some("`sudo exeat setup-firewall`".into()),
+                    detail: "pflog0 does not exist, so the drops the exeat anchor logs are not copied to the audit log. Blocking still works.".into(),
+                    fix: Some("`sudo exeat setup-firewall` creates pflog0".into()),
                 });
             }
             if snapshot.ip_forwarding || snapshot.ip6_forwarding {
@@ -660,6 +700,7 @@ pub fn collect(state: &Path) -> Snapshot {
         snapshot.pf_anchor_file = report.anchor_file;
         snapshot.pf_inet6_ok = report.iface.is_some();
         snapshot.pf_gap = report.gap();
+        snapshot.pflog_present = Some(exeat_daemon::pf::pflog_present());
         if snapshot.apple_present {
             snapshot.bridge = Some(exeat_daemon::pf::live_bridge_check());
         }

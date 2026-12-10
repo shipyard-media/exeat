@@ -67,6 +67,57 @@ public struct Approval: Codable, Equatable, Identifiable {
     }
 }
 
+/// Plain-English notification text for an approval. The daemon's detail
+/// is `METHOD /path host=HOST`; the host is not repeated in the body.
+public enum ApprovalWording {
+    static func parts(_ approval: Approval) -> (method: String, path: String) {
+        let tokens = approval.detail.split(separator: " ").map(String.init)
+        let method = tokens.first ?? ""
+        let path = tokens.count > 1 && tokens[1].hasPrefix("/") ? tokens[1] : ""
+        return (method, path)
+    }
+
+    static func isPush(_ approval: Approval) -> Bool {
+        approval.label.lowercased().hasPrefix("git push") || parts(approval).path.hasSuffix("/git-receive-pack")
+    }
+
+    static func isForce(_ approval: Approval) -> Bool {
+        approval.label.lowercased().contains("--force")
+    }
+
+    public static func title(for approval: Approval) -> String {
+        if isPush(approval) {
+            return isForce(approval) ? "Approve force push?" : "Approve git push?"
+        }
+        let label = approval.label.trimmingCharacters(in: .whitespaces)
+        return label.isEmpty ? "Approve request?" : "Approve \(label)?"
+    }
+
+    /// `<agent> in <sandbox> wants to push to <host>/<repo>`.
+    public static func body(for approval: Approval, agent: String?) -> String {
+        let who = agent.flatMap { $0.isEmpty ? nil : $0 } ?? "The agent"
+        let sandbox = approval.sandboxId.flatMap { $0.isEmpty ? nil : $0 } ?? "its sandbox"
+        let host = approval.host ?? ""
+        let (method, path) = parts(approval)
+        if isPush(approval) {
+            var repo = path
+            if repo.hasSuffix("/git-receive-pack") {
+                repo = String(repo.dropLast("/git-receive-pack".count))
+            }
+            while repo.hasPrefix("/") { repo.removeFirst() }
+            if repo.hasSuffix(".git") { repo = String(repo.dropLast(4)) }
+            let target = [host, repo].filter { !$0.isEmpty }.joined(separator: "/")
+            let verb = isForce(approval) ? "force-push" : "push"
+            return "\(who) in \(sandbox) wants to \(verb) to \(target.isEmpty ? "a repository" : target)"
+        }
+        let target = host + path
+        if method.isEmpty || target.isEmpty {
+            return "\(who) in \(sandbox) is waiting for your approval"
+        }
+        return "\(who) in \(sandbox) wants to send \(method) to \(target)"
+    }
+}
+
 public enum ApprovalList {
     /// Pending approvals stay. Any other state, including `expired`, drops the card.
     public static func apply(_ approval: Approval, to approvals: inout [Approval]) {

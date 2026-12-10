@@ -68,8 +68,10 @@ enum ApprovalNotifier {
             return
         }
         let content = UNMutableNotificationContent()
-        content.title = approval.label
-        content.body = approval.host.map { "\($0) · \(approval.detail)" } ?? approval.detail
+        let agent = NotificationBridge.shared.model?.sessions
+            .first { $0.id == approval.sandboxId }?.agent
+        content.title = ApprovalWording.title(for: approval)
+        content.body = ApprovalWording.body(for: approval, agent: agent)
         content.categoryIdentifier = categoryIdentifier
         content.userInfo = ["id": approval.id]
         content.sound = .default

@@ -855,6 +855,45 @@ mod tests {
         assert_eq!(parse_pflog_line("tcpdump: listening on pflog0"), None);
     }
 
+    /// macOS 27.2.1 ships tcpdump 4.99.1 (Apple version 161). Its pflog
+    /// printer, read from the strings in /usr/sbin/tcpdump, writes
+    /// `rule %u.%s.%u/` + `0(match)` + `: %s %s on ` + ifname + `: ` when
+    /// `-e` is given, then the IPv4 or IPv6 packet. A ruleset-less header
+    /// is `rule %u/`. Some builds put the protocol (`IP`, `IP6`) first.
+    #[test]
+    fn pflog_lines_in_the_macos_27_tcpdump_format() {
+        let gateway = "13:01:22.418903 rule 0.exeat.1/0(match): block in on bridge100: 192.168.220.3.49152 > 192.168.220.1.18081: Flags [S], seq 3735928559, win 64240, options [mss 1460,sackOK,TS val 1 ecr 0,nop,wscale 7], length 0";
+        assert_eq!(
+            parse_pflog_line(gateway),
+            Some(Dropped {
+                src: "192.168.220.3".into(),
+                dst: "192.168.220.1".into(),
+                port: "18081".into()
+            })
+        );
+        let with_proto = "13:01:22.418903 rule 0.exeat.1/0(match): block in on bridge100: IP 192.168.220.3.49153 > 192.168.220.1.5000: Flags [S], seq 1, length 0";
+        assert_eq!(parse_pflog_line(with_proto).unwrap().port, "5000");
+        let fe80 = "13:01:23.001200 rule 0.exeat.3/0(match): block in on bridge100: IP6 fe80::a8b1:2ff:fe3c:4d5e.49154 > fe80::1c:42ff:fe00:6401.18081: Flags [S], seq 1, win 64800, length 0";
+        assert_eq!(
+            parse_pflog_line(fe80),
+            Some(Dropped {
+                src: "fe80::a8b1:2ff:fe3c:4d5e".into(),
+                dst: "fe80::1c:42ff:fe00:6401".into(),
+                port: "18081".into()
+            })
+        );
+        let out = "13:01:24.000001 rule 0.exeat.4/0(match): block out on bridge100: fe80::1 > ff02::1: ICMP6, router advertisement, length 64";
+        assert_eq!(parse_pflog_line(out).unwrap().dst, "ff02::1");
+        let forward = "13:01:25.5 rule 0.exeat.2/0(match): block in on bridge100: 192.168.220.3.40000 > 1.1.1.1.80: Flags [S], seq 1, length 0";
+        assert_eq!(parse_pflog_line(forward).unwrap().dst, "1.1.1.1");
+        let no_ruleset = "13:01:26.0 rule 7/0(match): block in on bridge100: 192.168.220.3.40001 > 192.168.220.1.80: Flags [S], seq 1, length 0";
+        assert_eq!(parse_pflog_line(no_ruleset).unwrap().port, "80");
+        assert_eq!(
+            parse_pflog_line("tcpdump: pflog0: No such device exists"),
+            None
+        );
+    }
+
     #[test]
     fn followers_are_root_commands_with_absolute_paths() {
         assert_eq!(drop_source_argv(DropSource::Pflog)[0], "/usr/sbin/tcpdump");

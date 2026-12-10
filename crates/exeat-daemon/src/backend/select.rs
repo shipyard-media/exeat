@@ -1,7 +1,7 @@
 //! Which container engine the daemon uses.
 //!
 //! On macOS 26 or later, Apple silicon, with `container` installed and
-//! `container system status` succeeding, Apple container is the default.
+//! its API server answering, Apple container is the default.
 //! Docker is the default on Linux and the fallback everywhere else.
 
 use anyhow::{anyhow, Result};
@@ -79,7 +79,7 @@ pub fn choose(explicit: Option<&str>, facts: &Facts) -> Result<Choice> {
     if facts.apple_ready() {
         return Ok(Choice {
             backend: ChosenBackend::Apple,
-            reason: "macOS 26+ on Apple silicon, `container system status` succeeded, and the pf anchor is active".into(),
+            reason: "macOS 26+ on Apple silicon, the container service answers, and the pf anchor is active".into(),
         });
     }
     if facts.docker_ok {
@@ -124,7 +124,7 @@ impl Facts {
             return "the container CLI is not on PATH".into();
         }
         if !self.apple_status_ok {
-            return "`container system status` failed; run `container system start`".into();
+            return "the container API server did not answer (`container system status` and `container list` failed); run `container system start`".into();
         }
         if !self.pf_anchor_ok {
             return "the pf anchor is not active; run `sudo exeat setup-firewall`".into();
@@ -134,21 +134,15 @@ impl Facts {
 }
 
 pub fn current_facts() -> Facts {
-    let apple_cli = std::process::Command::new("container")
+    let bin = crate::backend::apple::container_bin();
+    let apple_cli = std::process::Command::new(&bin)
         .arg("--version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .map(|status| status.success())
         .unwrap_or(false);
-    let apple_status_ok = apple_cli
-        && std::process::Command::new("container")
-            .args(["system", "status"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false);
+    let apple_status_ok = apple_cli && apple_service_ok(&bin);
     let docker_ok = std::process::Command::new("docker")
         .arg("info")
         .stdout(std::process::Stdio::null())
@@ -176,6 +170,28 @@ pub fn current_facts() -> Facts {
         docker_ok,
         pf_anchor_ok: cfg!(target_os = "macos") && crate::pf::anchor_active(),
     }
+}
+
+/// The user's container API server answers. `container system status`
+/// first asks launchd about the apiserver in the caller's session domain:
+/// `gui/<uid>` from a login session, but `user/<uid>` from a process whose
+/// launchd session is Background, which a daemonized tmux server is. The
+/// apiserver is registered only in `gui/<uid>`, so from tmux `status` says
+/// "unregistered" and exits 1 while every other command still reaches the
+/// server over XPC. `container list --all --quiet` talks to the server
+/// itself, so it is the fallback that decides.
+pub fn apple_service_ok(bin: impl AsRef<std::ffi::OsStr>) -> bool {
+    let quiet = |args: &[&str]| {
+        std::process::Command::new(bin.as_ref())
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    };
+    quiet(&["system", "status"]) || quiet(&["list", "--all", "--quiet"])
 }
 
 fn macos_product_major() -> u32 {
@@ -224,7 +240,7 @@ mod tests {
     fn macos_prefers_apple_container_when_it_is_up() {
         let choice = choose(None, &mac()).unwrap();
         assert_eq!(choice.backend, ChosenBackend::Apple);
-        assert!(choice.reason.contains("container system status"));
+        assert!(choice.reason.contains("container service answers"));
     }
 
     #[test]
