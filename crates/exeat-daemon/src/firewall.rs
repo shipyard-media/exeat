@@ -334,6 +334,43 @@ pub fn parse_drop_line(line: &str) -> Option<(String, String, String)> {
     None
 }
 
+fn follow_pflog(
+    audit: std::sync::Arc<crate::auditlog::AuditLog>,
+    session: String,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let Ok(mut child) = Command::new("sudo")
+        .args(["-n", "tcpdump", "-n", "-l", "-i", "pflog0"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return;
+    };
+    let reader = std::io::BufReader::new(stdout);
+    for line in std::io::BufRead::lines(reader) {
+        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let Ok(line) = line else { break };
+        if let Some((src, dst, port)) = parse_pflog_line(&line) {
+            let mut event = exeat_core::AuditEvent::new(
+                &session,
+                "deny",
+                format!("firewall dropped {src} -> {dst}:{port}"),
+                "firewall",
+            );
+            event.host = Some(dst);
+            audit.record(&event);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn field(line: &str, key: &str) -> Option<String> {
     let rest = line.split(key).nth(1)?;
     Some(
@@ -345,11 +382,37 @@ fn field(line: &str, key: &str) -> Option<String> {
     )
 }
 
+pub fn parse_pflog_line(line: &str) -> Option<(String, String, String)> {
+    let arrow = line.split(" > ").nth(1)?;
+    let dst = arrow.split(':').next()?.trim();
+    let src = line.split(" > ").next()?.split_whitespace().last()?.trim();
+    let (dst_host, dst_port) = split_host_port(dst)?;
+    let (src_host, _) = split_host_port(src).unwrap_or((src.to_string(), "-".into()));
+    Some((src_host, dst_host, dst_port))
+}
+
+fn split_host_port(addr: &str) -> Option<(String, String)> {
+    if let Some(rest) = addr.strip_prefix('[') {
+        let (host, port) = rest.split_once("]:")?;
+        return Some((host.to_string(), port.to_string()));
+    }
+    let (host, port) = addr.rsplit_once('.')?;
+    if port.chars().all(|c| c.is_ascii_digit()) {
+        Some((host.to_string(), port.to_string()))
+    } else {
+        None
+    }
+}
+
 pub fn spawn_drop_audit(
     audit: std::sync::Arc<crate::auditlog::AuditLog>,
     session: String,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
+    let audit_pf = std::sync::Arc::clone(&audit);
+    let session_pf = session.clone();
+    let shutdown_pf = std::sync::Arc::clone(&shutdown);
+    std::thread::spawn(move || follow_pflog(audit_pf, session_pf, shutdown_pf));
     std::thread::spawn(move || {
         let mut command = Command::new("dmesg");
         command.args(["-W"]);
@@ -664,6 +727,15 @@ mod tests {
         assert_eq!(
             parse_drop_line(line),
             Some(("192.168.220.2".into(), "1.1.1.1".into(), "443".into()))
+        );
+        let pf = "rule 1/0(match): block in on bridge100: 192.168.220.2.40000 > 192.168.220.1.18081: Flags [S]";
+        assert_eq!(
+            super::parse_pflog_line(pf),
+            Some((
+                "192.168.220.2".into(),
+                "192.168.220.1".into(),
+                "18081".into()
+            ))
         );
     }
 }
