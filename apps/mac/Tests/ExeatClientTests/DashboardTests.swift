@@ -332,15 +332,81 @@ final class StateTests: XCTestCase {
         XCTAssertEqual(snapshot.protection(for: first).awaiting, 1)
     }
 
-    func testTodaySentence() {
-        XCTAssertEqual(TodaySummary(.zero).sentence, "Nothing yet today. Start an agent and exeat will keep count.")
-        let one = TodaySummary(Tally(allowed: 1, blocked: 0, sessions: 1))
-        XCTAssertEqual(one.sentence, "Today exeat ran 1 session, let 1 request through, and blocked 0.")
-        let busy = TodaySummary(Tally(allowed: 212, blocked: 9, keysInjected: 180, pushesApproved: 2, pushesDenied: 1, sessions: 4))
+    func testTodayHeadline() {
+        let none = TodaySummary(.zero)
+        XCTAssertEqual(none.headline, "No agents ran today.")
+        XCTAssertNil(none.outcome)
+        XCTAssertTrue(none.isEmpty)
+
+        let one = TodaySummary(Tally(allowed: 3, sessions: 1, secondsRunning: 420))
+        XCTAssertEqual(one.headline, "1 agent ran for 7m.")
+        XCTAssertEqual(one.outcome, "Nothing escaped.")
+
+        let two = TodaySummary(Tally(allowed: 212, blocked: 14, keysInjected: 180, sessions: 2, secondsRunning: 6120))
+        XCTAssertEqual(two.headline, "2 agents ran for 1h 42m.")
+        XCTAssertEqual(two.outcome, "Blocked 14 requests. Nothing escaped.")
+        XCTAssertEqual(TodaySummary(Tally(blocked: 1, sessions: 1, secondsRunning: 42)).outcome, "Blocked 1 request. Nothing escaped.")
+
+        // Started before midnight and still running: it ran today.
+        let carried = TodaySummary(Tally(secondsRunning: 600), runningNow: 1)
+        XCTAssertEqual(carried.headline, "1 agent ran for 10m.")
+        // An older daemon with no running time.
+        XCTAssertEqual(TodaySummary(Tally(sessions: 3)).headline, "3 agents ran.")
+    }
+
+    func testRunTimeAndLogLine() {
+        XCTAssertEqual(RunTime.short(0), "0s")
+        XCTAssertEqual(RunTime.short(42), "42s")
+        XCTAssertEqual(RunTime.short(420), "7m")
+        XCTAssertEqual(RunTime.short(3599), "59m")
+        XCTAssertEqual(RunTime.short(6120), "1h 42m")
+        XCTAssertEqual(RunTime.short(10800), "3h")
+        XCTAssertEqual(RunTime.short(-5), "0s")
+
+        XCTAssertEqual(LogLine.display("\u{1B}[32mPASS\u{1B}[0m  all\ttests"), "PASS all tests")
+        XCTAssertEqual(LogLine.display("\u{1B}]0;title\u{07}ok\u{0}"), "ok")
+        XCTAssertNil(LogLine.display("  \u{1B}[2K  "))
+        let long = LogLine.display(String(repeating: "y", count: 400))!
+        XCTAssertEqual(long.count, LogLine.maxCharacters)
+        XCTAssertTrue(long.hasSuffix("…"))
+        let session = SandboxSession(id: "s", containerId: "c", status: "running", exitCode: nil, logPath: "", agent: "claude", lastLine: "\u{1B}[1mEditing\u{1B}[0m stripe.ts")
+        XCTAssertEqual(session.displayLastLine, "Editing stripe.ts")
+    }
+
+    func testStartPanelWording() {
+        var form = StartRunForm()
+        XCTAssertEqual(form.startButtonTitle, "Start Claude")
+        form.projectPath = "/Users/me/dev/acme-web"
+        XCTAssertEqual(form.startButtonTitle, "Start Claude in acme-web")
+        form.agent = .codex
+        XCTAssertEqual(form.startButtonTitle, "Start Codex in acme-web")
+        form.agent = .ollama
+        XCTAssertEqual(form.startButtonTitle, "Start Ollama in acme-web")
+        XCTAssertEqual(AgentChoice.allCases.map(\.tileSubtitle), ["Claude Code", "OpenAI CLI", "Local model"])
+        XCTAssertEqual(AgentChoice.allCases.map(\.badgeLetter), ["C", "X", "O"])
         XCTAssertEqual(
-            busy.sentence,
-            "Today exeat ran 4 sessions, let 212 requests through, and blocked 9. Your keys were added 180 times and never entered a sandbox. You approved 2 of 3 pushes."
+            [MenuBarState.idle, .running(agents: 2), .needsYou(pending: 1), .disconnected].map(\.pillText),
+            ["Ready", "2 running", "1 pending", "Not running"]
         )
+    }
+
+    func testPaletteContrast() {
+        let p = ExeatPalette.self
+        for mode in [\PaletteColor.light, \PaletteColor.dark] {
+            // Text on the accent fill (primary buttons, the badge count).
+            XCTAssertGreaterThanOrEqual(RGBA.contrast(p.onAccent[keyPath: mode], p.accent[keyPath: mode]), 4.5)
+            // Orange text on the window and on cards.
+            XCTAssertGreaterThanOrEqual(RGBA.contrast(p.accentText[keyPath: mode], p.surface[keyPath: mode]), 4.5)
+            XCTAssertGreaterThanOrEqual(RGBA.contrast(p.accentText[keyPath: mode], p.card[keyPath: mode]), 4.5)
+            XCTAssertGreaterThanOrEqual(RGBA.contrast(p.green[keyPath: mode], p.card[keyPath: mode]), 4.5)
+            XCTAssertGreaterThanOrEqual(RGBA.contrast(p.red[keyPath: mode], p.card[keyPath: mode]), 4.5)
+        }
+        // Why the button text is dark: white on #FF5700 falls short.
+        XCTAssertLessThan(RGBA.contrast(RGBA(hex: 0xFFFFFF), p.accent.light), 4.5)
+        XCTAssertEqual(RGBA.contrast(RGBA(hex: 0x000000), RGBA(hex: 0xFFFFFF)), 21, accuracy: 0.01)
+        for agent in AgentChoice.allCases {
+            XCTAssertGreaterThanOrEqual(RGBA.contrast(RGBA(hex: 0xFFFFFF), p.badge(agent)), 4.5, "\(agent)")
+        }
     }
 
     func testElapsedAndCountdown() {

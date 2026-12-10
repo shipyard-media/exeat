@@ -43,7 +43,7 @@ public enum ExeatFixtures {
     """
 
     public static let sessionsRunning = """
-    {"sessions":[{"id":"sbx_7f3a","container_id":"exeat-sbx_7f3a","status":"running","log_path":"/Users/me/.exeat/sbx_7f3a.log","agent":"claude","started":"2026-12-10T17:12:03Z","project":"/Users/me/code/weather-app","backend":"apple"},{"id":"sbx_91c0","container_id":"exeat-sbx_91c0","status":"running","log_path":"/Users/me/.exeat/sbx_91c0.log","agent":"claude","started":"2026-12-10T17:24:40Z","project":"/Users/me/code/billing-api","backend":"apple"}]}
+    {"sessions":[{"id":"sbx_7f3a","container_id":"exeat-sbx_7f3a","status":"running","log_path":"/Users/me/.exeat/sbx_7f3a.log","agent":"claude","started":"2026-12-10T17:12:03Z","project":"/Users/me/code/weather-app","backend":"apple","last_line":"Running swift test: 18 of 24 passed"},{"id":"sbx_91c0","container_id":"exeat-sbx_91c0","status":"running","log_path":"/Users/me/.exeat/sbx_91c0.log","agent":"claude","started":"2026-12-10T17:24:40Z","project":"/Users/me/code/billing-api","backend":"apple","last_line":"Editing Sources/Billing/WebhookHandler.swift"}]}
     """
 
     public static let sessionsFinished = """
@@ -76,11 +76,11 @@ public enum ExeatFixtures {
     """
 
     public static let statsLive = """
-    {"since":"2026-12-10T08:00:00Z","totals":{"allowed":212,"blocked":9,"keys_injected":180,"pending_approvals":1,"pushes_approved":2,"pushes_denied":1,"approvals_approved":2,"approvals_denied":1,"sessions":4},"by_session":{"sbx_7f3a":{"allowed":131,"blocked":7,"keys_injected":109,"pending_approvals":1,"sessions":1},"sbx_91c0":{"allowed":18,"blocked":0,"keys_injected":16,"sessions":1}}}
+    {"since":"2026-12-10T08:00:00Z","totals":{"allowed":212,"blocked":9,"keys_injected":180,"pending_approvals":1,"pushes_approved":2,"pushes_denied":1,"approvals_approved":2,"approvals_denied":1,"sessions":2,"seconds_running":6120},"by_session":{"sbx_7f3a":{"allowed":131,"blocked":7,"keys_injected":109,"pending_approvals":1,"sessions":1,"seconds_running":1077},"sbx_91c0":{"allowed":18,"blocked":0,"keys_injected":16,"sessions":1,"seconds_running":320}}}
     """
 
     public static let statsFinished = """
-    {"since":"2026-12-10T08:00:00Z","totals":{"allowed":486,"blocked":14,"keys_injected":401,"pending_approvals":0,"pushes_approved":3,"pushes_denied":1,"approvals_approved":3,"approvals_denied":1,"sessions":5},"by_session":{}}
+    {"since":"2026-12-10T08:00:00Z","totals":{"allowed":486,"blocked":14,"keys_injected":401,"pending_approvals":0,"pushes_approved":3,"pushes_denied":1,"approvals_approved":3,"approvals_denied":1,"sessions":2,"seconds_running":6120},"by_session":{}}
     """
 
     public static let statsEmpty = """

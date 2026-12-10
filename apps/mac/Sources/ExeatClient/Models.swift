@@ -268,6 +268,8 @@ public struct SandboxSession: Codable, Equatable, Identifiable {
     public var model: String?
     public var backend: String?
     public var stopRequested: Bool?
+    /// The latest line the sandbox printed, cleaned by the daemon.
+    public var lastLine: String?
 
     enum CodingKeys: String, CodingKey {
         case id, status, agent, started, project, model, backend
@@ -275,6 +277,7 @@ public struct SandboxSession: Codable, Equatable, Identifiable {
         case exitCode = "exit_code"
         case logPath = "log_path"
         case stopRequested = "stop_requested"
+        case lastLine = "last_line"
     }
 
     public init(
@@ -288,7 +291,8 @@ public struct SandboxSession: Codable, Equatable, Identifiable {
         project: String? = nil,
         model: String? = nil,
         backend: String? = nil,
-        stopRequested: Bool? = nil
+        stopRequested: Bool? = nil,
+        lastLine: String? = nil
     ) {
         self.id = id
         self.containerId = containerId
@@ -301,6 +305,12 @@ public struct SandboxSession: Codable, Equatable, Identifiable {
         self.model = model
         self.backend = backend
         self.stopRequested = stopRequested
+        self.lastLine = lastLine
+    }
+
+    /// `lastLine` made safe to draw on one line, or nil.
+    public var displayLastLine: String? {
+        lastLine.flatMap(LogLine.display)
     }
 
     public var isRunning: Bool { status == "running" }

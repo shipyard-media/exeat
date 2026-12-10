@@ -57,6 +57,16 @@ public enum MenuBarState: Equatable {
         }
     }
 
+    /// The header pill: `Ready`, `2 running`, `1 pending`, `Not running`.
+    public var pillText: String {
+        switch self {
+        case .disconnected: return "Not running"
+        case .idle: return "Ready"
+        case .running(let agents): return "\(agents) running"
+        case .needsYou(let pending): return "\(pending) pending"
+        }
+    }
+
     /// The header's one-line status.
     public var headline: String {
         switch self {
@@ -123,47 +133,101 @@ public struct TodaySummary: Equatable {
     public var keysInjected: Int
     public var pushesApproved: Int
     public var pushesDenied: Int
+    public var secondsRunning: Int
+    /// Sandboxes running now. One that started before midnight is not in
+    /// `sessions` but did run today.
+    public var runningNow: Int
 
-    public init(_ tally: Tally) {
+    public init(_ tally: Tally, runningNow: Int = 0) {
         sessions = tally.sessions
         allowed = tally.allowed
         blocked = tally.blocked
         keysInjected = tally.keysInjected
         pushesApproved = tally.pushesApproved
         pushesDenied = tally.pushesDenied
+        secondsRunning = tally.secondsRunning
+        self.runningNow = runningNow
+    }
+
+    /// Agents that ran today.
+    public var agents: Int { max(sessions, runningNow) }
+
+    /// `2 agents ran for 1h 42m.` or `No agents ran today.`
+    public var headline: String {
+        guard agents > 0 else { return "No agents ran today." }
+        let who = Plural.count(agents, "agent")
+        if secondsRunning > 0 {
+            return "\(who) ran for \(RunTime.short(secondsRunning))."
+        }
+        return agents == 1 ? "1 agent ran." : "\(who) ran."
+    }
+
+    /// What happened at the edge, from the counts. exeat lets a request out
+    /// only when the policy allows it or you approved it, so "Nothing
+    /// escaped" holds whenever anything ran; with blocks, they come first.
+    public var outcome: String? {
+        guard agents > 0 || allowed > 0 || blocked > 0 else { return nil }
+        if blocked > 0 {
+            return "Blocked \(Plural.count(blocked, "request")). Nothing escaped."
+        }
+        return "Nothing escaped."
     }
 
     public var isEmpty: Bool {
         sessions == 0 && allowed == 0 && blocked == 0 && keysInjected == 0 && pushesApproved == 0 && pushesDenied == 0
     }
 
-    /// One sentence for the top of the summary.
-    public var sentence: String {
-        if isEmpty {
-            return "Nothing yet today. Start an agent and exeat will keep count."
-        }
-        var parts = [String]()
-        parts.append("ran \(Plural.count(sessions, "session"))")
-        parts.append("let \(Plural.count(allowed, "request")) through")
-        parts.append("blocked \(blocked.formatted(.number))")
-        var sentence = "Today exeat " + list(parts)
-        if keysInjected > 0 {
-            sentence += ". Your keys were added \(Plural.count(keysInjected, "time")) and never entered a sandbox"
-        }
-        let pushes = pushesApproved + pushesDenied
-        if pushes > 0 {
-            sentence += ". You approved \(pushesApproved) of \(Plural.count(pushes, "push", "pushes"))"
-        }
-        return sentence + "."
-    }
-
-    private func list(_ parts: [String]) -> String {
-        guard parts.count > 1 else { return parts.first ?? "" }
-        return parts.dropLast().joined(separator: ", ") + ", and " + parts.last!
-    }
 }
 
 // MARK: - Time
+
+public enum RunTime {
+    /// `42s`, `7m`, `1h 42m`, `3h`.
+    public static func short(_ seconds: Int) -> String {
+        let total = max(0, seconds)
+        if total < 60 { return "\(total)s" }
+        if total < 3600 { return "\(total / 60)m" }
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        return minutes == 0 ? "\(hours)h" : "\(hours)h \(minutes)m"
+    }
+}
+
+/// A sandbox output line, ready for one line of UI.
+public enum LogLine {
+    public static let maxCharacters = 200
+
+    /// Strip escape sequences and control characters the daemon may have
+    /// missed (an older daemon), collapse whitespace, and cap the length.
+    /// Nil when nothing visible is left.
+    public static func display(_ raw: String) -> String? {
+        var out = ""
+        var scalars = raw.unicodeScalars.makeIterator()
+        while let scalar = scalars.next() {
+            if scalar == "\u{1B}" {
+                // ESC [ … final byte, ESC ] … BEL, or ESC x.
+                guard let next = scalars.next() else { break }
+                if next == "[" {
+                    while let c = scalars.next(), !(0x40...0x7E).contains(c.value) {}
+                } else if next == "]" {
+                    while let c = scalars.next(), c != "\u{07}" {}
+                }
+                continue
+            }
+            if scalar == "\t" || scalar == "\n" || scalar == "\r" {
+                out.unicodeScalars.append(" ")
+            } else if !CharacterSet.controlCharacters.contains(scalar) {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        let collapsed = out.split(whereSeparator: { $0 == " " }).joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+        if collapsed.count > maxCharacters {
+            return String(collapsed.prefix(maxCharacters - 1)) + "…"
+        }
+        return collapsed
+    }
+}
 
 public enum Elapsed {
     /// `0:42`, `12:05`, `1:02:03`.
@@ -390,7 +454,7 @@ public struct AppSnapshot: Equatable {
     }
 
     public var today: TodaySummary {
-        TodaySummary(stats?.totals ?? .zero)
+        TodaySummary(stats?.totals ?? .zero, runningNow: running.count)
     }
 
     /// No agent ever ran today and none runs now: lead with the pitch.

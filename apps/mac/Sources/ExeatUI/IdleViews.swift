@@ -297,7 +297,7 @@ public struct TodaySummaryView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             SectionTitle(title: "What exeat did today", systemImage: "calendar")
-            Text(summary.sentence)
+            Text(summary.headline)
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
             if !summary.isEmpty {

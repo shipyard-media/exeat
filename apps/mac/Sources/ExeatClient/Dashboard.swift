@@ -14,9 +14,12 @@ public struct Tally: Codable, Equatable {
     public var approvalsApproved: Int
     public var approvalsDenied: Int
     public var sessions: Int
+    /// Seconds sandboxes ran since `since`.
+    public var secondsRunning: Int
 
     enum CodingKeys: String, CodingKey {
         case allowed, blocked, sessions
+        case secondsRunning = "seconds_running"
         case keysInjected = "keys_injected"
         case pendingApprovals = "pending_approvals"
         case pushesApproved = "pushes_approved"
@@ -36,7 +39,8 @@ public struct Tally: Codable, Equatable {
         pushesDenied: Int = 0,
         approvalsApproved: Int = 0,
         approvalsDenied: Int = 0,
-        sessions: Int = 0
+        sessions: Int = 0,
+        secondsRunning: Int = 0
     ) {
         self.allowed = allowed
         self.blocked = blocked
@@ -47,6 +51,7 @@ public struct Tally: Codable, Equatable {
         self.approvalsApproved = approvalsApproved
         self.approvalsDenied = approvalsDenied
         self.sessions = sessions
+        self.secondsRunning = secondsRunning
     }
 
     public init(from decoder: Decoder) throws {
@@ -63,6 +68,7 @@ public struct Tally: Codable, Equatable {
         approvalsApproved = try int(.approvalsApproved)
         approvalsDenied = try int(.approvalsDenied)
         sessions = try int(.sessions)
+        secondsRunning = try int(.secondsRunning)
     }
 }
 
@@ -316,6 +322,33 @@ public enum AgentChoice: String, CaseIterable, Identifiable, Equatable {
 
     public var needsModel: Bool { self == .ollama }
 
+    /// The tile and button name: `Claude`, `Codex`, `Ollama`.
+    public var shortName: String {
+        switch self {
+        case .claude: return "Claude"
+        case .codex: return "Codex"
+        case .ollama: return "Ollama"
+        }
+    }
+
+    /// One line under the tile name.
+    public var tileSubtitle: String {
+        switch self {
+        case .claude: return "Claude Code"
+        case .codex: return "OpenAI CLI"
+        case .ollama: return "Local model"
+        }
+    }
+
+    /// The letter in the tile badge.
+    public var badgeLetter: String {
+        switch self {
+        case .claude: return "C"
+        case .codex: return "X"
+        case .ollama: return "O"
+        }
+    }
+
     /// Arguments before the task, as the shipped policies declare them:
     /// `claude -p "task"`, `codex exec "task"`, `codex --oss exec "task"`.
     public var promptArgs: [String] {
@@ -432,6 +465,12 @@ public struct StartRunForm: Equatable {
             return "The running daemon's policy has no \(agent.title) profile."
         }
         return nil
+    }
+
+    /// The primary button: `Start Claude in acme-web`, following the
+    /// selected agent and folder.
+    public var startButtonTitle: String {
+        folderName.isEmpty ? "Start \(agent.shortName)" : "Start \(agent.shortName) in \(folderName)"
     }
 
     public var request: StartRunRequest {
