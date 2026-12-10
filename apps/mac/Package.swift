@@ -17,7 +17,10 @@ var package = Package(
 
 #if os(macOS)
 package.platforms = [.macOS(.v14)]
-package.products.append(.executable(name: "ExeatApp", targets: ["ExeatApp"]))
+package.products.append(contentsOf: [
+    .executable(name: "ExeatApp", targets: ["ExeatApp"]),
+    .executable(name: "ExeatSnapshots", targets: ["ExeatSnapshots"]),
+])
 package.targets.append(contentsOf: [
     .target(
         name: "CExeat",
@@ -35,7 +38,8 @@ package.targets.append(contentsOf: [
         name: "ExeatFFI",
         dependencies: ["CExeat"]
     ),
-    // SwiftUI views for the menu bar window. No Rust here.
+    // SwiftUI views shared by the app and the snapshot tool. No Rust here,
+    // so ExeatSnapshots builds without dist/libexeat_ffi.a.
     .target(
         name: "ExeatUI",
         dependencies: ["ExeatClient"]
@@ -46,6 +50,12 @@ package.targets.append(contentsOf: [
         resources: [
             .copy("Resources"),
         ]
+    ),
+    // `swift run -c release ExeatSnapshots <dir>` writes every popover state
+    // as light and dark @2x PNGs. scripts/app-screenshots.sh wraps it.
+    .executableTarget(
+        name: "ExeatSnapshots",
+        dependencies: ["ExeatClient", "ExeatUI"]
     ),
 ])
 #endif
