@@ -220,13 +220,28 @@ fn decide(
     }
 }
 
+/// A session record as the API shows it, with `last_line`: the latest
+/// line the sandbox printed, read from the end of its log and cleaned.
+fn session_json(record: &SandboxRecord, secrets: &[String]) -> serde_json::Value {
+    let mut value = serde_json::to_value(record).unwrap_or_else(|_| json!({}));
+    if let Some(line) = crate::logtail::last_line(std::path::Path::new(&record.log_path), secrets) {
+        value["last_line"] = json!(line);
+    }
+    value
+}
+
 fn list_sessions(ctx: &Shared) -> crate::httpx::HttpResponse {
-    let sessions: Vec<_> = ctx
+    let records: Vec<SandboxRecord> = ctx
         .sandboxes
         .lock()
         .expect("sandboxes")
         .values()
         .cloned()
+        .collect();
+    let secrets = ctx.secrets.needles();
+    let sessions: Vec<_> = records
+        .iter()
+        .map(|record| session_json(record, &secrets))
         .collect();
     json_response(200, &json!({"sessions": sessions}).to_string())
 }
@@ -914,10 +929,11 @@ fn audit_session(ctx: &Shared, record: &SandboxRecord, decision: &str, reason: S
 
 fn session_status(ctx: &Shared, path: &str) -> crate::httpx::HttpResponse {
     let id = path.trim_start_matches("/v1/sessions/").trim_matches('/');
-    match ctx.sandboxes.lock().expect("sandboxes").get(id) {
+    let record = ctx.sandboxes.lock().expect("sandboxes").get(id).cloned();
+    match record {
         Some(record) => json_response(
             200,
-            &serde_json::to_string(record).unwrap_or_else(|_| "{}".into()),
+            &session_json(&record, &ctx.secrets.needles()).to_string(),
         ),
         None => json_response(404, &json!({"error":"no such session"}).to_string()),
     }

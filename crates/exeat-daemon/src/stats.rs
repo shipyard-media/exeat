@@ -24,6 +24,10 @@ pub struct Tally {
     pub approvals_denied: u64,
     /// Sandboxes started.
     pub sessions: u64,
+    /// Time sandboxes ran at or after `since`, in seconds. A sandbox still
+    /// running counts up to now; one that started before `since` counts
+    /// from `since`.
+    pub seconds_running: u64,
 }
 
 #[derive(Deserialize)]
@@ -112,6 +116,83 @@ pub fn tally<'a>(lines: impl Iterator<Item = &'a str>, since: DateTime<Utc>) -> 
     stats
 }
 
+#[derive(Deserialize)]
+struct SessionLine<'a> {
+    ts: &'a str,
+    #[serde(default)]
+    sandbox: Option<&'a str>,
+    decision: &'a str,
+    channel: &'a str,
+}
+
+/// Seconds of `[start, end]` that fall at or after `since`.
+fn overlap(start: DateTime<Utc>, end: DateTime<Utc>, since: DateTime<Utc>) -> u64 {
+    let from = start.max(since);
+    if end <= from {
+        return 0;
+    }
+    (end - from).num_seconds().max(0) as u64
+}
+
+/// Add `seconds_running` from the `session` start and exit lines (all of
+/// them, since a sandbox may have started before `since`), plus the
+/// sandboxes running now, counted from their start to `now`. A start with
+/// no exit that is not running now (the daemon stopped under it) is not
+/// counted: its end is unknown.
+pub fn add_running_time<'a>(
+    stats: &mut Stats,
+    lines: impl Iterator<Item = &'a str>,
+    since: DateTime<Utc>,
+    now: DateTime<Utc>,
+    running: &BTreeMap<String, DateTime<Utc>>,
+) {
+    let mut starts: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
+    let add = |stats: &mut Stats, sandbox: &str, seconds: u64| {
+        if seconds == 0 {
+            return;
+        }
+        stats.totals.seconds_running += seconds;
+        stats
+            .by_session
+            .entry(sandbox.to_string())
+            .or_default()
+            .seconds_running += seconds;
+    };
+    for raw in lines {
+        if !raw.contains("\"session\"") {
+            continue;
+        }
+        let Ok(line) = serde_json::from_str::<SessionLine>(raw) else {
+            continue;
+        };
+        let Some(sandbox) = line.sandbox.filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if line.channel != "session" {
+            continue;
+        }
+        let Ok(ts) = DateTime::parse_from_rfc3339(line.ts) else {
+            continue;
+        };
+        let ts = ts.with_timezone(&Utc);
+        match line.decision {
+            "start" => {
+                starts.insert(sandbox.to_string(), ts);
+            }
+            "exit" => {
+                if let Some(start) = starts.remove(sandbox) {
+                    add(stats, sandbox, overlap(start, ts, since));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (sandbox, started) in running {
+        let start = starts.remove(sandbox).unwrap_or(*started);
+        add(stats, sandbox, overlap(start, now, since));
+    }
+}
+
 /// `today` (local midnight, the default), or an RFC3339 time.
 pub fn parse_since(value: Option<&str>, now: DateTime<Local>) -> Option<DateTime<Utc>> {
     match value.map(percent_decode) {
@@ -168,6 +249,24 @@ pub fn stats_response(ctx: &Shared, request: &HttpRequest) -> HttpResponse {
     let old = std::fs::read_to_string(rotated).unwrap_or_default();
     let current = std::fs::read_to_string(path).unwrap_or_default();
     let mut stats = tally(old.lines().chain(current.lines()), since);
+    let running: BTreeMap<String, DateTime<Utc>> = ctx
+        .sandboxes
+        .lock()
+        .expect("sandboxes")
+        .values()
+        .filter(|record| record.status == "running")
+        .filter_map(|record| {
+            let started = DateTime::parse_from_rfc3339(record.started.as_deref()?).ok()?;
+            Some((record.id.clone(), started.with_timezone(&Utc)))
+        })
+        .collect();
+    add_running_time(
+        &mut stats,
+        old.lines().chain(current.lines()),
+        since,
+        Utc::now(),
+        &running,
+    );
     for approval in ctx.broker.pending() {
         stats.totals.pending_approvals += 1;
         if let Some(sandbox) = approval.sandbox_id.as_deref() {
@@ -222,6 +321,51 @@ mod tests {
         let b = stats.by_session["sbx_b"];
         assert_eq!((b.pushes_denied, b.approvals_denied), (1, 2));
         assert_eq!(stats.since, "2026-12-10T00:00:00Z");
+    }
+
+    #[test]
+    fn running_time_counts_only_what_falls_after_since() {
+        let at = |text: &str| {
+            DateTime::parse_from_rfc3339(text)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let lines = [
+            // Started yesterday, exited at 00:30: 30 minutes today.
+            r#"{"ts":"2026-12-09T23:00:00Z","session":"s","sandbox":"sbx_a","decision":"start","reason":"","channel":"session"}"#,
+            r#"{"ts":"2026-12-10T00:30:00Z","session":"s","sandbox":"sbx_a","decision":"exit","reason":"","channel":"session"}"#,
+            // 09:00 to 10:12: 72 minutes.
+            r#"{"ts":"2026-12-10T09:00:00Z","session":"s","sandbox":"sbx_b","decision":"start","reason":"","channel":"session"}"#,
+            r#"{"ts":"2026-12-10T09:30:00Z","session":"s","sandbox":"sbx_b","decision":"allow","reason":"","channel":"proxy"}"#,
+            r#"{"ts":"2026-12-10T10:12:00Z","session":"s","sandbox":"sbx_b","decision":"exit","reason":"","channel":"session"}"#,
+            // Still running since 11:00; now is 11:10: 10 minutes.
+            r#"{"ts":"2026-12-10T11:00:00Z","session":"s","sandbox":"sbx_c","decision":"start","reason":"","channel":"session"}"#,
+            // Started, never exited, not running: the daemon died. Not counted.
+            r#"{"ts":"2026-12-10T08:00:00Z","session":"s","sandbox":"sbx_d","decision":"start","reason":"","channel":"session"}"#,
+            "not json",
+        ];
+        let since = at("2026-12-10T00:00:00Z");
+        let now = at("2026-12-10T11:10:00Z");
+        let mut running = BTreeMap::new();
+        running.insert("sbx_c".to_string(), at("2026-12-10T11:00:00Z"));
+        // Running with no start line (an older daemon): from its record.
+        running.insert("sbx_e".to_string(), at("2026-12-10T11:05:00Z"));
+        let mut stats = tally(lines.iter().copied(), since);
+        add_running_time(&mut stats, lines.iter().copied(), since, now, &running);
+        assert_eq!(stats.by_session["sbx_a"].seconds_running, 30 * 60);
+        assert_eq!(stats.by_session["sbx_b"].seconds_running, 72 * 60);
+        assert_eq!(stats.by_session["sbx_c"].seconds_running, 10 * 60);
+        assert_eq!(stats.by_session["sbx_e"].seconds_running, 5 * 60);
+        assert_eq!(stats.by_session["sbx_d"].seconds_running, 0);
+        assert_eq!(stats.totals.seconds_running, (30 + 72 + 10 + 5) * 60);
+        assert_eq!(
+            overlap(
+                at("2026-12-09T20:00:00Z"),
+                at("2026-12-09T21:00:00Z"),
+                since
+            ),
+            0
+        );
     }
 
     #[test]

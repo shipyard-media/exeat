@@ -285,6 +285,19 @@ fn the_app_starts_a_run_stops_it_and_counts_it() {
         );
     }
 
+    // The fake backend's log is one echo; the card shows it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let listed = json_body(&get(harness.api, "/v1/sessions"));
+        if listed["sessions"][0]["last_line"] == "working" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no last_line: {listed}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let stats = json_body(&get(harness.api, "/v1/stats?since=today"));
+    assert!(stats["totals"]["seconds_running"].is_u64(), "{stats}");
+
     let stopped = post(harness.api, &format!("/v1/sessions/{id}/stop"), "");
     assert!(stopped.starts_with("HTTP/1.1 200"), "{stopped}");
     assert_eq!(json_body(&stopped)["stop_requested"], true);

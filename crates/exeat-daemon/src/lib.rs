@@ -24,6 +24,7 @@ pub mod firewall;
 pub mod git;
 pub mod harness;
 pub mod httpx;
+pub mod logtail;
 pub mod mock;
 pub mod netmode;
 pub mod pf;

@@ -41,7 +41,9 @@ Running and recently exited sandboxes started by this daemon.
 }
 ```
 
-`started`, `project` (the host folder mounted at `/work`), `model` (an Ollama run), and `backend` are present for sandboxes started by this version. `stop_requested` is `true` once `POST /v1/sessions/{id}/stop` was called.
+`started`, `project` (the host folder mounted at `/work`), `model` (an Ollama run), and `backend` are present for sandboxes started by this version.
+
+`last_line` is the latest line the sandbox printed, for a status line on its card. It is read from the last 4 KiB of the log each time sessions are listed, with terminal escape sequences and control characters removed, the text after the last carriage return kept (so a progress bar shows its final state), known real keys redacted, and at most 200 characters (longer lines end in `…`). It is absent until the sandbox prints something. The log is the sandbox's own output, so treat it as untrusted text. `stop_requested` is `true` once `POST /v1/sessions/{id}/stop` was called.
 
 ## `POST /v1/sessions`
 
@@ -96,10 +98,11 @@ Counts read from the audit log (and its rotated `.1` file) at or after `since`: 
     "pushes_denied": 1,
     "approvals_approved": 2,
     "approvals_denied": 1,
-    "sessions": 3
+    "sessions": 3,
+    "seconds_running": 6120
   },
   "by_session": {
-    "sbx_ab12": { "allowed": 120, "blocked": 4, "keys_injected": 101, "pending_approvals": 1, "pushes_approved": 0, "pushes_denied": 0, "approvals_approved": 0, "approvals_denied": 0, "sessions": 1 }
+    "sbx_ab12": { "allowed": 120, "blocked": 4, "keys_injected": 101, "pending_approvals": 1, "pushes_approved": 0, "pushes_denied": 0, "approvals_approved": 0, "approvals_denied": 0, "sessions": 1, "seconds_running": 840 }
   }
 }
 ```
@@ -108,6 +111,7 @@ Counts read from the audit log (and its rotated `.1` file) at or after `since`: 
 - `blocked`: `deny` lines on the proxy, DNS, firewall, and command channels.
 - `approvals_*`: `approve` and `deny` lines on the `approval` channel. An expired ask is a deny. `pushes_*` are those whose label mentions `push`.
 - `sessions`: `start` lines on the `session` channel.
+- `seconds_running`: how long sandboxes ran at or after `since`, from the `session` start and exit lines. A sandbox still running counts up to now; one that started before `since` counts from `since`. A start with no exit whose sandbox is no longer running (the daemon stopped under it) is not counted.
 - `by_session` is keyed by sandbox id. Lines without a sandbox count only in `totals`.
 
 A bad `since` is `400`.
