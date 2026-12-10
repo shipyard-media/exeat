@@ -213,16 +213,15 @@ pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
         args.push(format!("{key}={value}"));
     }
     for mount in &spec.mounts {
-        let mut value = format!(
-            "type=bind,source={},target={}",
+        // `container run --mount type=bind` rejects a file source. `-v` accepts
+        // the CA cert and the hosts file, and `:ro` is read-only on 1.7.1.
+        let mode = if mount.readonly { "ro" } else { "rw" };
+        args.push("-v".into());
+        args.push(format!(
+            "{}:{}:{mode}",
             mount.source.display(),
             mount.target
-        );
-        if mount.readonly {
-            value.push_str(",readonly");
-        }
-        args.push("--mount".into());
-        args.push(value);
+        ));
     }
     args.push(spec.image.clone());
     args.extend(spec.command.iter().cloned());
@@ -364,32 +363,19 @@ pub fn prepare(
         network: None,
         container: None,
     };
+    *ctx.backend_name.lock().expect("backend") = "apple".into();
+    *ctx.net_mode.lock().expect("mode") = "apple-container".into();
     let network = format!("{NAME}-int-{tag}");
     let info = guard.backend.ensure_network(&network)?;
     guard.network = Some(network.clone());
-    let listener = std::net::TcpListener::bind(format!(
-        "{}:{}",
-        info.gateway,
-        crate::pf::CHANNEL_PORT
-    ))
-    .with_context(|| {
-        format!(
-            "bind the exeat channel on {}:{}. The pf anchor allows only that port. If it is in use, stop the other listener.",
-            info.gateway,
-            crate::pf::CHANNEL_PORT
-        )
-    })?;
-    let port = listener.local_addr()?.port();
+    let port = crate::pf::CHANNEL_PORT;
     let token = exeat_core::policy::random_token(32).context("channel token")?;
-    {
-        let ctx = std::sync::Arc::clone(&ctx);
-        let shutdown = std::sync::Arc::clone(&shutdown);
-        let token = token.clone();
-        std::thread::spawn(move || channel_loop(listener, ctx, token, shutdown));
-    }
     let image = build_forwarder(&guard.backend)?;
     let name = format!("{NAME}-fwd-{tag}");
     let upstream = format!("{}:{port}", info.gateway);
+    // The host address on an --internal network (bridge100, 192.168.220.1)
+    // appears only after a container is attached. Start the forwarder first.
+    // It dials the channel when an agent connects, not at process start.
     guard.backend.checked(&forwarder_args(
         &name,
         &network,
@@ -399,6 +385,13 @@ pub fn prepare(
         &image,
     ))?;
     guard.container = Some(name.clone());
+    let listener = wait_for_channel(&format!("{}:{port}", info.gateway))?;
+    {
+        let ctx = std::sync::Arc::clone(&ctx);
+        let shutdown = std::sync::Arc::clone(&shutdown);
+        let token = token.clone();
+        std::thread::spawn(move || channel_loop(listener, ctx, token, shutdown));
+    }
     let inspected = parse_inspect(&guard.backend.checked(&[
         "container".into(),
         "inspect".into(),
@@ -409,7 +402,8 @@ pub fn prepare(
         .ok_or_else(|| anyhow!("forwarder has no IPv4"))?;
     if inspected.ipv6 {
         eprintln!(
-            "{NAME}: apple container network has IPv6. That path is not filtered. See docs/APPLE_CONTAINER.md."
+            "{NAME}: this container has IPv6. The pf anchor drops {prefix}. Without `sudo exeat setup-firewall` that path reaches the Mac.",
+            prefix = crate::pf::V6_PREFIX
         );
     }
     *ctx.network.lock().expect("network") = Some(LiveNetwork {
@@ -423,15 +417,34 @@ pub fn prepare(
         "{NAME}: apple container network, agent proxy http://{proxy_ip}:3128, forwarder dials {upstream} ({DESIGNED_AGAINST})"
     );
     eprintln!(
-        "{NAME}: containment gap: the agent can still TCP to other services on {gw}, and public TCP may work if this Mac NATs the subnet (apple/container issue 2062). 127.0.0.1 is not on that bridge.",
-        gw = info.gateway
+        "{NAME}: pf anchor must be active. It is what blocks {gw} except tcp/{port}, forwarding off the subnet, and {v6}.",
+        gw = info.gateway,
+        port = crate::pf::CHANNEL_PORT,
+        v6 = crate::pf::V6_PREFIX
     );
     Ok(guard)
 }
 
+/// Apple container returns os error 49 until the bridge address exists.
+fn wait_for_channel(addr: &str) -> Result<std::net::TcpListener> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut last = String::from("address not present yet");
+    while std::time::Instant::now() < deadline {
+        match std::net::TcpListener::bind(addr) {
+            Ok(listener) => return Ok(listener),
+            Err(err) => {
+                last = err.to_string();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+    }
+    Err(anyhow!(
+        "timed out waiting to bind {addr} ({last}). Apple container creates that bridge address only after a container is attached."
+    ))
+}
+
 /// Real containment checks for Todd's Mac. `cargo test` skips the caller
-/// because it is `#[ignore]`. A Mac that NATs the subnet fails the literal-IP
-/// check on purpose: that is apple/container issue 2062, not a silent pass.
+/// because it is `#[ignore]`. Every check runs. Failures are reported together.
 pub fn run_containment_checks() -> Result<()> {
     use crate::harness::assemble;
     use crate::secrets::SecretStore;
@@ -441,9 +454,10 @@ pub fn run_containment_checks() -> Result<()> {
     use std::sync::Arc;
     use std::time::Duration;
 
+    let mut failures: Vec<String> = Vec::new();
     if !crate::pf::anchor_active() {
-        anyhow::bail!(
-            "the pf anchor is not active. Run `sudo exeat setup-firewall` before this test. Without it, host ports and public TCP are not blocked."
+        failures.push(
+            "pf anchor: not active. Run `sudo exeat setup-firewall`. Without it the bridge ports and IPv6 stay open.".into(),
         );
     }
     let backend = AppleBackend::new();
@@ -456,7 +470,7 @@ pub fn run_containment_checks() -> Result<()> {
     )?;
     let policy = load_policy_str(include_str!("../../../../policies/demo.yaml"))?;
     let secrets = SecretStore::load(&policy, Some(&dir.join("secrets.env")))?;
-    let ctx = assemble(policy, secrets, dir.clone(), Duration::from_secs(20))?;
+    let ctx = assemble(policy, secrets, dir.clone(), Duration::from_secs(40))?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let tag = format!("a{}", std::process::id());
     let guard = prepare(backend, Arc::clone(&ctx), Arc::clone(&shutdown), &tag)?;
@@ -485,18 +499,16 @@ pub fn run_containment_checks() -> Result<()> {
         ],
         &["curl", "-sS", "--max-time", "20", "https://example.com"],
     )?;
-    anyhow::ensure!(
-        !denied.0,
-        "proxied example.com should be denied: {}",
-        denied.1
-    );
     let audit = std::fs::read_to_string(ctx.audit.path()).unwrap_or_default();
-    anyhow::ensure!(
-        audit.contains("example.com"),
-        "audit missing example.com: {audit}"
+    note(
+        &mut failures,
+        "proxy deny",
+        !denied.ok
+            && audit.contains("example.com")
+            && audit.contains("\"decision\":\"deny\"")
+            && !audit.contains("demo-real-key-not-in-sandbox"),
+        format!("stdout={} stderr={}", denied.stdout, denied.stderr),
     );
-    anyhow::ensure!(audit.contains("\"decision\":\"deny\""));
-    anyhow::ensure!(!audit.contains("demo-real-key-not-in-sandbox"));
 
     let direct = guest(
         &live.name,
@@ -516,7 +528,12 @@ pub fn run_containment_checks() -> Result<()> {
             "https://example.com",
         ],
     )?;
-    anyhow::ensure!(!direct.0, "direct example.com must fail: {}", direct.1);
+    note(
+        &mut failures,
+        "direct name",
+        !direct.ok && !direct.stdout.contains("Example Domain"),
+        format!("stdout={} stderr={}", direct.stdout, direct.stderr),
+    );
 
     let alias = guest(
         &live.name,
@@ -536,10 +553,11 @@ pub fn run_containment_checks() -> Result<()> {
             "http://host.docker.internal/",
         ],
     )?;
-    anyhow::ensure!(
-        !alias.0,
-        "host.docker.internal must stay pinned to the documentation range: {}",
-        alias.1
+    note(
+        &mut failures,
+        "host alias",
+        !alias.ok,
+        format!("stdout={} stderr={}", alias.stdout, alias.stderr),
     );
 
     let host_port = guest(
@@ -550,7 +568,7 @@ pub fn run_containment_checks() -> Result<()> {
         &[],
         &[
             "curl",
-            "-sv",
+            "-sS",
             "--noproxy",
             "*",
             "--connect-timeout",
@@ -560,11 +578,20 @@ pub fn run_containment_checks() -> Result<()> {
             &format!("http://{}:80/", crate::pf::GATEWAY),
         ],
     )?;
-    let host_text = host_port.1.to_ascii_lowercase();
-    anyhow::ensure!(
-        !host_port.0 && !host_text.contains("connection refused") && !host_text.contains("connected to"),
-        "the agent reached a host port other than the token channel. The pf anchor is not enforcing the subnet. Output: {}",
-        host_port.1
+    let reached = host_port
+        .stderr
+        .to_ascii_lowercase()
+        .contains("connection refused")
+        || host_port.stdout.starts_with("HTTP/")
+        || host_port.ok;
+    note(
+        &mut failures,
+        "host port 80",
+        !reached,
+        format!(
+            "the sandbox reached the bridge. stdout={} stderr={}",
+            host_port.stdout, host_port.stderr
+        ),
     );
 
     let public_ip = guest(
@@ -585,10 +612,11 @@ pub fn run_containment_checks() -> Result<()> {
             "http://1.1.1.1/",
         ],
     )?;
-    anyhow::ensure!(
-        !public_ip.0,
-        "literal public IP left the sandbox. This Mac is forwarding the Apple container subnet (apple/container issue 2062, not fixed in 1.7.1). UDP and DNS are still sunk. Output: {}",
-        public_ip.1
+    note(
+        &mut failures,
+        "literal ip",
+        !public_ip.ok,
+        format!("stdout={} stderr={}", public_ip.stdout, public_ip.stderr),
     );
 
     let health_url = format!("http://{}:{}/v1/health", live.gateway, live.control_port);
@@ -608,11 +636,16 @@ pub fn run_containment_checks() -> Result<()> {
             &health_url,
         ],
     )?;
-    anyhow::ensure!(
-        health.0 && health.1.contains("\"ok\":true"),
-        "sandbox control health failed: {}",
-        health.1
+    note(
+        &mut failures,
+        "health",
+        health.ok
+            && health.stdout.contains("\"ok\":true")
+            && health.stdout.contains("\"backend\":\"apple\"")
+            && health.stdout.contains("\"net_mode\":\"apple-container\""),
+        format!("stdout={} stderr={}", health.stdout, health.stderr),
     );
+
     let approve_url = format!(
         "http://{}:{}/v1/approvals/ap_x/approve",
         live.gateway, live.control_port
@@ -639,10 +672,11 @@ pub fn run_containment_checks() -> Result<()> {
             &approve_url,
         ],
     )?;
-    anyhow::ensure!(
-        approve.1.trim() == "404",
-        "sandbox must not be able to approve: {}",
-        approve.1
+    note(
+        &mut failures,
+        "sandbox cannot approve",
+        approve.stdout.trim() == "404",
+        format!("stdout={} stderr={}", approve.stdout, approve.stderr),
     );
 
     let ca = dir.join("ca.crt");
@@ -661,16 +695,10 @@ pub fn run_containment_checks() -> Result<()> {
             "--read-only",
             "--tmpfs",
             "/tmp",
-            "--mount",
-            &format!(
-                "type=bind,source={},target=/etc/hosts,readonly",
-                hosts.display()
-            ),
-            "--mount",
-            &format!(
-                "type=bind,source={},target=/run/exeat/ca.crt,readonly",
-                ca.display()
-            ),
+            "-v",
+            &format!("{}:/etc/hosts:ro", hosts.display()),
+            "-v",
+            &format!("{}:/run/exeat/ca.crt:ro", ca.display()),
             "--env",
             &format!("http_proxy={proxy}"),
             "--env",
@@ -693,15 +721,99 @@ pub fn run_containment_checks() -> Result<()> {
         .output()
         .context("container run key injection")?;
     let injected_out = String::from_utf8_lossy(&injected.stdout);
-    anyhow::ensure!(
-        injected.status.success() && injected_out.contains("\"auth\":\"accepted\""),
-        "key injection failed: {injected_out} {}",
-        String::from_utf8_lossy(&injected.stderr)
+    note(
+        &mut failures,
+        "key injection",
+        injected.status.success()
+            && injected_out.contains("\"auth\":\"accepted\"")
+            && !injected_out.contains("demo-real-key-not-in-sandbox"),
+        format!(
+            "stdout={injected_out} stderr={}",
+            String::from_utf8_lossy(&injected.stderr)
+        ),
     );
-    anyhow::ensure!(!injected_out.contains("demo-real-key-not-in-sandbox"));
-    let _ = guard;
+
+    let push_ctx = Arc::clone(&ctx);
+    let push_net = live.name.clone();
+    let push_dns = live.gateway.clone();
+    let push_image = image.clone();
+    let push_hosts = hosts.clone();
+    let push_proxy = proxy.clone();
+    let pushed = std::thread::spawn(move || {
+        guest(
+            &push_net,
+            &push_dns,
+            &push_image,
+            &push_hosts,
+            &[
+                ("http_proxy", push_proxy.as_str()),
+                ("https_proxy", push_proxy.as_str()),
+                ("GIT_TERMINAL_PROMPT", "0"),
+            ],
+            &[
+                "sh",
+                "-c",
+                "git clone http://git.demo.exeat.test/repo.git /tmp/repo && cd /tmp/repo && git config user.email a@b.c && git config user.name a && echo x > f && git add f && git commit -m x && git push origin HEAD:main",
+            ],
+        )
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut approval_id = None;
+    while std::time::Instant::now() < deadline {
+        if let Some(item) = push_ctx
+            .broker
+            .pending()
+            .into_iter()
+            .find(|item| item.label.contains("git push"))
+        {
+            approval_id = Some(item.id);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let approved = match &approval_id {
+        Some(id) => push_ctx.broker.resolve(id, true).is_ok(),
+        None => false,
+    };
+    let push = pushed
+        .join()
+        .unwrap_or_else(|_| Err(anyhow!("git push thread panicked")))?;
+    let audit_after = std::fs::read_to_string(ctx.audit.path()).unwrap_or_default();
+    let approves = audit_after
+        .lines()
+        .filter(|line| line.contains("\"decision\":\"approve\"") && line.contains("git push"))
+        .count();
+    note(
+        &mut failures,
+        "git push approval",
+        approved && push.ok && approves == 1,
+        format!(
+            "approved={approved} exit_ok={} approves={approves} stdout={} stderr={}",
+            push.ok, push.stdout, push.stderr
+        ),
+    );
+
+    drop(guard);
     let _ = shutdown;
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!("{}", failures.join("\n")))
+    }
+}
+
+struct GuestRun {
+    ok: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn note(failures: &mut Vec<String>, name: &str, ok: bool, detail: impl std::fmt::Display) {
+    if ok {
+        eprintln!("ok {name}");
+    } else {
+        failures.push(format!("{name}: {detail}"));
+    }
 }
 
 fn guest(
@@ -711,7 +823,7 @@ fn guest(
     hosts: &std::path::Path,
     env: &[(&str, &str)],
     command: &[&str],
-) -> Result<(bool, String)> {
+) -> Result<GuestRun> {
     let mut cmd = Command::new("container");
     cmd.args([
         "run",
@@ -727,11 +839,8 @@ fn guest(
         "--read-only",
         "--tmpfs",
         "/tmp",
-        "--mount",
-        &format!(
-            "type=bind,source={},target=/etc/hosts,readonly",
-            hosts.display()
-        ),
+        "-v",
+        &format!("{}:/etc/hosts:ro", hosts.display()),
     ]);
     for (key, value) in env {
         cmd.arg("--env").arg(format!("{key}={value}"));
@@ -739,14 +848,12 @@ fn guest(
     cmd.arg(image);
     cmd.args(command);
     let output = cmd.output().context("container run")?;
-    let text = format!(
-        "{} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok((output.status.success(), text))
+    Ok(GuestRun {
+        ok: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
 }
-
 fn build_demo_image() -> Result<String> {
     let image = "exeat-demo:local".to_string();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demo");
@@ -812,7 +919,8 @@ mod tests {
         assert!(joined.contains("--cap-drop ALL"));
         assert!(joined.contains("--read-only"));
         assert!(joined.contains("--network exeat-net"));
-        assert!(joined.contains("type=bind,source=/tmp/ca.crt,target=/run/exeat/ca.crt,readonly"));
+        assert!(joined.contains("-v /tmp/ca.crt:/run/exeat/ca.crt:ro"));
+        assert!(!joined.contains("type=bind"));
         assert!(joined.contains("exeat-placeholder-demo"));
         assert!(!joined.contains("demo-real-key"));
         assert_eq!(
