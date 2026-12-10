@@ -67,6 +67,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("setup-firewall") => cmd_firewall(true, &args[1..]),
+        Some("prepare-network") => cmd_prepare_network(),
         Some("remove-firewall") | Some("uninstall-firewall") => cmd_firewall(false, &[]),
         Some("help") | Some("--help") | Some("-h") => {
             print_usage();
@@ -91,6 +92,7 @@ fn print_usage() {
   {NAME} --version
   {NAME} inbox
   {NAME} setup-firewall [--iface bridge100] [--print | --print-conf]
+  {NAME} prepare-network
   {NAME} remove-firewall
   {NAME} approvals
   {NAME} approve <id>
@@ -290,7 +292,83 @@ fn cmd_firewall(install: bool, args: &[String]) -> Result<()> {
         return Ok(());
     }
     let iface = iface.or_else(|| exeat_daemon::pf::bridge_interface(exeat_daemon::pf::GATEWAY));
-    outln!("{}", exeat_daemon::pf::install_for(iface)?);
+    // No bridge yet: bring one up so the inet6 rule can name it. The probe
+    // stays up while the anchor loads and is removed afterwards.
+    let mut probe = None;
+    let iface = match iface {
+        Some(iface) => Some(iface),
+        None if cfg!(target_os = "macos") && apple_cli_present() => {
+            let found = bring_up_bridge_for_setup()?;
+            let name = found.iface.clone();
+            probe = Some(found);
+            Some(name)
+        }
+        None => None,
+    };
+    let result = exeat_daemon::pf::install_for(iface);
+    drop(probe);
+    outln!("{}", result?);
+    Ok(())
+}
+
+fn apple_cli_present() -> bool {
+    use exeat_daemon::backend::apple::container_bin;
+    std::process::Command::new(container_bin())
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn bring_up_bridge_for_setup() -> Result<exeat_daemon::backend::apple::BridgeProbe> {
+    use exeat_daemon::backend::apple::{bring_up_bridge, probe_user, AppleBackend};
+    let user = probe_user(
+        exeat_daemon::pf::is_root(),
+        env::var("SUDO_USER").ok().as_deref(),
+        env::var("SUDO_UID").ok().as_deref(),
+    )
+    .map_err(|err| anyhow!(err))?;
+    eprintln!(
+        "{NAME}: no interface holds {}; starting a short-lived container on the exeat network so the bridge appears",
+        exeat_daemon::pf::GATEWAY
+    );
+    bring_up_bridge(AppleBackend::for_user(&user), 120, Duration::from_secs(15)).map_err(|err| {
+        anyhow!(
+            "{err:#}\nRun `{NAME} prepare-network` as yourself (no sudo), then `sudo {NAME} setup-firewall` within ten minutes."
+        )
+    })
+}
+
+/// Without sudo: bring the sandbox bridge up and leave it for ten minutes,
+/// so `sudo exeat setup-firewall` can name it.
+fn cmd_prepare_network() -> Result<()> {
+    use exeat_daemon::backend::apple::{bring_up_bridge, AppleBackend, ProbeUser};
+    if exeat_daemon::pf::is_root() {
+        return Err(anyhow!(
+            "run `{NAME} prepare-network` without sudo. Root cannot reach your Apple container service."
+        ));
+    }
+    if let Some(iface) = exeat_daemon::pf::bridge_interface(exeat_daemon::pf::GATEWAY) {
+        outln!(
+            "{iface} already holds {}. Run `sudo {NAME} setup-firewall`.",
+            exeat_daemon::pf::GATEWAY
+        );
+        return Ok(());
+    }
+    let probe = bring_up_bridge(
+        AppleBackend::for_user(&ProbeUser::Current),
+        600,
+        Duration::from_secs(15),
+    )?;
+    let iface = probe.iface.clone();
+    probe.keep();
+    outln!(
+        "{iface} holds {} for the next ten minutes. Run `sudo {NAME} setup-firewall` now.",
+        exeat_daemon::pf::GATEWAY
+    );
     Ok(())
 }
 

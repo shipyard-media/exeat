@@ -19,6 +19,10 @@ use std::time::Duration;
 
 pub struct AppleBackend {
     bin: PathBuf,
+    /// Run `container` as this user through `sudo -u`. setup-firewall runs
+    /// as root, and the container XPC server rejects a client whose euid is
+    /// not its own, so root cannot use the invoking user's service directly.
+    run_as: Option<String>,
     warnings: std::sync::Mutex<Vec<String>>,
 }
 
@@ -31,8 +35,18 @@ impl AppleBackend {
     pub fn from_bin(bin: impl Into<PathBuf>) -> Self {
         Self {
             bin: bin.into(),
+            run_as: None,
             warnings: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// `container` for `user`, for a root process started with sudo.
+    pub fn for_user(user: &ProbeUser) -> Self {
+        let mut backend = Self::from_bin(container_bin());
+        if let ProbeUser::AsUser(name) = user {
+            backend.run_as = Some(name.clone());
+        }
+        backend
     }
 
     /// `container run` with `--kernel-arg ipv6.disable=1`. A CLI too old for
@@ -65,8 +79,15 @@ impl AppleBackend {
         } else {
             args
         };
-        Command::new(&self.bin)
-            .args(rest)
+        let mut cmd = match &self.run_as {
+            Some(user) => {
+                let mut cmd = Command::new("sudo");
+                cmd.args(["-u", user, "-H", "--"]).arg(&self.bin);
+                cmd
+            }
+            None => Command::new(&self.bin),
+        };
+        cmd.args(rest)
             .stdin(Stdio::null())
             .output()
             .with_context(|| format!("spawn {}", self.bin.display()))
@@ -106,6 +127,8 @@ impl Backend for AppleBackend {
     fn ensure_network(&self, name: &str) -> Result<NetworkInfo> {
         let subnet = crate::pf::SUBNET;
         let gateway = gateway_from_subnet(subnet).ok_or_else(|| anyhow!("bad subnet"))?;
+        // A probe left by `exeat prepare-network` holds the same subnet.
+        remove_bridge_probe(self);
         let _ = self.checked(&[
             "container".into(),
             "network".into(),
@@ -253,6 +276,181 @@ pub fn without_kernel_args(args: &[String]) -> Vec<String> {
         out.push(arg.clone());
     }
     out
+}
+
+/// Who runs `container` while setting up the firewall.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeUser {
+    /// Not root: this process is already the user whose service it is.
+    Current,
+    /// Root through sudo: run `container` as the invoking user.
+    AsUser(String),
+}
+
+/// Root has no container service of its own, and the user's service
+/// rejects root (euid mismatch in ContainerXPC). Under sudo, SUDO_USER and
+/// SUDO_UID name the user; anything else is refused with what to run.
+pub fn probe_user(
+    is_root: bool,
+    sudo_user: Option<&str>,
+    sudo_uid: Option<&str>,
+) -> std::result::Result<ProbeUser, String> {
+    if !is_root {
+        return Ok(ProbeUser::Current);
+    }
+    let refuse = "setup-firewall is running as root without a sudo user, and root cannot reach your Apple container service. Run `exeat prepare-network` as yourself, then `sudo exeat setup-firewall` within ten minutes.".to_string();
+    let Some(user) = sudo_user.map(str::trim).filter(|user| !user.is_empty()) else {
+        return Err(refuse);
+    };
+    let valid = user.len() <= 64
+        && user != "root"
+        && user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && !user.starts_with('-');
+    let uid_ok = sudo_uid
+        .and_then(|uid| uid.trim().parse::<u32>().ok())
+        .is_some_and(|uid| uid != 0);
+    if valid && uid_ok {
+        Ok(ProbeUser::AsUser(user.to_string()))
+    } else {
+        Err(refuse)
+    }
+}
+
+/// The installed CLI. sudo's PATH may not include Homebrew's directory.
+pub fn container_bin() -> PathBuf {
+    for path in ["/usr/local/bin/container", "/opt/homebrew/bin/container"] {
+        if std::path::Path::new(path).exists() {
+            return PathBuf::from(path);
+        }
+    }
+    PathBuf::from("container")
+}
+
+/// Network and container setup-firewall and prepare-network use to make the
+/// bridge appear. The daemon removes both before it creates its own network.
+pub const SETUP_NETWORK: &str = "exeat-int-setup";
+pub const PROBE_NAME: &str = "exeat-bridge-probe";
+/// Any small image with `sleep`. `EXEAT_PROBE_IMAGE` overrides it.
+pub const PROBE_IMAGE: &str = "alpine:3.20";
+
+/// A container that only sleeps, so vmnet starts the host side of the
+/// network. 1.7.1 reserves the network at `network create` but the bridgeN
+/// interface with 192.168.220.1 appears only when a VM attaches.
+pub fn probe_run_args(image: &str, seconds: u32) -> Vec<String> {
+    [
+        "container",
+        "run",
+        "--detach",
+        "--rm",
+        "--name",
+        PROBE_NAME,
+        "--network",
+        SETUP_NETWORK,
+        "--kernel-arg",
+        "ipv6.disable=1",
+        "--cap-drop",
+        "ALL",
+        "--read-only",
+        "--user",
+        "65534:65534",
+        image,
+        "sleep",
+    ]
+    .iter()
+    .map(|part| part.to_string())
+    .chain(std::iter::once(seconds.to_string()))
+    .collect()
+}
+
+/// Poll `probe` every `interval` until it returns Some or `timeout` passes.
+pub fn wait_for<T>(
+    timeout: Duration,
+    interval: Duration,
+    mut probe: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(found) = probe() {
+            return Some(found);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(interval);
+    }
+}
+
+fn remove_bridge_probe(backend: &AppleBackend) {
+    let _ = backend.checked(&[
+        "container".into(),
+        "delete".into(),
+        "--force".into(),
+        PROBE_NAME.into(),
+    ]);
+    let _ = backend.checked(&[
+        "container".into(),
+        "network".into(),
+        "delete".into(),
+        SETUP_NETWORK.into(),
+    ]);
+}
+
+/// A probe container holding the bridge up. Dropping it removes the
+/// container and the setup network unless `keep` was called.
+pub struct BridgeProbe {
+    backend: AppleBackend,
+    pub iface: String,
+    armed: bool,
+}
+
+impl BridgeProbe {
+    /// Leave the probe running (it removes itself when `sleep` ends).
+    pub fn keep(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BridgeProbe {
+    fn drop(&mut self) {
+        if self.armed {
+            remove_bridge_probe(&self.backend);
+        }
+    }
+}
+
+/// Make the sandbox bridge exist: create the setup network, start a probe
+/// on it, and wait up to `timeout` for an interface to hold 192.168.220.1.
+pub fn bring_up_bridge(
+    backend: AppleBackend,
+    probe_seconds: u32,
+    timeout: Duration,
+) -> Result<BridgeProbe> {
+    let gateway = crate::pf::GATEWAY;
+    remove_bridge_probe(&backend);
+    create_network(&backend, SETUP_NETWORK)
+        .context("create the exeat network to bring up its bridge")?;
+    let mut probe = BridgeProbe {
+        backend,
+        iface: String::new(),
+        armed: true,
+    };
+    let image = std::env::var("EXEAT_PROBE_IMAGE").unwrap_or_else(|_| PROBE_IMAGE.into());
+    probe
+        .backend
+        .run_container(&probe_run_args(&image, probe_seconds))
+        .context("start a short-lived container so the bridge appears")?;
+    probe.iface = wait_for(timeout, Duration::from_millis(250), || {
+        crate::pf::bridge_interface(gateway)
+    })
+    .ok_or_else(|| {
+        anyhow!(
+            "no interface took {gateway} within {}s of starting {PROBE_NAME}",
+            timeout.as_secs()
+        )
+    })?;
+    Ok(probe)
 }
 
 /// RuntimeStatus in 1.7.1 is unknown, stopped, running, or stopping.
@@ -1257,6 +1455,74 @@ mod tests {
         assert_eq!(calls.len(), 2, "{text}");
         assert!(calls[0].contains("--kernel-arg ipv6.disable=1"));
         assert!(!calls[1].contains("--kernel-arg"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setup_runs_container_as_the_sudo_user_or_refuses() {
+        assert_eq!(probe_user(false, None, None), Ok(ProbeUser::Current));
+        assert_eq!(
+            probe_user(true, Some("todd"), Some("501")),
+            Ok(ProbeUser::AsUser("todd".into()))
+        );
+        for (user, uid) in [
+            (None, None),
+            (Some(""), Some("501")),
+            (Some("root"), Some("0")),
+            (Some("todd"), None),
+            (Some("todd"), Some("0")),
+            (Some("-n"), Some("501")),
+            (Some("a b"), Some("501")),
+            (Some("x;rm"), Some("501")),
+        ] {
+            let err = probe_user(true, user, uid).unwrap_err();
+            assert!(err.contains("exeat prepare-network"), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_probe_is_a_locked_down_sleep_on_the_setup_network() {
+        let joined = probe_run_args("alpine:3.20", 120).join(" ");
+        assert!(joined.starts_with("container run --detach --rm --name exeat-bridge-probe"));
+        assert!(joined.contains("--network exeat-int-setup"));
+        assert!(joined.contains("--kernel-arg ipv6.disable=1"));
+        assert!(joined.contains("--cap-drop ALL --read-only"));
+        assert!(joined.ends_with("alpine:3.20 sleep 120"));
+        let mut calls = 0;
+        let found = wait_for(Duration::from_secs(5), Duration::from_millis(1), || {
+            calls += 1;
+            (calls == 3).then_some("bridge101")
+        });
+        assert_eq!(found, Some("bridge101"));
+        let never: Option<()> =
+            wait_for(Duration::from_millis(20), Duration::from_millis(5), || None);
+        assert_eq!(never, None);
+    }
+
+    #[test]
+    fn container_runs_through_sudo_u_for_the_invoking_user() {
+        let dir = std::env::temp_dir().join(format!("exeat-apple-asuser-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("argv.log");
+        let bin = dir.join("container");
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // run_as only changes the program; argv after the binary is the same.
+        let backend = AppleBackend::from_bin(&bin);
+        retry_busy(|| create_network(&backend, SETUP_NETWORK)).unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            text.contains("network create --internal --subnet 192.168.220.0/24 --subnet-v6 fd00:ea71::/64 exeat-int-setup"),
+            "{text}"
+        );
+        let as_user = AppleBackend::for_user(&ProbeUser::AsUser("todd".into()));
+        assert_eq!(as_user.run_as.as_deref(), Some("todd"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

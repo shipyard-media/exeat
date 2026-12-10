@@ -681,7 +681,7 @@ pub fn install_for(iface: Option<String>) -> Result<String> {
     }
     if iface.is_none() {
         eprintln!(
-            "exeat: no interface has {GATEWAY} yet. IPv4 rules will load, but the inet6 block needs the bridge. Start `exeat daemon` with the apple backend and run `sudo exeat setup-firewall` while it waits."
+            "exeat: no interface has {GATEWAY} yet. IPv4 rules will load, but the inet6 block needs the bridge. Run `exeat prepare-network`, then `sudo exeat setup-firewall`."
         );
     }
     fs::write(anchor, &rules).with_context(|| format!("write {}", anchor.display()))?;
@@ -733,7 +733,7 @@ pub fn install_for(iface: Option<String>) -> Result<String> {
     }
     let Some(iface) = iface.filter(|_| blocks_inet6(&shown)) else {
         return Err(anyhow!(
-            "the anchor has no inet6 block on the sandbox bridge. Link-local fe80 can still reach the Mac. Start `exeat daemon --backend apple`, and while it waits for the firewall run `sudo exeat setup-firewall` again."
+            "the anchor has no inet6 block on the sandbox bridge, so apple sandboxes stay refused. Run `exeat prepare-network`, then `sudo exeat setup-firewall` again."
         ));
     };
     Ok(format!(
