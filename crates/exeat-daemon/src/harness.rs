@@ -18,6 +18,8 @@ use std::time::Duration;
 pub struct Harness {
     pub proxy: SocketAddr,
     pub api: SocketAddr,
+    /// The sandbox control surface: it can ask for an approval, not grant one.
+    pub sandbox: SocketAddr,
     pub audit_path: PathBuf,
     pub ca_cert: PathBuf,
     pub state: PathBuf,
@@ -53,8 +55,10 @@ pub fn start_with_timeout(
     let ctx = assemble(policy, secrets, dir.clone(), timeout)?;
     let proxy_listener = TcpListener::bind("127.0.0.1:0")?;
     let api_listener = TcpListener::bind("127.0.0.1:0")?;
+    let sandbox_listener = TcpListener::bind("127.0.0.1:0")?;
     let proxy = proxy_listener.local_addr()?;
     let api = api_listener.local_addr()?;
+    let sandbox = sandbox_listener.local_addr()?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let audit_path = ctx.audit.path().to_path_buf();
     let ca_cert = dir.join("ca.crt");
@@ -68,9 +72,17 @@ pub fn start_with_timeout(
         let shutdown = Arc::clone(&shutdown);
         std::thread::spawn(move || api_tcp_loop(api_listener, ctx, Surface::Host, None, shutdown));
     }
+    {
+        let ctx = Arc::clone(&ctx);
+        let shutdown = Arc::clone(&shutdown);
+        std::thread::spawn(move || {
+            api_tcp_loop(sandbox_listener, ctx, Surface::Sandbox, None, shutdown)
+        });
+    }
     Ok(Harness {
         proxy,
         api,
+        sandbox,
         audit_path,
         ca_cert,
         state: dir,
