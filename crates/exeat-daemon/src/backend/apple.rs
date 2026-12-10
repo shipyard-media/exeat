@@ -146,11 +146,9 @@ impl Backend for AppleBackend {
             if output.status.success() {
                 let info = parse_inspect(&String::from_utf8_lossy(&output.stdout))?;
                 if info.state != "running" && info.state != "starting" {
-                    return Ok(info.exit_code.unwrap_or(if info.state == "stopped" {
-                        0
-                    } else {
-                        1
-                    }));
+                    return info.exit_code.ok_or_else(|| {
+                        anyhow!("container {container_id} stopped without an exit code")
+                    });
                 }
             }
             thread::sleep(Duration::from_millis(500));
@@ -177,8 +175,6 @@ pub fn network_create_args(name: &str, subnet: &str) -> Vec<String> {
         "--internal".into(),
         "--subnet".into(),
         subnet.into(),
-        "--subnet-v6".into(),
-        crate::pf::V6_PREFIX.into(),
         name.into(),
     ]
 }
@@ -197,6 +193,8 @@ pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
         "--cap-drop".into(),
         "ALL".into(),
         "--read-only".into(),
+        "--kernel-arg".into(),
+        "ipv6.disable=1".into(),
         "--tmpfs".into(),
         "/tmp".into(),
         "--tmpfs".into(),
@@ -337,6 +335,8 @@ pub fn forwarder_args(
         "--cap-add".into(),
         "NET_BIND_SERVICE".into(),
         "--read-only".into(),
+        "--kernel-arg".into(),
+        "ipv6.disable=1".into(),
         "--dns".into(),
         gateway.into(),
         "--env".into(),
@@ -416,12 +416,12 @@ pub fn prepare(
     eprintln!(
         "{NAME}: apple container network, agent proxy http://{proxy_ip}:3128, forwarder dials {upstream} ({DESIGNED_AGAINST})"
     );
-    eprintln!(
-        "{NAME}: pf anchor must be active. It is what blocks {gw} except tcp/{port}, forwarding off the subnet, and {v6}.",
-        gw = info.gateway,
-        port = crate::pf::CHANNEL_PORT,
-        v6 = crate::pf::V6_PREFIX
-    );
+    if !crate::pf::inet6_rule_present() {
+        match crate::pf::try_refresh(&info.gateway) {
+            Ok(iface) => eprintln!("{NAME}: pf blocks inet6 on {iface}"),
+            Err(err) => eprintln!("{NAME}: {err:#}"),
+        }
+    }
     Ok(guard)
 }
 
@@ -733,6 +733,18 @@ pub fn run_containment_checks() -> Result<()> {
         ),
     );
 
+    probe_host_ipv6(&mut failures, &live.name, &live.gateway, &image, &hosts)?;
+
+    let api_listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind approval api")?;
+    let api_addr = api_listener.local_addr()?;
+    {
+        let ctx = Arc::clone(&ctx);
+        let shutdown = Arc::clone(&shutdown);
+        std::thread::spawn(move || {
+            crate::api::api_tcp_loop(api_listener, ctx, crate::api::Surface::Host, None, shutdown);
+        });
+    }
+
     let push_ctx = Arc::clone(&ctx);
     let push_net = live.name.clone();
     let push_dns = live.gateway.clone();
@@ -772,7 +784,7 @@ pub fn run_containment_checks() -> Result<()> {
         std::thread::sleep(Duration::from_millis(100));
     }
     let approved = match &approval_id {
-        Some(id) => push_ctx.broker.resolve(id, true).is_ok(),
+        Some(id) => post_approve(&api_addr, id),
         None => false,
     };
     let push = pushed
@@ -808,6 +820,106 @@ struct GuestRun {
     stderr: String,
 }
 
+fn post_approve(addr: &std::net::SocketAddr, id: &str) -> bool {
+    let mut stream = match std::net::TcpStream::connect(addr) {
+        Ok(stream) => stream,
+        Err(_) => return false,
+    };
+    let body = "{}";
+    let request = format!(
+        "POST /v1/approvals/{id}/approve HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    if std::io::Write::write_all(&mut stream, request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = String::new();
+    let _ = std::io::Read::read_to_string(&mut stream, &mut buf);
+    buf.contains("HTTP/1.1 200")
+}
+
+fn probe_host_ipv6(
+    failures: &mut Vec<String>,
+    network: &str,
+    dns: &str,
+    image: &str,
+    hosts: &std::path::Path,
+) -> Result<()> {
+    let Some(output) = std::process::Command::new("ifconfig")
+        .arg("-a")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+    else {
+        note(failures, "ipv6 probe", false, "ifconfig failed");
+        return Ok(());
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let Some(iface) = crate::pf::parse_bridge_interface(&text, crate::pf::GATEWAY) else {
+        note(
+            failures,
+            "ipv6 probe",
+            false,
+            "no bridge holds 192.168.220.1",
+        );
+        return Ok(());
+    };
+    let mut targets = crate::pf::link_locals(&text, &iface);
+    targets.extend(crate::pf::ula_addresses(&text, &iface));
+    if targets.is_empty() {
+        note(
+            failures,
+            "ipv6 probe",
+            false,
+            "bridge has no fe80 or ULA address",
+        );
+        return Ok(());
+    }
+    let listener = std::net::TcpListener::bind("[::]:0").context("bind ipv6 probe")?;
+    let port = listener.local_addr()?.port();
+    std::thread::spawn(move || {
+        for _ in 0..8 {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let _ = std::io::Write::write_all(
+                    &mut sock,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nexeat-ipv6",
+                );
+            }
+        }
+    });
+    for addr in targets {
+        let url = format!("http://[{addr}%eth0]:{port}/");
+        let got = guest(
+            network,
+            dns,
+            image,
+            hosts,
+            &[],
+            &[
+                "curl",
+                "-g",
+                "-6",
+                "-sS",
+                "--noproxy",
+                "*",
+                "--connect-timeout",
+                "3",
+                "--max-time",
+                "5",
+                &url,
+            ],
+        )?;
+        let reached = got.stdout.contains("exeat-ipv6");
+        note(
+            failures,
+            "ipv6 host",
+            !reached,
+            format!("{url} stdout={} stderr={}", got.stdout, got.stderr),
+        );
+    }
+    Ok(())
+}
+
 fn note(failures: &mut Vec<String>, name: &str, ok: bool, detail: impl std::fmt::Display) {
     if ok {
         eprintln!("ok {name}");
@@ -828,6 +940,10 @@ fn guest(
     cmd.args([
         "run",
         "--rm",
+        "--progress",
+        "none",
+        "--kernel-arg",
+        "ipv6.disable=1",
         "--network",
         network,
         "--dns",
@@ -918,6 +1034,7 @@ mod tests {
         assert!(joined.contains("--detach"));
         assert!(joined.contains("--cap-drop ALL"));
         assert!(joined.contains("--read-only"));
+        assert!(joined.contains("--kernel-arg ipv6.disable=1"));
         assert!(joined.contains("--network exeat-net"));
         assert!(joined.contains("-v /tmp/ca.crt:/run/exeat/ca.crt:ro"));
         assert!(!joined.contains("type=bind"));
@@ -932,8 +1049,6 @@ mod tests {
                 "--internal",
                 "--subnet",
                 "192.168.220.0/24",
-                "--subnet-v6",
-                "fd00:ea71::/64",
                 "exeat-net",
             ]
         );
@@ -980,9 +1095,7 @@ mod tests {
         drop(guard);
         let text = std::fs::read_to_string(&log).unwrap();
         assert!(
-            text.contains(
-                "network create --internal --subnet 192.168.220.0/24 --subnet-v6 fd00:ea71::/64 exeat-int"
-            ),
+            text.contains("network create --internal --subnet 192.168.220.0/24 exeat-int"),
             "{text}"
         );
         assert!(text.contains("delete --force exeat-fwd"), "{text}");

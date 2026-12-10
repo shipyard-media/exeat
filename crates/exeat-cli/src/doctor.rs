@@ -43,6 +43,8 @@ pub struct Snapshot {
     pub apple_present: bool,
     pub apple_status_ok: bool,
     pub pf_anchor_ok: bool,
+    pub pf_anchor_file: bool,
+    pub pf_inet6_ok: bool,
     pub ip_forwarding: bool,
     pub ip6_forwarding: bool,
     pub socket_listening: bool,
@@ -74,6 +76,8 @@ impl Snapshot {
             apple_present: false,
             apple_status_ok: false,
             pf_anchor_ok: false,
+            pf_anchor_file: false,
+            pf_inet6_ok: false,
             ip_forwarding: false,
             ip6_forwarding: false,
             socket_listening: false,
@@ -100,6 +104,7 @@ impl Snapshot {
 
 pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
     let mut findings = Vec::new();
+    let mut image_tool = "docker";
     let facts = exeat_daemon::Facts {
         os: snapshot.os.clone(),
         arch: snapshot.arch.clone(),
@@ -134,6 +139,7 @@ pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
                 fix,
             });
             if choice.backend == exeat_daemon::ChosenBackend::Apple {
+                image_tool = "container";
                 findings.push(Finding {
                     name: "apple-firewall",
                     status: Status::Ok,
@@ -147,19 +153,33 @@ pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
                 && snapshot.apple_status_ok
                 && !snapshot.pf_anchor_ok
             {
+                let stale = snapshot.pf_anchor_file && !snapshot.pf_inet6_ok;
                 findings.push(Finding {
                     name: "apple-firewall",
                     status: Status::Warn,
-                    detail: "Apple container is installed but the pf anchor is not active, so the default stays Docker. Without the anchor the bridge and public TCP are not blocked.".into(),
+                    detail: if stale {
+                        "The pf anchor is missing the bridge inet6 block. Link-local fe80 on that bridge still reaches the Mac. Rerun `sudo exeat setup-firewall` after a container has created 192.168.220.1.".into()
+                    } else {
+                        "Apple container is installed but the pf anchor is not active, so the default stays Docker.".into()
+                    },
                     fix: Some("`sudo exeat setup-firewall`".into()),
                 });
             }
             if snapshot.ip_forwarding || snapshot.ip6_forwarding {
+                let covered = snapshot.pf_anchor_ok;
                 findings.push(Finding {
                     name: "forwarding",
-                    status: Status::Warn,
-                    detail: "net.inet.ip.forwarding or net.inet6.ip6.forwarding is on. Installing Apple container turns these on. The pf anchor is what stops the sandbox subnet from using that path.".into(),
-                    fix: Some("`sudo exeat setup-firewall`".into()),
+                    status: if covered { Status::Ok } else { Status::Warn },
+                    detail: if covered {
+                        "net.inet.ip.forwarding or net.inet6.ip6.forwarding is on, which installing container enables. The pf anchor is active and blocks the sandbox from using that path.".into()
+                    } else {
+                        "net.inet.ip.forwarding or net.inet6.ip6.forwarding is on. Installing Apple container turns these on.".into()
+                    },
+                    fix: if covered {
+                        None
+                    } else {
+                        Some("`sudo exeat setup-firewall`".into())
+                    },
                 });
             }
         }
@@ -331,9 +351,9 @@ pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
                 name: "image claude",
                 status: Status::Warn,
                 detail: "exeat-claude:local is not built".into(),
-                fix: Some(
-                    "docker build -f images/Dockerfile.claude -t exeat-claude:local .".into(),
-                ),
+                fix: Some(format!(
+                    "{image_tool} build -f images/Dockerfile.claude -t exeat-claude:local ."
+                )),
             });
         } else {
             findings.push(Finding {
@@ -348,7 +368,9 @@ pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
                 name: "image codex",
                 status: Status::Warn,
                 detail: "exeat-codex:local is not built".into(),
-                fix: Some("docker build -f images/Dockerfile.codex -t exeat-codex:local .".into()),
+                fix: Some(format!(
+                    "{image_tool} build -f images/Dockerfile.codex -t exeat-codex:local ."
+                )),
             });
         } else {
             findings.push(Finding {
@@ -438,8 +460,13 @@ pub fn explain_run_error(message: &str, agent: Option<&str>) -> String {
         } else {
             ("images/Dockerfile.claude", "exeat-claude:local")
         };
+        let tool = if exeat_daemon::current_facts().pf_anchor_ok {
+            "container"
+        } else {
+            "docker"
+        };
         out.push_str(&format!(
-            "\nFrom the repo: docker build -f {file} -t {tag} ."
+            "\nFrom the repo: {tool} build -f {file} -t {tag} ."
         ));
     }
     out
@@ -542,6 +569,8 @@ pub fn collect(state: &Path) -> Snapshot {
     snapshot.apple_present = facts.apple_cli;
     snapshot.apple_status_ok = facts.apple_status_ok;
     snapshot.pf_anchor_ok = facts.pf_anchor_ok;
+    snapshot.pf_anchor_file = exeat_daemon::pf::anchor_file_has_subnet();
+    snapshot.pf_inet6_ok = exeat_daemon::pf::inet6_rule_present();
     snapshot.ip_forwarding = sysctl_is_one("net.inet.ip.forwarding");
     snapshot.ip6_forwarding = sysctl_is_one("net.inet6.ip6.forwarding");
     if facts.docker_ok {
