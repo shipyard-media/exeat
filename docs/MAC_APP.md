@@ -2,7 +2,7 @@
 
 `apps/mac` is the reference menu-bar client. The app directory is MIT licensed. The Rust core it links stays Apache-2.0.
 
-This tree was written on Linux. SwiftUI, `xcodebuild`, the Unix-socket client, notifications, and SMAppService were **not executed**. The Codable and HTTP helpers in `ExeatClient` have unit tests that run with the Swift toolchain on Linux.
+This tree was written on Linux. On macOS 27.2 with Xcode and Swift 6.4, `swift test`, `swift build`, and a headless `xcodebuild build` pass, and the Unix-socket client and `ExeatPolicyCheck` were exercised from a command-line harness. The SwiftUI windows, notifications, and the launch agent / SMAppService paths have **not been run**. The Codable and HTTP helpers in `ExeatClient` have unit tests that also run with the Swift toolchain on Linux.
 
 ## What the app does
 
@@ -46,7 +46,7 @@ xcodebuild -scheme ExeatApp -destination 'platform=macOS' \
   OTHER_LDFLAGS='-L$SRCROOT/../../dist -lexeat_ffi'
 ```
 
-`ExeatClient` alone does not link Rust. `swift test` in `apps/mac` is that library's tests and does not need the static library.
+`ExeatClient` alone does not link Rust. On Linux `swift test` builds only that library. On macOS it also builds `ExeatApp`, so run `./scripts/build-xcframework.sh` first. `Package.swift` adds `dist` to the linker search path, so the `-L` flags above and `OTHER_LDFLAGS` are optional.
 
 ## Verify on a Mac
 
