@@ -444,8 +444,8 @@ fn start_session(
         });
     }
     mounts.push(Mount {
-        source: run_dir.status.clone(),
-        target: GUEST_STATUS_PATH.into(),
+        source: run_dir.out.clone(),
+        target: GUEST_STATUS_DIR.into(),
         readonly: false,
     });
     if let Some(hosts) = run_dir.hosts {
@@ -557,8 +557,12 @@ fn write_events<S: Write>(stream: &mut S, ctx: &Shared) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Where the wrapper writes the exit status inside the sandbox.
-pub const GUEST_STATUS_PATH: &str = "/run/exeat/exit";
+/// Where the wrapper writes the exit status inside the sandbox. The parent
+/// is a directory mount. Apple container 1.7.1 shares a single-file mount
+/// read-only to a non-root guest ("can't create /run/exeat/exit: Permission
+/// denied" even at mode 0666), but a directory mount is writable.
+pub const GUEST_STATUS_DIR: &str = "/run/exeat-out";
+pub const GUEST_STATUS_PATH: &str = "/run/exeat-out/exit";
 
 /// Run `command` under `sh` and record the result in `status_path`:
 /// `ipv6=off|on` first, then `exit=<code>` when the command returns. A signal
@@ -628,6 +632,9 @@ pub fn resolve_exit(file_code: Option<i32>, runtime: Option<i32>) -> Option<i32>
 struct RunDir {
     dir: PathBuf,
     ca: PathBuf,
+    /// Directory the guest may write; mounted at [`GUEST_STATUS_DIR`].
+    out: PathBuf,
+    /// `out/exit`, created by the guest.
     status: PathBuf,
     hosts: Option<PathBuf>,
 }
@@ -652,15 +659,17 @@ fn prepare_run_dir(
     }
     let ca = dir.join("ca.crt");
     std::fs::copy(state_dir.join("ca.crt"), &ca).context("copy the CA certificate")?;
-    let status = dir.join("status");
-    std::fs::write(&status, b"").context("create the status file")?;
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).context("create the status directory")?;
+    let status = out.join("exit");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&ca, std::fs::Permissions::from_mode(0o644));
-        // The sandbox user (65534) writes this through a bind mount. The
-        // directories above it are 0700, so no other host user reaches it.
-        let _ = std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o666));
+        // The sandbox user (65534) writes into this directory through a bind
+        // mount. The directories above it are 0700, so no other host user
+        // reaches it.
+        let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o777));
     }
     let hosts = if with_hosts {
         let hosts = dir.join("hosts");
@@ -677,6 +686,7 @@ fn prepare_run_dir(
     Ok(RunDir {
         dir,
         ca,
+        out,
         status,
         hosts,
     })
@@ -825,6 +835,39 @@ mod tests {
         let (code, guest) = run_wrapped(&["/nonexistent/agent"]);
         assert_eq!(code, 127);
         assert_eq!(guest.exit, Some(127));
+    }
+
+    #[test]
+    fn the_exit_status_goes_through_a_writable_directory_mount() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = std::env::temp_dir().join(format!("exeat-rundir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("ca.crt"), "ca").unwrap();
+        let run = prepare_run_dir(&state, "sbx_d", "exeat-sbx_d", false).unwrap();
+        // A directory the sandbox user can create `exit` in, never a file mount.
+        assert!(run.out.is_dir());
+        assert_eq!(
+            std::fs::metadata(&run.out).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
+        assert_eq!(run.status, run.out.join("exit"));
+        assert!(!run.status.exists());
+        assert_eq!(
+            std::path::Path::new(GUEST_STATUS_PATH).parent().unwrap(),
+            std::path::Path::new(GUEST_STATUS_DIR)
+        );
+        // The run directory itself stays private to the host user.
+        assert_eq!(
+            std::fs::metadata(&run.dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // Nothing written means the exit is unknown, which `exeat run` reports as a failure.
+        assert_eq!(read_guest_status(&run.status).exit, None);
+        assert_eq!(resolve_exit(None, None), None);
+        std::fs::write(&run.status, "ipv6=off\nexit=143\n").unwrap();
+        assert_eq!(read_guest_status(&run.status).exit, Some(143));
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
