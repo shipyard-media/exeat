@@ -7,7 +7,18 @@ import SwiftUI
     PopoverPreview(.firstRun)
 }
 
-#Preview("First run, starting an agent") {
+#Preview("First run, Ollama selected") {
+    PopoverPreview(
+        .firstRun,
+        form: StartRunForm(projectPath: "/Users/me/code/notes", agent: .ollama, model: "llama3.1", task: "Summarise the open TODOs")
+    )
+}
+
+#Preview("Start another, over running agents") {
+    PopoverPreview(.running, startExpanded: true, form: StartRunForm(projectPath: "/Users/me/code/billing-api", agent: .codex))
+}
+
+#Preview("First run, filled in") {
     PopoverPreview(
         .firstRun,
         startExpanded: true,

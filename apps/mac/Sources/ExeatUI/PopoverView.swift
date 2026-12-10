@@ -51,6 +51,10 @@ public struct PopoverView: View {
             )
         }
         .frame(width: Theme.popoverWidth)
+        // Warm off-white (light) or a dark warm gray behind white or
+        // elevated cards. Controls that take a tint follow the accent.
+        .background(ExeatTheme.surface)
+        .tint(ExeatTheme.accent)
     }
 
     private var content: some View {
@@ -106,7 +110,9 @@ public struct PopoverView: View {
     private var idle: some View {
         let setupClear = snapshot.setup.map(SetupChecklist.allClear) ?? true
         if snapshot.isFirstRun {
-            WelcomeView(showsStartButton: !startExpanded) { startExpanded = true }
+            // First run: what exeat does, then the start panel straight away.
+            WelcomeView()
+            StartAgentView(form: $form, setup: snapshot.setup, isStarting: isStarting, message: snapshot.message, actions: actions)
         } else if !startExpanded {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -123,12 +129,13 @@ public struct PopoverView: View {
                 } label: {
                     Label("Start an agent", systemImage: "play.fill")
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(PrimaryButtonStyle(fullWidth: false))
+                .fixedSize()
                 .keyboardShortcut(.defaultAction)
             }
             .card()
         }
-        if startExpanded {
+        if startExpanded && !snapshot.isFirstRun {
             StartAgentView(form: $form, setup: snapshot.setup, isStarting: isStarting, message: snapshot.message, actions: actions)
         }
         if let setup = snapshot.setup, snapshot.isFirstRun || !setupClear || startExpanded {
@@ -148,27 +155,25 @@ struct HeaderView: View {
     var actions: PopoverActions
 
     var body: some View {
-        HStack(spacing: 10) {
-            DoorwayMark()
-                .fill(Color.primary, style: FillStyle(eoFill: true))
-                .frame(width: 18, height: 18)
+        HStack(spacing: 9) {
+            // The same door as the menu bar item, in the accent.
+            Image(systemName: "door.left.hand.open")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(ExeatTheme.accentText)
+                .frame(width: 20, height: 20)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 0) {
                 Text("exeat")
-                    .font(.headline)
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(Theme.color(for: state))
-                        .frame(width: 6, height: 6)
-                        .accessibilityHidden(true)
-                    Text(state.headline)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                    .font(.system(size: 14, weight: .semibold))
+                Text(state.headline)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel("exeat. \(state.headline)")
             Spacer()
+            Pill(text: state.pillText, color: Theme.color(for: state), showsDot: true)
+                .accessibilityHidden(true)
             Menu {
                 SettingsLink {
                     Text("Settings…")
@@ -207,7 +212,9 @@ struct FooterView: View {
                 } label: {
                     Label("Start another", systemImage: "plus")
                 }
-                .controlSize(.small)
+                .buttonStyle(.plain)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(ExeatTheme.accentText)
             }
         }
         .padding(.horizontal, Theme.padding)

@@ -25,11 +25,11 @@ public struct ApprovalCardView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "hand.raised.fill")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(ExeatTheme.accentText)
                     .accessibilityHidden(true)
                 Text("Needs you")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(ExeatTheme.accentText)
                 Spacer()
                 if let expires = approval.expiresDate {
                     CountdownLabel(expires: expires)
@@ -37,7 +37,7 @@ public struct ApprovalCardView: View {
             }
 
             Text(headline)
-                .font(.headline)
+                .font(.system(size: 13, weight: .semibold))
                 .fixedSize(horizontal: false, vertical: true)
 
             if let push = approval.push {
@@ -50,22 +50,22 @@ public struct ApprovalCardView: View {
                     .textSelection(.enabled)
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 denyButton
                 approveButton
             }
-            .controlSize(.large)
 
             if let host = approval.host, !host.isEmpty {
                 Button("Always allow \(host) until the daemon restarts") {
                     actions.approve(approval, true)
                 }
-                .buttonStyle(.link)
+                .buttonStyle(.plain)
+                .foregroundStyle(ExeatTheme.accentText)
                 .font(.caption)
                 .help("Approve this and let later requests to \(host) through without asking, for this daemon session only. The policy file is not changed.")
             }
         }
-        .card(tint: .orange)
+        .card(tint: ExeatTheme.accent)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Approval request. \(headline)")
     }
@@ -76,9 +76,8 @@ public struct ApprovalCardView: View {
             actions.approve(approval, false)
         } label: {
             Label("Approve", systemImage: "checkmark")
-                .frame(maxWidth: .infinity)
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(PrimaryButtonStyle())
         .help(hasShortcuts ? "Approve (⌘↩)" : "Approve")
         .accessibilityHint("Lets the agent go ahead with this request")
         if hasShortcuts {
@@ -94,9 +93,8 @@ public struct ApprovalCardView: View {
             actions.deny(approval)
         } label: {
             Label("Deny", systemImage: "xmark")
-                .frame(maxWidth: .infinity)
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(QuietButtonStyle(fullWidth: true))
         .help(hasShortcuts ? "Deny (⌘⌫)" : "Deny")
         .accessibilityHint("Refuses the request; the agent sees it fail")
         if hasShortcuts {
@@ -120,10 +118,10 @@ struct PushSummary: View {
                     Tag(text: "new branch", color: .blue)
                 }
                 if push.forced == true {
-                    Tag(text: "rewrites history", color: .red)
+                    Tag(text: "rewrites history", color: ExeatTheme.red)
                 }
                 if push.delete {
-                    Tag(text: "deletes branch", color: .red)
+                    Tag(text: "deletes branch", color: ExeatTheme.red)
                 }
             }
 
@@ -193,18 +191,22 @@ struct Tag: View {
     }
 }
 
-/// `4:10 left`, turning red under a minute.
+/// `4:10 left` in an orange bordered pill, red under a minute.
 struct CountdownLabel: View {
     var expires: Date
 
     var body: some View {
         Clock { now in
             let urgent = ApprovalTiming.isUrgent(until: expires, now: now)
-            Label(ApprovalTiming.remaining(until: expires, now: now), systemImage: "timer")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(urgent ? Color.red : Color.secondary)
-                .accessibilityLabel(ApprovalTiming.spoken(until: expires, now: now))
-                .help("If you do not answer, the request is refused when the timer ends.")
+            Pill(
+                text: ApprovalTiming.remaining(until: expires, now: now),
+                color: urgent ? ExeatTheme.red : ExeatTheme.accentText,
+                systemImage: "timer",
+                bordered: true
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(ApprovalTiming.spoken(until: expires, now: now))
+            .help("If you do not answer, the request is refused when the timer ends.")
         }
     }
 }

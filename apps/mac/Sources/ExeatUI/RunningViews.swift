@@ -23,56 +23,67 @@ public struct SessionCardView: View {
     }
 
     public var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: Theme.symbol(for: session.agent))
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 32, height: 32)
-                .background(Color.accentColor.opacity(0.14), in: Circle())
-                .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                AgentBadge(agent: AgentChoice(daemonName: session.agent ?? ""), size: 24)
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(session.agentDisplayName)
-                        .font(.headline)
-                    RunningDot()
-                }
-                if let folder = session.folderName {
-                    Label(folder, systemImage: "folder")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .help(session.project ?? folder)
-                }
-                HStack(spacing: 6) {
-                    if let started = session.startedDate {
-                        Clock { now in
-                            Text(Elapsed.clock(from: started, to: now))
-                                .monospacedDigit()
-                                .accessibilityLabel("Running for \(Elapsed.spoken(from: started, to: now))")
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(session.agentDisplayName)
+                            .font(.system(size: 13, weight: .semibold))
+                        RunningDot()
+                    }
+                    if let folder = session.folderName {
+                        Label(folder, systemImage: "folder")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .help(session.project ?? folder)
+                    }
+                    HStack(spacing: 6) {
+                        if let started = session.startedDate {
+                            Clock { now in
+                                Text(Elapsed.clock(from: started, to: now))
+                                    .monospacedDigit()
+                                    .accessibilityLabel("Running for \(Elapsed.spoken(from: started, to: now))")
+                            }
+                            Text("·").accessibilityHidden(true)
                         }
-                        Text("·").accessibilityHidden(true)
+                        Text(backendName)
+                        if tally.blocked > 0 {
+                            Text("·").accessibilityHidden(true)
+                            Text("\(tally.blocked) blocked")
+                        }
                     }
-                    Text(backendName)
-                    if tally.blocked > 0 {
-                        Text("·").accessibilityHidden(true)
-                        Text("\(tally.blocked) blocked")
-                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+
+                Spacer(minLength: 0)
+
+                Button(role: .destructive) {
+                    actions.stop(session)
+                } label: {
+                    Label("Stop", systemImage: "stop.fill")
+                }
+                .buttonStyle(QuietButtonStyle(compact: true))
+                .help("Stop this sandbox. The agent is ended and its container removed; the project folder keeps its changes.")
+                .accessibilityLabel("Stop \(session.agentDisplayName)")
             }
 
-            Spacer(minLength: 0)
-
-            Button(role: .destructive) {
-                actions.stop(session)
-            } label: {
-                Label("Stop", systemImage: "stop.fill")
+            if let line = session.displayLastLine {
+                Text(line)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(ExeatTheme.surface))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(ExeatTheme.border, lineWidth: 1))
+                    .help(line)
+                    .accessibilityLabel("Latest output: \(line)")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("Stop this sandbox. The agent is ended and its container removed; the project folder keeps its changes.")
-            .accessibilityLabel("Stop \(session.agentDisplayName)")
         }
         .card()
         .accessibilityElement(children: .contain)
@@ -80,12 +91,12 @@ public struct SessionCardView: View {
     }
 }
 
-/// A steady green dot. Steady, not pulsing: motion in a menu bar popover
+/// A steady accent dot. Steady, not pulsing: motion in a menu bar popover
 /// draws the eye when nothing needs attention.
 struct RunningDot: View {
     var body: some View {
         Circle()
-            .fill(Color.green)
+            .fill(ExeatTheme.accent)
             .frame(width: 7, height: 7)
             .accessibilityLabel("Running")
     }
@@ -102,28 +113,21 @@ public struct ProtectionStripView: View {
 
     public var body: some View {
         HStack(spacing: 0) {
-            tile(tally.allowed, "Allowed", "checkmark.circle", .green,
+            tile(tally.allowed, "Allowed", "checkmark.circle", ExeatTheme.green,
                  help: "Requests to allow-listed hosts that went through")
             Divider()
-            tile(tally.blocked, "Blocked", "nosign", .red,
+            tile(tally.blocked, "Blocked", "nosign", ExeatTheme.red,
                  help: "Requests, lookups, and connections exeat refused")
             Divider()
             tile(tally.keysKeptOut, "Keys kept out", "key.fill", .blue,
                  help: "Requests where exeat added your real key on the way out. The sandbox only ever held a placeholder.")
             Divider()
-            tile(tally.awaiting, "Awaiting you", "hand.raised", tally.awaiting > 0 ? .orange : .secondary,
+            tile(tally.awaiting, "Awaiting you", "hand.raised", tally.awaiting > 0 ? ExeatTheme.accentText : .secondary,
                  help: "Requests paused until you approve or deny them")
         }
         .fixedSize(horizontal: false, vertical: true)
         .padding(.vertical, 10)
-        .background(
-            Color.primary.opacity(0.045),
-            in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
-        )
+        .modifier(CardSurface())
     }
 
     private func tile(_ value: Int, _ label: String, _ symbol: String, _ color: Color, help: String) -> some View {
@@ -164,25 +168,28 @@ public struct FeedView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack {
-                SectionTitle(title: "What's happening", systemImage: "list.bullet")
+                SectionTitle(title: "What's happening")
                 Spacer()
                 Button("Audit log") { actions.openAuditLog() }
-                    .buttonStyle(.link)
-                    .font(.caption)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(ExeatTheme.accentText)
+                    .font(.caption.weight(.medium))
                     .help("Open the full audit log")
             }
             if lines.isEmpty {
                 Text("Nothing yet. Every request the agent makes will show up here.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .card()
             } else {
                 VStack(alignment: .leading, spacing: 7) {
                     ForEach(lines.prefix(limit)) { line in
                         FeedRow(line: line)
                     }
                 }
+                .card()
             }
         }
     }

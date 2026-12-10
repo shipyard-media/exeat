@@ -75,6 +75,33 @@ struct ExeatSnapshots {
             ),
             at: 1
         )
+        shots.insert(
+            Shot(
+                name: "first-run-ollama",
+                view: AnyView(PopoverPreview(
+                    .firstRun,
+                    form: StartRunForm(
+                        projectPath: "/Users/me/code/notes",
+                        agent: .ollama,
+                        model: "llama3.1",
+                        task: "Summarise the open TODOs"
+                    ),
+                    scrolls: false
+                ))
+            ),
+            at: 2
+        )
+        shots.append(
+            Shot(
+                name: "running-start-another",
+                view: AnyView(PopoverPreview(
+                    .running,
+                    startExpanded: true,
+                    form: StartRunForm(projectPath: "/Users/me/code/billing-api", agent: .codex),
+                    scrolls: false
+                ))
+            )
+        )
         shots.append(Shot(name: "menu-bar-icons", view: AnyView(MenuBarStrip())))
         return shots
     }
