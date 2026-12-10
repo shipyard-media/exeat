@@ -55,7 +55,7 @@ The agent is `--user 65534:65534 --cap-drop ALL --read-only`. The forwarder is `
 
 1. **Bridge TCP.** The agent can open TCP to any service the Mac listens on the vmnet gateway. That is usually a process bound to `0.0.0.0`. It is not `127.0.0.1`. The exeat channel requires the session token. Other listeners on that address do not.
 2. **Public TCP when the Mac NATs the subnet.** [apple/container issue 2062](https://github.com/apple/container/issues/2062) is open and the fix is not in 1.7.1. If `net.inet.ip.forwarding` is 1 and a broad pf NAT rule covers the subnet, a literal public IP can leave. DNS still points at the forwarder, which does not recurse.
-3. **IPv6.** The runtime can assign an address even when no prefix was requested. This build requests `fd00:ea71::/64` and the anchor drops it.
+3. **IPv6.** The runtime gives the network an IPv6 prefix even when none was requested, and link-local `fe80::` is always there. The prefix is not stable: a network created without exeat's prefix got `fdb9:e44c:4855:63cc::/64` on a real Mac. exeat asks for `fd00:ea71::/64` (`--subnet-v6`) and the anchor drops that prefix too, but those two rules are belt and braces. The per-interface `inet6 all` rules are the IPv6 protection, and nothing counts the prefix rules as protection on their own.
 
 `sudo exeat setup-firewall` looks up the interface that holds `192.168.220.1` and writes `/etc/pf.anchors/exeat`:
 
@@ -69,13 +69,34 @@ block drop in log quick on bridge100 inet6 all
 block drop out log quick on bridge100 inet6 all
 ```
 
-The last two lines cover link-local `fe80::` and any ULA on that bridge. pf.conf(5) wants action, direction, then `log`; the first build put `log` first and pf rejected the file. Before anything is written, the anchor and the merged `/etc/pf.conf` are parsed with `pfctl -nf`. A parse error stops the command with pfctl's message and leaves `/etc/pf.conf` alone. `exeat setup-firewall --print [--iface bridge101]` and `--print-conf` print both files without root.
+The last two lines cover link-local `fe80::` and any ULA on that bridge, whatever prefix vmnet picked. With them loaded, a sandbox on bridge100 could not reach Mac services over `fe80::`, a ULA, or a test port 5000 on a real Mac. pf.conf(5) wants action, direction, then `log`; the first build put `log` first and pf rejected the file. Before anything is written, the anchor and the merged `/etc/pf.conf` are parsed with `pfctl -nf`. A parse error stops the command with pfctl's message and leaves `/etc/pf.conf` alone. `exeat setup-firewall --print [--iface bridge101]` and `--print-conf` print both files without root.
 
 `anchor "exeat"` is inserted in `/etc/pf.conf` just above Apple's `anchor "com.apple/*"`, after the `nat-anchor` and `rdr-anchor` lines, so every exeat `quick` rule is evaluated before any `pass quick` in Apple's anchors or the main ruleset. The `load anchor` line goes at the end. Then the command reloads pf.conf, loads the anchor, enables pf with a reference (`pfctl -E`), and records the boot time and the rules pfctl shows in `/Library/Application Support/exeat/pf.status`.
 
 The anchor counts as active only when pf is enabled (`pfctl -s info`). pf starts disabled after a reboot unless something enables it, so when a normal user cannot run `pfctl -s info`, a status file from an earlier boot counts as inactive and auto-select stays on Docker until you run setup again. `exeat doctor` names the reason, and runs the same `pfctl -nf` parse check (reported as skipped when pfctl wants root even to parse).
 
-The inet6 rule is read from rule lines only; a comment or the `# exeat-inet6-interface:` marker never counts, and both directions must name the same interface. Each time the daemon starts the apple backend it compares the live bridge with that interface. When they differ it tries `sudo -n exeat setup-firewall` (which works only with a sudoers entry for that exact command), then prints what is wrong and waits `EXEAT_PF_WAIT_SECS` seconds, 60 by default when the backend was auto-selected, for you to run `sudo exeat setup-firewall` in another terminal. If the bridge is still uncovered, an auto-selected apple backend tears down and falls back to Docker; `--backend apple` keeps going and reports the gap in `/v1/health` and the menu.
+The inet6 rule is read from rule lines only; a comment never counts, and both directions must name the same interface. It binds to the name the bridge had when setup ran. Apple container picks the next free `bridgeN` when a VM first attaches to a network, so the name can change after a reboot or when another vmnet network came up first.
+
+At every apple sandbox start (daemon start, and each `exeat run`), the daemon checks four things:
+
+1. pf is enabled.
+2. The loaded anchor has the IPv4 rules and an inet6 rule pair for an interface.
+3. An interface holds `192.168.220.1`.
+4. That interface is the one the inet6 rules name.
+
+The loaded rules from `pfctl -a exeat -sr` are authoritative, because they are what pf enforces. pfctl needs root, so a normal user falls back to the copy of that same pfctl output that `setup-firewall` saved in `pf.status`, and only then to `/etc/pf.anchors/exeat`. The anchor file counts only when its `# exeat-inet6-interface:` marker matches its rule lines; `unset` never counts. Without pfctl, `pf.status` also has to come from this boot.
+
+If any check fails, apple is refused for that run with a message such as `the sandbox bridge is now bridge101, but the firewall protects bridge100 ... Run sudo exeat setup-firewall.` An auto-selected apple backend falls back to Docker and prints that message. With `--backend apple` or `EXEAT_BACKEND=apple` the daemon fails with it instead. A refused `exeat run` gets a 503 with the same text. `exeat doctor` runs the same check (`apple-bridge`); when no sandbox is up it reports which interface is protected.
+
+### When the bridge does not exist yet
+
+The bridge exists only while a VM is attached to the network. When no interface holds `192.168.220.1`, `sudo exeat setup-firewall` does the following:
+
+1. Creates the network `exeat-int-setup` with the same flags as the daemon: `container network create --internal --subnet 192.168.220.0/24 --subnet-v6 fd00:ea71::/64`.
+2. Starts `exeat-bridge-probe`, an `alpine:3.20` container (`EXEAT_PROBE_IMAGE` overrides it) that runs `sleep` with `--cap-drop ALL --read-only --kernel-arg ipv6.disable=1`.
+3. Waits up to 15 seconds for the bridge, writes and loads the anchor for it, then deletes the probe and the network.
+
+The container service is per user, and its XPC server refuses a client whose euid differs from its own, so root cannot use it. Under sudo, those `container` commands run as `sudo -u "$SUDO_USER" -H` with `/usr/local/bin/container` or `/opt/homebrew/bin/container`. If there is no usable `SUDO_USER`, or the probe fails, setup refuses and tells you to run `exeat prepare-network` (no sudo) first. That command brings the bridge up for ten minutes; then run `sudo exeat setup-firewall`. The daemon deletes the probe and `exeat-int-setup` before it creates its own network on the same subnet.
 
 `sudo exeat remove-firewall` removes the anchor and the pf.conf lines. Installing `container` turns on `net.inet.ip.forwarding` and `net.inet6.ip6.forwarding`. Doctor mentions that; once the anchor is active it says this is expected.
 
