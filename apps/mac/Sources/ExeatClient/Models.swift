@@ -316,9 +316,11 @@ public struct SandboxSession: Codable, Equatable, Identifiable {
         return trimmed.split(separator: "/").last.map(String.init)
     }
 
-    /// `Claude Code`, `Codex`, `Ollama · llama3.1`, or the raw agent name.
+    /// `Claude Code`, `Codex`, `Ollama · llama3.1`, the raw agent name, or
+    /// `Sandbox` for a run started without an agent.
     public var agentDisplayName: String {
-        let base = AgentChoice(daemonName: agent ?? "")?.title ?? title
+        let named = agent.flatMap { $0.isEmpty ? nil : $0 }
+        let base = named.map { AgentChoice(daemonName: $0)?.title ?? $0 } ?? "Sandbox"
         if let model, !model.isEmpty {
             return "\(base) · \(model)"
         }

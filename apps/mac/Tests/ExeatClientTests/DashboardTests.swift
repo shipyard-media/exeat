@@ -184,6 +184,40 @@ final class FeedPhrasingTests: XCTestCase {
         )
     }
 
+    func testASandboxWithoutAnAgentIsCalledASandbox() {
+        let plain = SandboxSession(
+            id: "sbx_e558379c", containerId: "c", status: "running", exitCode: nil, logPath: "",
+            agent: nil, project: "/Users/me/proj-gui"
+        )
+        XCTAssertEqual(plain.agentDisplayName, "Sandbox")
+        var named = plain
+        named.agent = "claude"
+        XCTAssertEqual(named.agentDisplayName, "Claude Code")
+        named.agent = "aider"
+        XCTAssertEqual(named.agentDisplayName, "aider")
+
+        func event(_ decision: String, _ channel: String, reason: String = "", host: String? = nil) -> DecisionEvent {
+            DecisionEvent(
+                ts: "2026-12-10T17:00:00Z", session: "ses", decision: decision, host: host, path: nil, method: nil,
+                reason: reason, secretInjected: nil, approvalId: nil, command: nil, channel: channel,
+                sandbox: "sbx_e558379c"
+            )
+        }
+        let lines = { (events: [DecisionEvent]) in
+            FeedPhrasing.lines(events: events, sessions: [plain]).map(\.text)
+        }
+        XCTAssertEqual(lines([event("start", "session", reason: "started a sandbox in proj-gui")]), ["Started a sandbox in proj-gui"])
+        XCTAssertEqual(lines([event("exit", "session", reason: "a sandbox exited with code 0")]), ["A sandbox finished"])
+        XCTAssertEqual(lines([event("exit", "session", reason: "a sandbox stopped by you")]), ["You stopped a sandbox"])
+        XCTAssertEqual(lines([event("deny", "proxy", host: "evil.test")]), ["Blocked a sandbox from reaching evil.test"])
+        // Not in the session list at all, from the audit alone: still no "Your agent" mid-sentence.
+        let orphan = FeedPhrasing.line(for: event("start", "session"))
+        XCTAssertEqual(orphan.text, "Started a sandbox")
+        for text in lines([event("start", "session"), event("deny", "dns", host: "x.test")]) {
+            XCTAssertFalse(text.dropFirst().contains("Your agent"), text)
+        }
+    }
+
     func testSessionLines() {
         XCTAssertEqual(text(event("start", channel: "session", command: "claude")), "Started claude in weather-app")
         XCTAssertEqual(text(event("start", channel: "session", sandbox: "sbx_9", command: "codex")), "Started codex")

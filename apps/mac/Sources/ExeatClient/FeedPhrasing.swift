@@ -37,24 +37,38 @@ public struct FeedContext: Equatable {
     public var agentBySandbox: [String: String]
     public var folderBySandbox: [String: String]
     public var approvalsById: [String: Approval]
+    /// Sandboxes started without an agent (`exeat run --image … -- cmd`).
+    public var plainSandboxes: Set<String>
 
-    public init(agentBySandbox: [String: String] = [:], folderBySandbox: [String: String] = [:], approvalsById: [String: Approval] = [:]) {
+    public init(
+        agentBySandbox: [String: String] = [:],
+        folderBySandbox: [String: String] = [:],
+        approvalsById: [String: Approval] = [:],
+        plainSandboxes: Set<String> = []
+    ) {
         self.agentBySandbox = agentBySandbox
         self.folderBySandbox = folderBySandbox
         self.approvalsById = approvalsById
+        self.plainSandboxes = plainSandboxes
     }
 
     public init(sessions: [SandboxSession], approvals: [Approval]) {
         var agents: [String: String] = [:]
         var folders: [String: String] = [:]
+        var plain: Set<String> = []
         for session in sessions {
-            if let agent = session.agent, !agent.isEmpty { agents[session.id] = agent }
+            if let agent = session.agent, !agent.isEmpty {
+                agents[session.id] = agent
+            } else {
+                plain.insert(session.id)
+            }
             if let folder = session.folderName { folders[session.id] = folder }
         }
         self.init(
             agentBySandbox: agents,
             folderBySandbox: folders,
-            approvalsById: Dictionary(approvals.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            approvalsById: Dictionary(approvals.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }),
+            plainSandboxes: plain
         )
     }
 }
@@ -83,21 +97,58 @@ public enum FeedPhrasing {
         return known.first { host == $0.0 || host.hasSuffix("." + $0.0) }?.1
     }
 
-    /// The agent that acted, for the start of a sentence.
-    static func who(_ event: DecisionEvent, _ context: FeedContext) -> String {
-        if let sandbox = event.sandbox, let agent = context.agentBySandbox[sandbox] {
-            return agent
+    /// Who acted: a named agent, a sandbox started without one, or an
+    /// agent this window knows nothing about.
+    enum Actor: Equatable {
+        case agent(String)
+        case sandbox
+        case unknown
+
+        /// For the start of a sentence: `claude`, `A sandbox`, `Your agent`.
+        /// Agent names stay as written ("claude wants to …").
+        var sentenceStart: String {
+            switch self {
+            case .agent(let name): return name
+            case .sandbox: return "A sandbox"
+            case .unknown: return "Your agent"
+            }
         }
-        if event.channel == "session", let agent = event.command, !agent.isEmpty {
-            return agent
+
+        /// Mid-sentence: `claude`, `a sandbox`, `your agent`.
+        var inline: String {
+            switch self {
+            case .agent(let name): return name
+            case .sandbox: return "a sandbox"
+            case .unknown: return "your agent"
+            }
         }
-        return "Your agent"
     }
 
-    /// `claude`, or `your agent` mid-sentence.
+    static func actor(_ event: DecisionEvent, _ context: FeedContext) -> Actor {
+        if let sandbox = event.sandbox {
+            if let agent = context.agentBySandbox[sandbox] {
+                return .agent(agent)
+            }
+            if context.plainSandboxes.contains(sandbox) {
+                return .sandbox
+            }
+        }
+        if event.channel == "session" {
+            // The daemon puts the agent in `command`; a run without one has none.
+            if let agent = event.command, !agent.isEmpty {
+                return .agent(agent)
+            }
+            return .sandbox
+        }
+        return .unknown
+    }
+
+    static func who(_ event: DecisionEvent, _ context: FeedContext) -> String {
+        actor(event, context).sentenceStart
+    }
+
     static func whoInline(_ event: DecisionEvent, _ context: FeedContext) -> String {
-        let name = who(event, context)
-        return name == "Your agent" ? "your agent" : name
+        actor(event, context).inline
     }
 
     static func isPush(label: String?, path: String?) -> Bool {
@@ -137,7 +188,7 @@ public enum FeedPhrasing {
         switch (event.channel, event.decision) {
         case ("session", "start"):
             let folder = event.sandbox.flatMap { context.folderBySandbox[$0] }
-            text = folder.map { "Started \(who) in \($0)" } ?? "Started \(who)"
+            text = folder.map { "Started \(whoInline) in \($0)" } ?? "Started \(whoInline)"
             symbol = "play.circle"
             tone = .session
         case ("session", _):
