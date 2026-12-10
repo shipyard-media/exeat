@@ -11,7 +11,11 @@ import SwiftUI
     PopoverPreview(
         .firstRun,
         startExpanded: true,
-        form: StartRunForm(projectPath: "/Users/me/code/weather-app", agent: .claude)
+        form: StartRunForm(
+            projectPath: "/Users/me/code/weather-app",
+            agent: .claude,
+            task: "Fix the failing forecast tests"
+        )
     )
 }
 

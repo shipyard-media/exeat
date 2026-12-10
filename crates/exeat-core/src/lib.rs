@@ -32,7 +32,9 @@ pub use error::{Error, Result};
 pub use guest::{
     add_git_safe_directory, environment_contains_secret, guest_environment, GuestEndpoints,
 };
-pub use policy::{load_policy_str, Action, Policy, SecretRule, Session};
+pub use policy::{
+    default_prompt_args, load_policy_str, Action, AgentProfile, Policy, SecretRule, Session,
+};
 pub use redact::redact;
 
 use std::fs;

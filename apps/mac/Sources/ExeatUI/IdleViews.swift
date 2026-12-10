@@ -127,6 +127,21 @@ public struct StartAgentView: View {
                 }
             }
 
+            VStack(alignment: .leading, spacing: 4) {
+                Text("What should it do?")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                TextField("Fix the failing tests in this folder", text: $form.task, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(2...5)
+                    .accessibilityLabel("Task for the agent")
+                    .accessibilityHint("The agent runs this one task in the sandbox, then stops")
+                Text("The agent runs this task on its own, then stops. Pushes still wait for you.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             if let fix = unavailableFix {
                 VStack(alignment: .leading, spacing: 4) {
                     Label("The running daemon has no \(form.agent.title) profile. Restart it with:", systemImage: "info.circle")

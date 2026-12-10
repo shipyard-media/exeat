@@ -236,11 +236,14 @@ public struct StartRunRequest: Codable, Equatable {
     public var project: String
     public var agent: String
     public var model: String?
+    /// The task. Sent as `prompt`; omitted when nil.
+    public var prompt: String?
 
-    public init(project: String, agent: String, model: String? = nil) {
+    public init(project: String, agent: String, model: String? = nil, prompt: String? = nil) {
         self.project = project
         self.agent = agent
         self.model = model
+        self.prompt = prompt
     }
 }
 
@@ -251,6 +254,13 @@ public struct StartRunResponse: Codable, Equatable {
     public var status: String?
     public var command: String?
     public var error: String?
+    /// Set when the run started without a task for an agent that needs one.
+    public var needsTask: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case id, status, command, error
+        case needsTask = "needs_task"
+    }
 }
 
 // MARK: - Agent choice and the CLI command
@@ -305,6 +315,15 @@ public enum AgentChoice: String, CaseIterable, Identifiable, Equatable {
     }
 
     public var needsModel: Bool { self == .ollama }
+
+    /// Arguments before the task, as the shipped policies declare them:
+    /// `claude -p "task"`, `codex exec "task"`, `codex --oss exec "task"`.
+    public var promptArgs: [String] {
+        switch self {
+        case .claude: return ["-p"]
+        case .codex, .ollama: return ["exec"]
+        }
+    }
 }
 
 public enum RunCommand {
@@ -318,9 +337,10 @@ public enum RunCommand {
         return "'" + word.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    /// `exeat run --project /path [--model m] agent`, matching what
-    /// `POST /v1/runs` returns.
-    public static func cli(project: String, agent: AgentChoice, model: String? = nil) -> String {
+    /// `exeat run --project /path [--model m] agent [-p 'task']`, matching
+    /// what `POST /v1/runs` returns. `exeat run` passes everything after
+    /// the agent through to it.
+    public static func cli(project: String, agent: AgentChoice, model: String? = nil, task: String? = nil) -> String {
         var parts = ["exeat", "run"]
         if !project.isEmpty {
             parts += ["--project", shellQuote(project)]
@@ -329,8 +349,16 @@ public enum RunCommand {
             parts += ["--model", shellQuote(model)]
         }
         parts.append(shellQuote(agent.daemonName))
+        let trimmed = task?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty {
+            parts += agent.promptArgs.map(shellQuote)
+            parts.append(shellQuote(trimmed))
+        }
         return parts.joined(separator: " ")
     }
+
+    /// The daemon's limit on a task, in UTF-8 bytes.
+    public static let maxTaskBytes = 8 * 1024
 
     /// Mirrors the daemon's model-name rule so the form can say no early.
     public static func isValidModel(_ model: String) -> Bool {
@@ -349,11 +377,19 @@ public struct StartRunForm: Equatable {
     public var projectPath: String
     public var agent: AgentChoice
     public var model: String
+    /// What the agent should do. The sandbox has no terminal, so every
+    /// agent the app offers runs one task and exits.
+    public var task: String
 
-    public init(projectPath: String = "", agent: AgentChoice = .claude, model: String = "") {
+    public init(projectPath: String = "", agent: AgentChoice = .claude, model: String = "", task: String = "") {
         self.projectPath = projectPath
         self.agent = agent
         self.model = model
+        self.task = task
+    }
+
+    public var trimmedTask: String {
+        task.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public var folderName: String {
@@ -368,6 +404,18 @@ public struct StartRunForm: Equatable {
     public func problem(setup: SetupReport?) -> String? {
         if projectPath.isEmpty {
             return "Choose the project folder the agent may edit."
+        }
+        if trimmedTask.isEmpty {
+            return "Say what the agent should do."
+        }
+        if trimmedTask.hasPrefix("-") {
+            return "Start the task with a word, not '-'."
+        }
+        if trimmedTask.utf8.count > RunCommand.maxTaskBytes {
+            return "The task is too long; keep it under 8 KB."
+        }
+        if trimmedTask.contains("\u{0}") {
+            return "The task contains a NUL character."
         }
         if agent.needsModel {
             if trimmedModel.isEmpty {
@@ -390,7 +438,8 @@ public struct StartRunForm: Equatable {
         StartRunRequest(
             project: projectPath,
             agent: agent.daemonName,
-            model: agent.needsModel ? trimmedModel : nil
+            model: agent.needsModel ? trimmedModel : nil,
+            prompt: trimmedTask.isEmpty ? nil : trimmedTask
         )
     }
 
@@ -398,7 +447,8 @@ public struct StartRunForm: Equatable {
         RunCommand.cli(
             project: projectPath.isEmpty ? "/path/to/project" : projectPath,
             agent: agent,
-            model: agent.needsModel ? (trimmedModel.isEmpty ? "MODEL" : trimmedModel) : nil
+            model: agent.needsModel ? (trimmedModel.isEmpty ? "MODEL" : trimmedModel) : nil,
+            task: trimmedTask.isEmpty ? "TASK" : trimmedTask
         )
     }
 }

@@ -5,6 +5,8 @@ agents:
   codex:
     image: exeat-codex:local
     command: ["codex"]
+    # A task runs as: codex exec "Fix the failing tests".
+    prompt_args: ["exec"]
     secrets: ["openai"]
     description: Codex CLI
 secrets:

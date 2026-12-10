@@ -94,6 +94,43 @@ pub struct AgentProfile {
     pub secrets: Vec<String>,
     #[serde(default)]
     pub description: String,
+    /// Arguments placed before a task prompt so the agent runs it without a
+    /// terminal: `claude -p "task"`, `codex exec "task"`. When absent the
+    /// default comes from the command's program name; see
+    /// [`default_prompt_args`].
+    #[serde(default)]
+    pub prompt_args: Option<Vec<String>>,
+}
+
+impl AgentProfile {
+    /// The profile's `prompt_args`, or the default for its program.
+    pub fn effective_prompt_args(&self, name: &str) -> Vec<String> {
+        if let Some(args) = &self.prompt_args {
+            return args.clone();
+        }
+        let program = self
+            .command
+            .first()
+            .map(|cmd| cmd.rsplit('/').next().unwrap_or(cmd).to_string())
+            .unwrap_or_default();
+        let by_program = default_prompt_args(&program);
+        if by_program.is_empty() {
+            default_prompt_args(name)
+        } else {
+            by_program
+        }
+    }
+}
+
+/// Non-interactive task arguments for the agents exeat knows: Claude Code
+/// prints one answer with `-p`, Codex CLI (also under `--oss` for Ollama)
+/// runs one task with `exec`. Anything else gets none.
+pub fn default_prompt_args(program_or_agent: &str) -> Vec<String> {
+    match program_or_agent {
+        "claude" | "claude-code" => vec!["-p".into()],
+        "codex" | "codex-cli" | "ollama" => vec!["exec".into()],
+        _ => Vec::new(),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -341,6 +378,20 @@ pub fn random_token(nbytes: usize) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_args_come_from_the_profile_or_the_program() {
+        let policy = load_policy_str(
+            "version: 1\nagents:\n  claude:\n    image: i\n    command: [\"claude\"]\n  ollama:\n    image: i\n    command: [\"codex\", \"--oss\"]\n  mine:\n    image: i\n    command: [\"/usr/bin/aider\"]\n    prompt_args: [\"--message\"]\n  other:\n    image: i\n    command: [\"sh\"]\n",
+        )
+        .unwrap();
+        let args = |name: &str| policy.agent(name).unwrap().effective_prompt_args(name);
+        assert_eq!(args("claude"), vec!["-p"]);
+        assert_eq!(args("ollama"), vec!["exec"]);
+        assert_eq!(args("mine"), vec!["--message"]);
+        assert!(args("other").is_empty());
+        assert_eq!(default_prompt_args("codex"), vec!["exec"]);
+    }
 
     #[test]
     fn wildcard_does_not_match_apex_or_sibling() {

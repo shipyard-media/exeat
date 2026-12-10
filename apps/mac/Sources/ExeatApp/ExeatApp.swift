@@ -272,6 +272,8 @@ final class AppModel: ObservableObject {
             let reply = try await resolvedSocket().sendRaw(method: "POST", path: "/v1/runs", body: body)
             if (200..<300).contains(reply.status) {
                 lastProjectPath = form.projectPath
+                // The folder stays for next time; the task was this run's.
+                form.task = ""
                 startExpanded = false
             } else {
                 snapshot.message = DaemonDecoding.errorMessage(reply.body) ?? "The daemon refused to start the agent (HTTP \(reply.status))."

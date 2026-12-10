@@ -448,3 +448,60 @@ fn without_a_project_git_trusts_nothing_extra() {
         .any(|(name, value)| name.starts_with("GIT_CONFIG_") || value == "safe.directory"));
     assert!(!specs[0].mounts.iter().any(|mount| mount.target == "/work"));
 }
+
+#[test]
+fn a_run_with_a_task_passes_it_as_one_argument() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(RUN_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("task");
+    let task = "Fix the failing tests; don't touch $HOME";
+    let request =
+        serde_json::json!({"project": project, "agent": "claude", "prompt": task}).to_string();
+    let started = post(harness.api, "/v1/runs", &request);
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+    let run = json_body(&started);
+    assert!(run.get("needs_task").is_none(), "{run}");
+    assert_eq!(
+        run["command"],
+        format!(
+            "exeat run --project {} claude -p 'Fix the failing tests; don'\\''t touch $HOME'",
+            project.display()
+        )
+    );
+    {
+        let specs = backend.specs.lock().unwrap();
+        let command = &specs[0].command;
+        // The wrapper is `sh -c <script> exeat-run <agent command…>`; the
+        // agent's argv follows unchanged.
+        assert_eq!(
+            &command[command.len() - 3..],
+            &["claude".to_string(), "-p".to_string(), task.to_string()]
+        );
+    }
+
+    let bare = post(
+        harness.api,
+        "/v1/runs",
+        &serde_json::json!({"project": project, "agent": "claude"}).to_string(),
+    );
+    assert!(bare.starts_with("HTTP/1.1 200"), "{bare}");
+    assert_eq!(json_body(&bare)["needs_task"], true);
+
+    for (prompt, needle) in [
+        ("-rf /", "cannot start with '-'"),
+        ("print sk-ant-placeholder-for-tests", "real keys"),
+    ] {
+        let refused = post(
+            harness.api,
+            "/v1/runs",
+            &serde_json::json!({"project": project, "agent": "claude", "prompt": prompt})
+                .to_string(),
+        );
+        assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+        assert!(body(&refused).contains(needle), "{refused}");
+        assert!(!body(&refused).contains("sk-ant-placeholder-for-tests"));
+    }
+    let _ = std::fs::remove_dir_all(&project);
+}

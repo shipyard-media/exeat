@@ -6,6 +6,10 @@ agents:
   claude:
     image: exeat-claude:local
     command: ["claude"]
+    # A task from the Mac app or `exeat run claude -p "task"` follows these
+    # arguments as one argv element: claude -p "Fix the failing tests".
+    # The sandbox has no terminal, so Claude Code needs a task to run.
+    prompt_args: ["-p"]
     secrets: ["anthropic"]
     description: Claude Code CLI
 secrets:

@@ -9,6 +9,8 @@ agents:
   ollama:
     image: exeat-codex:local
     command: ["codex", "--oss"]
+    # A task runs as: codex --oss exec "task" --model llama3.1.
+    prompt_args: ["exec"]
     secrets: []
     description: Codex CLI against a local Ollama model
 hosts:

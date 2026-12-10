@@ -348,6 +348,10 @@ struct SessionBody {
     /// Local model name for an Ollama agent.
     #[serde(default)]
     model: String,
+    /// A task for the agent to run without a terminal. It follows the
+    /// profile's `prompt_args` as one argument.
+    #[serde(default)]
+    prompt: String,
 }
 
 /// Where the project folder appears inside the sandbox. It is also the
@@ -412,6 +416,37 @@ pub fn validate_model(model: &str) -> Result<(), String> {
     }
 }
 
+/// Longest task accepted, in bytes.
+pub const MAX_PROMPT_BYTES: usize = 8 * 1024;
+
+/// A task is one argv element: not empty, at most 8 KiB, no NUL, and not
+/// starting with `-` (the agent would read it as an option). It may not
+/// contain a real key: argv is visible to `ps` in the sandbox.
+pub fn validate_prompt(prompt: &str, secrets: &[String]) -> Result<(), String> {
+    if prompt.trim().is_empty() {
+        return Err("describe the task for the agent".into());
+    }
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err(format!(
+            "the task is {} bytes; the limit is {MAX_PROMPT_BYTES}",
+            prompt.len()
+        ));
+    }
+    if prompt.contains('\0') {
+        return Err("the task contains a NUL character".into());
+    }
+    if prompt.trim_start().starts_with('-') {
+        return Err("a task cannot start with '-'; the agent would read it as an option".into());
+    }
+    if secrets
+        .iter()
+        .any(|secret| !secret.is_empty() && prompt.contains(secret.as_str()))
+    {
+        return Err("the task contains one of your real keys; leave keys out of it".into());
+    }
+    Ok(())
+}
+
 /// Single-quote a shell word unless it is plain.
 pub fn shell_quote(word: &str) -> String {
     if !word.is_empty()
@@ -425,8 +460,16 @@ pub fn shell_quote(word: &str) -> String {
     }
 }
 
-/// The `exeat run` line that starts the same sandbox from a terminal.
-pub fn equivalent_command(project: &str, agent: &str, model: Option<&str>) -> String {
+/// The `exeat run` line that starts the same sandbox from a terminal. A
+/// task goes after the agent with its prompt arguments, which `exeat run`
+/// passes through: `exeat run --project DIR claude -p 'task'`.
+pub fn equivalent_command(
+    project: &str,
+    agent: &str,
+    model: Option<&str>,
+    prompt_args: &[String],
+    prompt: Option<&str>,
+) -> String {
     let mut parts = vec![NAME.to_string(), "run".into()];
     if !project.is_empty() {
         parts.push("--project".into());
@@ -437,7 +480,20 @@ pub fn equivalent_command(project: &str, agent: &str, model: Option<&str>) -> St
         parts.push(shell_quote(model));
     }
     parts.push(shell_quote(agent));
+    if let Some(prompt) = prompt.filter(|p| !p.trim().is_empty()) {
+        parts.extend(prompt_args.iter().map(|arg| shell_quote(arg)));
+        parts.push(shell_quote(prompt.trim()));
+    }
     parts.join(" ")
+}
+
+/// `prompt_args` for an agent name: the loaded policy's profile, or the
+/// built-in default when this daemon's policy has no such profile.
+fn prompt_args_for(ctx: &Shared, agent: &str) -> Vec<String> {
+    match ctx.policy.agent(agent) {
+        Some(profile) => profile.effective_prompt_args(agent),
+        None => exeat_core::default_prompt_args(agent),
+    }
 }
 
 #[derive(Deserialize)]
@@ -448,6 +504,8 @@ struct RunBody {
     agent: String,
     #[serde(default)]
     model: String,
+    #[serde(default)]
+    prompt: String,
 }
 
 /// `POST /v1/runs`: what the Mac app's Start button sends. Same launch path
@@ -467,21 +525,36 @@ fn start_run(
     if body.project.is_empty() {
         return json_response(400, &json!({"error":"choose a project folder"}).to_string());
     }
-    let command = equivalent_command(
-        &body.project,
-        &body.agent,
-        (!body.model.is_empty()).then_some(body.model.as_str()),
+    let prompt_args = prompt_args_for(ctx, &body.agent);
+    // The command echoes the task, and a task refused for holding a real
+    // key must not hand the key back in the error.
+    let command = exeat_core::redact(
+        &equivalent_command(
+            &body.project,
+            &body.agent,
+            (!body.model.is_empty()).then_some(body.model.as_str()),
+            &prompt_args,
+            Some(body.prompt.as_str()),
+        ),
+        &ctx.secrets.needles(),
     );
+    // Without a task, an agent with prompt arguments starts with no
+    // terminal and nothing to do; Claude Code exits at once.
+    let needs_task = body.prompt.trim().is_empty() && !prompt_args.is_empty();
     let session = SessionBody {
         agent: body.agent,
         project: body.project,
         model: body.model,
+        prompt: body.prompt,
         ..SessionBody::default()
     };
     match launch(ctx, session, backend) {
         Ok(record) => {
             let mut value = serde_json::to_value(&record).unwrap_or_else(|_| json!({}));
             value["command"] = json!(command);
+            if needs_task {
+                value["needs_task"] = json!(true);
+            }
             json_response(200, &value.to_string())
         }
         Err((status, error)) => json_response(
@@ -597,6 +670,10 @@ fn launch(
     if !body.model.is_empty() {
         validate_model(&body.model).map_err(|err| (400, err))?;
     }
+    let prompt = body.prompt.trim().to_string();
+    if !body.prompt.is_empty() {
+        validate_prompt(&prompt, &ctx.secrets.needles()).map_err(|err| (400, err))?;
+    }
     let (image, mut command) = if !body.agent.is_empty() {
         let Some(agent) = ctx.policy.agent(&body.agent) else {
             return Err((404, unknown_agent(ctx, &body.agent)));
@@ -606,9 +683,18 @@ fn launch(
         }
         let mut command = agent.command.clone();
         command.extend(body.command);
+        if !prompt.is_empty() {
+            // One argv element each; nothing goes through a shell.
+            command.extend(agent.effective_prompt_args(&body.agent));
+            command.push(prompt.clone());
+        }
         (agent.image.clone(), command)
     } else {
-        (body.image, body.command)
+        let mut command = body.command;
+        if !prompt.is_empty() {
+            command.push(prompt.clone());
+        }
+        (body.image, command)
     };
     if image.is_empty() || command.is_empty() {
         return Err((400, "image and command are required".into()));
@@ -1516,5 +1602,62 @@ mod tests {
             await_exit(&receiver, Duration::from_millis(50)),
             (Ok(Some(0)), false)
         );
+    }
+
+    #[test]
+    fn a_task_is_validated_and_quoted_for_the_terminal() {
+        let keys = vec!["sk-ant-placeholder-real".to_string()];
+        assert!(validate_prompt("Fix the failing tests", &keys).is_ok());
+        assert!(validate_prompt("   ", &keys).is_err());
+        assert!(validate_prompt("-rf /", &keys).unwrap_err().contains("'-'"));
+        assert!(validate_prompt("a\0b", &keys).unwrap_err().contains("NUL"));
+        assert!(validate_prompt(&"x".repeat(MAX_PROMPT_BYTES + 1), &keys)
+            .unwrap_err()
+            .contains("limit"));
+        assert!(validate_prompt(&"x".repeat(MAX_PROMPT_BYTES), &keys).is_ok());
+        assert!(validate_prompt("use sk-ant-placeholder-real", &keys)
+            .unwrap_err()
+            .contains("real keys"));
+
+        let claude = vec!["-p".to_string()];
+        assert_eq!(
+            equivalent_command(
+                "/Users/me/app",
+                "claude",
+                None,
+                &claude,
+                Some("Fix the tests")
+            ),
+            "exeat run --project /Users/me/app claude -p 'Fix the tests'"
+        );
+        assert_eq!(
+            equivalent_command("/p", "claude", None, &claude, Some("don't break $HOME")),
+            "exeat run --project /p claude -p 'don'\\''t break $HOME'"
+        );
+        assert_eq!(
+            equivalent_command(
+                "/p",
+                "ollama",
+                Some("llama3.1"),
+                &["exec".to_string()],
+                Some("Summarise README")
+            ),
+            "exeat run --project /p --model llama3.1 ollama exec 'Summarise README'"
+        );
+        assert_eq!(
+            equivalent_command("/p", "claude", None, &claude, None),
+            "exeat run --project /p claude"
+        );
+    }
+
+    #[test]
+    fn the_quoted_task_survives_a_real_shell() {
+        let task = "don't stop; echo $HOME `id` \"q\" \\ done";
+        let line = format!("printf %s {}", shell_quote(task));
+        let out = std::process::Command::new("sh")
+            .args(["-c", &line])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), task);
     }
 }

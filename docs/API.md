@@ -47,6 +47,8 @@ Running and recently exited sandboxes started by this daemon.
 
 What `exeat run` sends. `agent` names a profile in the loaded policy; without it, `image` and `command` are required. `mounts` is a list of `{source, target, readonly}`. `project` is a host folder mounted writable at `/work`, the sandbox's working directory, in place of the usual `/work` tmpfs. The sandbox also gets `safe.directory=/work` through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n`, and `GIT_CONFIG_VALUE_n` (appended after any existing entries), because Docker shows the mount with the host owner and git, running as uid 65534, would otherwise refuse it as "dubious ownership". Only `/work` is trusted. `model` is appended to the agent command as `--model NAME` and set as `OLLAMA_MODEL`, with `OLLAMA_HOST` and `CODEX_OSS_BASE_URL` pointing at `http://127.0.0.1:11434`. The response is the session record.
 
+`prompt` is a task for the agent. The sandbox has no terminal, so an interactive agent needs one: Claude Code without a task exits at once ("Input must be provided … when using --print"). The task is appended to the agent command after the profile's `prompt_args`, as a single argument, never through a shell: `claude -p "Fix the failing tests"`, `codex exec "…"`, `codex --oss exec "…" --model llama3.1`. A profile without `prompt_args` gets `["-p"]` when its program is `claude`, `["exec"]` when it is `codex`, and none otherwise. Without an agent, the task is appended to `command`. A task is at most 8 KiB, has no NUL, does not start with `-`, and may not contain one of the real keys; any of those is `400`. From a terminal, the same run is `exeat run --project DIR claude -p 'task'`; `exeat run` passes arguments after the agent through.
+
 A project folder must be an absolute path to an existing directory. `/`, your home folder, and any folder that holds or sits inside the exeat state directory (which holds `secrets.env`) are refused with `400`. A model name is letters, digits, and `._:/@-`, up to 128 characters.
 
 ## `POST /v1/runs`
@@ -54,10 +56,10 @@ A project folder must be an absolute path to an existing directory. `/`, your ho
 What the Mac app's Start button sends. The same launch path as `exeat run --project DIR [--model NAME] AGENT`.
 
 ```json
-{ "project": "/Users/me/code/app", "agent": "claude" }
+{ "project": "/Users/me/code/app", "agent": "claude", "prompt": "Fix the failing tests" }
 ```
 
-The response is the session record plus the equivalent terminal command:
+`model` is optional, for the `ollama` agent. The response is the session record plus the equivalent terminal command:
 
 ```json
 {
@@ -66,9 +68,11 @@ The response is the session record plus the equivalent terminal command:
   "agent": "claude",
   "project": "/Users/me/code/app",
   "started": "2026-12-10T09:12:03Z",
-  "command": "exeat run --project /Users/me/code/app claude"
+  "command": "exeat run --project /Users/me/code/app claude -p 'Fix the failing tests'"
 }
 ```
+
+Without `prompt`, the run still starts (a terminal user may pass their own arguments through `/v1/sessions`), and the response adds `"needs_task": true` when the agent has prompt arguments, because it will most likely exit at once. Real keys are redacted from `command` in every response.
 
 Errors carry `command` too. An agent the loaded policy does not define is `404`, and the error names the policy under `~/.exeat/policies` that does, for example `exeat daemon --policy ~/.exeat/policies/codex.yaml`. No container backend or no network is `503`.
 

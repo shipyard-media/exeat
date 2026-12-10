@@ -333,14 +333,43 @@ final class StateTests: XCTestCase {
         XCTAssertFalse(RunCommand.isValidModel(""))
         XCTAssertFalse(RunCommand.isValidModel("modèle"))
 
+        XCTAssertEqual(
+            RunCommand.cli(project: "/p", agent: .claude, task: "  Fix the failing tests  "),
+            "exeat run --project /p claude -p 'Fix the failing tests'"
+        )
+        XCTAssertEqual(
+            RunCommand.cli(project: "/p", agent: .codex, task: "don't touch $HOME"),
+            "exeat run --project /p codex exec 'don'\\''t touch $HOME'"
+        )
+        XCTAssertEqual(
+            RunCommand.cli(project: "/p", agent: .ollama, model: "llama3.1", task: "Summarise README"),
+            "exeat run --project /p --model llama3.1 ollama exec 'Summarise README'"
+        )
+        XCTAssertEqual(RunCommand.cli(project: "/p", agent: .claude, task: "   "), "exeat run --project /p claude")
+
         let setup = try! DaemonDecoding.setup(Data(ExeatFixtures.setupReady.utf8))
         var form = StartRunForm()
         XCTAssertEqual(form.problem(setup: setup), "Choose the project folder the agent may edit.")
-        XCTAssertEqual(form.command, "exeat run --project /path/to/project claude")
+        XCTAssertEqual(form.command, "exeat run --project /path/to/project claude -p TASK")
         form.projectPath = "/Users/me/code/weather-app"
+        XCTAssertEqual(form.problem(setup: setup), "Say what the agent should do.", "a folder alone is not enough")
+        form.task = "-rf"
+        XCTAssertEqual(form.problem(setup: setup), "Start the task with a word, not '-'.")
+        form.task = String(repeating: "x", count: RunCommand.maxTaskBytes + 1)
+        XCTAssertEqual(form.problem(setup: setup), "The task is too long; keep it under 8 KB.")
+        form.task = "Fix the failing tests\n"
         XCTAssertNil(form.problem(setup: setup))
         XCTAssertEqual(form.folderName, "weather-app")
-        XCTAssertEqual(form.request, StartRunRequest(project: "/Users/me/code/weather-app", agent: "claude", model: nil))
+        XCTAssertEqual(
+            form.request,
+            StartRunRequest(project: "/Users/me/code/weather-app", agent: "claude", model: nil, prompt: "Fix the failing tests")
+        )
+        XCTAssertEqual(form.command, "exeat run --project /Users/me/code/weather-app claude -p 'Fix the failing tests'")
+        let json = String(decoding: try! JSONEncoder().encode(form.request), as: UTF8.self)
+        XCTAssertTrue(json.contains("\"prompt\":\"Fix the failing tests\""), json)
+        XCTAssertFalse(json.contains("\"model\""), "nil model is left out: \(json)")
+        let started = try! DaemonDecoding.runResponse(Data(#"{"id":"sbx_1","status":"running","needs_task":true}"#.utf8))
+        XCTAssertEqual(started.needsTask, true)
         form.agent = .ollama
         XCTAssertEqual(form.problem(setup: nil), "Enter the Ollama model name, such as llama3.1.")
         form.model = " llama3.1 "
