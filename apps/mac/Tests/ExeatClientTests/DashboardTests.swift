@@ -161,7 +161,7 @@ final class FeedPhrasingTests: XCTestCase {
         )
         XCTAssertEqual(
             text(event("approve", channel: "approval", host: "github.com", reason: "human approved; host allowed for this session", approval: "ap_1", command: "git push")),
-            "You let claude push 3 commits to origin/main, and github.com for the rest of this session"
+            "You let claude push 3 commits to origin/main, and allowed github.com for the rest of this session"
         )
         XCTAssertEqual(text(event("deny", channel: "approval", reason: "human denied", approval: "ap_1", command: "git push")), "You refused claude's push")
         XCTAssertEqual(text(event("deny", channel: "approval", reason: "approval expired", command: "git push")), "claude's push waited too long and was refused")
@@ -170,6 +170,18 @@ final class FeedPhrasingTests: XCTestCase {
             "claude's push waited too long and was refused"
         )
         XCTAssertEqual(text(event("approve", channel: "approval", command: "make deploy")), "You approved claude's make deploy")
+    }
+
+    func testAlwaysAllowReadsAsASentence() {
+        let unknown = DecisionEvent(
+            ts: "2026-12-10T17:00:00Z", session: "ses", decision: "approve", host: "git.demo.exeat.test", path: nil,
+            method: nil, reason: "human approved; host allowed for this session", secretInjected: nil, approvalId: "ap_x",
+            command: "git push", channel: "approval", sandbox: nil
+        )
+        XCTAssertEqual(
+            FeedPhrasing.line(for: unknown).text,
+            "You let your agent push to git.demo.exeat.test, and allowed git.demo.exeat.test for the rest of this session"
+        )
     }
 
     func testSessionLines() {

@@ -179,7 +179,7 @@ public enum FeedPhrasing {
             let what = push ? pushPhrase(approval, host: event.host) : (label ?? "request")
             text = push ? "You let \(whoInline) \(what)" : "You approved \(whoInline)'s \(what)"
             if event.reason.contains("for this session"), !host.isEmpty {
-                text += ", and \(host) for the rest of this session"
+                text += ", and allowed \(host) for the rest of this session"
             }
             symbol = "checkmark.seal"
             tone = .approved
