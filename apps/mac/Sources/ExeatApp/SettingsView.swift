@@ -6,6 +6,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
+    @State private var notificationStatus = ""
 
     var body: some View {
         Form {
@@ -21,6 +22,20 @@ struct SettingsView: View {
                         .padding(8)
                         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
+            }
+            Section("Notifications") {
+                Button("Send test notification") {
+                    Task { notificationStatus = await ApprovalNotifier.sendTest() }
+                }
+                if !notificationStatus.isEmpty {
+                    Text(notificationStatus)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Text("Pending approvals show a banner with Approve, Always allow, and Deny. Approve asks you to unlock first. Without notification permission, a sound plays and the menu bar shows the count.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             Section("Daemon") {
                 TextField("Unix socket", text: $model.socketPath, prompt: Text("~/.exeat/exeat.sock"))

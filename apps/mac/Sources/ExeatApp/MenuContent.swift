@@ -10,6 +10,9 @@ struct MenuContent: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    if !model.warnings.isEmpty {
+                        warningList
+                    }
                     sessions
                     approvals
                     feed
@@ -39,6 +42,28 @@ struct MenuContent: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
+    }
+
+    /// Full border and fill, no one-sided accent edge.
+    private var warningList: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Reduced protection", systemImage: "exclamationmark.triangle.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.orange)
+            ForEach(model.warnings, id: \.self) { warning in
+                Text(warning)
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.4), lineWidth: 1)
+        )
     }
 
     private var sessions: some View {

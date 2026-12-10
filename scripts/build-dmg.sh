@@ -52,6 +52,8 @@ rm -rf "$STAGE"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/ExeatApp"
 cp "$ROOT/dist/exeat" "$APP/Contents/MacOS/exeat"
+# The menu bar falls back to this PNG when the SF Symbol is unavailable.
+cp "$ROOT/apps/mac/Sources/ExeatApp/Resources/MenuBarIcon.png" "$APP/Contents/Resources/MenuBarIcon.png"
 ln -s /Applications "$STAGE/Applications"
 ICON_SRC="$ROOT/apps/mac/Sources/ExeatApp/Resources/AppIcon.png"
 if [ -f "$ICON_SRC" ] && command -v sips >/dev/null && command -v iconutil >/dev/null; then

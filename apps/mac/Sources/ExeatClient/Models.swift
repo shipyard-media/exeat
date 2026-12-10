@@ -9,8 +9,10 @@ public struct DaemonHealth: Codable, Equatable {
     public var policy: String?
     public var socket: String?
     public var backend: String?
+    /// Degraded protections the daemon reported, such as a stale pf anchor.
+    public var warnings: [String]?
 
-    public init(ok: Bool, name: String, session: String, proxy: String?, audit: String, policy: String?, socket: String?, backend: String? = nil) {
+    public init(ok: Bool, name: String, session: String, proxy: String?, audit: String, policy: String?, socket: String?, backend: String? = nil, warnings: [String]? = nil) {
         self.ok = ok
         self.name = name
         self.session = session
@@ -19,6 +21,7 @@ public struct DaemonHealth: Codable, Equatable {
         self.policy = policy
         self.socket = socket
         self.backend = backend
+        self.warnings = warnings
     }
 }
 

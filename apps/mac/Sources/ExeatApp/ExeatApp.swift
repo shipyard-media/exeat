@@ -1,21 +1,22 @@
+import AppKit
 import ExeatClient
 import ExeatFFI
 import SwiftUI
 
 @main
 struct ExeatApp: App {
-    @StateObject private var model = AppModel()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var model = AppModel.shared
 
     var body: some Scene {
         MenuBarExtra {
             MenuContent()
                 .environmentObject(model)
         } label: {
-            Image(systemName: "door.left.hand.open")
-                .accessibilityLabel("exeat")
-            if !model.approvals.isEmpty {
-                Text("\(model.approvals.count)")
-            }
+            // One template image, count included. A label with several views
+            // is not reliably drawn in the status item.
+            Image(nsImage: MenuBarIcon.image(pendingCount: model.approvals.count))
+                .accessibilityLabel(model.approvals.isEmpty ? "exeat" : "exeat, \(model.approvals.count) pending")
         }
         .menuBarExtraStyle(.window)
 
@@ -26,8 +27,19 @@ struct ExeatApp: App {
     }
 }
 
+/// Polling and notifications start at launch, not when the menu is first
+/// opened; MenuContent's `.task` only runs once the window appears.
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        AppModel.shared.start()
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
+    static let shared = AppModel()
+
     @Published var connected = false
     @Published var statusLine = "Connecting"
     @Published var sessions: [SandboxSession] = []
@@ -35,11 +47,12 @@ final class AppModel: ObservableObject {
     @Published var feed: [DecisionEvent] = []
     @Published var mockMode = false
     @Published var validationMessage = ""
+    @Published var warnings: [String] = []
 
     @AppStorage("policyPath") var policyPath = ""
     @AppStorage("socketPath") var socketPath = ""
 
-    private var notified: Set<String> = []
+    private var started = false
 
     static var preview: AppModel {
         let model = AppModel()
@@ -52,7 +65,10 @@ final class AppModel: ObservableObject {
         return model
     }
 
+    /// Safe to call more than once; the second call does nothing.
     func start() {
+        guard !started else { return }
+        started = true
         if ProcessInfo.processInfo.environment["EXEAT_MOCK"] == "1" {
             sessions = (try? ExeatFixtures.previewSessions()) ?? []
             approvals = (try? ExeatFixtures.previewApprovals()) ?? []
@@ -74,10 +90,11 @@ final class AppModel: ObservableObject {
     func ingest(_ item: FeedItem) {
         switch item {
         case .approval(let approval):
-            let wasNew = approval.isPending && !approvals.contains { $0.id == approval.id }
             ApprovalList.apply(approval, to: &approvals)
-            if wasNew, let current = approvals.first(where: { $0.id == approval.id }), notified.insert(current.id).inserted {
-                ApprovalNotifier.post(current)
+            if approval.isPending {
+                ApprovalNotifier.announce(approval)
+            } else {
+                ApprovalNotifier.withdraw([approval.id])
             }
         case .audit(let event):
             feed.insert(event, at: 0)
@@ -91,12 +108,16 @@ final class AppModel: ObservableObject {
             let health = try await socket.get("/v1/health", as: DaemonHealth.self)
             connected = health.ok
             statusLine = health.backend ?? "connected"
+            warnings = health.warnings ?? []
             sessions = try await socket.get("/v1/sessions", as: SessionsDocument.self).sessions
-            approvals = try await socket.get("/v1/approvals", as: ApprovalsDocument.self).approvals
+            let latest = try await socket.get("/v1/approvals", as: ApprovalsDocument.self).approvals
+            let gone = approvals.map(\.id).filter { id in !latest.contains { $0.id == id } }
+            approvals = latest
             let decisions = try await socket.get("/v1/decisions?limit=40", as: DecisionsDocument.self).decisions
             feed = decisions.reversed().filter { $0.session == health.session }
-            for approval in approvals where notified.insert(approval.id).inserted {
-                ApprovalNotifier.post(approval)
+            ApprovalNotifier.withdraw(gone)
+            for approval in approvals {
+                ApprovalNotifier.announce(approval)
             }
         } catch {
             connected = false
@@ -121,6 +142,26 @@ final class AppModel: ObservableObject {
         }
         _ = try? await resolvedSocket().send(method: "POST", path: "/v1/approvals/\(approval.id)/deny", body: Data("{}".utf8))
         await refresh()
+    }
+
+    /// Approve or deny by id, from a notification action.
+    func decide(approvalId: String, approve: Bool, always: Bool) async {
+        let known = approvals.first { $0.id == approvalId }
+        let approval = known ?? Approval(
+            id: approvalId,
+            sessionId: "",
+            label: "",
+            detail: "",
+            created: "",
+            state: "pending",
+            host: nil,
+            expires: nil
+        )
+        if approve {
+            await self.approve(approval, always: always)
+        } else {
+            await deny(approval)
+        }
     }
 
     func validatePolicy() {

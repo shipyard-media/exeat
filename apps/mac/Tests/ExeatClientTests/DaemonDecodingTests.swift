@@ -12,6 +12,12 @@ final class DaemonDecodingTests: XCTestCase {
             Data(#"{"ok":true,"name":"exeat","session":"ses_demo","audit":"/tmp/a","backend":"apple"}"#.utf8)
         )
         XCTAssertEqual(named.backend, "apple")
+        XCTAssertNil(named.warnings)
+        let warned = try DaemonDecoding.health(
+            Data(#"{"ok":true,"name":"exeat","session":"ses_demo","audit":"/tmp/a","backend":"apple","warnings":["the pf anchor blocks IPv6 on bridge100, but this sandbox bridge is bridge101."]}"#.utf8)
+        )
+        XCTAssertEqual(warned.warnings?.count, 1)
+        XCTAssertTrue(warned.warnings?.first?.contains("bridge101") ?? false)
 
         let approvals = try DaemonDecoding.approvals(Data(ExeatFixtures.approvals.utf8))
         XCTAssertEqual(approvals.count, 1)
