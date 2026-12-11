@@ -100,7 +100,7 @@ fn print_usage() {
   {NAME} local-server                         (the one host port sandboxes may dial)
   {NAME} local-server set http://127.0.0.1:1234 --kind lmstudio
   {NAME} mlx status
-  {NAME} mlx start mlx-community/Llama-3.2-3B-Instruct-4bit
+  {NAME} mlx start mlx-community/Llama-3.2-3B-Instruct-4bit   (stays up until mlx stop)
   {NAME} mlx stop
   {NAME} run --auth anthropic claude -p 'task'    (use the API key, not your sign-in)
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
@@ -602,7 +602,6 @@ fn cmd_mlx(state: &std::path::Path, args: &[String]) -> Result<()> {
                 .get(1)
                 .ok_or_else(|| anyhow!("mlx start needs a Hugging Face repo id"))?;
             let mut port: Option<u16> = None;
-            let mut keep = false;
             let mut index = 2;
             while index < args.len() {
                 match args[index].as_str() {
@@ -613,14 +612,13 @@ fn cmd_mlx(state: &std::path::Path, args: &[String]) -> Result<()> {
                         port = Some(text.parse().map_err(|_| anyhow!("--port needs a number"))?);
                         index += 2;
                     }
-                    "--keep" => {
-                        keep = true;
-                        index += 1;
-                    }
+                    // Accepted so older commands still parse. An explicit
+                    // start already stays up until `mlx stop` or the daemon exits.
+                    "--keep" => index += 1,
                     other => return Err(anyhow!("unknown mlx flag {other}")),
                 }
             }
-            let body = serde_json::json!({"model": model, "port": port, "keep": keep});
+            let body = serde_json::json!({"model": model, "port": port});
             let text = api(state, "POST", "/v1/mlx/start", Some(&body.to_string()))?;
             print_mlx(&text);
             Ok(())

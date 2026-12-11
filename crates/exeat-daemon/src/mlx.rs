@@ -168,9 +168,10 @@ struct MlxInner {
     model: Option<String>,
     progress: Option<String>,
     log: Vec<String>,
-    /// Sandbox that should stop the server when it exits. Unset when
-    /// `--keep` was used.
+    /// Sandbox that owns an implicit launch. An explicit `mlx start` leaves
+    /// this unset and sets `keep`, so the server outlives every sandbox.
     owner: Option<String>,
+    /// True for an explicit start: stop only on `mlx stop` or daemon shutdown.
     keep: bool,
 }
 
@@ -246,6 +247,8 @@ pub struct MlxStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub install_hint: Option<String>,
     pub curated: &'static [CuratedModel],
+    /// True when this server outlives the sandbox that uses it. Explicit
+    /// starts are always kept.
     pub keep: bool,
 }
 
@@ -388,7 +391,7 @@ pub fn start(
     ctx: &Shared,
     model: &str,
     port: Option<u16>,
-    keep: bool,
+    _requested_keep: bool,
 ) -> Result<MlxStatus, (u16, String)> {
     validate_hf_repo(model).map_err(|err| (400, err))?;
     let handle = ctx.mlx.clone();
@@ -436,8 +439,11 @@ pub fn start(
         inner.model = Some(model.to_string());
         inner.progress = Some("starting".into());
         inner.log.clear();
+        // Explicit starts stay up across runs. `_requested_keep` (`--keep`,
+        // or `"keep"` in the request) is accepted and ignored. There is no
+        // implicit, session-scoped launch.
         inner.owner = None;
-        inner.keep = keep;
+        inner.keep = true;
     }
     follow_log(log_path, Arc::clone(&handle.inner));
     // The proxy may dial this one port and no other host port.
@@ -491,26 +497,34 @@ fn stop_child(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// A sandbox that uses the running MLX server owns it, unless it was
-/// started with `--keep`. When that sandbox exits, the server stops.
+/// An implicit launch (none today) may be tied to one sandbox. An explicit
+/// start has `keep` set, so this does not claim it.
 pub fn note_session(ctx: &Shared, session: &str, port: u16) {
-    let mut inner = ctx.mlx.inner.lock().expect("mlx");
-    if !inner.running() || inner.keep {
-        return;
-    }
-    if inner.port != Some(port) || inner.owner.is_some() {
-        return;
-    }
-    inner.owner = Some(session.to_string());
+    ctx.mlx.claim_session(session, port);
 }
 
 pub fn session_ended(ctx: &Shared, session: &str) {
-    let owns = {
-        let inner = ctx.mlx.inner.lock().expect("mlx");
-        inner.owner.as_deref() == Some(session)
-    };
-    if owns {
+    if ctx.mlx.released_by(session) {
         let _ = stop(ctx);
+    }
+}
+
+impl MlxHandle {
+    fn claim_session(&self, session: &str, port: u16) {
+        let mut inner = self.inner.lock().expect("mlx");
+        if !inner.running() || inner.keep {
+            return;
+        }
+        if inner.port != Some(port) || inner.owner.is_some() {
+            return;
+        }
+        inner.owner = Some(session.to_string());
+    }
+
+    /// True only for a session-scoped server this sandbox owns.
+    fn released_by(&self, session: &str) -> bool {
+        let inner = self.inner.lock().expect("mlx");
+        !inner.keep && inner.owner.as_deref() == Some(session)
     }
 }
 
@@ -707,6 +721,66 @@ mod tests {
             child.try_wait().unwrap().is_none(),
             "the server exited after writing"
         );
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A live child on `port`, marked the way `start` marks an explicit launch
+    /// (`keep`) or the way an implicit launch would (`keep` false).
+    fn parked(keep: bool) -> (MlxHandle, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("exeat-mlx-keep-{}-{}", keep, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let child = spawn_logged(command, &dir.join("server.log")).unwrap();
+        let handle = MlxHandle::new();
+        {
+            let mut inner = handle.inner.lock().unwrap();
+            inner.child = Some(child);
+            inner.port = Some(8080);
+            inner.keep = keep;
+        }
+        (handle, dir)
+    }
+
+    fn still_running(handle: &MlxHandle) -> bool {
+        handle.inner.lock().unwrap().running()
+    }
+
+    #[test]
+    fn an_explicit_start_keeps_running_after_the_sandbox_exits() {
+        let (handle, dir) = parked(true);
+        handle.claim_session("sbx_1", 8080);
+        assert!(
+            handle.inner.lock().unwrap().owner.is_none(),
+            "an explicit start is not tied to the sandbox"
+        );
+        assert!(!handle.released_by("sbx_1"));
+        assert!(still_running(&handle), "the server is still up");
+        // A second run can use the same server.
+        handle.claim_session("sbx_2", 8080);
+        assert!(!handle.released_by("sbx_2"));
+        assert!(still_running(&handle));
+        let mut child = handle.inner.lock().unwrap().child.take().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_an_implicit_launch_would_stop_with_its_sandbox() {
+        let (handle, dir) = parked(false);
+        handle.claim_session("sbx_1", 8080);
+        assert_eq!(handle.inner.lock().unwrap().owner.as_deref(), Some("sbx_1"));
+        assert!(handle.released_by("sbx_1"));
+        // A different port is not this server, so it is not claimed twice.
+        handle.claim_session("sbx_2", 9);
+        assert_eq!(handle.inner.lock().unwrap().owner.as_deref(), Some("sbx_1"));
+        assert!(still_running(&handle));
+        let mut child = handle.inner.lock().unwrap().child.take().unwrap();
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);

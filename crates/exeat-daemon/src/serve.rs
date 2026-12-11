@@ -305,6 +305,8 @@ pub fn serve(config: ServeConfig) -> Result<()> {
     .context("install ctrl-c handler")?;
     let _ = rx.recv();
     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+    // An explicit MLX server outlives sandboxes, and stops with the daemon.
+    crate::mlx::stop(&ctx);
     if let Some(follower) = drop_audit.as_mut() {
         follower.stop();
     }

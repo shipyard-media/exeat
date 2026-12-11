@@ -363,7 +363,7 @@ public struct StartAgentView: View {
                 Button("Stop MLX") { actions.mlxStop() }
                     .controlSize(.small)
             } else {
-                Text("MLX is installed. Models stay in the Hugging Face cache.")
+                Text("MLX is installed. A start stays up until Stop, or until the daemon exits. Models stay in the Hugging Face cache.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 ForEach(mlx.curated) { model in
