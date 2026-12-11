@@ -28,6 +28,8 @@ pub struct Tally {
     /// running counts up to now; one that started before `since` counts
     /// from `since`.
     pub seconds_running: u64,
+    /// Times the git guard put back a hook, `.git/config`, or `.git`.
+    pub git_tamper: u64,
 }
 
 #[derive(Deserialize)]
@@ -53,6 +55,8 @@ impl Tally {
     fn add(&mut self, line: &Line) {
         match (line.channel, line.decision) {
             ("session", "start") => self.sessions += 1,
+            ("gitguard", "tamper") => self.git_tamper += 1,
+            ("gitguard", _) => {}
             ("session", _) | ("audit", _) => {}
             ("approval", "approve") => {
                 self.approvals_approved += 1;

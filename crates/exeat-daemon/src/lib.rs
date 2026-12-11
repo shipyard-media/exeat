@@ -22,6 +22,7 @@ pub mod containment;
 pub mod dns;
 pub mod firewall;
 pub mod git;
+pub mod gitguard;
 pub mod harness;
 pub mod httpx;
 pub mod logtail;

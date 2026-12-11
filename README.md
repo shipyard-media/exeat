@@ -50,7 +50,9 @@ The sandbox has no useful route except the proxy. On Linux the proxy listens on 
 
 `policies/ollama.yaml` is the offline path. It allows exactly `127.0.0.1:11434` through the proxy, writes that call to the audit log, and denies every other port on the host. It works with Docker and with Apple container. No model traffic leaves the machine. Responses stream through as Ollama generates them, and a slow model load can take up to ten minutes of silence before the proxy gives up.
 
-`SECURITY.md` is the threat model: what is enforced, and the gaps that are still real (literal redaction, clients that pin a public CA, the Apple container bridge and NAT gaps).
+The agent can commit in the project folder but cannot plant git hooks or config that would run on your Mac: `.git/hooks` and `.git/config` are mounted read-only, and a host-side guard puts back anything changed under `.git` (Apple container lets the sandbox rename `.git`, so the guard also finds and restores the real one). What it removes goes to `~/.exeat/quarantine/`. Other files the agent writes, such as package scripts, a `Makefile`, or `.envrc`, can still run when you use them; review before you run.
+
+`SECURITY.md` is the threat model: what is enforced, and the gaps that are still real (literal redaction, clients that pin a public CA, the Apple container bridge and NAT gaps, and what the git guard does not cover).
 
 ## Mac app
 

@@ -462,4 +462,53 @@ mod tests {
         assert!(!apple.contains("--tmpfs /work"));
         assert!(apple.contains("--workdir /work"));
     }
+
+    #[test]
+    fn nested_git_mounts_come_out_in_order_on_both_backends() {
+        let mount = |source: &str, target: &str, readonly: bool| crate::backend::Mount {
+            source: source.into(),
+            target: target.into(),
+            readonly,
+        };
+        let spec = SandboxSpec {
+            name: "exeat-sbx".into(),
+            image: "alpine:3.20".into(),
+            network: "exeat-net".into(),
+            dns: None,
+            env: vec![],
+            mounts: vec![
+                mount("/p", "/work", false),
+                mount("/p/.git", "/work/.git", false),
+                mount("/s/run/sbx/empty-hooks", "/work/.git/hooks", true),
+                mount("/p/.git/config", "/work/.git/config", true),
+            ],
+            command: vec!["true".into()],
+            forbidden_substrings: vec![],
+        };
+        assert!(validate_spec(&spec).is_ok());
+        let volumes = |args: Vec<String>| -> Vec<String> {
+            args.windows(2)
+                .filter(|pair| pair[0] == "-v")
+                .map(|pair| pair[1].clone())
+                .collect()
+        };
+        assert_eq!(
+            volumes(run_args(&spec)),
+            [
+                "/p:/work:rw",
+                "/p/.git:/work/.git:rw",
+                "/s/run/sbx/empty-hooks:/work/.git/hooks:ro",
+                "/p/.git/config:/work/.git/config:ro",
+            ]
+        );
+        assert_eq!(
+            volumes(crate::backend::apple::run_args(&spec)),
+            [
+                "/p:/work",
+                "/p/.git:/work/.git",
+                "/s/run/sbx/empty-hooks:/work/.git/hooks:ro",
+                "/p/.git/config:/work/.git/config:ro",
+            ]
+        );
+    }
 }

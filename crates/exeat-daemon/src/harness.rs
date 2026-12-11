@@ -195,6 +195,7 @@ pub fn assemble(
         warnings: Mutex::new(Vec::new()),
         dedup: crate::auditlog::Dedup::new(Duration::from_secs(30)),
         stop_signals: Mutex::new(BTreeMap::new()),
+        git_guards: Mutex::new(BTreeMap::new()),
     }))
 }
 

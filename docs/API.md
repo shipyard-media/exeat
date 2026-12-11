@@ -43,6 +43,10 @@ Running and recently exited sandboxes started by this daemon.
 
 `started`, `project` (the host folder mounted at `/work`), `model` (an Ollama run), and `backend` are present for sandboxes started by this version.
 
+`warnings` lists things to know about this sandbox, for example "git inside this sandbox can't use this worktree; its git dir is outside the project" for a project whose `.git` is a pointer file, or that the git guard could not find a moved `.git`. It is absent when empty.
+
+When a project with a `.git` directory is mounted, `.git` is also mounted at `/work/.git`, an empty read-only directory at `/work/.git/hooks`, and `.git/config` read-only at `/work/.git/config`, and the daemon guards `.git` on the host for the whole run (`SECURITY.md`, "Git hooks and config"). `git push -u` inside the sandbox fails after the push because it cannot write the branch config.
+
 `last_line` is the latest line the sandbox printed, for a status line on its card. It is read from the last 4 KiB of the log each time sessions are listed, with terminal escape sequences and control characters removed, the text after the last carriage return kept (so a progress bar shows its final state), known real keys redacted, and at most 200 characters (longer lines end in `…`). It is absent until the sandbox prints something. The log is the sandbox's own output, so treat it as untrusted text. `stop_requested` is `true` once `POST /v1/sessions/{id}/stop` was called.
 
 ## `POST /v1/sessions`
@@ -99,7 +103,8 @@ Counts read from the audit log (and its rotated `.1` file) at or after `since`: 
     "approvals_approved": 2,
     "approvals_denied": 1,
     "sessions": 3,
-    "seconds_running": 6120
+    "seconds_running": 6120,
+    "git_tamper": 0
   },
   "by_session": {
     "sbx_ab12": { "allowed": 120, "blocked": 4, "keys_injected": 101, "pending_approvals": 1, "pushes_approved": 0, "pushes_denied": 0, "approvals_approved": 0, "approvals_denied": 0, "sessions": 1, "seconds_running": 840 }
@@ -111,6 +116,7 @@ Counts read from the audit log (and its rotated `.1` file) at or after `since`: 
 - `blocked`: `deny` lines on the proxy, DNS, firewall, and command channels.
 - `approvals_*`: `approve` and `deny` lines on the `approval` channel. An expired ask is a deny. `pushes_*` are those whose label mentions `push`.
 - `sessions`: `start` lines on the `session` channel.
+- `git_tamper`: `tamper` lines on the `gitguard` channel, one per hook, config file, or `.git` the guard put back or disarmed.
 - `seconds_running`: how long sandboxes ran at or after `since`, from the `session` start and exit lines. A sandbox still running counts up to now; one that started before `since` counts from `since`. A start with no exit whose sandbox is no longer running (the daemon stopped under it) is not counted.
 - `by_session` is keyed by sandbox id. Lines without a sandbox count only in `totals`.
 
@@ -251,7 +257,7 @@ The most recent audit records, oldest first inside the returned window. `limit` 
 }
 ```
 
-`decision` is `allow`, `deny`, `ask`, or `approve`, and on the `session` channel `start` or `exit`. A `session` line has the sandbox in `sandbox`, the agent in `command`, and a reason such as `started claude in app`, `claude exited with code 0`, or `claude stopped by you`.
+`decision` is `allow`, `deny`, `ask`, or `approve`; on the `session` channel `start` or `exit`; and on the `gitguard` channel `tamper` (the guard put something back; `path` is `.git`, `.git/config`, or the hook, and `reason` says what, such as "restored .git/config after the sandbox added core.fsmonitor") or `warn`. A `session` line has the sandbox in `sandbox`, the agent in `command`, and a reason such as `started claude in app`, `claude exited with code 0`, or `claude stopped by you`.
 
 ## `GET /v1/events`
 

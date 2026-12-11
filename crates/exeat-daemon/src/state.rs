@@ -47,6 +47,10 @@ pub struct SandboxRecord {
     /// True once someone asked the daemon to stop it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stop_requested: bool,
+    /// Things the human should know about this sandbox, such as a project
+    /// whose `.git` is a worktree pointer or a `.git` the guard lost.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// What ends the wait for a sandbox: the backend saw it stop, or a human
@@ -129,6 +133,10 @@ pub struct Shared {
     /// it removes the container, so `finish_session` does not wait for a
     /// backend that cannot tell a deletion from a slow inspect.
     pub stop_signals: Mutex<BTreeMap<String, Sender<WaitEvent>>>,
+    /// The git guard of each running sandbox with a project folder.
+    /// `finish_session` takes it out for one last check before the record
+    /// is marked exited.
+    pub git_guards: Mutex<BTreeMap<String, crate::gitguard::GuardHandle>>,
 }
 
 impl Shared {

@@ -33,6 +33,27 @@ These are real gaps. They are not blocked by the current code.
 12. **Approval identity.** Approvals are accepted from any client that can connect to the host API. Binding it to localhost and a `0600` socket is the access control. Do not publish that port.
 13. **Docker Desktop gateway if the VM firewall helper fails.** An internal network has no default route, so a public IP is unreachable, but the bridge gateway address is on-link. The daemon closes that path with iptables inside the VM. If that helper cannot run (privileged containers disabled, or no `iptables` binary in the VM), the daemon still starts and logs the failure, and a connection to the gateway address may succeed. It does not reach the Mac's `127.0.0.1` or the approval API. Check with the `noproxy` curls in `docs/DOCKER_DESKTOP.md`. `host.docker.internal`, `gateway.docker.internal`, and `host.containers.internal` are pinned to `203.0.113.10` so Docker Desktop's `/etc/hosts` entries cannot name the host.
 
+## Git hooks and config
+
+The project folder is mounted writable at `/work`, and a coding agent has to be able to commit. Without more, it could also plant something that runs on your Mac the next time you use git there: a script in `.git/hooks`, or a `.git/config` key that runs a command (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.pager`, `core.editor`, `core.askPass`, `core.gitProxy`, `credential.helper`, `gpg.program`, `sequence.editor`, an `alias` starting with `!`, `filter.*.clean/smudge/process`, `diff.*.command/textconv`, `merge.*.driver`, `mergetool`/`difftool` commands, `remote.*.receivepack/uploadpack/vcs`, `include.path` / `includeIf.*.path`, `core.worktree`, `extensions.worktreeConfig`, `pager.*`, and a few more). exeat stops that in two layers.
+
+**Mounts.** When `<project>/.git` is a directory, `.git` is mounted at `/work/.git` as its own mount point, an empty read-only directory covers `/work/.git/hooks`, and `.git/config` is mounted read-only. Inside the sandbox, `git commit` works; writing a hook fails ("Read-only file system") and `git config` fails ("could not write config file .git/config: Resource busy"). So does `git push -u` after the push itself, because it records the upstream branch in the config; set the upstream on the host. On Docker, `mv .git` also fails (the mount point is busy). On Apple container 1.7.1 it succeeds, so the sandbox can rename the real `.git` away and put its own in its place; the second layer handles that.
+
+**Guard.** Before the sandbox starts, the daemon snapshots `.git`: its identity (device and inode, or the contents of a `gitdir:` pointer file), every file under `.git/hooks` and `.git/modules/**/hooks` with its SHA-256 and exec bit, and the bytes of `.git/config`, `config.worktree`, and `.git/modules/**/config`. Private copies are kept in `~/.exeat/guard/<sandbox>/` (0700). Every second while the sandbox runs, and once more after it stops and before the session reads as exited, the daemon compares. It never runs git.
+
+- A hook that was added, changed (contents or exec bit), or removed is moved to `~/.exeat/quarantine/<sandbox>/`, exec bits stripped, and the snapshot copy is put back.
+- A config file whose new contents include one of the dangerous keys is copied to quarantine and the snapshot is written back in place. A harmless change (`git remote add`, `git config user.name` on the host) is accepted and becomes the new snapshot, so your own edits are never reverted.
+- A `.git` that was renamed or replaced is found by inode among the project folder's entries (for example `.git.bak`), the impostor is moved to quarantine, and the original is renamed back. If the original cannot be found, the impostor is disarmed in place (hook exec bits removed, dangerous keys removed, copies in quarantine) and a warning is raised.
+- A `.git` that appears where there was none is disarmed the same way. A project whose `.git` is a pointer file (a worktree or submodule checkout) gets no mounts, since git inside the sandbox cannot reach its git dir anyway; the session carries a warning and the guard restores the pointer if it changes.
+
+Nothing is deleted: what the guard removes goes to quarantine. Each action is an audit line on the `gitguard` channel with decision `tamper`, counted as `git_tamper` in `/v1/stats`, and shown in the Mac app's feed and on the session card.
+
+What this does not cover:
+
+- Other files the sandbox can write that your Mac may run later: `package.json` scripts, a `Makefile`, `.envrc`, editor and IDE task files, `.vscode/`, shell rc files kept in the project, test fixtures. Review a diff before you run what the agent changed.
+- `.git/info/attributes` (and `.gitattributes`) can name a filter that your own global git config defines, such as git-lfs. The guard does not touch your global config, so that filter would run with paths the agent chose.
+- On Apple container there is up to about a second between a change and the guard putting it back. A git command you run on the host in that second could see the planted hook or config. Docker does not have this window for hooks and config, because the mounts already refuse the write.
+
 ## Reporting
 
 Report a vulnerability through GitHub private vulnerability reporting on [toddw/exeat](https://github.com/toddw/exeat/security): open the Security tab and choose Report a vulnerability. Do not open a public issue, and do not send the report to an email address.

@@ -794,13 +794,48 @@ fn launch(
             readonly: mount.readonly,
         });
     }
+    let mut warnings = Vec::new();
+    let mut guard = None;
     if let Some(project) = &project {
-        mounts.retain(|mount| mount.target != PROJECT_TARGET);
+        mounts.retain(|mount| {
+            mount.target != PROJECT_TARGET && !mount.target.starts_with("/work/.git")
+        });
         mounts.push(Mount {
             source: project.clone(),
             target: PROJECT_TARGET.into(),
             readonly: false,
         });
+        // `.git` as its own mount point, an empty read-only hooks dir, and a
+        // read-only config: the sandbox can commit but not plant hooks or
+        // config that would run on the host.
+        let git = match crate::gitguard::git_mounts(project, &run_dir.dir.join("empty-hooks")) {
+            Ok(git) => git,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&run_dir.dir);
+                return Err((500, format!("prepare the .git mounts: {err}")));
+            }
+        };
+        if git.created_hooks {
+            eprintln!(
+                "{NAME}: created {}/.git/hooks (0755) so the read-only hooks mount has a target",
+                project.display()
+            );
+        }
+        mounts.extend(git.mounts);
+        warnings.extend(git.warning);
+        // Snapshot before the sandbox starts. Without it there is no
+        // protection, so the start is refused.
+        guard = match crate::gitguard::GitGuard::new(
+            project,
+            &ctx.state_dir.join("guard").join(&id),
+            &ctx.state_dir.join("quarantine").join(&id),
+        ) {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&run_dir.dir);
+                return Err((500, format!("snapshot the project's .git: {err}")));
+            }
+        };
     }
     mounts.push(Mount {
         source: run_dir.out.clone(),
@@ -828,6 +863,7 @@ fn launch(
         Ok(id) => id,
         Err(err) => {
             let _ = std::fs::remove_dir_all(&run_dir.dir);
+            let _ = std::fs::remove_dir_all(ctx.state_dir.join("guard").join(&id));
             return Err((500, err.to_string()));
         }
     };
@@ -860,6 +896,7 @@ fn launch(
         model: (!body.model.is_empty()).then(|| body.model.clone()),
         backend: Some(ctx.backend_name.lock().expect("backend").clone()),
         stop_requested: false,
+        warnings,
     };
     ctx.sandboxes
         .lock()
@@ -867,6 +904,45 @@ fn launch(
         .insert(id.clone(), record.clone());
     *ctx.active_sandbox.lock().expect("sandbox") = Some(id.clone());
     audit_session(ctx, &record, "start", start_reason(&record));
+    for warning in &record.warnings {
+        audit_guard(
+            ctx,
+            &record,
+            &crate::gitguard::GuardEvent {
+                kind: crate::gitguard::TamperKind::Lost,
+                path: ".git".into(),
+                reason: warning.clone(),
+            },
+            "warn",
+        );
+    }
+    if let Some(guard) = guard {
+        let report_ctx = Arc::clone(ctx);
+        let report_record = record.clone();
+        let report: crate::gitguard::Reporter = Arc::new(move |events| {
+            for event in events {
+                audit_guard(&report_ctx, &report_record, event, "tamper");
+                if event.kind == crate::gitguard::TamperKind::Lost {
+                    report_ctx.warn(format!("sandbox {}: {}", report_record.id, event.reason));
+                    if let Some(record) = report_ctx
+                        .sandboxes
+                        .lock()
+                        .expect("sandboxes")
+                        .get_mut(&report_record.id)
+                    {
+                        if !record.warnings.contains(&event.reason) {
+                            record.warnings.push(event.reason.clone());
+                        }
+                    }
+                }
+            }
+        });
+        let handle = crate::gitguard::spawn(guard, GUARD_INTERVAL, report);
+        ctx.git_guards
+            .lock()
+            .expect("guards")
+            .insert(id.clone(), handle);
+    }
     let wait_ctx = Arc::clone(ctx);
     let wait_backend = Arc::clone(backend);
     let events = session_channel(ctx, &id);
@@ -916,6 +992,26 @@ pub fn exit_reason(record: &SandboxRecord) -> String {
         Some(code) => format!("{} exited with code {code}", subject(record)),
         None => format!("{} stopped without an exit status", subject(record)),
     }
+}
+
+/// How often the git guard compares `.git` with its snapshot.
+pub const GUARD_INTERVAL: Duration = Duration::from_secs(1);
+
+/// One `gitguard` channel line. `decision` is `tamper` when the guard put
+/// something back, `warn` for a notice. `path` says what: `.git`,
+/// `.git/config`, or a hook.
+fn audit_guard(
+    ctx: &Shared,
+    record: &SandboxRecord,
+    event: &crate::gitguard::GuardEvent,
+    decision: &str,
+) {
+    let mut audit =
+        exeat_core::AuditEvent::new(&ctx.session.id, decision, event.reason.clone(), "gitguard");
+    audit.sandbox = Some(record.id.clone());
+    audit.command = record.agent.clone();
+    audit.path = Some(event.path.clone());
+    ctx.publish_audit(&audit);
 }
 
 /// One `session` channel line: `start` when a sandbox starts, `exit` when
@@ -1205,6 +1301,13 @@ pub(crate) fn finish_session(
             }
         }
     }
+    // One more look at .git now that nothing in the sandbox can change it,
+    // before the session reads as finished.
+    let guard = ctx.git_guards.lock().expect("guards").remove(id);
+    if let Some(guard) = guard {
+        guard.finish();
+        let _ = std::fs::remove_dir_all(ctx.state_dir.join("guard").join(id));
+    }
     let guest = read_guest_status(status_path);
     let mut code = resolve_exit(guest.exit, waited.ok().flatten());
     if code.is_none() && stopped {
@@ -1438,6 +1541,7 @@ mod tests {
                 model: None,
                 backend: None,
                 stop_requested: false,
+                warnings: Vec::new(),
             },
         );
         let started = std::time::Instant::now();
@@ -1552,6 +1656,7 @@ mod tests {
                 model: None,
                 backend: Some("apple".into()),
                 stop_requested: false,
+                warnings: Vec::new(),
             },
         );
         let events = session_channel(&ctx, "sbx_s");

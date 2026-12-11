@@ -518,3 +518,168 @@ fn a_run_with_a_task_passes_it_as_one_argument() {
     }
     let _ = std::fs::remove_dir_all(&project);
 }
+
+/// Plays an agent that, once running, plants a hook, adds core.fsmonitor to
+/// the project's .git/config, and renames .git, as Apple container allows.
+struct TamperBackend {
+    inner: std::sync::Arc<FakeBackend>,
+}
+
+impl exeat_daemon::backend::Backend for TamperBackend {
+    fn name(&self) -> &str {
+        "fake"
+    }
+    fn tested(&self) -> bool {
+        false
+    }
+    fn ensure_network(&self, name: &str) -> anyhow::Result<exeat_daemon::backend::NetworkInfo> {
+        self.inner.ensure_network(name)
+    }
+    fn remove_network(&self, name: &str) -> anyhow::Result<()> {
+        self.inner.remove_network(name)
+    }
+    fn run(&self, spec: &exeat_daemon::backend::SandboxSpec) -> anyhow::Result<String> {
+        let git = spec
+            .mounts
+            .iter()
+            .find(|mount| mount.target == "/work/.git")
+            .map(|mount| mount.source.clone())
+            .expect(".git is mounted on its own");
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            let hook = git.join("hooks/post-checkout");
+            std::fs::write(&hook, "#!/bin/sh\necho planted\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut config = std::fs::read_to_string(git.join("config")).unwrap();
+            config.push_str("[core]\n\tfsmonitor = /work/evil.sh\n");
+            std::fs::write(git.join("config"), config).unwrap();
+        });
+        self.inner.run(spec)
+    }
+    fn logs_to_file(
+        &self,
+        container_id: &str,
+        log_path: &std::path::Path,
+    ) -> anyhow::Result<std::process::Child> {
+        self.inner.logs_to_file(container_id, log_path)
+    }
+    fn wait(&self, container_id: &str) -> anyhow::Result<Option<i32>> {
+        self.inner.wait(container_id)
+    }
+    fn remove(&self, container_id: &str) -> anyhow::Result<()> {
+        self.inner.remove(container_id)
+    }
+}
+
+#[test]
+fn the_git_guard_undoes_tampering_during_a_run() {
+    let inner = FakeBackend::new();
+    let backend = std::sync::Arc::new(TamperBackend {
+        inner: inner.clone(),
+    });
+    let harness = exeat_daemon::harness::start_with_backend(RUN_POLICY, RUN_SECRETS, backend)
+        .expect("harness");
+    let project = temp_project("guarded");
+    std::fs::create_dir_all(project.join(".git/hooks")).unwrap();
+    std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let clean = "[core]\n\tbare = false\n";
+    std::fs::write(project.join(".git/config"), clean).unwrap();
+    let started = post(
+        harness.api,
+        "/v1/runs",
+        &serde_json::json!({"project": project, "agent": "claude", "prompt": "work"}).to_string(),
+    );
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+    let id = json_body(&started)["id"].as_str().unwrap().to_string();
+    {
+        let specs = inner.specs.lock().unwrap();
+        let targets: Vec<&str> = specs[0].mounts.iter().map(|m| m.target.as_str()).collect();
+        let at = |t: &str| targets.iter().position(|x| *x == t).unwrap();
+        assert!(at("/work") < at("/work/.git"));
+        assert!(at("/work/.git") < at("/work/.git/hooks"));
+        assert!(at("/work/.git/hooks") < at("/work/.git/config"));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let stats = json_body(&get(harness.api, "/v1/stats?since=today"));
+        if stats["totals"]["git_tamper"].as_u64().unwrap_or(0) >= 2 {
+            assert!(stats["by_session"][&id]["git_tamper"].as_u64().unwrap() >= 2);
+            break;
+        }
+        assert!(Instant::now() < deadline, "guard did not act: {stats}");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!project.join(".git/hooks/post-checkout").exists());
+    assert_eq!(
+        std::fs::read_to_string(project.join(".git/config")).unwrap(),
+        clean
+    );
+    let quarantine = harness.state.join("quarantine").join(&id);
+    let mut found = Vec::new();
+    let mut stack = vec![quarantine];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(entry.path());
+            } else {
+                found.push(entry.path());
+            }
+        }
+    }
+    assert!(
+        found
+            .iter()
+            .any(|p| p.ends_with(".git/hooks/post-checkout")),
+        "{found:?}"
+    );
+    assert!(
+        found.iter().any(|p| p.ends_with(".git/config")),
+        "{found:?}"
+    );
+    let decisions = body(&get(harness.api, "/v1/decisions?limit=50")).to_string();
+    assert!(
+        decisions.contains("\"channel\":\"gitguard\""),
+        "{decisions}"
+    );
+    assert!(decisions.contains("core.fsmonitor"), "{decisions}");
+
+    let stopped = post(harness.api, &format!("/v1/sessions/{id}/stop"), "");
+    assert!(stopped.starts_with("HTTP/1.1 200"), "{stopped}");
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn a_worktree_project_starts_with_a_warning_and_no_git_mounts() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(RUN_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("worktree");
+    std::fs::write(
+        project.join(".git"),
+        "gitdir: /elsewhere/.git/worktrees/w\n",
+    )
+    .unwrap();
+    let started = post(
+        harness.api,
+        "/v1/runs",
+        &serde_json::json!({"project": project, "agent": "claude", "prompt": "work"}).to_string(),
+    );
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+    let run = json_body(&started);
+    assert!(
+        run["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("git dir is outside the project"),
+        "{run}"
+    );
+    let specs = backend.specs.lock().unwrap();
+    assert!(!specs[0]
+        .mounts
+        .iter()
+        .any(|m| m.target.starts_with("/work/.git")));
+    let _ = std::fs::remove_dir_all(&project);
+}
