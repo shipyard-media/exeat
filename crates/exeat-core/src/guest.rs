@@ -33,6 +33,9 @@ pub fn guest_environment(
     for secret in &policy.secrets {
         if let Some(placeholder) = session.placeholder(&secret.id) {
             env.insert(secret.env.clone(), placeholder.to_string());
+            for name in &secret.also_env {
+                env.insert(name.clone(), placeholder.to_string());
+            }
         }
     }
     env
@@ -75,6 +78,27 @@ pub fn environment_contains_secret(
 mod tests {
     use super::*;
     use crate::policy::load_policy_str;
+
+    #[test]
+    fn also_env_names_get_the_same_placeholder() {
+        let policy = load_policy_str(
+            "version: 1\nsecrets:\n  - id: openai\n    env: OPENAI_API_KEY\n    also_env: [CODEX_API_KEY]\n    header: authorization\n    prefix: \"Bearer \"\n    hosts: [api.openai.com]\n",
+        )
+        .unwrap();
+        let session = Session::materialize(&policy, "ses_t").unwrap();
+        let env = guest_environment(
+            &policy,
+            &session,
+            &GuestEndpoints {
+                http_proxy: "http://proxy:1",
+                ca_file: "/tmp/ca",
+                control_url: "http://ctl:2",
+            },
+        );
+        let placeholder = session.placeholder("openai").unwrap();
+        assert_eq!(env["OPENAI_API_KEY"], placeholder);
+        assert_eq!(env["CODEX_API_KEY"], placeholder);
+    }
 
     #[test]
     fn safe_directory_is_appended_to_existing_git_config() {

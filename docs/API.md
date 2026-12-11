@@ -156,7 +156,7 @@ Whether this Mac can start an agent now. Key values are never returned, only pro
 
 - `backend.running` comes from `container system status` or `docker info`, with a 3 second limit. `fix` is `container system start` or `open -a Docker`.
 - `firewall.state` is `active`, `stale` (installed but not protecting the bridge in use: pf disabled, a different bridge, or a restart since setup), `missing` (no anchor), or `not_needed` when the backend is Docker. It is the same check every Apple sandbox start runs.
-- `keys` lists the policy's secrets (configured, or the daemon would not have started), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`.
+- `keys` lists the policy's secrets (configured, or the daemon would not have started), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`, by provider and variable name, never a value. `also_env` lists the other names the sandbox sees the same placeholder under (`CODEX_API_KEY` for Codex); a `CODEX_API_KEY` line in `secrets.env` is not listed as a second key.
 - `agents` always includes `claude`, `codex`, and `ollama`, plus any other profile in the policy.
 
 `agent` is present when the session was started with `exeat run claude`. `exit_code` appears after the container exits.

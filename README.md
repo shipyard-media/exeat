@@ -25,7 +25,9 @@ exeat run --project . claude
 
 `--project` mounts that folder writable at `/work`, the agent's working directory. Without it the agent works in an empty scratch folder. The Mac app's Start button does the same.
 
-Codex is the backup coder. Put `OPENAI_API_KEY` in the same secrets file, build `images/Dockerfile.codex` as `exeat-codex:local`, start the daemon with `exeat daemon --policy ~/.exeat/policies/codex.yaml`, and run `exeat run --project . codex`. `exeat inbox` approves or denies the pending `git push`.
+Codex is the backup coder. Put `OPENAI_API_KEY` in the same secrets file, build `images/Dockerfile.codex` as `exeat-codex:local`, start the daemon with `exeat daemon --policy ~/.exeat/policies/codex.yaml`, and run `exeat run --project . codex exec 'your task'`. `exeat inbox` approves or denies the pending `git push`.
+
+Inside the sandbox a key is only ever a placeholder. A policy secret names the host variable that holds the real key (`env: OPENAI_API_KEY`) and can hand the same placeholder to the agent under more names with `also_env`; `codex.yaml` uses `also_env: [CODEX_API_KEY]` because `codex exec` reads `CODEX_API_KEY`. The proxy swaps the placeholder for the real key only on requests to the hosts the secret lists. An `exeat init` from before this keeps your old `~/.exeat/policies/codex.yaml`; copy `policies/codex.yaml` over it, or add the `also_env` line, so Codex finds its key.
 
 Building the agent image downloads the CLI and is separate from the two-minute binary install. From a git checkout, `./demo/demo.sh` runs the same story against a mock API and a local git repo, with no real key.
 

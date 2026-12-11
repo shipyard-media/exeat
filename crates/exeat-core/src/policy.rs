@@ -22,6 +22,11 @@ pub struct SecretRule {
     /// Host environment variable that holds the real secret. The sandbox
     /// receives a placeholder under this same name.
     pub env: String,
+    /// More names the sandbox gets the same placeholder under, for agents
+    /// that read a different variable (Codex's `exec` reads
+    /// `CODEX_API_KEY`). The real value is still read from `env` only.
+    #[serde(default)]
+    pub also_env: Vec<String>,
     /// Header the proxy rewrites, matched case-insensitively.
     pub header: String,
     /// Prepended to both the placeholder check and the outgoing value.
@@ -122,6 +127,13 @@ impl AgentProfile {
     }
 }
 
+/// `A-Z`, `a-z`, digits, and `_`, not starting with a digit.
+fn valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// Non-interactive task arguments for the agents exeat knows: Claude Code
 /// prints one answer with `-p`, Codex CLI (also under `--oss` for Ollama)
 /// runs one task with `exec`. Anything else gets none.
@@ -203,6 +215,14 @@ impl Policy {
                     "secret '{}' must list at least one host",
                     secret.id
                 )));
+            }
+            for name in &secret.also_env {
+                if !valid_env_name(name) || *name == secret.env {
+                    return Err(Error::new(format!(
+                        "secret '{}' has an invalid also_env name '{name}'",
+                        secret.id
+                    )));
+                }
             }
             secret.header = secret.header.to_ascii_lowercase();
             for host in &mut secret.hosts {
@@ -378,6 +398,26 @@ pub fn random_token(nbytes: usize) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secret_can_name_more_sandbox_variables() {
+        let ok = load_policy_str(
+            "version: 1\nsecrets:\n  - id: openai\n    env: OPENAI_API_KEY\n    also_env: [CODEX_API_KEY]\n    header: authorization\n    prefix: \"Bearer \"\n    hosts: [api.openai.com]\n",
+        )
+        .unwrap();
+        assert_eq!(ok.secrets[0].also_env, vec!["CODEX_API_KEY"]);
+        let old = load_policy_str(
+            "version: 1\nsecrets:\n  - id: a\n    env: A_KEY\n    header: x-api-key\n    hosts: [a.example.com]\n",
+        )
+        .unwrap();
+        assert!(old.secrets[0].also_env.is_empty(), "env alone still works");
+        for bad in ["\"BAD NAME\"", "\"1KEY\"", "OPENAI_API_KEY", "\"\""] {
+            let yaml = format!(
+                "version: 1\nsecrets:\n  - id: openai\n    env: OPENAI_API_KEY\n    also_env: [{bad}]\n    header: authorization\n    hosts: [api.openai.com]\n"
+            );
+            assert!(load_policy_str(&yaml).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn prompt_args_come_from_the_profile_or_the_program() {

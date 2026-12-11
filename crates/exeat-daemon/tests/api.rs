@@ -683,3 +683,54 @@ fn a_worktree_project_starts_with_a_warning_and_no_git_mounts() {
         .any(|m| m.target.starts_with("/work/.git")));
     let _ = std::fs::remove_dir_all(&project);
 }
+
+#[test]
+fn codex_gets_its_key_placeholder_under_codex_api_key_too() {
+    let policy = include_str!("../../../policies/codex.yaml");
+    let backend = FakeBackend::new();
+    let harness = exeat_daemon::harness::start_with_backend(
+        policy,
+        "OPENAI_API_KEY=sk-proj-placeholder-for-tests\n",
+        backend.clone(),
+    )
+    .expect("harness");
+    let project = temp_project("codex");
+    let started = post(
+        harness.api,
+        "/v1/runs",
+        &serde_json::json!({"project": project, "agent": "codex", "prompt": "say hi"}).to_string(),
+    );
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+    assert_eq!(
+        json_body(&started)["command"],
+        format!(
+            "exeat run --project {} codex exec 'say hi'",
+            project.display()
+        )
+    );
+    let specs = backend.specs.lock().unwrap();
+    let value = |key: &str| {
+        specs[0]
+            .env
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+    };
+    let openai = value("OPENAI_API_KEY").expect("OPENAI_API_KEY placeholder");
+    assert_eq!(value("CODEX_API_KEY").as_deref(), Some(openai.as_str()));
+    assert!(
+        openai.contains("placeholder") || openai.starts_with("exeat"),
+        "{openai}"
+    );
+    assert!(!format!("{:?}", specs[0].env).contains("sk-proj-placeholder-for-tests"));
+    let command = &specs[0].command;
+    assert_eq!(&command[command.len() - 3..], &["codex", "exec", "say hi"]);
+    drop(specs);
+
+    let setup = json_body(&get(harness.api, "/v1/setup"));
+    let key = &setup["keys"][0];
+    assert_eq!(key["provider"], "OpenAI");
+    assert_eq!(key["also_env"][0], "CODEX_API_KEY");
+    assert!(!setup.to_string().contains("sk-proj-placeholder-for-tests"));
+    let _ = std::fs::remove_dir_all(&project);
+}

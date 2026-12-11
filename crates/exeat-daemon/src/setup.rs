@@ -39,6 +39,9 @@ pub struct KeyStatus {
     pub provider: String,
     /// Environment variable name. Never the value.
     pub env: String,
+    /// Other names the sandbox sees the same placeholder under.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also_env: Vec<String>,
     /// Policy secret id, when the loaded policy uses this key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
@@ -115,6 +118,7 @@ pub fn provider_name(env: &str, fallback: &str) -> String {
     let known = [
         ("ANTHROPIC", "Anthropic"),
         ("OPENAI", "OpenAI"),
+        ("CODEX", "OpenAI"),
         ("GEMINI", "Google Gemini"),
         ("GOOGLE", "Google"),
         ("MISTRAL", "Mistral"),
@@ -156,6 +160,7 @@ pub fn key_statuses(policy: &exeat_core::Policy, secrets_file: &str) -> Vec<KeyS
         .map(|secret| KeyStatus {
             provider: provider_name(&secret.env, &secret.id),
             env: secret.env.clone(),
+            also_env: secret.also_env.clone(),
             secret: Some(secret.id.clone()),
             hosts: secret.hosts.clone(),
             configured: true,
@@ -166,11 +171,15 @@ pub fn key_statuses(policy: &exeat_core::Policy, secrets_file: &str) -> Vec<KeyS
         if !name.ends_with("_KEY") && !name.ends_with("_TOKEN") {
             continue;
         }
-        if keys.iter().any(|key| key.env == name) {
+        if keys
+            .iter()
+            .any(|key| key.env == name || key.also_env.contains(&name))
+        {
             continue;
         }
         keys.push(KeyStatus {
             provider: provider_name(&name, &name),
+            also_env: Vec::new(),
             env: name,
             secret: None,
             hosts: Vec::new(),
@@ -385,5 +394,23 @@ mod tests {
         let json = serde_json::to_string(&keys).unwrap();
         assert!(!json.contains("placeholder"));
         assert_eq!(provider_name("CUSTOM_TOKEN", "custom"), "Custom");
+
+        // Codex: one OpenAI key, also offered as CODEX_API_KEY. A
+        // CODEX_API_KEY line in secrets.env is not a second key.
+        let codex = exeat_core::load_policy_str(
+            "version: 1\nsecrets:\n  - id: openai\n    env: OPENAI_API_KEY\n    also_env: [CODEX_API_KEY]\n    header: authorization\n    prefix: \"Bearer \"\n    hosts: [\"api.openai.com\"]\n",
+        )
+        .unwrap();
+        let keys = key_statuses(
+            &codex,
+            "OPENAI_API_KEY=sk-placeholder\nCODEX_API_KEY=sk-placeholder\n",
+        );
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].provider, "OpenAI");
+        assert_eq!(keys[0].also_env, vec!["CODEX_API_KEY".to_string()]);
+        assert!(!serde_json::to_string(&keys)
+            .unwrap()
+            .contains("sk-placeholder"));
+        assert_eq!(provider_name("CODEX_API_KEY", "codex"), "OpenAI");
     }
 }
