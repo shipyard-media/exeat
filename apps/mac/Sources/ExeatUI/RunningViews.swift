@@ -6,11 +6,14 @@ public struct SessionCardView: View {
     var session: SandboxSession
     var tally: ProtectionTally
     var actions: PopoverActions
+    /// What the git guard undid and the daemon's warnings, one per line.
+    var notices: [String]
 
-    public init(session: SandboxSession, tally: ProtectionTally, actions: PopoverActions) {
+    public init(session: SandboxSession, tally: ProtectionTally, actions: PopoverActions, notices: [String] = []) {
         self.session = session
         self.tally = tally
         self.actions = actions
+        self.notices = notices
     }
 
     private var backendName: String {
@@ -84,10 +87,44 @@ public struct SessionCardView: View {
                     .help(line)
                     .accessibilityLabel("Latest output: \(line)")
             }
+
+            if !notices.isEmpty {
+                NoticeRow(lines: notices)
+            }
         }
         .card()
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(session.agentDisplayName) running in \(session.folderName ?? "a sandbox")")
+    }
+}
+
+/// The warning row on a session card. Filled and bordered all the way
+/// round in system yellow; never a one-sided stripe.
+struct NoticeRow: View {
+    var lines: [String]
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Image(systemName: "exclamationmark.shield.fill")
+                .foregroundStyle(Color.yellow)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(lines, id: \.self) { line in
+                    Text(line)
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(shape.fill(Color.yellow.opacity(0.12)))
+        .overlay(shape.strokeBorder(Color.yellow.opacity(0.55), lineWidth: 1))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Warning: \(lines.joined(separator: " "))")
     }
 }
 

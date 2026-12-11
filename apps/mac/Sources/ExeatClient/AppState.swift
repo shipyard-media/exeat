@@ -124,6 +124,25 @@ public struct ProtectionTally: Equatable {
     }
 }
 
+// MARK: - Session notices
+
+public enum SessionNotice {
+    /// Lines for the warning row on a session card: what the git guard
+    /// undid, then the daemon's warnings for this sandbox.
+    public static func lines(for session: SandboxSession, gitTamper: Int) -> [String] {
+        var lines: [String] = []
+        if gitTamper > 0 {
+            let changes = Plural.count(gitTamper, "change")
+            lines.append("exeat undid \(changes) the sandbox made to .git (hooks, config, or .git itself). What it removed is in ~/.exeat/quarantine.")
+        }
+        for warning in session.warnings ?? [] where !warning.isEmpty {
+            let line = DisplayText.sentence(warning)
+            lines.append(line.hasSuffix(".") ? line : line + ".")
+        }
+        return lines
+    }
+}
+
 // MARK: - Today
 
 public struct TodaySummary: Equatable {
@@ -441,6 +460,13 @@ public struct AppSnapshot: Equatable {
 
     public var protection: ProtectionTally {
         ProtectionTally.from(stats: stats?.totals, events: decisions, approvals: approvals)
+    }
+
+    /// The warning row lines for a session card.
+    public func notices(for session: SandboxSession) -> [String] {
+        let fromStats = stats?.bySession[session.id]?.gitTamper
+        let fromEvents = decisions.filter { $0.sandbox == session.id && $0.channel == "gitguard" && $0.decision == "tamper" }.count
+        return SessionNotice.lines(for: session, gitTamper: fromStats ?? fromEvents)
     }
 
     public func protection(for session: SandboxSession) -> ProtectionTally {

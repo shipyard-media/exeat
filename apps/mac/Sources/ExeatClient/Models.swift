@@ -270,6 +270,8 @@ public struct SandboxSession: Codable, Equatable, Identifiable {
     public var stopRequested: Bool?
     /// The latest line the sandbox printed, cleaned by the daemon.
     public var lastLine: String?
+    /// Notices from the daemon, such as a worktree `.git` it cannot mount.
+    public var warnings: [String]?
 
     enum CodingKeys: String, CodingKey {
         case id, status, agent, started, project, model, backend
@@ -278,6 +280,7 @@ public struct SandboxSession: Codable, Equatable, Identifiable {
         case logPath = "log_path"
         case stopRequested = "stop_requested"
         case lastLine = "last_line"
+        case warnings
     }
 
     public init(
@@ -292,7 +295,8 @@ public struct SandboxSession: Codable, Equatable, Identifiable {
         model: String? = nil,
         backend: String? = nil,
         stopRequested: Bool? = nil,
-        lastLine: String? = nil
+        lastLine: String? = nil,
+        warnings: [String]? = nil
     ) {
         self.id = id
         self.containerId = containerId
@@ -306,6 +310,7 @@ public struct SandboxSession: Codable, Equatable, Identifiable {
         self.backend = backend
         self.stopRequested = stopRequested
         self.lastLine = lastLine
+        self.warnings = warnings
     }
 
     /// `lastLine` made safe to draw on one line, or nil.

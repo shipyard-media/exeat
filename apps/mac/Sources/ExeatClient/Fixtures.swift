@@ -61,6 +61,7 @@ public enum ExeatFixtures {
     {"ts":"2026-12-10T17:14:30.400Z","session":"ses_4821","sandbox":"sbx_7f3a","decision":"allow","host":"registry.npmjs.org","method":"GET","path":"/undici","reason":"forwarded","channel":"proxy"},
     {"ts":"2026-12-10T17:19:51.000Z","session":"ses_4821","sandbox":"sbx_7f3a","decision":"deny","host":"pastebin.com","method":"CONNECT","reason":"pastebin.com is not on the allow list","channel":"proxy"},
     {"ts":"2026-12-10T17:21:02.000Z","session":"ses_4821","sandbox":"sbx_7f3a","decision":"deny","host":"telemetry.example.net","reason":"DNS lookup refused","channel":"dns"},
+    {"ts":"2026-12-10T17:23:05.000Z","session":"ses_4821","sandbox":"sbx_7f3a","decision":"tamper","path":".git/hooks/post-checkout","reason":"removed .git/hooks/post-checkout, a hook the sandbox added","command":"claude","channel":"gitguard"},
     {"ts":"2026-12-10T17:24:40.000Z","session":"ses_4821","sandbox":"sbx_91c0","decision":"start","reason":"started claude in billing-api","command":"claude","channel":"session"},
     {"ts":"2026-12-10T17:26:12.000Z","session":"ses_4821","sandbox":"sbx_91c0","decision":"allow","host":"api.anthropic.com","method":"POST","path":"/v1/messages","reason":"credential injected","secret_injected":true,"channel":"proxy"},
     {"ts":"2026-12-10T17:28:00.000Z","session":"ses_4821","sandbox":"sbx_7f3a","decision":"ask","host":"github.com","method":"POST","path":"/me/weather-app.git/git-receive-pack","reason":"policy asks before contacting github.com","approval_id":"ap_7d21","command":"git push","channel":"proxy"}
@@ -76,7 +77,7 @@ public enum ExeatFixtures {
     """
 
     public static let statsLive = """
-    {"since":"2026-12-10T08:00:00Z","totals":{"allowed":212,"blocked":9,"keys_injected":180,"pending_approvals":1,"pushes_approved":2,"pushes_denied":1,"approvals_approved":2,"approvals_denied":1,"sessions":2,"seconds_running":6120},"by_session":{"sbx_7f3a":{"allowed":131,"blocked":7,"keys_injected":109,"pending_approvals":1,"sessions":1,"seconds_running":1077},"sbx_91c0":{"allowed":18,"blocked":0,"keys_injected":16,"sessions":1,"seconds_running":320}}}
+    {"since":"2026-12-10T08:00:00Z","totals":{"allowed":212,"blocked":9,"keys_injected":180,"pending_approvals":1,"pushes_approved":2,"pushes_denied":1,"approvals_approved":2,"approvals_denied":1,"sessions":2,"seconds_running":6120,"git_tamper":1},"by_session":{"sbx_7f3a":{"allowed":131,"blocked":7,"keys_injected":109,"pending_approvals":1,"sessions":1,"seconds_running":1077,"git_tamper":1},"sbx_91c0":{"allowed":18,"blocked":0,"keys_injected":16,"sessions":1,"seconds_running":320}}}
     """
 
     public static let statsFinished = """

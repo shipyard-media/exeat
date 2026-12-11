@@ -16,10 +16,13 @@ public struct Tally: Codable, Equatable {
     public var sessions: Int
     /// Seconds sandboxes ran since `since`.
     public var secondsRunning: Int
+    /// Times the git guard put back a hook, config file, or `.git`.
+    public var gitTamper: Int
 
     enum CodingKeys: String, CodingKey {
         case allowed, blocked, sessions
         case secondsRunning = "seconds_running"
+        case gitTamper = "git_tamper"
         case keysInjected = "keys_injected"
         case pendingApprovals = "pending_approvals"
         case pushesApproved = "pushes_approved"
@@ -40,7 +43,8 @@ public struct Tally: Codable, Equatable {
         approvalsApproved: Int = 0,
         approvalsDenied: Int = 0,
         sessions: Int = 0,
-        secondsRunning: Int = 0
+        secondsRunning: Int = 0,
+        gitTamper: Int = 0
     ) {
         self.allowed = allowed
         self.blocked = blocked
@@ -52,6 +56,7 @@ public struct Tally: Codable, Equatable {
         self.approvalsDenied = approvalsDenied
         self.sessions = sessions
         self.secondsRunning = secondsRunning
+        self.gitTamper = gitTamper
     }
 
     public init(from decoder: Decoder) throws {
@@ -69,6 +74,7 @@ public struct Tally: Codable, Equatable {
         approvalsDenied = try int(.approvalsDenied)
         sessions = try int(.sessions)
         secondsRunning = try int(.secondsRunning)
+        gitTamper = try int(.gitTamper)
     }
 }
 

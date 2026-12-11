@@ -28,7 +28,7 @@ final class FixtureTests: XCTestCase {
         XCTAssertEqual(push.filesChanged, 4)
         XCTAssertEqual(push.moreFiles, 0)
 
-        XCTAssertEqual(try DaemonDecoding.decisions(Data(ExeatFixtures.decisionsLive.utf8)).count, 8)
+        XCTAssertEqual(try DaemonDecoding.decisions(Data(ExeatFixtures.decisionsLive.utf8)).count, 9)
         XCTAssertEqual(try DaemonDecoding.decisions(Data(ExeatFixtures.decisionsFinished.utf8)).count, 3)
         let stats = try DaemonDecoding.stats(Data(ExeatFixtures.statsLive.utf8))
         XCTAssertEqual(stats.totals.keysInjected, 180)
@@ -216,6 +216,82 @@ final class FeedPhrasingTests: XCTestCase {
         for text in lines([event("start", "session"), event("deny", "dns", host: "x.test")]) {
             XCTAssertFalse(text.dropFirst().contains("Your agent"), text)
         }
+    }
+
+    func testGitGuardLines() {
+        func guardEvent(_ path: String, _ reason: String, decision: String = "tamper", sandbox: String? = "sbx_1") -> String {
+            FeedPhrasing.line(
+                for: DecisionEvent(
+                    ts: "2026-12-10T17:00:00Z", session: "ses", decision: decision, host: nil, path: path,
+                    method: nil, reason: reason, secretInjected: nil, approvalId: nil, command: "claude",
+                    channel: "gitguard", sandbox: sandbox
+                ),
+                context: FeedContext(agentBySandbox: ["sbx_1": "claude"], folderBySandbox: ["sbx_1": "billing-api"])
+            ).text
+        }
+        XCTAssertEqual(
+            guardEvent(".git/hooks/post-checkout", "removed .git/hooks/post-checkout, a hook the sandbox added"),
+            "Stopped claude from planting a git hook in billing-api"
+        )
+        XCTAssertEqual(
+            guardEvent(".git/hooks/pre-commit", "restored .git/hooks/pre-commit after the sandbox changed it"),
+            "Stopped claude from changing a git hook in billing-api"
+        )
+        XCTAssertEqual(
+            guardEvent(".git/hooks/pre-commit", "restored .git/hooks/pre-commit after the sandbox removed it"),
+            "Stopped claude from removing a git hook in billing-api"
+        )
+        XCTAssertEqual(
+            guardEvent(".git/config", "restored .git/config after the sandbox added core.fsmonitor"),
+            "Stopped claude from changing .git/config in billing-api"
+        )
+        XCTAssertEqual(
+            guardEvent(".git", "put .git back after the sandbox moved it to .git.bak; anything it put in its place is in quarantine"),
+            "Stopped claude from replacing .git in billing-api"
+        )
+        XCTAssertEqual(
+            guardEvent(".git", "the sandbox created a .git; exeat disarmed its hooks and config, and copies are in quarantine"),
+            "Disarmed a .git that claude put in billing-api"
+        )
+        XCTAssertEqual(
+            guardEvent(".git", "the sandbox moved .git out of reach; exeat could not find it in the project folder", sandbox: nil),
+            "Your agent moved .git out of reach; exeat could not put it back"
+        )
+        XCTAssertEqual(
+            guardEvent(".git", "git inside this sandbox can't use this worktree; its git dir is outside the project", decision: "warn"),
+            "Git inside this sandbox can't use this worktree; its git dir is outside the project"
+        )
+        let line = FeedPhrasing.line(
+            for: DecisionEvent(
+                ts: "2026-12-10T17:00:00Z", session: "ses", decision: "tamper", host: nil, path: ".git/config",
+                method: nil, reason: "restored", secretInjected: nil, approvalId: nil, command: nil, channel: "gitguard"
+            )
+        )
+        XCTAssertEqual(line.tone, .blocked)
+    }
+
+    func testSessionNoticeRow() {
+        var session = SandboxSession(id: "sbx_1", containerId: "c", status: "running", exitCode: nil, logPath: "", agent: "claude")
+        XCTAssertEqual(SessionNotice.lines(for: session, gitTamper: 0), [])
+        XCTAssertEqual(
+            SessionNotice.lines(for: session, gitTamper: 2),
+            ["exeat undid 2 changes the sandbox made to .git (hooks, config, or .git itself). What it removed is in ~/.exeat/quarantine."]
+        )
+        session.warnings = ["git inside this sandbox can't use this worktree; its git dir is outside the project"]
+        XCTAssertEqual(
+            SessionNotice.lines(for: session, gitTamper: 1),
+            [
+                "exeat undid 1 change the sandbox made to .git (hooks, config, or .git itself). What it removed is in ~/.exeat/quarantine.",
+                "Git inside this sandbox can't use this worktree; its git dir is outside the project.",
+            ]
+        )
+        let snapshot = ExeatFixtures.snapshot(.running)
+        let card = snapshot.running.first { $0.id == "sbx_7f3a" }!
+        XCTAssertEqual(snapshot.notices(for: card).count, 1)
+        let other = snapshot.running.first { $0.id == "sbx_91c0" }!
+        XCTAssertEqual(snapshot.notices(for: other), [])
+        let decoded = try! DaemonDecoding.sessions(Data(#"{"sessions":[{"id":"s","container_id":"c","status":"running","log_path":"","warnings":["w"]}]}"#.utf8))
+        XCTAssertEqual(decoded[0].warnings, ["w"])
     }
 
     func testSessionLines() {

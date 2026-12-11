@@ -256,6 +256,14 @@ public enum FeedPhrasing {
             text = "Blocked \(whoInline) from running \(label ?? "a command")"
             symbol = "nosign"
             tone = .blocked
+        case ("gitguard", "tamper"):
+            text = gitGuardSentence(event, context)
+            symbol = "lock.shield"
+            tone = .blocked
+        case ("gitguard", _):
+            text = DisplayText.sentence(event.reason)
+            symbol = "exclamationmark.triangle"
+            tone = .neutral
         case ("audit", "deny"):
             text = "Hid an audit line that contained a key"
             symbol = "eye.slash"
@@ -301,6 +309,40 @@ public enum FeedPhrasing {
             if out.count >= limit { break }
         }
         return out
+    }
+
+    /// The git guard put something back. `path` says what (`.git`,
+    /// `.git/config`, a hook) and `reason` how.
+    static func gitGuardSentence(_ event: DecisionEvent, _ context: FeedContext) -> String {
+        let who = whoInline(event, context)
+        let place = event.sandbox.flatMap { context.folderBySandbox[$0] }.map { " in \($0)" } ?? ""
+        let path = event.path ?? ""
+        let reason = event.reason
+        if path == ".git" {
+            if reason.contains("disarmed") {
+                return "Disarmed a .git that \(who) put\(place)"
+            }
+            if reason.contains("could not find") {
+                return "\(capitalizeAgentless(who)) moved .git out of reach\(place); exeat could not put it back"
+            }
+            return "Stopped \(who) from replacing .git\(place)"
+        }
+        if path.contains("/hooks/") || path.hasSuffix("/hooks") {
+            if reason.contains("added") {
+                return "Stopped \(who) from planting a git hook\(place)"
+            }
+            if reason.contains("removed it") {
+                return "Stopped \(who) from removing a git hook\(place)"
+            }
+            return "Stopped \(who) from changing a git hook\(place)"
+        }
+        let file = path.isEmpty ? ".git/config" : path
+        return "Stopped \(who) from changing \(file)\(place)"
+    }
+
+    private static func capitalizeAgentless(_ text: String) -> String {
+        guard let first = text.first, text.hasPrefix("your ") || text.hasPrefix("a ") else { return text }
+        return first.uppercased() + text.dropFirst()
     }
 
     /// `claude exited with code 3` → 3.

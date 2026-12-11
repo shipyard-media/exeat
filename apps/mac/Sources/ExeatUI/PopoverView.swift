@@ -98,7 +98,12 @@ public struct PopoverView: View {
     private var running: some View {
         ProtectionStripView(tally: snapshot.protection)
         ForEach(snapshot.running) { session in
-            SessionCardView(session: session, tally: snapshot.protection(for: session), actions: actions)
+            SessionCardView(
+                session: session,
+                tally: snapshot.protection(for: session),
+                actions: actions,
+                notices: snapshot.notices(for: session)
+            )
         }
         if startExpanded {
             StartAgentView(form: $form, setup: snapshot.setup, isStarting: isStarting, message: snapshot.message, actions: actions)
