@@ -720,3 +720,51 @@ fn upstream_status_is_forwarded_and_connect_failure_is_502() {
     no_secret(&audit);
     no_secret(&log_text(&with_key.ctx));
 }
+
+#[test]
+fn a_registered_sandbox_cannot_open_egress_and_the_socket_needs_no_origin() {
+    let mock = spawn_mock(json_ok(r#"{"prompt_tokens":1,"completion_tokens":1}"#));
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    arm(&harness, &mock);
+    // The harness registers 127.0.0.1 as a sandbox before it listens. Every
+    // TCP client in this process comes from that address, so these calls are
+    // from a source the per-sandbox policy knows.
+    assert_eq!(
+        harness.ctx.sandbox_for_ip("127.0.0.1").as_deref(),
+        Some("sbx_harness")
+    );
+
+    let request = post(
+        "/v1/egress/openai/v1/chat/completions",
+        Some("skipperd"),
+        &openai_auth(),
+        r#"{"model":"gpt-4o"}"#,
+    );
+    assert!(
+        !request.to_ascii_lowercase().contains("\r\norigin:"),
+        "the unix client sends no Origin"
+    );
+
+    let sandbox = tcp(harness.sandbox, &request);
+    assert_eq!(status_of(&sandbox), 404, "{sandbox}");
+    let host_tcp = tcp(harness.api, &request);
+    assert_eq!(status_of(&host_tcp), 404, "{host_tcp}");
+
+    let port = harness.api.port();
+    let browser = request.replace(
+        "Host: evil.example\r\n",
+        &format!("Host: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\n"),
+    );
+    let still_missing = tcp(harness.api, &browser);
+    assert_eq!(status_of(&still_missing), 404, "{still_missing}");
+
+    let sessions = format!(
+        "GET /v1/sessions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n"
+    );
+    let rejected = tcp(harness.api, &sessions);
+    assert_eq!(status_of(&rejected), 403, "{rejected}");
+
+    let allowed = unix(&harness.socket, &request);
+    assert_eq!(status_of(&allowed), 200, "{allowed}");
+    assert_eq!(mock.hits.lock().unwrap().len(), 1);
+}

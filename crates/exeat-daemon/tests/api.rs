@@ -1004,6 +1004,11 @@ fn local_model_runs_get_their_harness_setup_and_no_credentials() {
         .command
         .windows(2)
         .any(|w| w == ["-m", "ollama-llama3-2-latest"]));
+    assert!(
+        !format!("{:?}", spec.env).contains("fake-real"),
+        "grok local run env: {:?}",
+        spec.env
+    );
 
     // The old `ollama` agent name is Codex --oss.
     let reply = start("ollama", "llama3.2");

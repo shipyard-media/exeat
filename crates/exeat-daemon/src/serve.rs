@@ -57,6 +57,8 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         .with_context(|| format!("chmod 700 {}", config.state_dir.display()))?;
     restrict_private_logs(&config.state_dir);
     let ctx = assemble(policy, secrets, config.state_dir.clone(), approval_timeout)?;
+    ctx.mlx.set_state_dir(&config.state_dir);
+    crate::mlx::reap_stale(&ctx);
     let shutdown = Arc::new(AtomicBool::new(false));
     let explicit = match config.backend {
         BackendChoice::Auto => None,
@@ -152,6 +154,8 @@ pub fn serve(config: ServeConfig) -> Result<()> {
                         .with_context(|| format!("bind control on {}", info.gateway))?;
                 let proxy_port = proxy_listener.local_addr()?.port();
                 let control_port = control_listener.local_addr()?.port();
+                ctx.reserve_port(proxy_port);
+                ctx.reserve_port(control_port);
                 let (dns_addr, redirect_dns) =
                     match dns::spawn(&format!("{}:53", info.gateway), Arc::clone(&ctx)) {
                         Ok(addr) => (addr, false),
@@ -163,6 +167,7 @@ pub fn serve(config: ServeConfig) -> Result<()> {
                             )
                         }
                     };
+                ctx.reserve_port(dns_addr.port());
                 firewall = Some(
                     Firewall::install(
                         &info.subnet,
@@ -248,6 +253,8 @@ pub fn serve(config: ServeConfig) -> Result<()> {
     };
     let api_listener = std::net::TcpListener::bind(config.api_addr).context("bind host api")?;
     let api_addr = api_listener.local_addr()?;
+    ctx.reserve_port(api_addr.port());
+    *ctx.host_api_port.lock().expect("api port") = Some(api_addr.port());
     let socket_path = config.state_dir.join(exeat_core::brand::socket_file_name());
     let _ = fs::remove_file(&socket_path);
     let unix_listener = UnixListener::bind(&socket_path).context("bind unix socket")?;

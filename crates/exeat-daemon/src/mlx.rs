@@ -173,6 +173,7 @@ struct MlxInner {
     owner: Option<String>,
     /// True for an explicit start: stop only on `mlx stop` or daemon shutdown.
     keep: bool,
+    state_dir: Option<PathBuf>,
 }
 
 impl MlxInner {
@@ -187,7 +188,12 @@ impl MlxInner {
             log: Vec::new(),
             owner: None,
             keep: false,
+            state_dir: None,
         }
+    }
+
+    fn set_state_dir(&mut self, dir: &Path) {
+        self.state_dir = Some(dir.to_path_buf());
     }
 
     fn running(&mut self) -> bool {
@@ -195,11 +201,9 @@ impl MlxInner {
             return false;
         };
         match child.try_wait() {
-            Ok(Some(status)) => {
-                // 141 is SIGPIPE (128 + 13). The log file is what keeps the
-                // server from dying that way; if it still happens, the daemon
-                // just reports the server stopped.
-                let _sigpipe = status.code() == Some(141);
+            Ok(Some(_)) => {
+                // Including 141 (SIGPIPE). The log file is what keeps the
+                // server from dying that way. If it still exits, it is stopped.
                 self.child = None;
                 self.owner = None;
                 false
@@ -220,6 +224,10 @@ impl MlxHandle {
         Self {
             inner: Arc::new(Mutex::new(MlxInner::new())),
         }
+    }
+
+    pub fn set_state_dir(&self, dir: &Path) {
+        self.inner.lock().expect("mlx").set_state_dir(dir);
     }
 }
 
@@ -261,22 +269,48 @@ fn discover(inner: &mut MlxInner) -> Option<MlxInvoke> {
     let home = std::env::var("HOME").unwrap_or_default();
     let python_ok = if find_invoke(&path, &home, &|p| p.exists(), false).is_some() {
         false
+    } else if let Some(dir) = inner.state_dir.clone() {
+        python_imports_mlx(&dir)
     } else {
-        python_imports_mlx()
+        false
     };
     inner.invoke = find_invoke(&path, &home, &|p| p.exists(), python_ok);
     inner.invoke.clone()
 }
 
-fn python_imports_mlx() -> bool {
-    Command::new("python3")
+fn python_imports_mlx(state_dir: &Path) -> bool {
+    let mut command = Command::new("python3");
+    command
         .args(["-c", "import mlx_lm"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    harden_python(&mut command, state_dir);
+    command
         .status()
         .map(|status| status.success())
         .unwrap_or(false)
+}
+
+/// Keep a Python child from importing the cwd and from seeing host secrets.
+fn harden_python(command: &mut Command, state_dir: &Path) {
+    let _ = std::fs::create_dir_all(state_dir);
+    command.current_dir(state_dir);
+    command.env("PYTHONSAFEPATH", "1");
+    let secret: Vec<String> = std::env::vars()
+        .map(|(key, _)| key)
+        .filter(|key| {
+            let key = key.to_ascii_uppercase();
+            key.ends_with("_API_KEY")
+                || key.ends_with("_TOKEN")
+                || key.ends_with("_SECRET")
+                || key.ends_with("_PASSWORD")
+                || key.contains("OAUTH")
+        })
+        .collect();
+    for key in secret {
+        command.env_remove(key);
+    }
 }
 
 pub fn status_of(handle: &MlxHandle) -> MlxStatus {
@@ -387,15 +421,24 @@ fn follow_log(path: PathBuf, handle: Arc<Mutex<MlxInner>>) {
     });
 }
 
-pub fn start(
-    ctx: &Shared,
-    model: &str,
-    port: Option<u16>,
-    _requested_keep: bool,
-) -> Result<MlxStatus, (u16, String)> {
+pub fn start(ctx: &Shared, model: &str, port: Option<u16>) -> Result<MlxStatus, (u16, String)> {
     validate_hf_repo(model).map_err(|err| (400, err))?;
+    reap_stale(ctx);
     let handle = ctx.mlx.clone();
-    {
+    handle.set_state_dir(&ctx.state_dir);
+    let port = match port {
+        Some(0) => return Err((400, "port 0 is not a local server".into())),
+        Some(port) if ctx.port_is_reserved(port) => {
+            return Err((
+                400,
+                format!("port {port} belongs to exeat itself; pick another"),
+            ));
+        }
+        Some(port) => port,
+        None => free_port().map_err(|err| (500, err))?,
+    };
+    let log_path = ctx.state_dir.join("mlx-server.log");
+    let invoke = {
         let mut inner = handle.inner.lock().expect("mlx");
         if inner.running() {
             return Err((
@@ -403,57 +446,33 @@ pub fn start(
                 "an MLX server is already running. Stop it with `exeat mlx stop` first.".into(),
             ));
         }
-        if discover(&mut inner).is_none() {
+        let Some(invoke) = discover(&mut inner) else {
             return Err((400, INSTALL_HINT.to_string()));
+        };
+        let argv = build_argv(&invoke, model, port);
+        let mut command = Command::new(&argv[0]);
+        command.args(&argv[1..]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
         }
-    }
-    let port = match port {
-        Some(0) => return Err((400, "port 0 is not a local server".into())),
-        Some(port) => port,
-        None => free_port().map_err(|err| (500, err))?,
-    };
-    let invoke = handle
-        .inner
-        .lock()
-        .expect("mlx")
-        .invoke
-        .clone()
-        .ok_or_else(|| (400, INSTALL_HINT.to_string()))?;
-    let argv = build_argv(&invoke, model, port);
-    let mut command = Command::new(&argv[0]);
-    command.args(&argv[1..]);
-    // Its own process group, so stop can signal the server and anything it
-    // spawned, and so it is never a child of a sandbox.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let log_path = ctx.state_dir.join("mlx-server.log");
-    let child = spawn_logged(command, &log_path)
-        .map_err(|err| (500, format!("could not start {}: {err}", invoke.display())))?;
-    {
-        let mut inner = handle.inner.lock().expect("mlx");
+        harden_python(&mut command, &ctx.state_dir);
+        // The lock is held across spawn so a second start cannot orphan a child.
+        let child = spawn_logged(command, &log_path)
+            .map_err(|err| (500, format!("could not start {}: {err}", invoke.display())))?;
+        write_pidfile(ctx, child.id());
         inner.child = Some(child);
         inner.port = Some(port);
         inner.model = Some(model.to_string());
         inner.progress = Some("starting".into());
         inner.log.clear();
-        // Explicit starts stay up across runs. `_requested_keep` (`--keep`,
-        // or `"keep"` in the request) is accepted and ignored. There is no
-        // implicit, session-scoped launch.
         inner.owner = None;
         inner.keep = true;
-    }
+        invoke
+    };
+    let _ = invoke;
     follow_log(log_path, Arc::clone(&handle.inner));
-    // The proxy may dial this one port and no other host port.
-    let endpoint = LocalEndpoint::new(port, ServerKind::Openai);
-    if crate::ollama::policy_port(&ctx.policy).is_some() {
-        if let Err(err) = localserver::save(ctx, &endpoint) {
-            let _ = stop(ctx);
-            return Err((500, err));
-        }
-    }
     // Give the process a moment to fail on a bad argv before we report success.
     std::thread::sleep(Duration::from_millis(200));
     let report = status_of(&handle);
@@ -463,26 +482,75 @@ pub fn start(
             .last()
             .cloned()
             .unwrap_or_else(|| "it exited at once".into());
+        let _ = stop(ctx);
         return Err((500, format!("MLX server exited: {tail}")));
     }
-    Ok(report)
+    // In memory only. A failed start never reaches here, so the previous
+    // server setting is unchanged. A random port is not written to disk.
+    if crate::ollama::policy_port(&ctx.policy).is_some() {
+        localserver::hold_in_memory(ctx, &LocalEndpoint::new(port, ServerKind::Openai));
+    }
+    Ok(status_of(&handle))
 }
 
 pub fn stop(ctx: &Shared) -> MlxStatus {
     let handle = ctx.mlx.clone();
-    let child = {
+    let (child, port) = {
         let mut inner = handle.inner.lock().expect("mlx");
         inner.owner = None;
-        inner.child.take()
+        (inner.child.take(), inner.port)
     };
     if let Some(mut child) = child {
         stop_child(&mut child);
     }
+    if let Some(port) = port {
+        localserver::release_memory(ctx, port);
+    }
+    let _ = std::fs::remove_file(pid_path(ctx));
     let mut inner = handle.inner.lock().expect("mlx");
     inner.port = None;
     inner.progress = None;
     drop(inner);
     status_of(&handle)
+}
+
+fn pid_path(ctx: &Shared) -> PathBuf {
+    ctx.state_dir.join("mlx.pid")
+}
+
+fn write_pidfile(ctx: &Shared, pid: u32) {
+    let _ = std::fs::write(pid_path(ctx), format!("{pid}\n"));
+}
+
+/// Kill a server this daemon launched earlier and then died without stopping.
+/// A pid is signalled only when its command line is mlx_lm.
+pub fn reap_stale(ctx: &Shared) {
+    let Ok(text) = std::fs::read_to_string(pid_path(ctx)) else {
+        return;
+    };
+    let Ok(pid) = text.trim().parse::<u32>() else {
+        let _ = std::fs::remove_file(pid_path(ctx));
+        return;
+    };
+    if cmdline_is_mlx(pid) {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = std::fs::remove_file(pid_path(ctx));
+}
+
+fn cmdline_is_mlx(pid: u32) -> bool {
+    let Ok(output) = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.contains("mlx_lm")
 }
 
 fn stop_child(child: &mut Child) {
@@ -555,7 +623,8 @@ pub fn start_response(ctx: &Shared, request: &HttpRequest) -> crate::httpx::Http
             )
         }
     };
-    match start(ctx, body.model.trim(), body.port, body.keep) {
+    let _ = body.keep;
+    match start(ctx, body.model.trim(), body.port) {
         Ok(report) => json_response(
             200,
             &serde_json::to_string(&report).unwrap_or_else(|_| "{}".into()),

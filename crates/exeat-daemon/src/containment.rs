@@ -581,11 +581,11 @@ pub(crate) fn channel_loop(
 fn drive_channel(mut stream: std::net::TcpStream, ctx: &Arc<Shared>, token: &str) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let line = read_preamble_line(&mut stream)?;
-    let (role, source_ip) = accepted_role(&line, token)?;
+    let (role, source) = accepted_role(&line, token)?;
     stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    crate::source::set(source_ip.and_then(|ip| ctx.sandbox_for_ip(&ip.to_string())));
+    crate::source::set(source.and_then(|ip| ctx.sandbox_for_ip(&ip.to_string())));
     let result = match role {
-        "proxy" => drive_proxy(stream, Arc::clone(ctx)),
+        "proxy" => drive_proxy(stream, Arc::clone(ctx), source),
         "control" => {
             crate::api::drive_sandbox(stream, Arc::clone(ctx));
             Ok(())
@@ -692,6 +692,55 @@ mod tests {
 
     fn run_shell(backend: &DockerBackend, args: &[&str]) -> Result<std::process::Output> {
         backend.command().args(args).output().context("docker run")
+    }
+
+    /// Run `cmd` in a container on `network` whose address is registered
+    /// before the command starts. An unregistered source is deny-all, so a
+    /// curl that must be allowed cannot be a one-shot `docker run`.
+    fn exec_registered(
+        backend: &DockerBackend,
+        ctx: &crate::state::Shared,
+        network: &str,
+        flags: &[&str],
+        cmd: &[&str],
+    ) -> std::process::Output {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            "exeat-reg-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut run: Vec<String> = vec![
+            "run".into(),
+            "-d".into(),
+            "--name".into(),
+            name.clone(),
+            "--network".into(),
+            network.into(),
+        ];
+        run.extend(flags.iter().copied().map(str::to_string));
+        run.extend(["exeat-demo:local".into(), "sleep".into(), "60".into()]);
+        let run_ref: Vec<&str> = run.iter().map(String::as_str).collect();
+        let started = backend.output(&run_ref).expect("start registered sandbox");
+        assert!(
+            started.status.success(),
+            "could not start sandbox: {}",
+            String::from_utf8_lossy(&started.stderr)
+        );
+        let ip = backend
+            .inspect_ipv4(&name, network)
+            .unwrap_or_else(|err| panic!("sandbox address: {err}"));
+        let id = format!("sbx-{name}");
+        ctx.bind_run(&id, crate::state::RunEgress::Inherit);
+        ctx.bind_client(&id, &ip);
+        let mut exec: Vec<String> = vec!["exec".into(), name.clone()];
+        exec.extend(cmd.iter().copied().map(str::to_string));
+        let exec_ref: Vec<&str> = exec.iter().map(String::as_str).collect();
+        let out = backend.output(&exec_ref).expect("exec in sandbox");
+        ctx.unbind_run(&id);
+        let _ = backend.output(&["rm", "-f", &name]);
+        out
     }
 
     #[test]
@@ -992,31 +1041,33 @@ mod tests {
             "dns queries must be audited by the daemon: {audit_after}"
         );
 
-        let injected = run_shell(
+        let ca = format!(
+            "{}:/run/exeat/ca.crt:ro",
+            ctx.state_dir.join("ca.crt").display()
+        );
+        let http_proxy = format!("http_proxy={proxy}");
+        let https_proxy = format!("https_proxy={proxy}");
+        let injected = exec_registered(
             &backend,
+            &ctx,
+            &network,
             &[
-                "run",
-                "--rm",
-                "--network",
-                &network,
                 "--dns",
                 &plane.proxy_ip,
                 "--cap-drop",
                 "ALL",
                 "-e",
-                &format!("http_proxy={proxy}"),
+                &http_proxy,
                 "-e",
-                &format!("https_proxy={proxy}"),
+                &https_proxy,
                 "-e",
                 "DEMO_API_KEY=exeat-placeholder-demo",
                 "-e",
                 "SSL_CERT_FILE=/tmp/exeat-ca.crt",
                 "-v",
-                &format!(
-                    "{}:/run/exeat/ca.crt:ro",
-                    ctx.state_dir.join("ca.crt").display()
-                ),
-                "exeat-demo:local",
+                &ca,
+            ],
+            &[
                 "curl",
                 "-sS",
                 "--max-time",
@@ -1027,8 +1078,7 @@ mod tests {
                 "-H",
                 "Authorization: Bearer exeat-placeholder-demo",
             ],
-        )
-        .unwrap();
+        );
         let injected_out = String::from_utf8_lossy(&injected.stdout);
         assert!(
             injected.status.success() && injected_out.contains("\"auth\":\"accepted\""),
@@ -1069,8 +1119,8 @@ mod tests {
         assert!(accepted_role("EXEAT1 wrong proxy", "abc").is_err());
         assert_eq!(accepted_role("EXEAT1 abc proxy", "abc").unwrap().0, "proxy");
         assert_eq!(accepted_role("EXEAT1 abc dns", "abc").unwrap().0, "dns");
-        let (role, ip) = accepted_role("EXEAT1 abc control 172.21.0.4", "abc").unwrap();
-        assert_eq!(role, "control");
+        let (role, ip) = accepted_role("EXEAT1 abc proxy 172.21.0.4", "abc").unwrap();
+        assert_eq!(role, "proxy");
         assert_eq!(ip, Some("172.21.0.4".parse().unwrap()));
     }
 
@@ -1288,31 +1338,33 @@ mod tests {
             String::from_utf8_lossy(&bare.stderr)
         );
 
-        let injected = run_shell(
+        let ca = format!(
+            "{}:/run/exeat/ca.crt:ro",
+            ctx.state_dir.join("ca.crt").display()
+        );
+        let http_proxy = format!("http_proxy={proxy}");
+        let https_proxy = format!("https_proxy={proxy}");
+        let injected = exec_registered(
             &backend,
+            &ctx,
+            &network,
             &[
-                "run",
-                "--rm",
-                "--network",
-                &network,
                 "--dns",
                 &plane.proxy_ip,
                 "--cap-drop",
                 "ALL",
                 "-e",
-                &format!("http_proxy={proxy}"),
+                &http_proxy,
                 "-e",
-                &format!("https_proxy={proxy}"),
+                &https_proxy,
                 "-e",
                 "DEMO_API_KEY=exeat-placeholder-demo",
                 "-e",
                 "SSL_CERT_FILE=/tmp/exeat-ca.crt",
                 "-v",
-                &format!(
-                    "{}:/run/exeat/ca.crt:ro",
-                    ctx.state_dir.join("ca.crt").display()
-                ),
-                "exeat-demo:local",
+                &ca,
+            ],
+            &[
                 "curl",
                 "-sS",
                 "--max-time",
@@ -1323,8 +1375,7 @@ mod tests {
                 "-H",
                 "Authorization: Bearer exeat-placeholder-demo",
             ],
-        )
-        .unwrap();
+        );
         let injected_out = String::from_utf8_lossy(&injected.stdout);
         assert!(
             injected.status.success() && injected_out.contains("\"auth\":\"accepted\""),
