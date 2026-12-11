@@ -919,19 +919,15 @@ fn launch(
                 }
             }
         }
-        if harness.name == "codex" && endpoint.kind != crate::localserver::ServerKind::Ollama {
-            match crate::localserver::supports_responses(endpoint.port) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err((400, crate::localserver::CODEX_NEEDS_RESPONSES.into()));
-                }
-                Err(err) => {
-                    return Err((
-                        503,
-                        format!("could not check /v1/responses on {} ({err})", endpoint.url),
-                    ));
-                }
-            }
+        let caps = crate::localserver::cached_capabilities(&ctx.local_server, endpoint.port)
+            .map_err(|err| {
+                (
+                    503,
+                    format!("could not check what {} serves ({err})", endpoint.url),
+                )
+            })?;
+        if let Some(why) = crate::localserver::capability_error(harness.name, caps) {
+            return Err((400, why));
         }
         Some((harness, tag, endpoint))
     };

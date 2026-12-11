@@ -1137,7 +1137,7 @@ fn a_local_codex_run_needs_no_api_key() {
 }
 
 #[test]
-fn a_custom_server_is_one_port_and_claude_needs_anthropic() {
+fn a_custom_server_is_one_port_and_agents_follow_its_routes() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     thread::spawn(move || {
@@ -1147,8 +1147,13 @@ fn a_custom_server_is_one_port_and_claude_needs_anthropic() {
             let request = String::from_utf8_lossy(&buf);
             let models =
                 r#"{"data":[{"id":"mlx-community/Llama-3.2-3B-Instruct-4bit"},{"id":"mistral"}]}"#;
-            let (status, body) = if request.contains(" /v1/responses") {
+            // mlx_lm.server today: chat completions only. 404 is "no such route".
+            let (status, body) = if request.contains("POST /v1/messages")
+                || request.contains("POST /v1/responses")
+            {
                 (404, "nope")
+            } else if request.contains("POST /v1/chat/completions") {
+                (400, "missing model")
             } else {
                 (200, models)
             };
@@ -1174,6 +1179,9 @@ fn a_custom_server_is_one_port_and_claude_needs_anthropic() {
     assert_eq!(status["port"], port);
     assert_eq!(status["kind"], "openai");
     assert_eq!(status["claude_supported"], false);
+    assert_eq!(status["capabilities"]["messages"], false);
+    assert_eq!(status["capabilities"]["responses"], false);
+    assert_eq!(status["capabilities"]["chat"], true);
     assert_eq!(status["codex_provider"], "responses");
     assert_eq!(status["running"], true);
 
@@ -1191,9 +1199,13 @@ fn a_custom_server_is_one_port_and_claude_needs_anthropic() {
         .to_string(),
     );
     assert!(claude.starts_with("HTTP/1.1 400"), "{claude}");
-    assert!(body(&claude).contains("Anthropic"), "{claude}");
+    assert!(body(&claude).contains("/v1/messages"), "{claude}");
+    assert!(body(&claude).contains("LM Studio"), "{claude}");
+    assert!(
+        backend.specs.lock().unwrap().is_empty(),
+        "Claude must be refused before a container starts"
+    );
 
-    // Codex's policy has no claude agent, so use the codex agent against the server.
     let reply = post(
         harness.api,
         "/v1/runs",
@@ -1208,12 +1220,29 @@ fn a_custom_server_is_one_port_and_claude_needs_anthropic() {
         .to_string(),
     );
     assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
-    assert!(body(&reply).contains("Responses"), "{reply}");
+    assert!(body(&reply).contains("/v1/responses"), "{reply}");
+    assert!(body(&reply).contains("LM Studio"), "{reply}");
     assert!(body(&reply).contains("Grok Build"), "{reply}");
     assert!(
         backend.specs.lock().unwrap().is_empty(),
         "Codex must be refused before a container starts"
     );
+
+    let grok = post(
+        harness.api,
+        "/v1/runs",
+        &serde_json::json!({
+            "project": project,
+            "agent": "grok",
+            "local_server": format!("http://127.0.0.1:{port}"),
+            "server_kind": "openai",
+            "ollama_model": "mlx-community/Llama-3.2-3B-Instruct-4bit",
+            "prompt": "hi"
+        })
+        .to_string(),
+    );
+    assert!(grok.starts_with("HTTP/1.1 200"), "{grok}");
+    assert_eq!(backend.specs.lock().unwrap().len(), 1);
 
     // The proxy allows that port and denies the others. Checked in proxy.rs.
     let bad = post(
@@ -1222,6 +1251,78 @@ fn a_custom_server_is_one_port_and_claude_needs_anthropic() {
         &serde_json::json!({"url": "http://10.1.2.3:8080"}).to_string(),
     );
     assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn a_server_with_the_route_may_run_claude_and_codex() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            let request = String::from_utf8_lossy(&buf);
+            let models = r#"{"data":[{"id":"llama-3.2"}]}"#;
+            // 400 is "the route exists and rejected this empty body".
+            let (status, body) = if request.starts_with("POST /v1/") {
+                (400, "missing model")
+            } else {
+                (200, models)
+            };
+            let _ = write!(
+                sock,
+                "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let backend = FakeBackend::new();
+    let harness = exeat_daemon::harness::start_with_backend(
+        include_str!("../../../policies/codex.yaml"),
+        "",
+        backend.clone(),
+    )
+    .expect("harness");
+    let project = temp_project("studio");
+    let url = format!("http://127.0.0.1:{port}");
+    for agent in ["claude", "codex"] {
+        let reply = post(
+            harness.api,
+            "/v1/runs",
+            &serde_json::json!({
+                "project": project,
+                "agent": agent,
+                "local_server": url,
+                "server_kind": "lmstudio",
+                "ollama_model": "llama-3.2",
+                "prompt": "hi"
+            })
+            .to_string(),
+        );
+        assert!(reply.starts_with("HTTP/1.1 200"), "{agent}: {reply}");
+    }
+    let specs = backend.specs.lock().unwrap();
+    assert_eq!(specs.len(), 2);
+    assert!(specs[0]
+        .env
+        .iter()
+        .any(|(k, v)| k == "ANTHROPIC_BASE_URL" && v == &url));
+    assert!(specs[0]
+        .env
+        .iter()
+        .any(|(k, v)| k == "ANTHROPIC_AUTH_TOKEN" && v == "local"));
+    let built_in = specs[1]
+        .command
+        .windows(2)
+        .any(|pair| pair == ["--local-provider", "lmstudio"]);
+    let responses = specs[1].env.iter().any(|(key, value)| {
+        key == "EXEAT_CODEX_CONFIG" && value.contains("wire_api = \"responses\"")
+    });
+    assert!(
+        built_in || responses,
+        "codex is pointed at the responses route"
+    );
     let _ = std::fs::remove_dir_all(&project);
 }
 

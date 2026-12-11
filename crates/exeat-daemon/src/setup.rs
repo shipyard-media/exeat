@@ -100,6 +100,10 @@ pub struct OllamaSetup {
     #[serde(flatten)]
     pub status: crate::ollama::OllamaStatus,
     pub harnesses: Vec<HarnessStatus>,
+    /// Routes Ollama answered with, when it is running. The picker uses this
+    /// instead of assuming every agent works.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<crate::localserver::ServerCapabilities>,
 }
 
 /// A coding agent that can run against a local model.
@@ -480,6 +484,13 @@ pub fn report(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> SetupReport {
     let ready = backend_status.running
         && (!firewall.applies || firewall.state == "active")
         && agents.iter().any(|agent| agent.available);
+    let ollama_status = crate::ollama::status(&ctx.policy);
+    let ollama_capabilities = if ollama_status.running {
+        crate::ollama::policy_port(&ctx.policy)
+            .and_then(|port| crate::localserver::cached_capabilities(&ctx.local_server, port).ok())
+    } else {
+        None
+    };
     SetupReport {
         ready,
         backend: backend_status,
@@ -489,8 +500,9 @@ pub fn report(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> SetupReport {
         policy: ctx.policy.source.clone(),
         warnings: ctx.warnings.lock().expect("warnings").clone(),
         ollama: OllamaSetup {
-            status: crate::ollama::status(&ctx.policy),
+            status: ollama_status,
             harnesses: harness_statuses(&ctx.policy, backend),
+            capabilities: ollama_capabilities,
         },
         local_server: crate::localserver::status(ctx),
         mlx: crate::mlx::status_of(&ctx.mlx),

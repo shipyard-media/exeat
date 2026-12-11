@@ -415,6 +415,8 @@ public struct OllamaStatus: Codable, Equatable {
     public var endpoint: String
     public var policyAllows: Bool
     public var error: String?
+    /// Routes this Ollama answered with. Nil when it is down or the daemon did not probe.
+    public var capabilities: ServerCapabilities?
     /// Only in `/v1/setup`.
     public var harnesses: [HarnessStatus]
 
@@ -422,12 +424,14 @@ public struct OllamaStatus: Codable, Equatable {
         case installed, running, version, models, endpoint, error, harnesses
         case installPath = "install_path"
         case policyAllows = "policy_allows"
+        case capabilities
     }
 
     public init(
         installed: Bool, installPath: String? = nil, running: Bool, version: String? = nil,
         models: [OllamaModel] = [], endpoint: String = "http://127.0.0.1:11434",
-        policyAllows: Bool = true, error: String? = nil, harnesses: [HarnessStatus] = []
+        policyAllows: Bool = true, error: String? = nil, capabilities: ServerCapabilities? = nil,
+        harnesses: [HarnessStatus] = []
     ) {
         self.installed = installed
         self.installPath = installPath
@@ -437,6 +441,7 @@ public struct OllamaStatus: Codable, Equatable {
         self.endpoint = endpoint
         self.policyAllows = policyAllows
         self.error = error
+        self.capabilities = capabilities
         self.harnesses = harnesses
     }
 
@@ -450,6 +455,7 @@ public struct OllamaStatus: Codable, Equatable {
         endpoint = try c.decodeIfPresent(String.self, forKey: .endpoint) ?? "http://127.0.0.1:11434"
         policyAllows = try c.decodeIfPresent(Bool.self, forKey: .policyAllows) ?? false
         error = try c.decodeIfPresent(String.self, forKey: .error)
+        capabilities = try c.decodeIfPresent(ServerCapabilities.self, forKey: .capabilities)
         harnesses = try c.decodeIfPresent([HarnessStatus].self, forKey: .harnesses) ?? []
     }
 
@@ -486,6 +492,49 @@ public struct ListedModel: Codable, Equatable, Identifiable {
     }
 }
 
+/// Routes a local server answered with anything but 404.
+/// Claude Code needs `messages`, Codex needs `responses`, Grok Build needs `chat`.
+public struct ServerCapabilities: Codable, Equatable {
+    public var messages: Bool
+    public var responses: Bool
+    public var chat: Bool
+
+    public init(messages: Bool, responses: Bool, chat: Bool) {
+        self.messages = messages
+        self.responses = responses
+        self.chat = chat
+    }
+
+    public func allows(_ harness: LocalHarness) -> Bool {
+        switch harness {
+        case .claude: return messages
+        case .codex: return responses
+        case .grok: return chat
+        }
+    }
+
+    /// The same plain error the daemon returns when the route is missing.
+    public func refusal(for harness: LocalHarness) -> String {
+        let title: String
+        let route: String
+        switch harness {
+        case .claude:
+            title = "Claude Code"
+            route = "/v1/messages"
+        case .codex:
+            title = "Codex"
+            route = "/v1/responses"
+        case .grok:
+            title = "Grok Build"
+            route = "/v1/chat/completions"
+        }
+        if chat && !messages && !responses && harness != .grok {
+            return "\(title) needs \(route). This server only has chat completions, so it runs Grok Build. For Claude Code or Codex with an MLX model, use LM Studio. Ollama serves all three."
+        }
+        return "\(title) needs \(route). This server does not have it. For an MLX model, LM Studio serves it. Ollama does too."
+    }
+}
+
 /// The one local server sandboxes may dial. From `/v1/local-server`.
 public struct LocalServerStatus: Codable, Equatable {
     public var url: String
@@ -495,11 +544,12 @@ public struct LocalServerStatus: Codable, Equatable {
     public var running: Bool
     public var claudeSupported: Bool
     public var codexProvider: String
+    public var capabilities: ServerCapabilities?
     public var models: [ListedModel]
     public var error: String?
 
     enum CodingKeys: String, CodingKey {
-        case url, port, kind, explicit, running, models, error
+        case url, port, kind, explicit, running, models, error, capabilities
         case claudeSupported = "claude_supported"
         case codexProvider = "codex_provider"
     }
@@ -507,6 +557,7 @@ public struct LocalServerStatus: Codable, Equatable {
     public init(
         url: String, port: Int, kind: String, explicit: Bool = false, running: Bool = false,
         claudeSupported: Bool = false, codexProvider: String = "ollama",
+        capabilities: ServerCapabilities? = nil,
         models: [ListedModel] = [], error: String? = nil
     ) {
         self.url = url
@@ -516,6 +567,7 @@ public struct LocalServerStatus: Codable, Equatable {
         self.running = running
         self.claudeSupported = claudeSupported
         self.codexProvider = codexProvider
+        self.capabilities = capabilities
         self.models = models
         self.error = error
     }
@@ -529,6 +581,7 @@ public struct LocalServerStatus: Codable, Equatable {
         running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
         claudeSupported = try c.decodeIfPresent(Bool.self, forKey: .claudeSupported) ?? (kind == "ollama")
         codexProvider = try c.decodeIfPresent(String.self, forKey: .codexProvider) ?? "ollama"
+        capabilities = try c.decodeIfPresent(ServerCapabilities.self, forKey: .capabilities)
         models = try c.decodeIfPresent([ListedModel].self, forKey: .models) ?? []
         error = try c.decodeIfPresent(String.self, forKey: .error)
     }
@@ -928,7 +981,7 @@ public struct StartRunForm: Equatable {
         if model.isEmpty || !ollama.models.contains(where: { $0.name == model }) {
             model = ollama.models.first?.name ?? model
         }
-        let ready = ollama.readyHarnesses
+        let ready = ollama.readyHarnesses.filter { ollama.capabilities?.allows($0) ?? true }
         if !ready.isEmpty && !ready.contains(harness) {
             harness = ready[0]
         }
@@ -972,13 +1025,11 @@ public struct StartRunForm: Equatable {
                 guard resolvedServer != nil else {
                     return "Use a server on 127.0.0.1, such as http://127.0.0.1:8080."
                 }
-                if harness == .claude, !allowsHarness(.claude) {
-                    return "Claude Code needs a server that speaks the Anthropic API. Ollama does. Use Grok Build with MLX."
-                }
-                if harness == .codex, !allowsHarness(.codex) {
-                    return "Codex needs a server that speaks the OpenAI Responses API (/v1/responses). Use Grok Build with MLX, or Claude Code with Ollama."
-                }
-            } else if let ollama = setup?.ollama {
+            }
+            if let caps = probedCapabilities(setup: setup), !caps.allows(harness) {
+                return caps.refusal(for: harness)
+            }
+            if source == .ollama, let ollama = setup?.ollama {
                 if !ollama.installed {
                     return "Install Ollama first (see Setup)."
                 }
@@ -1019,21 +1070,54 @@ public struct StartRunForm: Equatable {
         return folderName.isEmpty ? "Start \(who)" : "Start \(who) in \(folderName)"
     }
 
-    /// Codex stays on Ollama (Responses API). Claude Code stays on Ollama
-    /// (Anthropic API). MLX and other chat servers run with Grok Build.
-    public func allowsHarness(_ harness: LocalHarness) -> Bool {
-        switch harness {
-        case .grok:
-            return true
-        case .claude, .codex:
-            return source == .ollama || resolvedServer?.kind == "ollama"
+    /// The probe for the server this form would use, when the daemon has one.
+    /// No probe means we do not guess from the server kind.
+    public func probedCapabilities(setup: SetupReport?) -> ServerCapabilities? {
+        if source == .ollama {
+            return setup?.ollama?.capabilities
+        }
+        guard let server = setup?.localServer, let caps = server.capabilities else { return nil }
+        guard let resolved = resolvedServer, resolved.port == server.port else { return nil }
+        return caps
+    }
+
+    /// A harness the probed server can actually serve. With no probe yet, every harness stays listed.
+    public func allowsHarness(_ harness: LocalHarness, setup: SetupReport?) -> Bool {
+        guard let caps = probedCapabilities(setup: setup) else { return true }
+        return caps.allows(harness)
+    }
+
+    public mutating func useAllowedHarness(setup: SetupReport?) {
+        if allowsHarness(harness, setup: setup) { return }
+        if let fallback = [LocalHarness.grok, .codex, .claude].first(where: {
+            allowsHarness($0, setup: setup)
+        }) {
+            harness = fallback
         }
     }
 
-    public mutating func useAllowedHarness() {
-        if !allowsHarness(harness) {
-            harness = .grok
+    /// What to say under the picker. Nil when there is nothing new to say.
+    public func capabilityNote(setup: SetupReport?) -> String? {
+        guard let caps = probedCapabilities(setup: setup) else {
+            if source == .server {
+                return "exeat checks this server for /v1/messages (Claude Code), /v1/responses (Codex), and /v1/chat/completions (Grok Build) before it starts."
+            }
+            return nil
         }
+        if caps.chat && !caps.messages && !caps.responses {
+            return "This server has chat completions, so it runs Grok Build. For Claude Code or Codex with an MLX model, use LM Studio. Ollama serves all three."
+        }
+        if caps.messages && caps.responses && caps.chat {
+            return source == .server ? "This server can run Claude Code, Codex, and Grok Build." : nil
+        }
+        var names: [String] = []
+        if caps.messages { names.append("Claude Code") }
+        if caps.responses { names.append("Codex") }
+        if caps.chat { names.append("Grok Build") }
+        if names.isEmpty {
+            return "This server has none of the routes the agents use. LM Studio and Ollama do."
+        }
+        return "This server can run \(names.joined(separator: ", "))."
     }
 
     /// The parsed custom server, with an explicit kind winning over the port.

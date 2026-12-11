@@ -948,6 +948,7 @@ hosts:
             "/api/embeddings",
             "/v1/models",
             "/v1/chat/completions",
+            "/v1/messages",
             "/v1/responses",
         ] {
             assert!(

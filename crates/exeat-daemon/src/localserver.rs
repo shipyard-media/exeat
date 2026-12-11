@@ -11,11 +11,13 @@ use crate::httpx::{json_response, HttpRequest};
 use crate::state::Shared;
 use exeat_core::Policy;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_millis(1500);
 const FILE_NAME: &str = "local-server.json";
@@ -41,11 +43,6 @@ impl ServerKind {
             "openai" => Some(Self::Openai),
             _ => None,
         }
-    }
-
-    /// Claude Code can use this server. Only Ollama speaks the Anthropic API.
-    pub fn speaks_anthropic(self) -> bool {
-        self == Self::Ollama
     }
 
     /// Guess from the port when the user did not name a kind.
@@ -288,28 +285,77 @@ fn active_run_is_local(ctx: &Shared) -> bool {
         .is_some_and(|record| record.ollama && record.status == "running")
 }
 
-/// True when the server has a `/v1/responses` route. `404` means it does not.
-/// Any other HTTP status means the route exists (it may still reject the body).
-pub fn supports_responses(port: u16) -> Result<bool, String> {
-    for method in ["POST", "GET"] {
-        let body = (method == "POST").then_some("{}");
-        match http(port, method, "/v1/responses", body) {
-            Ok(_) => return Ok(true),
-            Err(err) if err.contains("answered 404") => continue,
-            Err(err) if err.contains("answered ") => return Ok(true),
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(false)
+/// Which agent routes this server answered with anything but 404.
+/// Claude Code needs `messages`, Codex needs `responses`, Grok Build needs `chat`.
+/// There is no translation: a missing route is a missing route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerCapabilities {
+    pub messages: bool,
+    pub responses: bool,
+    pub chat: bool,
 }
 
-pub const CODEX_NEEDS_RESPONSES: &str = "\
-Codex needs a server that speaks the OpenAI Responses API (/v1/responses). This one does not. Use Grok Build with MLX, or Claude Code with Ollama.";
+impl ServerCapabilities {
+    pub fn allows(self, harness: &str) -> bool {
+        match harness {
+            "claude" => self.messages,
+            "codex" => self.responses,
+            "grok" => self.chat,
+            _ => false,
+        }
+    }
+}
+
+/// Why this harness cannot use this server, or `None` when the route exists.
+/// A chat-only server (what `mlx_lm.server` is today) names Grok Build and
+/// points Claude Code and Codex at LM Studio or Ollama.
+pub fn capability_error(harness: &str, caps: ServerCapabilities) -> Option<String> {
+    if caps.allows(harness) {
+        return None;
+    }
+    let (title, route) = match harness {
+        "claude" => ("Claude Code", "/v1/messages"),
+        "codex" => ("Codex", "/v1/responses"),
+        "grok" => ("Grok Build", "/v1/chat/completions"),
+        _ => return None,
+    };
+    let chat_only = caps.chat && !caps.messages && !caps.responses;
+    if chat_only && (harness == "claude" || harness == "codex") {
+        return Some(format!(
+            "{title} needs {route}. This server only has chat completions, so it runs Grok Build. For Claude Code or Codex with an MLX model, use LM Studio. Ollama serves all three."
+        ));
+    }
+    Some(format!(
+        "{title} needs {route}. This server does not have it. For an MLX model, LM Studio serves it. Ollama does too."
+    ))
+}
+
+/// POST `{}` and treat any HTTP status other than 404 as "this route exists".
+/// A 400 or 405 is enough: the body is not a real request, and nothing is translated.
+pub fn route_exists(port: u16, path: &str) -> Result<bool, String> {
+    match exchange(port, "POST", path, Some("{}")) {
+        Ok((404, _)) => Ok(false),
+        Ok(_) => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
+/// The three routes, from the host, before a container starts.
+pub fn probe_server(port: u16) -> Result<ServerCapabilities, String> {
+    Ok(ServerCapabilities {
+        messages: route_exists(port, "/v1/messages")?,
+        responses: route_exists(port, "/v1/responses")?,
+        chat: route_exists(port, "/v1/chat/completions")?,
+    })
+}
+
+const PROBE_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Default)]
 pub struct LocalServerState {
     /// Written by `exeat local-server set` and by a run's `--server`.
     pub saved: Option<LocalEndpoint>,
+    probes: HashMap<u16, (Instant, ServerCapabilities)>,
 }
 
 impl LocalServerState {
@@ -319,7 +365,10 @@ impl LocalServerState {
             return Self::default();
         };
         let saved = serde_json::from_str::<LocalEndpoint>(&text).ok();
-        Self { saved }
+        Self {
+            saved,
+            probes: HashMap::new(),
+        }
     }
 
     pub fn current(&self) -> Option<LocalEndpoint> {
@@ -336,8 +385,35 @@ pub fn save(ctx: &Shared, endpoint: &LocalEndpoint) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
     }
-    ctx.local_server.lock().expect("local server").saved = Some(endpoint.clone());
+    let mut state = ctx.local_server.lock().expect("local server");
+    state.saved = Some(endpoint.clone());
+    // The next run probes again. Status polls keep the previous answer until then.
+    state.probes.remove(&endpoint.port);
     Ok(())
+}
+
+/// Probe `port`, or return the answer from the last half minute.
+pub fn cached_capabilities(
+    state: &Mutex<LocalServerState>,
+    port: u16,
+) -> Result<ServerCapabilities, String> {
+    let fresh = {
+        let guard = state.lock().expect("local server");
+        guard
+            .probes
+            .get(&port)
+            .and_then(|(at, caps)| (at.elapsed() < PROBE_TTL).then_some(*caps))
+    };
+    if let Some(caps) = fresh {
+        return Ok(caps);
+    }
+    let caps = probe_server(port)?;
+    state
+        .lock()
+        .expect("local server")
+        .probes
+        .insert(port, (Instant::now(), caps));
+    Ok(caps)
 }
 
 pub fn clear(ctx: &Shared) -> Result<(), String> {
@@ -345,7 +421,9 @@ pub fn clear(ctx: &Shared) -> Result<(), String> {
     if path.exists() {
         fs::remove_file(&path).map_err(|err| err.to_string())?;
     }
-    ctx.local_server.lock().expect("local server").saved = None;
+    let mut state = ctx.local_server.lock().expect("local server");
+    state.saved = None;
+    state.probes.clear();
     Ok(())
 }
 
@@ -472,6 +550,20 @@ pub fn parse_openai_models(body: &str) -> Result<Vec<ListedModel>, String> {
 }
 
 pub fn http(port: u16, method: &str, path: &str, body: Option<&str>) -> Result<String, String> {
+    let (status, resp) = exchange(port, method, path, body)?;
+    if status != 200 {
+        return Err(format!("{path} answered {status}"));
+    }
+    Ok(resp)
+}
+
+/// Status code and body. A missing status line is an error; 404 is a real answer.
+fn exchange(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, TIMEOUT)
         .map_err(|err| format!("nothing answers on 127.0.0.1:{port} ({err})"))?;
@@ -491,17 +583,20 @@ pub fn http(port: u16, method: &str, path: &str, body: Option<&str>) -> Result<S
     let (head, resp) = text
         .split_once("\r\n\r\n")
         .ok_or_else(|| format!("no HTTP response on 127.0.0.1:{port}"))?;
-    let status = head.split_whitespace().nth(1).unwrap_or("");
-    if status != "200" {
-        return Err(format!("{path} answered {status}"));
-    }
-    if head
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| format!("no HTTP status on 127.0.0.1:{port}"))?;
+    let resp = if head
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked")
     {
-        return Ok(dechunk(resp));
-    }
-    Ok(resp.to_string())
+        dechunk(resp)
+    } else {
+        resp.to_string()
+    };
+    Ok((status, resp))
 }
 
 fn dechunk(body: &str) -> String {
@@ -528,9 +623,13 @@ pub struct LocalServerStatus {
     /// True once someone set a server. False means the policy default.
     pub explicit: bool,
     pub running: bool,
+    /// True when the probe saw POST `/v1/messages`. False when it did not, or the server is down.
     pub claude_supported: bool,
-    /// `ollama`, `lmstudio`, or `chat` (a Codex config.toml, no `--oss`).
+    /// `ollama`, `lmstudio`, or `responses`: how Codex is pointed once `/v1/responses` exists.
     pub codex_provider: String,
+    /// Probed routes. Absent when the server is not answering.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ServerCapabilities>,
     pub models: Vec<ListedModel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -548,8 +647,9 @@ pub fn status(ctx: &Shared) -> LocalServerStatus {
         kind: endpoint.kind,
         explicit: saved.is_some(),
         running: false,
-        claude_supported: endpoint.kind.speaks_anthropic(),
+        claude_supported: false,
         codex_provider: endpoint.codex_provider().to_string(),
+        capabilities: None,
         models: Vec::new(),
         error: None,
     };
@@ -559,6 +659,15 @@ pub fn status(ctx: &Shared) -> LocalServerStatus {
             report.models = models;
         }
         Err(err) => report.error = Some(err),
+    }
+    if report.running {
+        match cached_capabilities(&ctx.local_server, endpoint.port) {
+            Ok(caps) => {
+                report.claude_supported = caps.messages;
+                report.capabilities = Some(caps);
+            }
+            Err(err) => report.error = Some(err),
+        }
     }
     report
 }
@@ -820,5 +929,94 @@ hosts:
                 "{host}:{port} should be denied, got {decision:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_capability_gate_follows_the_routes_not_the_server_kind() {
+        let chat_only = ServerCapabilities {
+            messages: false,
+            responses: false,
+            chat: true,
+        };
+        assert!(capability_error("grok", chat_only).is_none());
+        let claude = capability_error("claude", chat_only).unwrap();
+        assert!(claude.contains("/v1/messages"), "{claude}");
+        assert!(claude.contains("Grok Build"), "{claude}");
+        assert!(claude.contains("LM Studio"), "{claude}");
+        assert!(claude.contains("Ollama"), "{claude}");
+        let codex = capability_error("codex", chat_only).unwrap();
+        assert!(codex.contains("/v1/responses"), "{codex}");
+        assert!(codex.contains("LM Studio"), "{codex}");
+        assert!(!codex.contains("only on Ollama"), "{codex}");
+
+        let studio = ServerCapabilities {
+            messages: true,
+            responses: true,
+            chat: true,
+        };
+        for harness in ["claude", "codex", "grok"] {
+            assert!(capability_error(harness, studio).is_none(), "{harness}");
+        }
+
+        let no_chat = ServerCapabilities {
+            messages: true,
+            responses: false,
+            chat: false,
+        };
+        assert!(capability_error("claude", no_chat).is_none());
+        let grok = capability_error("grok", no_chat).unwrap();
+        assert!(grok.contains("/v1/chat/completions"), "{grok}");
+        assert!(grok.contains("LM Studio"), "{grok}");
+        let responses = capability_error("codex", no_chat).unwrap();
+        assert!(responses.contains("/v1/responses"), "{responses}");
+    }
+
+    #[test]
+    fn a_probe_counts_any_non_404_and_is_cached_per_port() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits2 = std::sync::Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for mut sock in listener.incoming().flatten() {
+                hits2.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let request = String::from_utf8_lossy(&buf);
+                let status = if request.contains("POST /v1/messages ") {
+                    404
+                } else if request.contains("POST /v1/responses ") {
+                    400
+                } else {
+                    200
+                };
+                let body = "nope";
+                let _ = write!(
+                    sock,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let state = Mutex::new(LocalServerState::default());
+        let caps = cached_capabilities(&state, port).unwrap();
+        assert!(!caps.messages);
+        assert!(caps.responses, "400 means the route exists");
+        assert!(caps.chat);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        let again = cached_capabilities(&state, port).unwrap();
+        assert_eq!(again, caps);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "the second look uses the cache"
+        );
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = closed.local_addr().unwrap().port();
+        drop(closed);
+        assert!(cached_capabilities(&state, dead).is_err());
     }
 }

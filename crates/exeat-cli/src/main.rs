@@ -96,7 +96,7 @@ fn print_usage() {
   {NAME} run --project ~/code/app claude
   {NAME} run --project ~/code/app --model llama3.1 ollama
   {NAME} run --ollama llama3.2 --project . codex exec 'task'   (a local model; also claude or grok)
-  {NAME} run --server http://127.0.0.1:8080 --ollama MODEL codex   (OpenAI-compatible; Claude only on Ollama)
+  {NAME} run --server http://127.0.0.1:8080 --ollama MODEL grok   (the agent has to match a route the server has)
   {NAME} local-server                         (the one host port sandboxes may dial)
   {NAME} local-server set http://127.0.0.1:1234 --kind lmstudio
   {NAME} mlx status

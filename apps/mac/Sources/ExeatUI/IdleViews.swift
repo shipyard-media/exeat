@@ -306,17 +306,19 @@ public struct StartAgentView: View {
         }
 
         Picker("Run with", selection: $form.harness) {
-            ForEach(LocalHarness.allCases.filter { form.allowsHarness($0) }) { harness in
+            ForEach(LocalHarness.allCases.filter { form.allowsHarness($0, setup: setup) }) { harness in
                 Text(harness.title).tag(harness)
             }
         }
         .pickerStyle(.segmented)
         .accessibilityLabel("Coding agent")
-        .onChange(of: form.source) { _ in form.useAllowedHarness() }
-        .onChange(of: form.serverURL) { _ in form.useAllowedHarness() }
+        .onChange(of: form.source) { _ in form.useAllowedHarness(setup: setup) }
+        .onChange(of: form.serverURL) { _ in form.useAllowedHarness(setup: setup) }
+        .onChange(of: setup?.localServer?.capabilities) { _ in form.useAllowedHarness(setup: setup) }
+        .onChange(of: setup?.ollama?.capabilities) { _ in form.useAllowedHarness(setup: setup) }
 
-        if form.source == .server, form.resolvedServer?.kind != "ollama" {
-            Text("MLX and other chat servers run with Grok Build. Codex needs the Responses API, which Ollama has. Claude Code needs Ollama's Anthropic API.")
+        if let note = form.capabilityNote(setup: setup) {
+            Text(note)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

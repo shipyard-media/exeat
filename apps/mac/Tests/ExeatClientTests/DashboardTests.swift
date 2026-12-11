@@ -694,20 +694,28 @@ final class StateTests: XCTestCase {
         XCTAssertEqual(AgentChoice(daemonName: "claude-code"), .claude)
         XCTAssertNil(AgentChoice(daemonName: "aider"))
 
+        let mlx = try! DaemonDecoding.setup(Data(ExeatFixtures.setupMlxRunning.utf8))
         var local = StartRunForm(projectPath: "/p", agent: .ollama, model: "mlx-community/Llama-3.2-3B-Instruct-4bit", task: "hi", harness: .grok, source: .server, serverURL: "http://127.0.0.1:8080")
-        XCTAssertNil(local.problem(setup: nil))
+        XCTAssertNil(local.problem(setup: mlx))
         XCTAssertEqual(local.request.localServer, "http://127.0.0.1:8080")
         XCTAssertEqual(local.request.serverKind, "openai")
         XCTAssertEqual(local.request.agent, "grok")
-        XCTAssertFalse(local.allowsHarness(.codex))
-        XCTAssertFalse(local.allowsHarness(.claude))
+        XCTAssertFalse(local.allowsHarness(.codex, setup: mlx))
+        XCTAssertFalse(local.allowsHarness(.claude, setup: mlx))
+        XCTAssertTrue(local.allowsHarness(.grok, setup: mlx))
         local.harness = .codex
-        XCTAssertTrue(local.problem(setup: nil)?.contains("Responses") ?? false)
+        XCTAssertTrue(local.problem(setup: mlx)?.contains("/v1/responses") ?? false)
+        XCTAssertTrue(local.problem(setup: mlx)?.contains("LM Studio") ?? false)
         local.harness = .claude
-        XCTAssertTrue(local.problem(setup: nil)?.contains("Anthropic") ?? false)
+        XCTAssertTrue(local.problem(setup: mlx)?.contains("/v1/messages") ?? false)
+        var studio = mlx
+        studio.localServer?.capabilities = ServerCapabilities(messages: true, responses: true, chat: true)
+        XCTAssertTrue(local.allowsHarness(.claude, setup: studio))
+        XCTAssertTrue(local.allowsHarness(.codex, setup: studio))
+        XCTAssertNil(local.problem(setup: studio))
         local.serverURL = "http://10.0.0.8:8080"
         local.harness = .grok
-        XCTAssertTrue(local.problem(setup: nil)?.contains("127.0.0.1") ?? false)
+        XCTAssertTrue(local.problem(setup: mlx)?.contains("127.0.0.1") ?? false)
 
         let ready = try! DaemonDecoding.setup(Data(ExeatFixtures.setupReady.utf8))
         var defaults = StartRunForm()

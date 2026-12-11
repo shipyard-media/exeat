@@ -366,10 +366,10 @@ pub fn codex_responses_config(tag: &str, port: u16) -> String {
 /// agent supplies image and command when it has one. `extra` are arguments
 /// from the request; `prompt` is the task (may be empty).
 ///
-/// Claude Code is an error unless the server speaks the Anthropic API
-/// (Ollama does). Codex on Ollama or LM Studio's port 1234 uses
-/// `--local-provider`. Any other server gets a Responses-API config, and the
-/// daemon refuses the run first when `/v1/responses` is missing.
+/// Codex on Ollama or LM Studio's port 1234 uses `--local-provider`. Any other
+/// server that has `/v1/responses` gets a Responses config. Claude Code is
+/// pointed at `ANTHROPIC_BASE_URL` on whatever server the caller already
+/// checked for `/v1/messages`. The capability gate lives with the probe, not here.
 pub fn plan_local_run(
     policy: &Policy,
     harness: &LocalHarness,
@@ -378,12 +378,6 @@ pub fn plan_local_run(
     extra: &[String],
     prompt: &str,
 ) -> Result<LocalRun, String> {
-    if harness.name == "claude" && !endpoint.kind.speaks_anthropic() {
-        return Err(
-            "Claude Code needs a server that speaks the Anthropic API. Ollama does. This server is OpenAI-compatible only, so use Codex or Grok Build."
-                .into(),
-        );
-    }
     let profile = policy
         .agent(harness.name)
         .filter(|p| !p.image.is_empty() && !p.command.is_empty());
@@ -402,12 +396,17 @@ pub fn plan_local_run(
     let mut env: Vec<(String, String)> = Vec::new();
     match harness.name {
         "claude" => {
-            // Ollama speaks the Anthropic Messages API (v0.14+). The token
-            // is required by Claude Code and ignored by Ollama.
+            // Claude Code requires a token. Local servers ignore it.
+            // Ollama's own docs use "ollama"; anything else gets "local".
+            let token = if endpoint.kind == crate::localserver::ServerKind::Ollama {
+                "ollama"
+            } else {
+                "local"
+            };
             command.extend(base);
             command.extend(["--model".to_string(), tag.to_string()]);
             env.push(("ANTHROPIC_BASE_URL".into(), origin.clone()));
-            env.push(("ANTHROPIC_AUTH_TOKEN".into(), "ollama".into()));
+            env.push(("ANTHROPIC_AUTH_TOKEN".into(), token.into()));
             env.push(("ANTHROPIC_API_KEY".into(), String::new()));
         }
         "grok" => {
@@ -783,15 +782,23 @@ mod tests {
         assert!(chat.contains("base_url = \"http://127.0.0.1:8080/v1\""));
         assert_eq!(env(&mlx, "CODEX_HOME").as_deref(), Some("/tmp/.codex"));
 
-        let refused = plan_local_run(
+        let claude_mlx = plan_local_run(
             &none,
             harness("claude").unwrap(),
-            "m",
+            "mlx-community/Llama-3.2-3B-Instruct-4bit",
             &endpoint(8080, crate::localserver::ServerKind::Openai),
             &[],
             "",
+        )
+        .unwrap();
+        assert_eq!(
+            env(&claude_mlx, "ANTHROPIC_BASE_URL").as_deref(),
+            Some("http://127.0.0.1:8080")
         );
-        assert!(refused.unwrap_err().contains("Anthropic"));
+        assert_eq!(
+            env(&claude_mlx, "ANTHROPIC_AUTH_TOKEN").as_deref(),
+            Some("local")
+        );
     }
 
     #[test]
