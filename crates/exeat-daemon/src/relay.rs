@@ -288,7 +288,6 @@ pub fn relay(streaming: Streaming, client: &mut impl Write) -> Result<u64> {
         },
         Framing::None => {}
     }
-    drop(copy);
     write_chunk(client, &redactor.finish())?;
     client.write_all(b"0\r\n\r\n")?;
     client.flush()?;
