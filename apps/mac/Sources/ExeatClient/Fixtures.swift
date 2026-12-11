@@ -110,6 +110,26 @@ public enum ExeatFixtures {
     {"since":"2026-12-10T08:00:00Z","totals":{},"by_session":{}}
     """
 
+    /// A custom server on 8080, with MLX installed and not running.
+    public static let setupLocalServer = """
+    {"ready":true,"backend":{"name":"apple","running":true,"detail":"Apple container is running"},"firewall":{"applies":true,"state":"active","detail":"pf blocks every route out of the sandbox bridge bridge100 except the proxy"},"keys":[],"agents":[{"name":"codex","available":true},{"name":"claude","available":true,"auth":"none"},{"name":"grok","available":true}],"policy":"/Users/me/.exeat/policies/codex.yaml","ollama":{"installed":true,"running":true,"version":"0.14.2","models":[{"name":"llama3.2:latest","size":2019393189,"tools":true}],"endpoint":"http://127.0.0.1:11434","policy_allows":true,"harnesses":[{"name":"codex","title":"Codex","image":"exeat-codex:local","image_present":true},{"name":"claude","title":"Claude Code","image":"exeat-claude:local","image_present":true},{"name":"grok","title":"Grok Build","image":"exeat-grok:local","image_present":true}]},"local_server":{"url":"http://127.0.0.1:8080","port":8080,"kind":"openai","explicit":true,"running":true,"claude_supported":false,"codex_provider":"chat","models":[{"name":"mlx-community/Llama-3.2-3B-Instruct-4bit"},{"name":"mistral","tools":false,"tool_warning":"mistral likely cannot call tools, so it cannot work as a coding agent."}]},"mlx":{"installed":true,"running":false,"invoke":"/opt/homebrew/bin/mlx_lm.server","curated":[{"id":"mlx-community/Llama-3.2-3B-Instruct-4bit","note":"Llama 3.2 3B Instruct, tool-capable"}],"keep":false,"log_tail":[]},"warnings":[]}
+    """
+
+    /// mlx-lm is not installed. The hint names the install commands.
+    public static let setupMlxMissing = """
+    {"ready":true,"backend":{"name":"apple","running":true,"detail":"Apple container is running"},"firewall":{"applies":true,"state":"active","detail":"active"},"keys":[],"agents":[{"name":"codex","available":true}],"ollama":{"installed":true,"running":true,"models":[{"name":"llama3.2:latest","size":2019393189,"tools":true}],"endpoint":"http://127.0.0.1:11434","policy_allows":true,"harnesses":[{"name":"codex","title":"Codex","image":"exeat-codex:local","image_present":true}]},"mlx":{"installed":false,"running":false,"install_hint":"mlx-lm is not installed. Install it with one of:\\n  pip install mlx-lm\\n  uv tool install mlx-lm\\nexeat will not install it for you.","curated":[{"id":"mlx-community/Llama-3.2-3B-Instruct-4bit","note":"Llama 3.2 3B"}],"keep":false,"log_tail":[]},"warnings":[]}
+    """
+
+    /// MLX is downloading a model. The progress line is what the server printed.
+    public static let setupMlxRunning = """
+    {"ready":true,"backend":{"name":"apple","running":true,"detail":"Apple container is running"},"firewall":{"applies":true,"state":"active","detail":"active"},"keys":[],"agents":[{"name":"codex","available":true}],"ollama":{"installed":true,"running":false,"models":[],"endpoint":"http://127.0.0.1:11434","policy_allows":true,"harnesses":[]},"local_server":{"url":"http://127.0.0.1:8080","port":8080,"kind":"openai","explicit":true,"running":false,"claude_supported":false,"codex_provider":"chat","models":[]},"mlx":{"installed":true,"running":true,"invoke":"python3 -m mlx_lm.server","port":8080,"model":"mlx-community/Llama-3.2-3B-Instruct-4bit","progress":"Fetching 7 files:  40%|████      | 3/7","log_tail":["Fetching 7 files:  40%|████      | 3/7"],"curated":[],"keep":false},"warnings":[]}
+    """
+
+    /// The selected local model is one that cannot call tools.
+    public static let setupToolWarning = """
+    {"ready":true,"backend":{"name":"apple","running":true,"detail":"Apple container is running"},"firewall":{"applies":true,"state":"active","detail":"active"},"keys":[],"agents":[{"name":"codex","available":true}],"ollama":{"installed":true,"running":true,"models":[{"name":"mistral:latest","size":4100000000,"tools":false,"tool_warning":"mistral:latest likely cannot call tools, so it cannot work as a coding agent."},{"name":"llama3.2:latest","size":2019393189,"tools":true}],"endpoint":"http://127.0.0.1:11434","policy_allows":true,"harnesses":[{"name":"codex","title":"Codex","image":"exeat-codex:local","image_present":true}]},"warnings":[]}
+    """
+
     /// The screens the popover can be in, for previews and snapshots.
     public enum PreviewState: String, CaseIterable {
         case firstRun = "first-run"
@@ -117,6 +137,14 @@ public enum ExeatFixtures {
         case ollamaMissing = "ollama-missing"
         /// First run, Ollama running with no models.
         case ollamaNoModels = "ollama-no-models"
+        /// A model that likely cannot call tools.
+        case toolWarning = "tool-warning"
+        /// A custom OpenAI-compatible server, with MLX installed.
+        case localServer = "local-server"
+        /// mlx-lm is not installed.
+        case mlxMissing = "mlx-missing"
+        /// MLX is downloading a model.
+        case mlxRunning = "mlx-running"
         /// First run with Claude not signed in: "Sign in with Claude".
         case signedOut = "signed-out"
         case setupProblems = "setup-problems"
@@ -149,6 +177,30 @@ public enum ExeatFixtures {
             return AppSnapshot(
                 connected: true, health: health,
                 setup: decode(setupOllamaNoModels, DaemonDecoding.setup),
+                stats: decode(statsEmpty, DaemonDecoding.stats)
+            )
+        case .toolWarning:
+            return AppSnapshot(
+                connected: true, health: health,
+                setup: decode(setupToolWarning, DaemonDecoding.setup),
+                stats: decode(statsEmpty, DaemonDecoding.stats)
+            )
+        case .localServer:
+            return AppSnapshot(
+                connected: true, health: health,
+                setup: decode(setupLocalServer, DaemonDecoding.setup),
+                stats: decode(statsEmpty, DaemonDecoding.stats)
+            )
+        case .mlxMissing:
+            return AppSnapshot(
+                connected: true, health: health,
+                setup: decode(setupMlxMissing, DaemonDecoding.setup),
+                stats: decode(statsEmpty, DaemonDecoding.stats)
+            )
+        case .mlxRunning:
+            return AppSnapshot(
+                connected: true, health: health,
+                setup: decode(setupMlxRunning, DaemonDecoding.setup),
                 stats: decode(statsEmpty, DaemonDecoding.stats)
             )
         case .signedOut:

@@ -22,6 +22,10 @@ public struct WelcomeView: View {
                     promise(WelcomeCopy.promises[index].symbol, WelcomeCopy.promises[index].text)
                 }
             }
+            Text(WelcomeCopy.honest)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .card()
     }
@@ -124,6 +128,9 @@ public struct StartAgentView: View {
     private var problem: String? { form.problem(setup: setup) }
 
     private var unavailableFix: String? {
+        // A local model uses Codex, Claude Code, or Grok Build. It does not
+        // need an agent profile named ollama.
+        guard !form.agent.isLocal else { return nil }
         guard let option = setup?.agent(form.agent), !option.available else { return nil }
         return option.fix
     }
@@ -134,26 +141,25 @@ public struct StartAgentView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            SectionTitle(title: "Start an agent")
+            SectionTitle(title: form.agent.isLocal ? "Run a local model" : "Start an agent")
             VStack(alignment: .leading, spacing: 11) {
                 folderRow
 
-                HStack(spacing: 7) {
-                    ForEach(AgentChoice.allCases) { choice in
-                        AgentTile(
-                            choice: choice,
-                            selected: form.agent == choice,
-                            available: isAvailable(choice)
-                        ) {
-                            form.agent = choice
-                        }
+                if form.agent.isLocal {
+                    localModelSection
+                    Text("Also works with")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    hostedTiles
+                } else {
+                    hostedTiles
+                    Button("Run a local model instead") {
+                        form.agent = .ollama
+                        form.agentChosen = true
                     }
-                }
-
-                if form.agent.needsModel {
-                    TextField("Model name, such as llama3.1", text: $form.model)
-                        .textFieldStyle(.roundedBorder)
-                        .accessibilityLabel("Ollama model name")
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(ExeatTheme.accent)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -255,6 +261,125 @@ public struct StartAgentView: View {
         .accessibilityLabel("Project folder: \(form.projectPath.isEmpty ? "none chosen" : form.folderName)")
         .help("The agent can edit this folder and nothing else on your Mac.")
     }
+
+    private var hostedTiles: some View {
+        HStack(spacing: 7) {
+            ForEach(AgentChoice.hosted) { choice in
+                AgentTile(choice: choice, selected: form.agent == choice, available: isAvailable(choice)) {
+                    form.agent = choice
+                    form.agentChosen = true
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var localModelSection: some View {
+        Picker("Model from", selection: $form.source) {
+            Text("Ollama").tag(LocalModelSource.ollama)
+            Text("Local server").tag(LocalModelSource.server)
+        }
+        .pickerStyle(.segmented)
+        .accessibilityLabel("Where the model runs")
+
+        if form.source == .ollama, let models = setup?.ollama?.models, !models.isEmpty {
+            Picker("Model", selection: $form.model) {
+                if !models.contains(where: { $0.name == form.model }) {
+                    Text("Choose a model").tag("")
+                }
+                ForEach(models) { model in
+                    Text(model.pickerLabel).tag(model.name)
+                }
+            }
+            .accessibilityLabel("Local model")
+        } else {
+            TextField(form.source == .ollama ? "Model name, such as llama3.2" : "Model id", text: $form.model)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel("Local model name")
+        }
+
+        if let warning = form.toolWarning(setup: setup) {
+            Label(warning, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.yellow)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        Picker("Run with", selection: $form.harness) {
+            ForEach(LocalHarness.allCases) { harness in
+                Text(harness.title).tag(harness)
+            }
+        }
+        .pickerStyle(.segmented)
+        .accessibilityLabel("Coding agent")
+
+        if form.harness == .claude, form.source == .server, let kind = form.resolvedServer?.kind, kind != "ollama" {
+            Text("Claude Code needs a server that speaks the Anthropic API. Ollama does. Codex and Grok Build speak OpenAI chat completions.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        DisclosureGroup {
+            localServerDetails
+        } label: {
+            Text("Local server or MLX")
+                .font(.callout)
+        }
+    }
+
+    @ViewBuilder
+    private var localServerDetails: some View {
+        TextField("http://127.0.0.1:8080", text: $form.serverURL)
+            .textFieldStyle(.roundedBorder)
+            .accessibilityLabel("Local server URL")
+        Text("Ollama is 11434, LM Studio is 1234, mlx_lm.server is 8080. Only 127.0.0.1.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+        if let mlx = setup?.mlx {
+            if !mlx.installed {
+                Text(mlx.installHint ?? "mlx-lm is not installed. exeat will not install it for you.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                CopyableCommand("pip install mlx-lm")
+                CopyableCommand("uv tool install mlx-lm")
+            } else if mlx.running {
+                Text(mlx.model.map { "Running \($0) on port \(mlx.port ?? 0)." } ?? "MLX server is running.")
+                    .font(.caption)
+                if let progress = mlx.progress {
+                    Text(progress)
+                        .font(.system(.caption, design: .monospaced))
+                        .lineLimit(2)
+                }
+                Button("Stop MLX") { actions.mlxStop() }
+                    .controlSize(.small)
+            } else {
+                Text("MLX is installed. Models stay in the Hugging Face cache.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ForEach(mlx.curated) { model in
+                    Button(model.note.isEmpty ? model.id : "\(model.id) — \(model.note)") {
+                        form.source = .server
+                        form.model = model.id
+                        form.agent = .ollama
+                        form.agentChosen = true
+                        actions.mlxStart(model.id)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .multilineTextAlignment(.leading)
+                }
+            }
+        } else {
+            Text("The daemon reports MLX here once it is new enough. A pasted Hugging Face id is checked when you start.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
 }
 
 /// Backend, firewall, and keys, each with its status and fix.
@@ -349,6 +474,9 @@ struct SetupRowView: View {
             Button(label) { actions.runFix(row.fix!) }
                 .controlSize(.small)
                 .help("Runs: \(display)")
+        case .openURL(_, let label)?:
+            Button(label) { actions.runFix(row.fix!) }
+                .controlSize(.small)
         case .copy?, .signIn?, nil:
             EmptyView()
         }

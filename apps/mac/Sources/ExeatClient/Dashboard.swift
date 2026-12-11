@@ -249,8 +249,17 @@ public struct SetupReport: Codable, Equatable {
     public var warnings: [String]
     /// Ollama on this Mac; nil from an older daemon.
     public var ollama: OllamaStatus?
+    /// The configured local server; nil from an older daemon.
+    public var localServer: LocalServerStatus?
+    /// MLX on the host; nil from an older daemon.
+    public var mlx: MlxStatus?
 
-    public init(ready: Bool, backend: BackendCheck, firewall: FirewallCheck, keys: [KeyCheck], agents: [AgentOption], policy: String? = nil, warnings: [String] = [], ollama: OllamaStatus? = nil) {
+    enum CodingKeys: String, CodingKey {
+        case ready, backend, firewall, keys, agents, policy, warnings, ollama, mlx
+        case localServer = "local_server"
+    }
+
+    public init(ready: Bool, backend: BackendCheck, firewall: FirewallCheck, keys: [KeyCheck], agents: [AgentOption], policy: String? = nil, warnings: [String] = [], ollama: OllamaStatus? = nil, localServer: LocalServerStatus? = nil, mlx: MlxStatus? = nil) {
         self.ready = ready
         self.backend = backend
         self.firewall = firewall
@@ -259,6 +268,8 @@ public struct SetupReport: Codable, Equatable {
         self.policy = policy
         self.warnings = warnings
         self.ollama = ollama
+        self.localServer = localServer
+        self.mlx = mlx
     }
 
     public init(from decoder: Decoder) throws {
@@ -271,6 +282,8 @@ public struct SetupReport: Codable, Equatable {
         policy = try c.decodeIfPresent(String.self, forKey: .policy)
         warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
         ollama = try c.decodeIfPresent(OllamaStatus.self, forKey: .ollama)
+        localServer = try c.decodeIfPresent(LocalServerStatus.self, forKey: .localServer)
+        mlx = try c.decodeIfPresent(MlxStatus.self, forKey: .mlx)
     }
 
     public func agent(_ choice: AgentChoice) -> AgentOption? {
@@ -286,20 +299,28 @@ public struct StartRunRequest: Codable, Equatable {
     public var model: String?
     /// The task. Sent as `prompt`; omitted when nil.
     public var prompt: String?
-    /// An Ollama model tag: run `agent` against the local model.
+    /// A local model tag: run `agent` against the local model.
     public var ollamaModel: String?
+    /// `http://127.0.0.1:<port>` when the run is not Ollama's default.
+    public var localServer: String?
+    /// `ollama`, `lmstudio`, or `openai`.
+    public var serverKind: String?
 
     enum CodingKeys: String, CodingKey {
         case project, agent, model, prompt
         case ollamaModel = "ollama_model"
+        case localServer = "local_server"
+        case serverKind = "server_kind"
     }
 
-    public init(project: String, agent: String, model: String? = nil, prompt: String? = nil, ollamaModel: String? = nil) {
+    public init(project: String, agent: String, model: String? = nil, prompt: String? = nil, ollamaModel: String? = nil, localServer: String? = nil, serverKind: String? = nil) {
         self.project = project
         self.agent = agent
         self.model = model
         self.prompt = prompt
         self.ollamaModel = ollamaModel
+        self.localServer = localServer
+        self.serverKind = serverKind
     }
 }
 
@@ -310,19 +331,26 @@ public struct OllamaModel: Codable, Equatable, Identifiable, Hashable {
     public var size: Int64
     public var parameterSize: String?
     public var family: String?
+    /// `true` when the server lists tool support, `false` when it says no,
+    /// nil when it did not say.
+    public var tools: Bool?
+    public var toolWarning: String?
 
     enum CodingKeys: String, CodingKey {
-        case name, size, family
+        case name, size, family, tools
         case parameterSize = "parameter_size"
+        case toolWarning = "tool_warning"
     }
 
     public var id: String { name }
 
-    public init(name: String, size: Int64 = 0, parameterSize: String? = nil, family: String? = nil) {
+    public init(name: String, size: Int64 = 0, parameterSize: String? = nil, family: String? = nil, tools: Bool? = nil, toolWarning: String? = nil) {
         self.name = name
         self.size = size
         self.parameterSize = parameterSize
         self.family = family
+        self.tools = tools
+        self.toolWarning = toolWarning
     }
 
     public init(from decoder: Decoder) throws {
@@ -331,6 +359,8 @@ public struct OllamaModel: Codable, Equatable, Identifiable, Hashable {
         size = try c.decodeIfPresent(Int64.self, forKey: .size) ?? 0
         parameterSize = try c.decodeIfPresent(String.self, forKey: .parameterSize)
         family = try c.decodeIfPresent(String.self, forKey: .family)
+        tools = try c.decodeIfPresent(Bool.self, forKey: .tools)
+        toolWarning = try c.decodeIfPresent(String.self, forKey: .toolWarning)
     }
 
     /// `llama3.2:latest · 2.0 GB` for the model picker.
@@ -426,6 +456,137 @@ public struct OllamaStatus: Codable, Equatable {
     public var readyHarnesses: [LocalHarness] {
         LocalHarness.allCases.filter { harness($0)?.imagePresent != false }
     }
+}
+
+/// One model from `/v1/models` or Ollama, on the configured local server.
+public struct ListedModel: Codable, Equatable, Identifiable {
+    public var name: String
+    public var tools: Bool?
+    public var toolWarning: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name, tools
+        case toolWarning = "tool_warning"
+    }
+
+    public var id: String { name }
+
+    public init(name: String, tools: Bool? = nil, toolWarning: String? = nil) {
+        self.name = name
+        self.tools = tools
+        self.toolWarning = toolWarning
+    }
+}
+
+/// The one local server sandboxes may dial. From `/v1/local-server`.
+public struct LocalServerStatus: Codable, Equatable {
+    public var url: String
+    public var port: Int
+    public var kind: String
+    public var explicit: Bool
+    public var running: Bool
+    public var claudeSupported: Bool
+    public var codexProvider: String
+    public var models: [ListedModel]
+    public var error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case url, port, kind, explicit, running, models, error
+        case claudeSupported = "claude_supported"
+        case codexProvider = "codex_provider"
+    }
+
+    public init(
+        url: String, port: Int, kind: String, explicit: Bool = false, running: Bool = false,
+        claudeSupported: Bool = false, codexProvider: String = "ollama",
+        models: [ListedModel] = [], error: String? = nil
+    ) {
+        self.url = url
+        self.port = port
+        self.kind = kind
+        self.explicit = explicit
+        self.running = running
+        self.claudeSupported = claudeSupported
+        self.codexProvider = codexProvider
+        self.models = models
+        self.error = error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        url = try c.decodeIfPresent(String.self, forKey: .url) ?? "http://127.0.0.1:11434"
+        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 11434
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "ollama"
+        explicit = try c.decodeIfPresent(Bool.self, forKey: .explicit) ?? false
+        running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        claudeSupported = try c.decodeIfPresent(Bool.self, forKey: .claudeSupported) ?? (kind == "ollama")
+        codexProvider = try c.decodeIfPresent(String.self, forKey: .codexProvider) ?? "ollama"
+        models = try c.decodeIfPresent([ListedModel].self, forKey: .models) ?? []
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+public struct CuratedModel: Codable, Equatable, Identifiable {
+    public var id: String
+    public var note: String
+
+    public init(id: String, note: String) {
+        self.id = id
+        self.note = note
+    }
+}
+
+/// `mlx_lm.server` on the host. From `/v1/mlx` or the setup report.
+public struct MlxStatus: Codable, Equatable {
+    public var installed: Bool
+    public var running: Bool
+    public var invoke: String?
+    public var port: Int?
+    public var model: String?
+    public var progress: String?
+    public var logTail: [String]
+    public var installHint: String?
+    public var curated: [CuratedModel]
+    public var keep: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case installed, running, invoke, port, model, progress, curated, keep
+        case logTail = "log_tail"
+        case installHint = "install_hint"
+    }
+
+    public init(
+        installed: Bool, running: Bool = false, invoke: String? = nil, port: Int? = nil,
+        model: String? = nil, progress: String? = nil, logTail: [String] = [],
+        installHint: String? = nil, curated: [CuratedModel] = [], keep: Bool = false
+    ) {
+        self.installed = installed
+        self.running = running
+        self.invoke = invoke
+        self.port = port
+        self.model = model
+        self.progress = progress
+        self.logTail = logTail
+        self.installHint = installHint
+        self.curated = curated
+        self.keep = keep
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        installed = try c.decodeIfPresent(Bool.self, forKey: .installed) ?? false
+        running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        invoke = try c.decodeIfPresent(String.self, forKey: .invoke)
+        port = try c.decodeIfPresent(Int.self, forKey: .port)
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        progress = try c.decodeIfPresent(String.self, forKey: .progress)
+        logTail = try c.decodeIfPresent([String].self, forKey: .logTail) ?? []
+        installHint = try c.decodeIfPresent(String.self, forKey: .installHint)
+        curated = try c.decodeIfPresent([CuratedModel].self, forKey: .curated) ?? []
+        keep = try c.decodeIfPresent(Bool.self, forKey: .keep) ?? false
+    }
+
+    public static let installCommands = ["pip install mlx-lm", "uv tool install mlx-lm"]
 }
 
 /// The session record plus `command`; an error body carries `error` and,
@@ -551,7 +712,7 @@ public enum AgentChoice: String, CaseIterable, Identifiable, Equatable {
 }
 
 /// The coding agent that drives a local model ("Run with").
-public enum LocalHarness: String, CaseIterable, Identifiable, Equatable {
+public enum LocalHarness: String, CaseIterable, Identifiable, Hashable {
     case codex, claude, grok
 
     public var id: String { rawValue }
@@ -570,6 +731,72 @@ public enum LocalHarness: String, CaseIterable, Identifiable, Equatable {
         case .codex: return ["exec"]
         case .claude, .grok: return ["-p"]
         }
+    }
+}
+
+/// Whether a local model can call tools. Capabilities from Ollama win.
+/// Without them, a small known list (mistral, codellama, and the like) warns.
+public enum ToolSupport {
+    public static let noToolFamilies: Set<String> = [
+        "mistral", "codellama", "llama2", "vicuna", "wizardcoder", "starcoder",
+        "starcoder2", "deepseek-coder", "phi", "gemma", "orca-mini", "wizardlm",
+    ]
+
+    public static func family(_ name: String) -> String {
+        let leaf = name.split(separator: "/").last.map(String.init) ?? name
+        return (leaf.split(separator: ":").first.map(String.init) ?? leaf).lowercased()
+    }
+
+    public static func warning(name: String, capabilities: [String]?) -> String? {
+        if let capabilities {
+            let hasTools = capabilities.contains { cap in
+                let cap = cap.lowercased()
+                return cap == "tools" || cap == "tool_calling" || cap == "tool"
+            }
+            if hasTools { return nil }
+            if !capabilities.isEmpty {
+                return "\(name) does not list tool support, so it cannot work as a coding agent. Small models are weaker at agent work. Verified so far: llama3.2 and qwen3:14b with Claude Code and Grok Build."
+            }
+        }
+        guard noToolFamilies.contains(family(name)) else { return nil }
+        return "\(name) likely cannot call tools (models such as mistral and codellama cannot), so it cannot work as a coding agent. Try llama3.2 or a Qwen model."
+    }
+}
+
+/// `owner/name`, the same rule as the daemon.
+public enum HuggingFaceRepo {
+    public static func isValid(_ id: String) -> Bool {
+        let id = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, id.count <= 128, !id.hasPrefix("-"), !id.contains(".."), !id.contains("@") else { return false }
+        let parts = id.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return false }
+        let extra = Set("._-")
+        for part in parts {
+            guard let first = part.first, first.isLetter || first.isNumber else { return false }
+            guard part.allSatisfy({ $0.isLetter || $0.isNumber || extra.contains($0) }) else { return false }
+        }
+        return true
+    }
+}
+
+/// `http://127.0.0.1:<port>` or `http://localhost:<port>`.
+public enum LocalServerURL {
+    public static func parse(_ raw: String) -> (url: String, port: Int, kind: String)? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if text.hasPrefix("https://") { return nil }
+        if !text.hasPrefix("http://") { text = "http://" + text }
+        guard let rest = text.dropFirst("http://".count) as Substring? else { return nil }
+        let body = String(rest)
+        if body.contains("@") || body.contains("?") || body.contains("#") { return nil }
+        let authority = body.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? body
+        if body.contains("/"), body.split(separator: "/").count > 1 { return nil }
+        guard let colon = authority.lastIndex(of: ":") else { return nil }
+        let host = String(authority[..<colon])
+        let portText = String(authority[authority.index(after: colon)...])
+        guard host == "127.0.0.1" || host == "localhost", let port = Int(portText), (1...65535).contains(port) else { return nil }
+        let kind = port == 11434 ? "ollama" : (port == 1234 ? "lmstudio" : "openai")
+        return ("http://127.0.0.1:\(port)", port, kind)
     }
 }
 
@@ -592,9 +819,13 @@ public enum RunCommand {
         agent: AgentChoice,
         model: String? = nil,
         task: String? = nil,
-        harness: LocalHarness = .codex
+        harness: LocalHarness = .codex,
+        server: String? = nil
     ) -> String {
         var parts = ["exeat", "run"]
+        if agent.isLocal, let server, !server.isEmpty {
+            parts += ["--server", shellQuote(server)]
+        }
         if agent.isLocal, let model, !model.isEmpty {
             parts += ["--ollama", shellQuote(model)]
         }
@@ -626,10 +857,17 @@ public enum RunCommand {
 
 /// The Start-an-agent form. It lives in the app model, not in view state,
 /// so it survives the popover closing while the folder panel is open.
+/// Where the local model runs. Ollama is the default. `server` is any
+/// OpenAI-compatible server on 127.0.0.1, including MLX and LM Studio.
+public enum LocalModelSource: String, Hashable {
+    case ollama
+    case server
+}
+
 public struct StartRunForm: Equatable {
     public var projectPath: String
     public var agent: AgentChoice
-    /// The Ollama model tag, for a local model.
+    /// The local model tag or id.
     public var model: String
     /// What the agent should do. The sandbox has no terminal, so every
     /// agent the app offers runs one task and exits.
@@ -638,6 +876,12 @@ public struct StartRunForm: Equatable {
     public var harness: LocalHarness
     /// The user picked a tile; defaults no longer move the selection.
     public var agentChosen: Bool
+    /// Ollama, or a custom local server.
+    public var source: LocalModelSource
+    /// `http://127.0.0.1:8080` when `source` is `.server`.
+    public var serverURL: String
+    /// Empty infers ollama, lmstudio, or openai from the port.
+    public var serverKind: String
 
     public init(
         projectPath: String = "",
@@ -645,7 +889,10 @@ public struct StartRunForm: Equatable {
         model: String = "",
         task: String = "",
         harness: LocalHarness = .codex,
-        agentChosen: Bool = false
+        agentChosen: Bool = false,
+        source: LocalModelSource = .ollama,
+        serverURL: String = "",
+        serverKind: String = ""
     ) {
         self.projectPath = projectPath
         self.agent = agent
@@ -653,16 +900,19 @@ public struct StartRunForm: Equatable {
         self.task = task
         self.harness = harness
         self.agentChosen = agentChosen
+        self.source = source
+        self.serverURL = serverURL
+        self.serverKind = serverKind
     }
 
-    /// Prefer a local model when Ollama has one, unless the user chose a
-    /// tile; fill in the first model; use a harness whose image is built.
+    /// Prefer a local model when the daemon reports Ollama, unless the user
+    /// chose a tile; fill in the first model; use a harness whose image is built.
     public mutating func applyDefaults(setup: SetupReport?) {
         guard let ollama = setup?.ollama else { return }
-        if !agentChosen && ollama.usable {
+        if !agentChosen {
             agent = .ollama
         }
-        guard agent == .ollama else { return }
+        guard agent == .ollama, source == .ollama else { return }
         if model.isEmpty || !ollama.models.contains(where: { $0.name == model }) {
             model = ollama.models.first?.name ?? model
         }
@@ -702,22 +952,29 @@ public struct StartRunForm: Equatable {
             return "The task contains a NUL character."
         }
         if agent.isLocal {
-            if let ollama = setup?.ollama {
+            if let ollama = setup?.ollama, ollama.harness(harness)?.imagePresent == false {
+                let image = ollama.harness(harness)?.image ?? ""
+                return "Build the \(harness.title) image first (\(image))."
+            }
+            if source == .server {
+                guard resolvedServer != nil else {
+                    return "Use a server on 127.0.0.1, such as http://127.0.0.1:8080."
+                }
+                if harness == .claude, resolvedServer?.kind != "ollama" {
+                    return "Claude Code needs a server that speaks the Anthropic API. Ollama does. This server is OpenAI-compatible only, so use Codex or Grok Build."
+                }
+            } else if let ollama = setup?.ollama {
                 if !ollama.installed {
-                    return "Install Ollama first (Setup below)."
+                    return "Install Ollama first (see Setup)."
                 }
                 if !ollama.running {
-                    return "Start Ollama first (Setup below)."
+                    return "Start Ollama first (see Setup)."
                 }
                 if !ollama.policyAllows {
-                    return "The running daemon does not route sandboxes to Ollama (Setup below)."
+                    return "The running daemon does not route sandboxes to Ollama (see Setup)."
                 }
                 if ollama.models.isEmpty {
-                    return "Pull a model first: ollama pull llama3.2 (Setup below)."
-                }
-                if ollama.harness(harness)?.imagePresent == false {
-                    let image = ollama.harness(harness)?.image ?? ""
-                    return "Build the \(harness.title) image first (\(image))."
+                    return "Pull a model first: ollama pull llama3.2 (see Setup)."
                 }
             }
             if trimmedModel.isEmpty {
@@ -730,7 +987,7 @@ public struct StartRunForm: Equatable {
         if agent == .claude, setup?.agent(.claude)?.auth == "none" {
             return "Sign in with Claude first (Setup below), or add an API key."
         }
-        if let option = setup?.agent(agent), !option.available {
+        if !agent.isLocal, let option = setup?.agent(agent), !option.available {
             if let fix = option.fix {
                 return "The running daemon has no \(agent.title) profile. Restart it with: \(fix)"
             }
@@ -747,13 +1004,37 @@ public struct StartRunForm: Equatable {
         return folderName.isEmpty ? "Start \(who)" : "Start \(who) in \(folderName)"
     }
 
+    /// The parsed custom server, with an explicit kind winning over the port.
+    public var resolvedServer: (url: String, port: Int, kind: String)? {
+        guard let parsed = LocalServerURL.parse(serverURL) else { return nil }
+        let kind = serverKind.isEmpty ? parsed.kind : serverKind
+        return (url: parsed.url, port: parsed.port, kind: kind)
+    }
+
+    /// A warning, not a block. Nil when the model can call tools or we cannot tell.
+    public func toolWarning(setup: SetupReport?) -> String? {
+        guard agent.isLocal, !trimmedModel.isEmpty else { return nil }
+        if source == .server, let listed = setup?.localServer?.models.first(where: { $0.name == trimmedModel }) {
+            if listed.tools == true { return nil }
+            if let warning = listed.toolWarning { return warning }
+        }
+        if source == .ollama, let listed = setup?.ollama?.models.first(where: { $0.name == trimmedModel || $0.name == "\(trimmedModel):latest" }) {
+            if listed.tools == true { return nil }
+            if let warning = listed.toolWarning { return warning }
+        }
+        return ToolSupport.warning(name: trimmedModel, capabilities: nil)
+    }
+
     public var request: StartRunRequest {
         if agent.isLocal {
+            let server = source == .server ? resolvedServer : nil
             return StartRunRequest(
                 project: projectPath,
                 agent: harness.daemonName,
                 prompt: trimmedTask.isEmpty ? nil : trimmedTask,
-                ollamaModel: trimmedModel
+                ollamaModel: trimmedModel,
+                localServer: server?.url,
+                serverKind: server == nil ? nil : server?.kind
             )
         }
         return StartRunRequest(
@@ -769,7 +1050,8 @@ public struct StartRunForm: Equatable {
             agent: agent,
             model: agent.isLocal ? (trimmedModel.isEmpty ? "MODEL" : trimmedModel) : nil,
             task: trimmedTask.isEmpty ? "TASK" : trimmedTask,
-            harness: harness
+            harness: harness,
+            server: source == .server ? resolvedServer?.url : nil
         )
     }
 }

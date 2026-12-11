@@ -48,6 +48,34 @@ final class FixtureTests: XCTestCase {
                 XCTAssertTrue(snapshot.isFirstRun)
                 XCTAssertEqual(snapshot.menuBarState, .idle)
                 XCTAssertNotNil(snapshot.setup)
+                XCTAssertEqual(snapshot.setup?.ollama?.models.count, 2)
+            case .ollamaMissing:
+                XCTAssertTrue(snapshot.isFirstRun)
+                XCTAssertEqual(snapshot.setup?.ollama?.installed, false)
+                XCTAssertEqual(SetupChecklist.rows(snapshot.setup!).first { $0.id == "ollama-installed" }?.status, .warning)
+            case .ollamaNoModels:
+                XCTAssertTrue(snapshot.isFirstRun)
+                XCTAssertEqual(snapshot.setup?.ollama?.running, true)
+                XCTAssertEqual(snapshot.setup?.ollama?.models.count, 0)
+                XCTAssertEqual(SetupChecklist.rows(snapshot.setup!).first { $0.id == "ollama-models" }?.fix, .copy(command: "ollama pull llama3.2"))
+            case .toolWarning:
+                let warned = snapshot.setup?.ollama?.models.first { $0.toolWarning != nil }
+                XCTAssertEqual(warned?.name, "mistral:latest")
+                XCTAssertEqual(warned?.tools, false)
+            case .localServer:
+                XCTAssertEqual(snapshot.setup?.localServer?.port, 8080)
+                XCTAssertEqual(snapshot.setup?.localServer?.kind, "openai")
+                XCTAssertEqual(snapshot.setup?.localServer?.claudeSupported, false)
+                XCTAssertEqual(snapshot.setup?.mlx?.installed, true)
+                XCTAssertEqual(snapshot.setup?.mlx?.running, false)
+            case .mlxMissing:
+                XCTAssertEqual(snapshot.setup?.mlx?.installed, false)
+                XCTAssertTrue(snapshot.setup?.mlx?.installHint?.contains("pip install mlx-lm") ?? false)
+                XCTAssertTrue(snapshot.setup?.mlx?.installHint?.contains("uv tool install mlx-lm") ?? false)
+            case .mlxRunning:
+                XCTAssertEqual(snapshot.setup?.mlx?.running, true)
+                XCTAssertEqual(snapshot.setup?.mlx?.port, 8080)
+                XCTAssertTrue(snapshot.setup?.mlx?.progress?.contains("40%") ?? false)
             case .signedOut:
                 XCTAssertTrue(snapshot.isFirstRun)
                 XCTAssertEqual(SetupChecklist.claudeRow(snapshot.setup!)?.status, .problem)
@@ -315,10 +343,13 @@ final class FeedPhrasingTests: XCTestCase {
         let form = StartRunForm(projectPath: "/p", agent: .claude, task: "hi")
         XCTAssertFalse(form.problem(setup: snapshot.setup)?.contains("`") ?? true)
         XCTAssertEqual(WelcomeCopy.promises.map(\.text), [
-            "The agent reaches only the sites your policy lists.",
-            "Your sign-in and keys are added on the way out, never inside.",
+            "Ollama runs the model. MLX and LM Studio work too. exeat does not store model files.",
+            "The sandbox reaches only that one local port, and the sites your policy lists.",
+            "No account and no API key for a local model. A hosted agent keeps its sign-in on this Mac.",
             "git push waits for your OK, with the commits in front of you.",
         ])
+        XCTAssertTrue(WelcomeCopy.honest.contains("llama3.2"))
+        XCTAssertTrue(WelcomeCopy.honest.contains("qwen3:14b"))
         // Nothing usable for Claude and no sign-in row (an older daemon):
         // the keys row still warns.
         let older = SetupReport(
@@ -478,7 +509,7 @@ final class StateTests: XCTestCase {
     func testProtectionTallyPrefersStatsAndFallsBackToEvents() {
         let events = try! DaemonDecoding.decisions(Data(ExeatFixtures.decisionsLive.utf8))
         let counted = ProtectionTally.from(stats: nil, events: events, approvals: [approval("1")])
-        XCTAssertEqual(counted, ProtectionTally(allowed: 3, blocked: 2, keysKeptOut: 2, awaiting: 1))
+        XCTAssertEqual(counted, ProtectionTally(allowed: 3, blocked: 2, keysKeptOut: 1, awaiting: 1))
         let stats = Tally(allowed: 10, blocked: 4, keysInjected: 7, pendingApprovals: 9)
         XCTAssertEqual(
             ProtectionTally.from(stats: stats, events: events, approvals: []),
@@ -557,9 +588,11 @@ final class StateTests: XCTestCase {
         form.agent = .codex
         XCTAssertEqual(form.startButtonTitle, "Start Codex in acme-web")
         form.agent = .ollama
-        XCTAssertEqual(form.startButtonTitle, "Start Ollama in acme-web")
-        XCTAssertEqual(AgentChoice.allCases.map(\.tileSubtitle), ["Claude Code", "OpenAI CLI", "Local model"])
-        XCTAssertEqual(AgentChoice.allCases.map(\.badgeLetter), ["C", "X", "O"])
+        XCTAssertEqual(form.startButtonTitle, "Start a local model in acme-web")
+        form.model = "llama3.2"
+        XCTAssertEqual(form.startButtonTitle, "Start llama3.2 in acme-web")
+        XCTAssertEqual(AgentChoice.allCases.map(\.tileSubtitle), ["Ollama, on this Mac", "Claude Code", "OpenAI CLI", "Grok Build"])
+        XCTAssertEqual(AgentChoice.allCases.map(\.badgeLetter), ["O", "C", "X", "G"])
         XCTAssertEqual(
             [MenuBarState.idle, .running(agents: 2), .needsYou(pending: 1), .disconnected].map(\.pillText),
             ["Ready", "2 running", "1 pending", "Not running"]
@@ -593,7 +626,11 @@ final class StateTests: XCTestCase {
         )
         XCTAssertEqual(
             RunCommand.cli(project: "/p", agent: .ollama, model: "llama3.1:8b"),
-            "exeat run --project /p --model llama3.1:8b ollama"
+            "exeat run --ollama llama3.1:8b --project /p codex"
+        )
+        XCTAssertEqual(
+            RunCommand.cli(project: "/p", agent: .ollama, model: "m", harness: .grok, server: "http://127.0.0.1:8080"),
+            "exeat run --server http://127.0.0.1:8080 --ollama m --project /p grok"
         )
         XCTAssertEqual(RunCommand.cli(project: "/p", agent: .claude, model: "ignored"), "exeat run --project /p claude")
         XCTAssertTrue(RunCommand.isValidModel("qwen2.5-coder:7b"))
@@ -612,7 +649,7 @@ final class StateTests: XCTestCase {
         )
         XCTAssertEqual(
             RunCommand.cli(project: "/p", agent: .ollama, model: "llama3.1", task: "Summarise README"),
-            "exeat run --project /p --model llama3.1 ollama exec 'Summarise README'"
+            "exeat run --ollama llama3.1 --project /p codex exec 'Summarise README'"
         )
         XCTAssertEqual(RunCommand.cli(project: "/p", agent: .claude, task: "   "), "exeat run --project /p claude")
 
@@ -640,22 +677,78 @@ final class StateTests: XCTestCase {
         let started = try! DaemonDecoding.runResponse(Data(#"{"id":"sbx_1","status":"running","needs_task":true}"#.utf8))
         XCTAssertEqual(started.needsTask, true)
         form.agent = .ollama
-        XCTAssertEqual(form.problem(setup: nil), "Enter the Ollama model name, such as llama3.1.")
+        XCTAssertEqual(form.problem(setup: nil), "Pick a model.")
         form.model = " llama3.1 "
         XCTAssertNil(form.problem(setup: nil))
-        XCTAssertEqual(form.request.model, "llama3.1")
-        XCTAssertTrue(form.problem(setup: setup)?.contains("exeat daemon --policy /Users/me/.exeat/policies/ollama.yaml") ?? false)
+        XCTAssertEqual(form.request.ollamaModel, "llama3.1")
+        XCTAssertNil(form.request.localServer)
+        // Ollama is usable on this daemon even though the policy has no
+        // agent named ollama: the harness is Codex, Claude, or Grok.
+        XCTAssertNil(form.problem(setup: setup))
         XCTAssertEqual(AgentChoice(daemonName: "claude-code"), .claude)
         XCTAssertNil(AgentChoice(daemonName: "aider"))
+
+        var local = StartRunForm(projectPath: "/p", agent: .ollama, model: "mlx-community/Llama-3.2-3B-Instruct-4bit", task: "hi", source: .server, serverURL: "http://127.0.0.1:8080")
+        XCTAssertNil(local.problem(setup: nil))
+        XCTAssertEqual(local.request.localServer, "http://127.0.0.1:8080")
+        XCTAssertEqual(local.request.serverKind, "openai")
+        XCTAssertEqual(local.request.agent, "codex")
+        local.harness = .claude
+        XCTAssertTrue(local.problem(setup: nil)?.contains("Anthropic") ?? false)
+        local.serverURL = "http://10.0.0.8:8080"
+        local.harness = .codex
+        XCTAssertTrue(local.problem(setup: nil)?.contains("127.0.0.1") ?? false)
+
+        let ready = try! DaemonDecoding.setup(Data(ExeatFixtures.setupReady.utf8))
+        var defaults = StartRunForm()
+        defaults.applyDefaults(setup: ready)
+        XCTAssertEqual(defaults.agent, .ollama)
+        XCTAssertEqual(defaults.model, "llama3.2:latest")
+        XCTAssertEqual(defaults.harness, .codex)
+    }
+
+    func testToolSupportAndLocalIdentifiers() {
+        XCTAssertNil(ToolSupport.warning(name: "llama3.2", capabilities: nil))
+        XCTAssertNil(ToolSupport.warning(name: "mistral", capabilities: ["tools"]))
+        XCTAssertNil(ToolSupport.warning(name: "mistral-nemo", capabilities: nil))
+        XCTAssertNil(ToolSupport.warning(name: "qwen3:14b", capabilities: nil))
+        let fromServer = ToolSupport.warning(name: "custom-model", capabilities: ["completion"])
+        XCTAssertTrue(fromServer?.contains("does not list tool support") ?? false)
+        for name in ["mistral", "mistral:7b", "library/codellama:13b", "phi", "gemma"] {
+            XCTAssertTrue(ToolSupport.warning(name: name, capabilities: nil)?.contains("cannot call tools") ?? false, name)
+        }
+        let warned = try! DaemonDecoding.setup(Data(ExeatFixtures.setupToolWarning.utf8))
+        var form = StartRunForm(projectPath: "/p", agent: .ollama, model: "mistral:latest", task: "hi")
+        XCTAssertTrue(form.toolWarning(setup: warned)?.contains("cannot call tools") ?? false)
+        form.model = "llama3.2:latest"
+        XCTAssertNil(form.toolWarning(setup: warned))
+
+        XCTAssertTrue(HuggingFaceRepo.isValid("mlx-community/Llama-3.2-3B-Instruct-4bit"))
+        XCTAssertTrue(HuggingFaceRepo.isValid("Qwen/Qwen2.5-7B-Instruct"))
+        for bad in ["", "llama3.2", "--model", "../etc/passwd", "owner/name/extra", "owner/", "owner/name;rm", "http://huggingface.co/a/b"] {
+            XCTAssertFalse(HuggingFaceRepo.isValid(bad), bad)
+        }
+
+        let ollama = LocalServerURL.parse("http://127.0.0.1:11434")
+        XCTAssertEqual(ollama?.port, 11434)
+        XCTAssertEqual(ollama?.kind, "ollama")
+        let mlx = LocalServerURL.parse("localhost:8080")
+        XCTAssertEqual(mlx?.url, "http://127.0.0.1:8080")
+        XCTAssertEqual(mlx?.kind, "openai")
+        XCTAssertEqual(LocalServerURL.parse("http://127.0.0.1:1234")?.kind, "lmstudio")
+        XCTAssertNil(LocalServerURL.parse("https://127.0.0.1:8080"))
+        XCTAssertNil(LocalServerURL.parse("http://192.168.1.2:11434"))
+        XCTAssertNil(LocalServerURL.parse("http://127.0.0.1:8080/v1"))
     }
 
     func testSetupChecklist() throws {
         let ready = try DaemonDecoding.setup(Data(ExeatFixtures.setupReady.utf8))
         let rows = SetupChecklist.rows(ready)
-        XCTAssertEqual(rows.map(\.id), ["backend", "firewall", "claude", "keys"])
+        XCTAssertEqual(rows.map(\.id), ["backend", "firewall", "ollama-installed", "ollama-running", "ollama-models", "claude", "keys"])
         XCTAssertTrue(rows.allSatisfy { $0.status == .ok && $0.fix == nil })
-        XCTAssertEqual(rows[2].detail, "Claude: signed in with your subscription")
-        XCTAssertEqual(rows[3].detail, "OpenAI key on this Mac, never in the sandbox")
+        XCTAssertEqual(rows.first { $0.id == "claude" }?.detail, "Claude: signed in with your subscription")
+        XCTAssertEqual(rows.first { $0.id == "keys" }?.detail, "OpenAI key on this Mac, never in the sandbox")
+        XCTAssertEqual(rows.first { $0.id == "ollama-models" }?.detail, "2 models available")
         XCTAssertFalse(rows.map(\.detail).joined().contains("sk-"))
 
         let problems = try DaemonDecoding.setup(Data(ExeatFixtures.setupProblems.utf8))
@@ -663,14 +756,18 @@ final class StateTests: XCTestCase {
         XCTAssertEqual(bad[0].fix, .run(arguments: ["container", "system", "start"], label: "Start", display: "container system start"))
         XCTAssertEqual(bad[1].status, .problem)
         XCTAssertEqual(bad[1].fix, .copy(command: "sudo exeat setup-firewall"))
-        XCTAssertEqual(bad[2].id, "claude")
-        XCTAssertEqual(bad[2].status, .problem)
-        XCTAssertEqual(bad[2].fix, .signIn(command: "exeat login claude", alternativePath: "~/.exeat/secrets.env"))
-        XCTAssertTrue(bad[2].detail.contains("never in the sandbox"))
+        let claude = bad.first { $0.id == "claude" }
+        XCTAssertEqual(claude?.status, .problem)
+        XCTAssertEqual(claude?.fix, .signIn(command: "exeat login claude", alternativePath: "~/.exeat/secrets.env"))
+        XCTAssertTrue(claude?.detail.contains("never in the sandbox") ?? false)
+        let ollama = bad.first { $0.id == "ollama-installed" }
+        XCTAssertEqual(ollama?.status, .warning)
+        XCTAssertEqual(ollama?.fix, .openURL(url: "https://ollama.com/download", label: "Download Ollama"))
         // Claude's sign-in row already says what to do: the keys row is a note.
-        XCTAssertEqual(bad[3].status, .neutral)
-        XCTAssertEqual(bad[3].detail, "No API keys. Optional if you sign in with Claude; a local Ollama model needs none.")
-        XCTAssertNil(bad[3].fix)
+        let keys = bad.first { $0.id == "keys" }
+        XCTAssertEqual(keys?.status, .neutral)
+        XCTAssertEqual(keys?.detail, "No API keys. Optional if you sign in with Claude; a local Ollama model needs none.")
+        XCTAssertNil(keys?.fix)
 
         let docker = SetupReport(
             ready: false,

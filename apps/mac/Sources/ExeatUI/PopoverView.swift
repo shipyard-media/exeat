@@ -111,8 +111,12 @@ public struct PopoverView: View {
     private var idle: some View {
         let setupClear = snapshot.setup.map(SetupChecklist.allClear) ?? true
         if snapshot.isFirstRun {
-            // First run: what exeat does, then the start panel straight away.
+            // First run is Ollama: what this is, then whether the model
+            // runtime is ready, then the model and the harness.
             WelcomeView()
+            if let setup = snapshot.setup {
+                SetupChecklistView(report: setup, actions: actions)
+            }
             StartAgentView(form: $form, setup: snapshot.setup, isStarting: isStarting, message: snapshot.message, actions: actions)
         } else if !startExpanded {
             HStack {
@@ -138,7 +142,7 @@ public struct PopoverView: View {
         if startExpanded && !snapshot.isFirstRun {
             StartAgentView(form: $form, setup: snapshot.setup, isStarting: isStarting, message: snapshot.message, actions: actions)
         }
-        if let setup = snapshot.setup, snapshot.isFirstRun || !setupClear || startExpanded {
+        if let setup = snapshot.setup, !snapshot.isFirstRun && (!setupClear || startExpanded) {
             SetupChecklistView(report: setup, actions: actions)
         }
         if !snapshot.isFirstRun {
@@ -231,7 +235,11 @@ public struct PopoverPreview: View {
 
     public init(_ state: ExeatFixtures.PreviewState, startExpanded: Bool = false, form: StartRunForm = StartRunForm(), scrolls: Bool = true) {
         self.state = state
-        _form = State(initialValue: form)
+        var resolved = form
+        if form == StartRunForm() {
+            resolved.applyDefaults(setup: ExeatFixtures.snapshot(state).setup)
+        }
+        _form = State(initialValue: resolved)
         _expanded = State(initialValue: startExpanded)
         self.scrolls = scrolls
     }

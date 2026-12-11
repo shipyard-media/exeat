@@ -135,7 +135,13 @@ final class AppModel: ObservableObject {
                 Task { await self?.refresh(forceSetup: true) }
             },
             openAuditLog: { [weak self] in self?.openAuditLog() },
-            quit: { NSApp.terminate(nil) }
+            quit: { NSApp.terminate(nil) },
+            mlxStart: { [weak self] model in
+                Task { await self?.startMlx(model) }
+            },
+            mlxStop: { [weak self] in
+                Task { await self?.stopMlx() }
+            }
         )
     }
 
@@ -193,6 +199,11 @@ final class AppModel: ObservableObject {
                 setup = try? await socket.get("/v1/setup", as: SetupReport.self)
                 lastSetupCheck = Date()
             }
+            if let mlx = try? await socket.get("/v1/mlx", as: MlxStatus.self), var current = setup {
+                current.mlx = mlx
+                setup = current
+            }
+            form.applyDefaults(setup: setup)
             let gone = snapshot.approvals.map(\.id).filter { id in !latest.contains { $0.id == id } }
             snapshot = AppSnapshot(
                 connected: health.ok,
@@ -330,7 +341,31 @@ final class AppModel: ObservableObject {
         case .openFile(let path, _):
             let expanded = (path as NSString).expandingTildeInPath
             NSWorkspace.shared.open(URL(fileURLWithPath: expanded))
+        case .openURL(let url, _):
+            if let url = URL(string: url) {
+                NSWorkspace.shared.open(url)
+            }
         }
+    }
+
+    func startMlx(_ model: String) async {
+        form.source = .server
+        form.model = model
+        form.agent = .ollama
+        form.agentChosen = true
+        if mockMode { return }
+        let body = try? JSONEncoder().encode(MlxStartBody(model: model))
+        let reply = try? await resolvedSocket().sendRaw(method: "POST", path: "/v1/mlx/start", body: body)
+        if let reply, !(200..<300).contains(reply.status) {
+            snapshot.message = DaemonDecoding.errorMessage(reply.body) ?? "Could not start MLX."
+        }
+        await refresh(forceSetup: true)
+    }
+
+    func stopMlx() async {
+        if mockMode { return }
+        _ = try? await resolvedSocket().sendRaw(method: "POST", path: "/v1/mlx/stop", body: Data("{}".utf8))
+        await refresh(forceSetup: true)
     }
 
     func openAuditLog() {
@@ -361,4 +396,8 @@ final class AppModel: ObservableObject {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         return UnixSocketDaemon(path: options.socketPath(saved: socketPath, home: home))
     }
+}
+
+private struct MlxStartBody: Encodable {
+    var model: String
 }

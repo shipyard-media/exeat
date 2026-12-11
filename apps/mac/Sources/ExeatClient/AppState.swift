@@ -127,14 +127,18 @@ public struct ProtectionTally: Equatable {
 // MARK: - First run
 
 public enum WelcomeCopy {
-    public static let headline = "Run AI coding agents in a sandbox."
-    public static let subhead = "Your keys stay out. Risky actions wait for you."
-    /// SF Symbol and text for the three promises under the headline.
+    public static let headline = "Run any open model as a coding agent."
+    public static let subhead = "Sandboxed, on this Mac, with nothing to sign up for."
+    /// SF Symbol and text under the headline. Ollama is the way in.
+    /// exeat is the safe layer, not a model store.
     public static let promises: [(symbol: String, text: String)] = [
-        ("network", "The agent reaches only the sites your policy lists."),
-        ("key", "Your sign-in and keys are added on the way out, never inside."),
+        ("desktopcomputer", "Ollama runs the model. MLX and LM Studio work too. exeat does not store model files."),
+        ("network", "The sandbox reaches only that one local port, and the sites your policy lists."),
+        ("key", "No account and no API key for a local model. A hosted agent keeps its sign-in on this Mac."),
         ("hand.raised", "git push waits for your OK, with the commits in front of you."),
     ]
+    /// Honest limit. Not a claim about every model.
+    public static let honest = "Small models are weaker at agent work. Verified so far: llama3.2 and qwen3:14b with Claude Code and Grok Build."
 }
 
 // MARK: - Session notices
@@ -507,7 +511,7 @@ public enum SetupChecklist {
         if !ollama.installed {
             rows.append(SetupRow(
                 id: "ollama-installed", title: "Ollama", status: .warning,
-                detail: "Not installed. Local models run through Ollama, free and on this Mac.",
+                detail: "Not installed. Ollama runs the model on this Mac. exeat does not download or store model files.",
                 symbolName: "desktopcomputer",
                 fix: .openURL(url: ollamaDownloadURL, label: "Download Ollama")
             ))
@@ -544,7 +548,7 @@ public enum SetupChecklist {
         if ollama.models.isEmpty {
             rows.append(SetupRow(
                 id: "ollama-models", title: "Models", status: .warning,
-                detail: "No models yet. Llama 3.2 is about 2 GB. Larger coding models, such as qwen3-coder:30b at about 19 GB, need a lot of memory. exeat never downloads one for you.",
+                detail: "No models yet. ollama pull llama3.2 gets a small one, about 2 GB. Small models are weaker at agent work. exeat never downloads one for you.",
                 symbolName: "shippingbox",
                 fix: .copy(command: ollamaPullCommand)
             ))

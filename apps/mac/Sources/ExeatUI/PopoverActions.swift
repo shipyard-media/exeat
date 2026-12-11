@@ -13,6 +13,8 @@ public struct PopoverActions {
     public var refresh: @MainActor () -> Void
     public var openAuditLog: @MainActor () -> Void
     public var quit: @MainActor () -> Void
+    public var mlxStart: @MainActor (String) -> Void
+    public var mlxStop: @MainActor () -> Void
 
     public init(
         approve: @escaping @MainActor (Approval, Bool) -> Void,
@@ -23,7 +25,9 @@ public struct PopoverActions {
         runFix: @escaping @MainActor (SetupFix) -> Void,
         refresh: @escaping @MainActor () -> Void,
         openAuditLog: @escaping @MainActor () -> Void,
-        quit: @escaping @MainActor () -> Void
+        quit: @escaping @MainActor () -> Void,
+        mlxStart: @escaping @MainActor (String) -> Void,
+        mlxStop: @escaping @MainActor () -> Void
     ) {
         self.approve = approve
         self.deny = deny
@@ -34,6 +38,8 @@ public struct PopoverActions {
         self.refresh = refresh
         self.openAuditLog = openAuditLog
         self.quit = quit
+        self.mlxStart = mlxStart
+        self.mlxStop = mlxStop
     }
 
     /// Computed, not stored, so no global holds non-Sendable closures.
@@ -47,7 +53,9 @@ public struct PopoverActions {
             runFix: { _ in },
             refresh: {},
             openAuditLog: {},
-            quit: {}
+            quit: {},
+            mlxStart: { _ in },
+            mlxStop: {}
         )
     }
 }
