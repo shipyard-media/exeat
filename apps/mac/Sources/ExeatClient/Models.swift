@@ -367,9 +367,13 @@ public struct DecisionEvent: Codable, Equatable, Identifiable {
     public var command: String?
     public var channel: String
     public var sandbox: String?
+    /// With `secretInjected`: `api-key` or `claude-subscription`.
+    public var credential: String?
+    /// With `secretInjected`: the policy secret id.
+    public var secret: String?
 
     enum CodingKeys: String, CodingKey {
-        case ts, session, decision, host, path, method, reason, command, channel, sandbox
+        case ts, session, decision, host, path, method, reason, command, channel, sandbox, credential, secret
         case secretInjected = "secret_injected"
         case approvalId = "approval_id"
     }
@@ -394,7 +398,9 @@ public struct DecisionEvent: Codable, Equatable, Identifiable {
         approvalId: String?,
         command: String?,
         channel: String,
-        sandbox: String? = nil
+        sandbox: String? = nil,
+        credential: String? = nil,
+        secret: String? = nil
     ) {
         self.ts = ts
         self.session = session
@@ -408,6 +414,8 @@ public struct DecisionEvent: Codable, Equatable, Identifiable {
         self.command = command
         self.channel = channel
         self.sandbox = sandbox
+        self.credential = credential
+        self.secret = secret
     }
 }
 

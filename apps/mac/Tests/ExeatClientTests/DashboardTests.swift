@@ -7,7 +7,10 @@ final class FixtureTests: XCTestCase {
         let ready = try DaemonDecoding.setup(Data(ExeatFixtures.setupReady.utf8))
         XCTAssertTrue(ready.ready)
         XCTAssertEqual(ready.firewall.firewallState, .active)
-        XCTAssertEqual(ready.keys.map(\.provider), ["Anthropic", "OpenAI"])
+        XCTAssertEqual(ready.keys.map(\.provider), ["Claude subscription", "Anthropic", "OpenAI"])
+        XCTAssertTrue(ready.keys[0].isClaudeSubscription)
+        XCTAssertEqual(ready.agent(.claude)?.auth, "subscription")
+        XCTAssertEqual(try DaemonDecoding.setup(Data(ExeatFixtures.setupSignedOut.utf8)).agent(.claude)?.auth, "none")
         XCTAssertEqual(ready.agent(.codex)?.available, false)
         let problems = try DaemonDecoding.setup(Data(ExeatFixtures.setupProblems.utf8))
         XCTAssertEqual(problems.firewall.firewallState, .stale)
@@ -45,6 +48,9 @@ final class FixtureTests: XCTestCase {
                 XCTAssertTrue(snapshot.isFirstRun)
                 XCTAssertEqual(snapshot.menuBarState, .idle)
                 XCTAssertNotNil(snapshot.setup)
+            case .signedOut:
+                XCTAssertTrue(snapshot.isFirstRun)
+                XCTAssertEqual(SetupChecklist.claudeRow(snapshot.setup!)?.status, .problem)
             case .setupProblems:
                 XCTAssertFalse(SetupChecklist.allClear(snapshot.setup!))
             case .running:
@@ -292,6 +298,51 @@ final class FeedPhrasingTests: XCTestCase {
         XCTAssertEqual(snapshot.notices(for: other), [])
         let decoded = try! DaemonDecoding.sessions(Data(#"{"sessions":[{"id":"s","container_id":"c","status":"running","log_path":"","warnings":["w"]}]}"#.utf8))
         XCTAssertEqual(decoded[0].warnings, ["w"])
+    }
+
+    func testClaudeSignInRowAndFeed() {
+        func report(_ auth: String?) -> SetupReport {
+            SetupReport(
+                ready: true,
+                backend: BackendCheck(name: "docker", running: true, detail: ""),
+                firewall: FirewallCheck(applies: false, state: "not_needed", detail: ""),
+                keys: [],
+                agents: [AgentOption(name: "claude", available: true, auth: auth)]
+            )
+        }
+        XCTAssertEqual(SetupChecklist.claudeRow(report("subscription"))?.detail, "Claude: signed in with your subscription")
+        XCTAssertEqual(SetupChecklist.claudeRow(report("subscription"))?.status, .ok)
+        let key = SetupChecklist.claudeRow(report("api-key"))!
+        XCTAssertEqual(key.status, .ok)
+        XCTAssertTrue(key.detail.hasPrefix("Claude: API key."))
+        XCTAssertNil(key.fix)
+        let none = SetupChecklist.claudeRow(report("none"))!
+        XCTAssertEqual(none.status, .problem)
+        XCTAssertEqual(none.fix, .signIn(command: "exeat login claude", alternativePath: "~/.exeat/secrets.env"))
+        XCTAssertNil(SetupChecklist.claudeRow(report(nil)), "an older daemon says nothing")
+        var form = StartRunForm(projectPath: "/p", agent: .claude, task: "hi")
+        XCTAssertTrue(form.problem(setup: report("none"))?.hasPrefix("Sign in with Claude first") ?? false)
+        XCTAssertNil(form.problem(setup: report("subscription")))
+        XCTAssertNil(form.problem(setup: report("api-key")))
+        form.agent = .codex
+        XCTAssertFalse(form.problem(setup: report("none"))?.hasPrefix("Sign in with Claude") ?? false)
+        // Keys row when Claude is signed in and there are no API keys.
+        let rows = SetupChecklist.rows(report("subscription"))
+        XCTAssertEqual(rows.last?.status, .ok)
+        XCTAssertTrue(rows.last!.detail.contains("Claude uses your sign-in"))
+
+        func injected(_ credential: String?) -> String {
+            FeedPhrasing.line(for: DecisionEvent(
+                ts: "2026-12-10T17:00:00Z", session: "ses", decision: "allow", host: "api.anthropic.com", path: "/v1/messages",
+                method: "POST", reason: "credential injected", secretInjected: true, approvalId: nil, command: nil,
+                channel: "proxy", sandbox: nil, credential: credential, secret: credential
+            )).text
+        }
+        XCTAssertEqual(injected("claude-subscription"), "Added your Claude sign-in for api.anthropic.com — never visible to the agent")
+        XCTAssertEqual(injected("api-key"), "Added your Anthropic key for api.anthropic.com — never visible to the agent")
+        XCTAssertEqual(injected(nil), "Added your Anthropic key for api.anthropic.com — never visible to the agent")
+        let decoded = try! DaemonDecoding.decisions(Data(ExeatFixtures.decisionsLive.utf8))
+        XCTAssertEqual(decoded.first { $0.keyWasInjected }?.credential, "claude-subscription")
     }
 
     func testSessionLines() {
@@ -569,9 +620,10 @@ final class StateTests: XCTestCase {
     func testSetupChecklist() throws {
         let ready = try DaemonDecoding.setup(Data(ExeatFixtures.setupReady.utf8))
         let rows = SetupChecklist.rows(ready)
-        XCTAssertEqual(rows.map(\.id), ["backend", "firewall", "keys"])
+        XCTAssertEqual(rows.map(\.id), ["backend", "firewall", "claude", "keys"])
         XCTAssertTrue(rows.allSatisfy { $0.status == .ok && $0.fix == nil })
-        XCTAssertEqual(rows[2].detail, "Anthropic, OpenAI keys on this Mac, never in the sandbox")
+        XCTAssertEqual(rows[2].detail, "Claude: signed in with your subscription")
+        XCTAssertEqual(rows[3].detail, "OpenAI key on this Mac, never in the sandbox")
         XCTAssertFalse(rows.map(\.detail).joined().contains("sk-"))
 
         let problems = try DaemonDecoding.setup(Data(ExeatFixtures.setupProblems.utf8))
@@ -579,8 +631,12 @@ final class StateTests: XCTestCase {
         XCTAssertEqual(bad[0].fix, .run(arguments: ["container", "system", "start"], label: "Start", display: "container system start"))
         XCTAssertEqual(bad[1].status, .problem)
         XCTAssertEqual(bad[1].fix, .copy(command: "sudo exeat setup-firewall"))
-        XCTAssertEqual(bad[2].status, .warning)
-        XCTAssertEqual(bad[2].fix, .openFile(path: "~/.exeat/secrets.env", label: "Open secrets file"))
+        XCTAssertEqual(bad[2].id, "claude")
+        XCTAssertEqual(bad[2].status, .problem)
+        XCTAssertEqual(bad[2].fix, .signIn(command: "exeat login claude", alternativePath: "~/.exeat/secrets.env"))
+        XCTAssertTrue(bad[2].detail.contains("never in the sandbox"))
+        XCTAssertEqual(bad[3].status, .warning)
+        XCTAssertEqual(bad[3].fix, .openFile(path: "~/.exeat/secrets.env", label: "Open secrets file"))
 
         let docker = SetupReport(
             ready: false,
@@ -590,7 +646,7 @@ final class StateTests: XCTestCase {
             agents: []
         )
         let dockerRows = SetupChecklist.rows(docker)
-        XCTAssertEqual(dockerRows.map(\.id), ["backend", "keys"], "no firewall row on Docker")
+        XCTAssertEqual(dockerRows.map(\.id), ["backend", "keys"], "no firewall row on Docker, no Claude row without auth info")
         XCTAssertEqual(dockerRows[0].fix, .openApp(name: "Docker", label: "Open Docker"))
         XCTAssertEqual(dockerRows[1].detail, "Anthropic key on this Mac, never in the sandbox")
     }

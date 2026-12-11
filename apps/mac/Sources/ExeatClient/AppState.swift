@@ -333,6 +333,9 @@ public enum SetupFix: Equatable {
     case run(arguments: [String], label: String, display: String)
     /// A button that opens a file (`~/.exeat/secrets.env`).
     case openFile(path: String, label: String)
+    /// "Sign in with Claude": copy the login command to run in Terminal,
+    /// with an API key file as the second choice.
+    case signIn(command: String, alternativePath: String)
 }
 
 public struct SetupRow: Equatable, Identifiable {
@@ -400,10 +403,19 @@ public enum SetupChecklist {
             ))
         }
 
-        let configured = report.keys.filter(\.configured)
+        if let claude = claudeRow(report) {
+            rows.append(claude)
+        }
+
+        // API keys. The Claude sign-in has its own row above.
+        let configured = report.keys.filter { $0.configured && !$0.isClaudeSubscription }
+        let claudeSignedIn = report.agent(.claude)?.auth == "subscription"
         let keyDetail: String
         let keyStatus: CheckStatus
-        if configured.isEmpty {
+        if configured.isEmpty && claudeSignedIn {
+            keyDetail = "No API keys; Claude uses your sign-in. Codex needs OPENAI_API_KEY in \(secretsPath)."
+            keyStatus = .ok
+        } else if configured.isEmpty {
             keyDetail = "No provider keys. Add one to \(secretsPath); a local Ollama model needs none."
             keyStatus = .warning
         } else {
@@ -420,6 +432,38 @@ public enum SetupChecklist {
             fix: keyStatus == .ok ? nil : .openFile(path: secretsPath, label: "Open secrets file")
         ))
         return rows
+    }
+
+    public static let claudeLoginCommand = "exeat login claude"
+
+    /// How Claude Code signs in: the subscription is the default path.
+    /// Nil when the daemon's policy has no Claude agent or does not say.
+    public static func claudeRow(_ report: SetupReport) -> SetupRow? {
+        guard let claude = report.agent(.claude), claude.available, let auth = claude.auth else {
+            return nil
+        }
+        let title = "Claude sign-in"
+        switch auth {
+        case "subscription":
+            return SetupRow(
+                id: "claude", title: title, status: .ok,
+                detail: "Claude: signed in with your subscription",
+                symbolName: "person.badge.key"
+            )
+        case "api-key":
+            return SetupRow(
+                id: "claude", title: title, status: .ok,
+                detail: "Claude: API key. `\(claudeLoginCommand)` uses your Claude subscription instead.",
+                symbolName: "person.badge.key"
+            )
+        default:
+            return SetupRow(
+                id: "claude", title: title, status: .problem,
+                detail: "Sign in with your Claude subscription. `\(claudeLoginCommand)` opens your browser and stores the sign-in on this Mac, never in the sandbox.",
+                symbolName: "person.badge.key",
+                fix: .signIn(command: claudeLoginCommand, alternativePath: secretsPath)
+            )
+        }
     }
 
     /// True when every row is fine.

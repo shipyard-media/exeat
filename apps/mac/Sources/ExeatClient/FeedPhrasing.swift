@@ -201,6 +201,10 @@ public enum FeedPhrasing {
             }
             symbol = "stop.circle"
             tone = .session
+        case (_, "allow") where event.keyWasInjected && event.credential == "claude-subscription":
+            text = "Added your Claude sign-in for \(host.isEmpty ? "the request" : host) — never visible to the agent"
+            symbol = "person.badge.key.fill"
+            tone = .keyInjected
         case (_, "allow") where event.keyWasInjected:
             let provider = provider(forHost: host).map { "your \($0) key" } ?? "your key"
             text = "Added \(provider) for \(host.isEmpty ? "the request" : host) — never visible to the agent"

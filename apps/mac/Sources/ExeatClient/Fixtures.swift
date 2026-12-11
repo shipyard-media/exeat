@@ -34,12 +34,18 @@ public enum ExeatFixtures {
     {"ok":true,"name":"exeat","session":"ses_4821","proxy":"http://192.168.66.1:35805","audit":"/Users/me/.exeat/audit.jsonl","policy":"/Users/me/.exeat/policies/claude.yaml","socket":"/Users/me/.exeat/exeat.sock","backend":"apple","warnings":[]}
     """
 
+    /// Claude signed in with the subscription; an OpenAI key for Codex.
     public static let setupReady = """
-    {"ready":true,"backend":{"name":"apple","running":true,"detail":"Apple container is running"},"firewall":{"applies":true,"state":"active","detail":"pf blocks every route out of the sandbox bridge bridge100 except the proxy"},"keys":[{"provider":"Anthropic","env":"ANTHROPIC_API_KEY","secret":"anthropic","hosts":["api.anthropic.com"],"configured":true,"in_policy":true},{"provider":"OpenAI","env":"OPENAI_API_KEY","hosts":[],"configured":true,"in_policy":false}],"agents":[{"name":"claude","description":"Claude Code CLI","image":"exeat-claude:local","available":true},{"name":"codex","description":"","image":"","available":false,"policy":"/Users/me/.exeat/policies/codex.yaml","fix":"exeat daemon --policy /Users/me/.exeat/policies/codex.yaml"},{"name":"ollama","description":"","image":"","available":false,"policy":"/Users/me/.exeat/policies/ollama.yaml","fix":"exeat daemon --policy /Users/me/.exeat/policies/ollama.yaml"}],"policy":"/Users/me/.exeat/policies/claude.yaml","warnings":[]}
+    {"ready":true,"backend":{"name":"apple","running":true,"detail":"Apple container is running"},"firewall":{"applies":true,"state":"active","detail":"pf blocks every route out of the sandbox bridge bridge100 except the proxy"},"keys":[{"provider":"Claude subscription","env":"CLAUDE_CODE_OAUTH_TOKEN","secret":"claude-subscription","hosts":["api.anthropic.com"],"configured":true,"in_policy":true,"kind":"claude-subscription"},{"provider":"Anthropic","env":"ANTHROPIC_API_KEY","secret":"anthropic","hosts":["api.anthropic.com"],"configured":false,"in_policy":true,"kind":"api-key"},{"provider":"OpenAI","env":"OPENAI_API_KEY","hosts":[],"configured":true,"in_policy":false,"kind":"api-key"}],"agents":[{"name":"claude","description":"Claude Code CLI","image":"exeat-claude:local","available":true,"auth":"subscription","auth_detail":"Claude: signed in with your subscription"},{"name":"codex","description":"","image":"","available":false,"policy":"/Users/me/.exeat/policies/codex.yaml","fix":"exeat daemon --policy /Users/me/.exeat/policies/codex.yaml"},{"name":"ollama","description":"","image":"","available":false,"policy":"/Users/me/.exeat/policies/ollama.yaml","fix":"exeat daemon --policy /Users/me/.exeat/policies/ollama.yaml"}],"policy":"/Users/me/.exeat/policies/claude.yaml","warnings":[]}
+    """
+
+    /// Everything ready except that Claude is not signed in.
+    public static let setupSignedOut = """
+    {"ready":true,"backend":{"name":"apple","running":true,"detail":"Apple container is running"},"firewall":{"applies":true,"state":"active","detail":"pf blocks every route out of the sandbox bridge bridge100 except the proxy"},"keys":[{"provider":"Claude subscription","env":"CLAUDE_CODE_OAUTH_TOKEN","secret":"claude-subscription","hosts":["api.anthropic.com"],"configured":false,"in_policy":true,"kind":"claude-subscription"},{"provider":"Anthropic","env":"ANTHROPIC_API_KEY","secret":"anthropic","hosts":["api.anthropic.com"],"configured":false,"in_policy":true,"kind":"api-key"}],"agents":[{"name":"claude","description":"Claude Code CLI","image":"exeat-claude:local","available":true,"auth":"none","auth_detail":"Claude: not signed in. Run `exeat login claude`, or add an API key to ~/.exeat/secrets.env."},{"name":"codex","available":false},{"name":"ollama","available":false}],"policy":"/Users/me/.exeat/policies/claude.yaml","warnings":[]}
     """
 
     public static let setupProblems = """
-    {"ready":false,"backend":{"name":"apple","running":false,"detail":"Apple container is not running","fix":"container system start"},"firewall":{"applies":true,"state":"stale","detail":"the sandbox bridge is now bridge101, but the firewall protects bridge100. Run `sudo exeat setup-firewall`.","fix":"sudo exeat setup-firewall"},"keys":[],"agents":[{"name":"claude","description":"Claude Code CLI","image":"exeat-claude:local","available":true},{"name":"codex","available":false},{"name":"ollama","available":false}],"policy":"/Users/me/.exeat/policies/claude.yaml","warnings":["the sandbox bridge is now bridge101, but the firewall protects bridge100."]}
+    {"ready":false,"backend":{"name":"apple","running":false,"detail":"Apple container is not running","fix":"container system start"},"firewall":{"applies":true,"state":"stale","detail":"the sandbox bridge is now bridge101, but the firewall protects bridge100. Run `sudo exeat setup-firewall`.","fix":"sudo exeat setup-firewall"},"keys":[],"agents":[{"name":"claude","description":"Claude Code CLI","image":"exeat-claude:local","available":true,"auth":"none","auth_detail":"Claude: not signed in. Run `exeat login claude`, or add an API key to ~/.exeat/secrets.env."},{"name":"codex","available":false},{"name":"ollama","available":false}],"policy":"/Users/me/.exeat/policies/claude.yaml","warnings":["the sandbox bridge is now bridge101, but the firewall protects bridge100."]}
     """
 
     public static let sessionsRunning = """
@@ -58,7 +64,7 @@ public enum ExeatFixtures {
     public static let decisionsLive = """
     {"decisions":[
     {"ts":"2026-12-10T17:12:03.000Z","session":"ses_4821","sandbox":"sbx_7f3a","decision":"start","reason":"started claude in weather-app","command":"claude","channel":"session"},
-    {"ts":"2026-12-10T17:12:09.120Z","session":"ses_4821","sandbox":"sbx_7f3a","decision":"allow","host":"api.anthropic.com","method":"POST","path":"/v1/messages","reason":"credential injected","secret_injected":true,"channel":"proxy"},
+    {"ts":"2026-12-10T17:12:09.120Z","session":"ses_4821","sandbox":"sbx_7f3a","decision":"allow","host":"api.anthropic.com","method":"POST","path":"/v1/messages","reason":"credential injected","secret_injected":true,"credential":"claude-subscription","secret":"claude-subscription","channel":"proxy"},
     {"ts":"2026-12-10T17:14:30.400Z","session":"ses_4821","sandbox":"sbx_7f3a","decision":"allow","host":"registry.npmjs.org","method":"GET","path":"/undici","reason":"forwarded","channel":"proxy"},
     {"ts":"2026-12-10T17:19:51.000Z","session":"ses_4821","sandbox":"sbx_7f3a","decision":"deny","host":"pastebin.com","method":"CONNECT","reason":"pastebin.com is not on the allow list","channel":"proxy"},
     {"ts":"2026-12-10T17:21:02.000Z","session":"ses_4821","sandbox":"sbx_7f3a","decision":"deny","host":"telemetry.example.net","reason":"DNS lookup refused","channel":"dns"},
@@ -94,6 +100,8 @@ public enum ExeatFixtures {
     /// The screens the popover can be in, for previews and snapshots.
     public enum PreviewState: String, CaseIterable {
         case firstRun = "first-run"
+        /// First run with Claude not signed in: "Sign in with Claude".
+        case signedOut = "signed-out"
         case setupProblems = "setup-problems"
         case running
         case needsApproval = "needs-approval"
@@ -112,6 +120,12 @@ public enum ExeatFixtures {
         case .firstRun:
             return AppSnapshot(
                 connected: true, health: health, setup: ready,
+                stats: decode(statsEmpty, DaemonDecoding.stats)
+            )
+        case .signedOut:
+            return AppSnapshot(
+                connected: true, health: health,
+                setup: decode(setupSignedOut, DaemonDecoding.setup),
                 stats: decode(statsEmpty, DaemonDecoding.stats)
             )
         case .setupProblems:

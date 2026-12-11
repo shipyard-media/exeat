@@ -30,6 +30,10 @@ import SwiftUI
     )
 }
 
+#Preview("First run, Claude not signed in") {
+    PopoverPreview(.signedOut, form: StartRunForm(projectPath: "/Users/me/code/weather-app", agent: .claude, task: "Fix the failing tests"))
+}
+
 #Preview("Setup problems") {
     PopoverPreview(.setupProblems)
 }

@@ -306,7 +306,7 @@ final class AppModel: ObservableObject {
 
     func runFix(_ fix: SetupFix) {
         switch fix {
-        case .copy(let command):
+        case .copy(let command), .signIn(let command, _):
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(command, forType: .string)
         case .openApp(let name, _):

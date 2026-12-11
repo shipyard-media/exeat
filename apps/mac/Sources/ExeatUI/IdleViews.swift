@@ -322,6 +322,9 @@ struct SetupRowView: View {
                 if case .copy(let command) = row.fix {
                     CopyableCommand(command)
                 }
+                if case .signIn(let command, let alternativePath) = row.fix {
+                    SignInWithClaude(command: command, alternativePath: alternativePath, actions: actions)
+                }
             }
         }
         .accessibilityElement(children: .contain)
@@ -337,8 +340,46 @@ struct SetupRowView: View {
             Button(label) { actions.runFix(row.fix!) }
                 .controlSize(.small)
                 .help("Runs `\(display)`")
-        case .copy?, nil:
+        case .copy?, .signIn?, nil:
             EmptyView()
+        }
+    }
+}
+
+/// The default way to give Claude Code a credential: sign in with the
+/// Claude subscription. Running `exeat login claude` in Terminal opens the
+/// browser (`claude setup-token`) and keeps the token on this Mac; the
+/// button copies that command. An API key is the second choice.
+struct SignInWithClaude: View {
+    var command: String
+    var alternativePath: String
+    var actions: PopoverActions
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                actions.runFix(.signIn(command: command, alternativePath: alternativePath))
+                copied = true
+            } label: {
+                Label(copied ? "Copied. Paste it in Terminal" : "Sign in with Claude", systemImage: copied ? "checkmark" : "person.badge.key")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .help("Copies `\(command)`. Run it in Terminal: it opens your browser to sign in and stores the token on this Mac.")
+            .accessibilityHint("Copies the sign-in command to run in Terminal")
+            Text("Run this in Terminal. It opens your browser to sign in to Claude, then keeps the sign-in on this Mac. Agents only ever see a placeholder.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            CopyableCommand(command)
+            Button("or use an API key") {
+                actions.runFix(.openFile(path: alternativePath, label: "Open secrets file"))
+            }
+            .buttonStyle(.plain)
+            .font(.caption)
+            .foregroundStyle(ExeatTheme.accent)
+            .help("Opens \(alternativePath); add ANTHROPIC_API_KEY=... there")
         }
     }
 }

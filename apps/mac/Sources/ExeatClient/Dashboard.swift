@@ -161,21 +161,26 @@ public struct KeyCheck: Codable, Equatable, Identifiable {
     public var hosts: [String]
     public var configured: Bool
     public var inPolicy: Bool
+    /// `api-key` or `claude-subscription`.
+    public var kind: String
 
     enum CodingKeys: String, CodingKey {
-        case provider, env, secret, hosts, configured
+        case provider, env, secret, hosts, configured, kind
         case inPolicy = "in_policy"
     }
 
     public var id: String { env }
 
-    public init(provider: String, env: String, secret: String? = nil, hosts: [String] = [], configured: Bool, inPolicy: Bool) {
+    public var isClaudeSubscription: Bool { kind == "claude-subscription" }
+
+    public init(provider: String, env: String, secret: String? = nil, hosts: [String] = [], configured: Bool, inPolicy: Bool, kind: String = "api-key") {
         self.provider = provider
         self.env = env
         self.secret = secret
         self.hosts = hosts
         self.configured = configured
         self.inPolicy = inPolicy
+        self.kind = kind
     }
 
     public init(from decoder: Decoder) throws {
@@ -185,6 +190,7 @@ public struct KeyCheck: Codable, Equatable, Identifiable {
         secret = try c.decodeIfPresent(String.self, forKey: .secret)
         hosts = try c.decodeIfPresent([String].self, forKey: .hosts) ?? []
         configured = try c.decodeIfPresent(Bool.self, forKey: .configured) ?? false
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "api-key"
         inPolicy = try c.decodeIfPresent(Bool.self, forKey: .inPolicy) ?? false
     }
 }
@@ -196,16 +202,28 @@ public struct AgentOption: Codable, Equatable, Identifiable {
     public var available: Bool
     public var policy: String?
     public var fix: String?
+    /// How the agent signs in: `subscription`, `api-key`, `none`, or
+    /// `not-needed`; nil from an older daemon or for an agent not in the policy.
+    public var auth: String?
+    /// "Claude: signed in with your subscription".
+    public var authDetail: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name, description, image, available, policy, fix, auth
+        case authDetail = "auth_detail"
+    }
 
     public var id: String { name }
 
-    public init(name: String, description: String = "", image: String = "", available: Bool, policy: String? = nil, fix: String? = nil) {
+    public init(name: String, description: String = "", image: String = "", available: Bool, policy: String? = nil, fix: String? = nil, auth: String? = nil, authDetail: String? = nil) {
         self.name = name
         self.description = description
         self.image = image
         self.available = available
         self.policy = policy
         self.fix = fix
+        self.auth = auth
+        self.authDetail = authDetail
     }
 
     public init(from decoder: Decoder) throws {
@@ -216,6 +234,8 @@ public struct AgentOption: Codable, Equatable, Identifiable {
         available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? false
         policy = try c.decodeIfPresent(String.self, forKey: .policy)
         fix = try c.decodeIfPresent(String.self, forKey: .fix)
+        auth = try c.decodeIfPresent(String.self, forKey: .auth)
+        authDetail = try c.decodeIfPresent(String.self, forKey: .authDetail)
     }
 }
 
@@ -475,6 +495,9 @@ public struct StartRunForm: Equatable {
             if !RunCommand.isValidModel(trimmedModel) {
                 return "Model names use letters, digits, and . _ : / @ -"
             }
+        }
+        if agent == .claude, setup?.agent(.claude)?.auth == "none" {
+            return "Sign in with Claude first: run `exeat login claude` in Terminal (Setup below), or add an API key."
         }
         if let option = setup?.agent(agent), !option.available {
             if let fix = option.fix {
