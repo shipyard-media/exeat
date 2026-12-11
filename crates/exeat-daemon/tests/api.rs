@@ -1086,3 +1086,56 @@ fn local_runs_say_why_they_cannot_start() {
         .contains("nothing answers"));
     let _ = std::fs::remove_dir_all(&project);
 }
+
+#[test]
+fn grok_runs_with_its_key_placeholder_and_a_task() {
+    let backend = FakeBackend::new();
+    let harness = exeat_daemon::harness::start_with_backend(
+        include_str!("../../../policies/grok.yaml"),
+        "XAI_API_KEY=xai-fake-real-key-for-tests\n",
+        backend.clone(),
+    )
+    .expect("harness");
+    let project = temp_project("grok");
+    let reply = post(
+        harness.api,
+        "/v1/runs",
+        &serde_json::json!({"project": project, "agent": "grok", "prompt": "say hi"}).to_string(),
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert_eq!(
+        json_body(&reply)["command"],
+        format!("exeat run --project {} grok -p 'say hi'", project.display())
+    );
+    let specs = backend.specs.lock().unwrap();
+    assert_eq!(specs[0].image, "exeat-grok:local");
+    let tail: Vec<&str> = specs[0]
+        .command
+        .iter()
+        .rev()
+        .take(4)
+        .rev()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(tail, ["grok", "--no-auto-update", "-p", "say hi"]);
+    let key = specs[0]
+        .env
+        .iter()
+        .find(|(k, _)| k == "XAI_API_KEY")
+        .map(|(_, v)| v.clone());
+    assert!(key.is_some(), "the placeholder is there");
+    assert!(!format!("{:?}", specs[0].env).contains("xai-fake-real"));
+    drop(specs);
+    let setup = json_body(&get(harness.api, "/v1/setup"));
+    let grok = setup["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "grok")
+        .unwrap()
+        .clone();
+    assert_eq!(grok["available"], true);
+    assert_eq!(grok["auth"], "api-key");
+    assert!(!setup.to_string().contains("xai-fake-real"));
+    let _ = std::fs::remove_dir_all(&project);
+}

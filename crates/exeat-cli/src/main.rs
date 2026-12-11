@@ -98,7 +98,9 @@ fn print_usage() {
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
   {NAME} login claude [--stdin]
   {NAME} logout claude
-  {NAME} login codex
+  {NAME} login claude --api-key [--stdin]
+  {NAME} login codex [--stdin]
+  {NAME} login grok [--stdin]
   {NAME} --version
   {NAME} inbox
   {NAME} setup-firewall [--iface bridge100] [--print | --print-conf]
@@ -219,14 +221,27 @@ fn cmd_login(state: &std::path::Path, args: &[String]) -> Result<()> {
     let options = login::LoginOptions {
         stdin: args.iter().any(|arg| arg == "--stdin"),
     };
+    let api_key = args.iter().any(|arg| arg == "--api-key");
+    let running = daemon_running(state);
     match args.first().map(String::as_str) {
-        Some("claude") => login::login_claude(state, &options, daemon_running(state)),
+        Some("claude") if api_key => {
+            login::login_key(state, &login::ANTHROPIC_KEY, false, running).map(|_| ())
+        }
+        Some("claude") => login::login_claude(state, &options, running),
         Some("codex") => {
-            outln!("{}", login::CODEX_DECISION);
-            Ok(())
+            if !options.stdin {
+                eprintln!("{}\n", login::CODEX_DECISION);
+            }
+            login::login_key(state, &login::OPENAI_KEY, true, running).map(|_| ())
+        }
+        Some("grok") => {
+            if !options.stdin {
+                eprintln!("{}\n", login::GROK_DECISION);
+            }
+            login::login_key(state, &login::XAI_KEY, false, running).map(|_| ())
         }
         _ => Err(anyhow!(
-            "usage: {NAME} login claude [--stdin] | {NAME} login codex"
+            "usage: {NAME} login claude [--api-key] [--stdin] | {NAME} login codex [--stdin] | {NAME} login grok [--stdin]"
         )),
     }
 }

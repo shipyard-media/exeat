@@ -13,12 +13,16 @@ pub const CLAUDE_POLICY: &str = include_str!("../../../policies/claude.yaml");
 pub const CODEX_POLICY: &str = include_str!("../../../policies/codex.yaml");
 pub const DEFAULT_POLICY: &str = include_str!("../../../policies/default.yaml");
 pub const OLLAMA_POLICY: &str = include_str!("../../../policies/ollama.yaml");
+pub const GROK_POLICY: &str = include_str!("../../../policies/grok.yaml");
 
 const SECRETS_TEMPLATE: &str = "\
 # Real keys stay in this file. The sandbox only sees a placeholder.
 # One KEY=value per line. Keep the mode at 0600.
+# `exeat login claude` writes CLAUDE_CODE_OAUTH_TOKEN; `exeat login codex` and
+# `exeat login grok` write the API keys below. A local Ollama model needs none.
 # ANTHROPIC_API_KEY=
 # OPENAI_API_KEY=
+# XAI_API_KEY=
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -672,6 +676,7 @@ pub fn init_state(state: &Path) -> Result<Vec<String>> {
         OLLAMA_POLICY,
         &mut notes,
     )?;
+    write_missing(&state.join("policies/grok.yaml"), GROK_POLICY, &mut notes)?;
     let secrets = state.join("secrets.env");
     if secrets.exists() {
         notes.push(format!("kept {}", secrets.display()));

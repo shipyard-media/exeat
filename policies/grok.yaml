@@ -1,0 +1,66 @@
+# Policy for Grok Build (xAI's coding agent CLI). The real XAI_API_KEY stays
+# on the host. Inside the sandbox XAI_API_KEY holds a generated exeat
+# placeholder; the proxy swaps it for the real key only on requests to
+# api.x.ai, the API-key path (https://docs.grok.com/build/enterprise).
+#
+# V1 supports an API key only (`exeat login grok`). The signed-in hosts,
+# auth.x.ai (OAuth), cli-chat-proxy.grok.com (inference for signed-in
+# sessions) and code.grok.com, are deliberately not listed, so they are
+# denied. Install and update hosts (x.ai, storage.googleapis.com) are not
+# needed: the image is built ahead of time and runs with --no-auto-update.
+version: 1
+default: deny
+agents:
+  grok:
+    image: exeat-grok:local
+    command: ["grok", "--no-auto-update"]
+    # A task runs as: grok --no-auto-update -p "Fix the failing tests".
+    prompt_args: ["-p"]
+    secrets: ["xai"]
+    description: Grok Build CLI
+secrets:
+  - id: xai
+    kind: api-key
+    env: XAI_API_KEY
+    header: authorization
+    prefix: "Bearer "
+    hosts: ["api.x.ai"]
+hosts:
+  # Ollama on this Mac, for runs with a local model (`exeat run --ollama
+  # <tag> grok`). The proxy dials only 127.0.0.1:11434.
+  - host: 127.0.0.1
+    action: allow
+    upstream: ollama
+    description: Ollama on the host. Only port 11434 is dialed.
+  - host: api.x.ai
+    action: allow
+    secret: xai
+    methods: ["GET", "POST", "HEAD"]
+  - host: registry.npmjs.org
+    action: allow
+    methods: ["GET", "HEAD"]
+  - host: pypi.org
+    action: allow
+    methods: ["GET", "HEAD"]
+  - host: files.pythonhosted.org
+    action: allow
+    methods: ["GET", "HEAD"]
+  - host: github.com
+    action: allow
+    mitm: true
+    routes:
+      - suffix: /git-receive-pack
+        action: ask
+        label: git push
+  - host: "*.githubusercontent.com"
+    action: allow
+    methods: ["GET", "HEAD"]
+commands:
+  - argv0: git
+    args_prefix: ["push"]
+    action: ask
+    label: git push
+  - argv0: git
+    args_prefix: ["push", "--force"]
+    action: deny
+    label: git push --force

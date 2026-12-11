@@ -28,24 +28,74 @@ chatgpt.com's backend, not just model calls. Doing this safely needs a
 separate exeat-owned login, host-side refresh, and path-scoped injection;
 that is planned after V1.
 
-Use an API key: put OPENAI_API_KEY=... in ~/.exeat/secrets.env (mode 0600)
-and start the daemon with the Codex policy.";
+Use an OpenAI API key (OPENAI_API_KEY, from platform.openai.com). Paste it
+below to keep it in ~/.exeat/secrets.env (mode 0600), then start the daemon
+with the Codex policy.";
+
+/// Why Grok Build signs in with an API key only, for now.
+pub const GROK_DECISION: &str = "\
+Grok Build signs in to exeat with an xAI API key only, for now.
+
+`grok login` keeps an OIDC session from auth.x.ai that Grok refreshes itself.
+Keeping that refresh on this Mac, outside the sandbox, needs an exeat-owned
+login and host-side refresh; Grok's auth_provider_command hook is a promising
+route for later. Until then, create an API key at console.x.ai and paste it
+below. exeat keeps it in ~/.exeat/secrets.env (mode 0600); the sandbox sees a
+placeholder and the proxy adds the real key only on requests to api.x.ai.";
+
+/// An API key `exeat login` can store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyKind {
+    /// The variable in secrets.env.
+    pub env: &'static str,
+    /// "OpenAI API key".
+    pub what: &'static str,
+    /// What real keys start with; anything else is saved with a warning.
+    pub prefix: &'static str,
+}
+
+pub const OPENAI_KEY: KeyKind = KeyKind {
+    env: "OPENAI_API_KEY",
+    what: "OpenAI API key",
+    prefix: "sk-",
+};
+pub const XAI_KEY: KeyKind = KeyKind {
+    env: "XAI_API_KEY",
+    what: "xAI API key",
+    prefix: "xai-",
+};
+pub const ANTHROPIC_KEY: KeyKind = KeyKind {
+    env: "ANTHROPIC_API_KEY",
+    what: "Anthropic API key",
+    prefix: "sk-ant-api",
+};
 
 /// A pasted token, cleaned, with a warning when it does not look like one
 /// from `claude setup-token`. The error never contains the input.
 pub fn check_token(raw: &str) -> std::result::Result<(String, Option<String>), String> {
+    check_secret(
+        raw,
+        CLAUDE_TOKEN_PREFIX,
+        "the tokens `claude setup-token` prints",
+    )
+}
+
+/// A pasted secret, trimmed and on one line. A warning when it does not
+/// start with `prefix`. The error never contains the input.
+pub fn check_secret(
+    raw: &str,
+    prefix: &str,
+    like: &str,
+) -> std::result::Result<(String, Option<String>), String> {
     let token = raw.trim();
     if token.is_empty() {
-        return Err("no token was entered".into());
+        return Err("nothing was entered".into());
     }
     if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("the token has spaces or line breaks inside it; paste it as one line".into());
+        return Err("it has spaces or line breaks inside it; paste it as one line".into());
     }
-    let warning = (!token.starts_with(CLAUDE_TOKEN_PREFIX)).then(|| {
-        format!(
-            "this does not start with {CLAUDE_TOKEN_PREFIX}, like the tokens `claude setup-token` prints. Saved anyway."
-        )
-    });
+    let warning = (!token.starts_with(prefix))
+        .then(|| format!("this does not start with {prefix}, like {like}. Saved anyway."));
     Ok((token.to_string(), warning))
 }
 
@@ -115,8 +165,13 @@ pub fn write_private(path: &Path, text: &str) -> Result<()> {
 
 /// Store the Claude token in `secrets`.
 pub fn save_claude_token(secrets: &Path, token: &str) -> Result<()> {
+    save_secret(secrets, CLAUDE_TOKEN_ENV, token)
+}
+
+/// Set `key` in the secrets file, keeping everything else.
+pub fn save_secret(secrets: &Path, key: &str, value: &str) -> Result<()> {
     let text = fs::read_to_string(secrets).unwrap_or_default();
-    write_private(secrets, &upsert(&text, CLAUDE_TOKEN_ENV, token))
+    write_private(secrets, &upsert(&text, key, value))
 }
 
 /// Remove the Claude token from `secrets`. True when there was one.
@@ -243,6 +298,50 @@ then run `claude setup-token` in another terminal and paste the token here.
         );
     }
     Ok(())
+}
+
+fn restart_note(daemon_running: bool) {
+    if daemon_running {
+        println!(
+            "A daemon is running. Restart it so it picks this up: stop it and run `{NAME} daemon` again, or `launchctl kickstart -k gui/$(id -u)/com.exeat.daemon` if it runs as a launch agent."
+        );
+    }
+}
+
+/// Read and store an API key. With `optional`, an empty answer skips
+/// without an error (`exeat login codex` explains first, then offers).
+pub fn login_key(
+    state: &Path,
+    kind: &KeyKind,
+    optional: bool,
+    daemon_running: bool,
+) -> Result<bool> {
+    let secrets = state.join("secrets.env");
+    let prompt = if optional {
+        format!("Paste your {} (or press Return to skip): ", kind.what)
+    } else {
+        format!("Paste your {}: ", kind.what)
+    };
+    let line = read_secret_line(&prompt)?;
+    if optional && line.trim().is_empty() {
+        println!("Nothing saved.");
+        return Ok(false);
+    }
+    let like = format!("{} keys", kind.what.trim_end_matches(" API key"));
+    let (key, warning) = check_secret(&line, kind.prefix, &like).map_err(|err| anyhow!(err))?;
+    if let Some(warning) = warning {
+        eprintln!("{NAME}: warning: {warning}");
+    }
+    save_secret(&secrets, kind.env, &key)?;
+    drop(key);
+    println!(
+        "Saved your {} as {} in {}.",
+        kind.what,
+        kind.env,
+        secrets.display()
+    );
+    restart_note(daemon_running);
+    Ok(true)
 }
 
 /// `exeat logout claude`.
@@ -374,6 +473,57 @@ mod tests {
             0o600
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn api_keys_are_checked_and_stored_like_the_sign_in() {
+        assert_eq!(
+            check_secret(" xai-placeholder-key\n", XAI_KEY.prefix, "xAI keys").unwrap(),
+            ("xai-placeholder-key".to_string(), None)
+        );
+        let (_, warning) = check_secret("sk-placeholder", XAI_KEY.prefix, "xAI keys").unwrap();
+        assert!(warning.unwrap().contains("xai-"));
+        let err = check_secret("xai two parts", XAI_KEY.prefix, "xAI keys").unwrap_err();
+        assert!(!err.contains("xai two"));
+        let dir = std::env::temp_dir().join(format!(
+            "exeat-keys-{}-{}",
+            std::process::id(),
+            exeat_core::policy::random_token(4).unwrap()
+        ));
+        let secrets = dir.join("secrets.env");
+        save_secret(&secrets, CLAUDE_TOKEN_ENV, FAKE).unwrap();
+        save_secret(&secrets, XAI_KEY.env, "xai-placeholder-key").unwrap();
+        save_secret(&secrets, OPENAI_KEY.env, "sk-placeholder-openai").unwrap();
+        save_secret(&secrets, ANTHROPIC_KEY.env, "sk-ant-api03-placeholder").unwrap();
+        save_secret(&secrets, XAI_KEY.env, "xai-placeholder-key-2").unwrap();
+        let text = fs::read_to_string(&secrets).unwrap();
+        assert_eq!(
+            text,
+            format!("CLAUDE_CODE_OAUTH_TOKEN={FAKE}\nOPENAI_API_KEY=sk-placeholder-openai\nANTHROPIC_API_KEY=sk-ant-api03-placeholder\nXAI_API_KEY=xai-placeholder-key-2\n")
+        );
+        assert_eq!(
+            fs::metadata(&secrets).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            [OPENAI_KEY.env, XAI_KEY.env, ANTHROPIC_KEY.env],
+            ["OPENAI_API_KEY", "XAI_API_KEY", "ANTHROPIC_API_KEY"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_grok_decision_names_the_reasons() {
+        for needle in [
+            "API key",
+            "auth.x.ai",
+            "refresh",
+            "auth_provider_command",
+            "console.x.ai",
+            "api.x.ai",
+        ] {
+            assert!(GROK_DECISION.contains(needle), "{needle}");
+        }
     }
 
     #[test]

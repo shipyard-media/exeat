@@ -629,6 +629,50 @@ hosts:
     }
 
     #[test]
+    fn grok_gets_its_key_on_api_x_ai_and_nowhere_else() {
+        let policy = load_policy_str(include_str!("../../../policies/grok.yaml")).unwrap();
+        let session = Session::materialize(&policy, "ses_t").unwrap();
+        let key = session.placeholder("xai").unwrap().to_string();
+        assert_eq!(
+            policy.agent("grok").unwrap().effective_prompt_args("grok"),
+            vec!["-p"]
+        );
+        match ask(
+            &policy,
+            &session,
+            "api.x.ai",
+            &[("authorization", format!("Bearer {key}"))],
+        ) {
+            Decision::Allow { injections, .. } => {
+                assert_eq!(injections[0].secret_id, "xai");
+                assert_eq!(injections[0].prefix, "Bearer ");
+            }
+            other => panic!("{other:?}"),
+        }
+        // The signed-in hosts are not in V1's policy at all.
+        for host in [
+            "auth.x.ai",
+            "cli-chat-proxy.grok.com",
+            "code.grok.com",
+            "x.ai",
+        ] {
+            assert!(
+                matches!(ask(&policy, &session, host, &[]), Decision::Deny { .. }),
+                "{host}"
+            );
+        }
+        // The key placeholder in the wrong header, or without Bearer: refused.
+        assert!(matches!(
+            ask(&policy, &session, "api.x.ai", &[("x-api-key", key.clone())]),
+            Decision::Deny { .. }
+        ));
+        assert!(matches!(
+            ask(&policy, &session, "api.x.ai", &[("authorization", key)]),
+            Decision::Deny { .. }
+        ));
+    }
+
+    #[test]
     fn a_host_can_take_either_of_two_credentials() {
         let policy = load_policy_str(CLAUDE).unwrap();
         let session = Session::materialize(&policy, "ses_t").unwrap();

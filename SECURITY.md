@@ -53,6 +53,16 @@ Codex can sign in with a ChatGPT account, but exeat V1 does not offer that; Code
 
 The plan is to revisit after V1 with a separate exeat-owned Codex login, host-side refresh, and path-scoped injection. ChatGPT Enterprise "Codex access tokens" (`CODEX_ACCESS_TOKEN`) may be a cleaner route, but only for Enterprise.
 
+## Grok Build: API keys only, for now
+
+Grok Build (`grok`, https://docs.grok.com/build/overview) runs with an xAI API key in V1. `exeat login grok` stores it as `XAI_API_KEY` in `~/.exeat/secrets.env` (0600) without printing it; the sandbox gets a placeholder, and the proxy adds `Authorization: Bearer <key>` only on requests to `api.x.ai`, Grok's API-key path. `policies/grok.yaml` does not list the hosts a signed-in Grok uses: `auth.x.ai` (OAuth), `cli-chat-proxy.grok.com` (inference for signed-in sessions), and `code.grok.com`, so they are denied (https://docs.grok.com/build/enterprise#network-requirements). The image runs Grok with `--no-auto-update`, so it needs no install or update hosts.
+
+`grok login` is not supported yet. Its session is an OIDC token from `auth.x.ai` that Grok refreshes itself; keeping that refresh on the host, outside the sandbox, needs an exeat-owned login and host-side refresh. Grok's `auth_provider_command` hook (enterprise docs) is a promising route for later: the sandboxed Grok could get a placeholder from it while the proxy injects the real bearer only for `cli-chat-proxy.grok.com`.
+
+## Local models (Ollama)
+
+A run with a local model (`exeat run --ollama <tag>`) gets no credential at all: no placeholder for any key or sign-in. The sandbox reaches Ollama on the Mac only through the proxy, at `127.0.0.1:11434`; the proxy dials that one port and refuses every other address and port on the host. The shipped policies include this route. Prompts and code then go to the Ollama server on this Mac and nowhere else, unless the agent itself contacts a host the policy allows (package registries, GitHub). exeat does not pull models; `ollama pull` is your choice. Ollama itself is outside exeat's control: what it downloads and how it is configured are up to you.
+
 ## Git hooks and config
 
 The project folder is mounted writable at `/work`, and a coding agent has to be able to commit. Without more, it could also plant something that runs on your Mac the next time you use git there: a script in `.git/hooks`, or a `.git/config` key that runs a command (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.pager`, `core.editor`, `core.askPass`, `core.gitProxy`, `credential.helper`, `gpg.program`, `sequence.editor`, an `alias` starting with `!`, `filter.*.clean/smudge/process`, `diff.*.command/textconv`, `merge.*.driver`, `mergetool`/`difftool` commands, `remote.*.receivepack/uploadpack/vcs`, `include.path` / `includeIf.*.path`, `core.worktree`, `extensions.worktreeConfig`, `pager.*`, and a few more). exeat stops that in two layers.
