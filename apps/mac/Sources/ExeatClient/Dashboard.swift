@@ -497,7 +497,7 @@ public struct StartRunForm: Equatable {
             }
         }
         if agent == .claude, setup?.agent(.claude)?.auth == "none" {
-            return "Sign in with Claude first: run `exeat login claude` in Terminal (Setup below), or add an API key."
+            return "Sign in with Claude first (Setup below), or add an API key."
         }
         if let option = setup?.agent(agent), !option.available {
             if let fix = option.fix {

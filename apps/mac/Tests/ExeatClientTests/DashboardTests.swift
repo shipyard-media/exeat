@@ -300,6 +300,37 @@ final class FeedPhrasingTests: XCTestCase {
         XCTAssertEqual(decoded[0].warnings, ["w"])
     }
 
+    func testNoBackticksOrRepeatsInTheSignedOutState() {
+        let snapshot = ExeatFixtures.snapshot(.signedOut)
+        let rows = SetupChecklist.rows(snapshot.setup!)
+        for row in rows {
+            XCTAssertFalse(row.detail.contains("`"), row.detail)
+            XCTAssertFalse(row.title.contains("`"), row.title)
+        }
+        let claude = rows.first { $0.id == "claude" }!
+        XCTAssertEqual(claude.detail, "Opens your browser to sign in to Claude, then keeps the sign-in on this Mac, never in the sandbox.")
+        let keys = rows.first { $0.id == "keys" }!
+        XCTAssertEqual(keys.status, .neutral)
+        XCTAssertFalse(SetupChecklist.allClear(snapshot.setup!), "the sign-in is still missing")
+        let form = StartRunForm(projectPath: "/p", agent: .claude, task: "hi")
+        XCTAssertFalse(form.problem(setup: snapshot.setup)?.contains("`") ?? true)
+        XCTAssertEqual(WelcomeCopy.promises.map(\.text), [
+            "The agent reaches only the sites your policy lists.",
+            "Your sign-in and keys are added on the way out, never inside.",
+            "git push waits for your OK, with the commits in front of you.",
+        ])
+        // Nothing usable for Claude and no sign-in row (an older daemon):
+        // the keys row still warns.
+        let older = SetupReport(
+            ready: true,
+            backend: BackendCheck(name: "docker", running: true, detail: ""),
+            firewall: FirewallCheck(applies: false, state: "not_needed", detail: ""),
+            keys: [],
+            agents: [AgentOption(name: "claude", available: true)]
+        )
+        XCTAssertEqual(SetupChecklist.rows(older).last?.status, .warning)
+    }
+
     func testClaudeSignInRowAndFeed() {
         func report(_ auth: String?) -> SetupReport {
             SetupReport(
@@ -398,7 +429,8 @@ final class DisplayTextTests: XCTestCase {
         XCTAssertEqual(DisplayText.sentence("  pf is disabled"), "Pf is disabled")
         XCTAssertEqual(DisplayText.sentence("Already capitalized"), "Already capitalized")
         XCTAssertEqual(DisplayText.sentence("exeat: push denied"), "exeat: push denied")
-        XCTAssertEqual(DisplayText.sentence("`container system status` failed"), "`container system status` failed")
+        XCTAssertEqual(DisplayText.sentence("`container system status` failed"), "Container system status failed")
+        XCTAssertEqual(DisplayText.sentence("pf is disabled. Run `sudo exeat setup-firewall`."), "Pf is disabled. Run sudo exeat setup-firewall.")
         XCTAssertEqual(DisplayText.sentence(""), "")
         let snapshot = ExeatFixtures.snapshot(.setupProblems)
         XCTAssertEqual(snapshot.warnings, ["The sandbox bridge is now bridge101, but the firewall protects bridge100."])
@@ -635,8 +667,10 @@ final class StateTests: XCTestCase {
         XCTAssertEqual(bad[2].status, .problem)
         XCTAssertEqual(bad[2].fix, .signIn(command: "exeat login claude", alternativePath: "~/.exeat/secrets.env"))
         XCTAssertTrue(bad[2].detail.contains("never in the sandbox"))
-        XCTAssertEqual(bad[3].status, .warning)
-        XCTAssertEqual(bad[3].fix, .openFile(path: "~/.exeat/secrets.env", label: "Open secrets file"))
+        // Claude's sign-in row already says what to do: the keys row is a note.
+        XCTAssertEqual(bad[3].status, .neutral)
+        XCTAssertEqual(bad[3].detail, "No API keys. Optional if you sign in with Claude; a local Ollama model needs none.")
+        XCTAssertNil(bad[3].fix)
 
         let docker = SetupReport(
             ready: false,

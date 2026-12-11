@@ -9,18 +9,18 @@ public struct WelcomeView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("Run AI coding agents in a sandbox.")
+                Text(WelcomeCopy.headline)
                     .font(.system(size: 15, weight: .semibold))
-                Text("Your keys stay out. Risky actions wait for you.")
+                Text(WelcomeCopy.subhead)
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
             .accessibilityElement(children: .combine)
 
             VStack(alignment: .leading, spacing: 6) {
-                promise("network", "The agent reaches only the sites your policy lists.")
-                promise("key", "Real API keys are added on the way out, never inside.")
-                promise("hand.raised", "git push waits for your OK, with the commits in front of you.")
+                ForEach(WelcomeCopy.promises.indices, id: \.self) { index in
+                    promise(WelcomeCopy.promises[index].symbol, WelcomeCopy.promises[index].text)
+                }
             }
         }
         .card()
@@ -307,7 +307,7 @@ struct SetupRowView: View {
             Image(systemName: Theme.symbol(for: row.status))
                 .foregroundStyle(Theme.color(for: row.status))
                 .frame(width: 18)
-                .accessibilityLabel(row.status == .ok ? "OK" : (row.status == .warning ? "Warning" : "Problem"))
+                .accessibilityLabel(accessibilityStatus)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(row.title)
@@ -330,6 +330,15 @@ struct SetupRowView: View {
         .accessibilityElement(children: .contain)
     }
 
+    private var accessibilityStatus: String {
+        switch row.status {
+        case .ok: return "OK"
+        case .neutral: return "Note"
+        case .warning: return "Warning"
+        case .problem: return "Problem"
+        }
+    }
+
     @ViewBuilder
     private var fixButton: some View {
         switch row.fix {
@@ -339,7 +348,7 @@ struct SetupRowView: View {
         case .run(_, let label, let display)?:
             Button(label) { actions.runFix(row.fix!) }
                 .controlSize(.small)
-                .help("Runs `\(display)`")
+                .help("Runs: \(display)")
         case .copy?, .signIn?, nil:
             EmptyView()
         }
@@ -365,13 +374,11 @@ struct SignInWithClaude: View {
                 Label(copied ? "Copied. Paste it in Terminal" : "Sign in with Claude", systemImage: copied ? "checkmark" : "person.badge.key")
                     .frame(maxWidth: .infinity)
             }
+            // The row's primary action: the prominent, accent-filled style.
             .buttonStyle(.borderedProminent)
-            .help("Copies `\(command)`. Run it in Terminal: it opens your browser to sign in and stores the token on this Mac.")
+            .controlSize(.large)
+            .help("Copies the sign-in command. Run it in Terminal.")
             .accessibilityHint("Copies the sign-in command to run in Terminal")
-            Text("Run this in Terminal. It opens your browser to sign in to Claude, then keeps the sign-in on this Mac. Agents only ever see a placeholder.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
             CopyableCommand(command)
             Button("or use an API key") {
                 actions.runFix(.openFile(path: alternativePath, label: "Open secrets file"))

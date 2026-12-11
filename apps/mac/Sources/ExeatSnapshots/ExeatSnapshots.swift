@@ -127,6 +127,9 @@ struct ExeatSnapshots {
             // A fixed blue accent, so images do not depend on this Mac's
             // System Settings. The app itself uses the system accent.
             .tint(.blue)
+            // Draw controls as in a focused window. An offscreen window is
+            // never key, and AppKit draws prominent buttons there in gray.
+            .environment(\.controlActiveState, .key)
             .environment(\.colorScheme, dark ? .dark : .light)
     }
 

@@ -48,6 +48,7 @@ public enum Theme {
     static func color(for status: CheckStatus) -> Color {
         switch status {
         case .ok: return ExeatTheme.green
+        case .neutral: return .secondary
         case .warning: return .yellow
         case .problem: return ExeatTheme.red
         }
@@ -56,6 +57,7 @@ public enum Theme {
     static func symbol(for status: CheckStatus) -> String {
         switch status {
         case .ok: return "checkmark.circle.fill"
+        case .neutral: return "minus.circle"
         case .warning: return "exclamationmark.triangle.fill"
         case .problem: return "xmark.octagon.fill"
         }

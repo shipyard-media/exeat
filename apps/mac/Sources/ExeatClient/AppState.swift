@@ -124,6 +124,19 @@ public struct ProtectionTally: Equatable {
     }
 }
 
+// MARK: - First run
+
+public enum WelcomeCopy {
+    public static let headline = "Run AI coding agents in a sandbox."
+    public static let subhead = "Your keys stay out. Risky actions wait for you."
+    /// SF Symbol and text for the three promises under the headline.
+    public static let promises: [(symbol: String, text: String)] = [
+        ("network", "The agent reaches only the sites your policy lists."),
+        ("key", "Your sign-in and keys are added on the way out, never inside."),
+        ("hand.raised", "git push waits for your OK, with the commits in front of you."),
+    ]
+}
+
 // MARK: - Session notices
 
 public enum SessionNotice {
@@ -320,7 +333,8 @@ extension ApprovalTiming {
 // MARK: - Setup checklist
 
 public enum CheckStatus: String, Equatable {
-    case ok, warning, problem
+    /// `neutral`: nothing to fix, just so you know.
+    case ok, neutral, warning, problem
 }
 
 /// How a setup row offers its fix.
@@ -412,9 +426,14 @@ public enum SetupChecklist {
         let claudeSignedIn = report.agent(.claude)?.auth == "subscription"
         let keyDetail: String
         let keyStatus: CheckStatus
+        let claudeNeedsSignIn = claudeRow(report)?.status == .problem
         if configured.isEmpty && claudeSignedIn {
             keyDetail = "No API keys; Claude uses your sign-in. Codex needs OPENAI_API_KEY in \(secretsPath)."
             keyStatus = .ok
+        } else if configured.isEmpty && claudeNeedsSignIn {
+            // The sign-in row above is the thing to do; no second warning.
+            keyDetail = "No API keys. Optional if you sign in with Claude; a local Ollama model needs none."
+            keyStatus = .neutral
         } else if configured.isEmpty {
             keyDetail = "No provider keys. Add one to \(secretsPath); a local Ollama model needs none."
             keyStatus = .warning
@@ -429,7 +448,7 @@ public enum SetupChecklist {
             status: keyStatus,
             detail: keyDetail,
             symbolName: "key",
-            fix: keyStatus == .ok ? nil : .openFile(path: secretsPath, label: "Open secrets file")
+            fix: keyStatus == .warning ? .openFile(path: secretsPath, label: "Open secrets file") : nil
         ))
         return rows
     }
@@ -453,22 +472,22 @@ public enum SetupChecklist {
         case "api-key":
             return SetupRow(
                 id: "claude", title: title, status: .ok,
-                detail: "Claude: API key. `\(claudeLoginCommand)` uses your Claude subscription instead.",
+                detail: "Claude: API key. Sign in with Claude to use your subscription instead.",
                 symbolName: "person.badge.key"
             )
         default:
             return SetupRow(
                 id: "claude", title: title, status: .problem,
-                detail: "Sign in with your Claude subscription. `\(claudeLoginCommand)` opens your browser and stores the sign-in on this Mac, never in the sandbox.",
+                detail: "Opens your browser to sign in to Claude, then keeps the sign-in on this Mac, never in the sandbox.",
                 symbolName: "person.badge.key",
                 fix: .signIn(command: claudeLoginCommand, alternativePath: secretsPath)
             )
         }
     }
 
-    /// True when every row is fine.
+    /// True when every row is fine (a neutral note is fine).
     public static func allClear(_ report: SetupReport) -> Bool {
-        rows(report).allSatisfy { $0.status == .ok }
+        rows(report).allSatisfy { $0.status == .ok || $0.status == .neutral }
     }
 }
 
@@ -579,7 +598,9 @@ public enum DisplayText {
     /// The lowercase brand name and text starting with a symbol or a
     /// backtick are left alone.
     public static func sentence(_ text: String) -> String {
-        let trimmed = text.drop { $0.isWhitespace }
+        // Daemon text marks commands with backticks; the window shows plain text.
+        let plain = text.replacingOccurrences(of: "`", with: "")
+        let trimmed = plain.drop { $0.isWhitespace }
         guard let first = trimmed.first, first.isLowercase else { return String(trimmed) }
         if trimmed.hasPrefix("exeat") { return String(trimmed) }
         return first.uppercased() + trimmed.dropFirst()
