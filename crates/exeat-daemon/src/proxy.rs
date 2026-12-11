@@ -161,15 +161,16 @@ fn read_source_preamble(
         }
     }
     let text = String::from_utf8_lossy(&buf);
-    if let Some(ip) = text.strip_prefix("EXEAT1 ").and_then(preamble_ip) {
-        return (Some(ip), Vec::new());
+    // EXEAT1 <token> <role> <ip>. An empty token still starts with EXEAT1,
+    // and that line is never part of the HTTP request.
+    if text.starts_with("EXEAT1 ") || text.starts_with("EXEAT1\n") {
+        let ip = text
+            .split_whitespace()
+            .skip(1)
+            .find_map(|part| part.parse().ok());
+        return (ip, Vec::new());
     }
     (None, buf)
-}
-
-fn preamble_ip(rest: &str) -> Option<std::net::IpAddr> {
-    // EXEAT1 <token> <role> <ip>
-    rest.split_whitespace().nth(2)?.parse().ok()
 }
 
 fn handle_client<S: ProxyConn>(
