@@ -33,6 +33,26 @@ These are real gaps. They are not blocked by the current code.
 12. **Approval identity.** Approvals are accepted from any client that can connect to the host API. Binding it to localhost and a `0600` socket is the access control. Do not publish that port.
 13. **Docker Desktop gateway if the VM firewall helper fails.** An internal network has no default route, so a public IP is unreachable, but the bridge gateway address is on-link. The daemon closes that path with iptables inside the VM. If that helper cannot run (privileged containers disabled, or no `iptables` binary in the VM), the daemon still starts and logs the failure, and a connection to the gateway address may succeed. It does not reach the Mac's `127.0.0.1` or the approval API. Check with the `noproxy` curls in `docs/DOCKER_DESKTOP.md`. `host.docker.internal`, `gateway.docker.internal`, and `host.containers.internal` are pinned to `203.0.113.10` so Docker Desktop's `/etc/hosts` entries cannot name the host.
 
+## Claude sign-in (subscription token)
+
+`exeat login claude` stores the token that `claude setup-token` prints: an OAuth token (`sk-ant-oat…`) for your Claude Pro or Max subscription, valid for about a year. It is a bearer credential. Anyone who holds it can use your subscription with Claude Code through `api.anthropic.com` until it expires or you revoke it, so treat it like a password.
+
+- It lives on this Mac only, in `~/.exeat/secrets.env` as `CLAUDE_CODE_OAUTH_TOKEN`, written atomically with mode 0600 in the 0700 state directory. `exeat login` never prints it, and the audit log records only which kind of credential was used (`"credential":"claude-subscription"`) and the secret id.
+- It never enters the sandbox. The sandbox's `CLAUDE_CODE_OAUTH_TOKEN` holds a per-session placeholder. The proxy replaces `Authorization: Bearer <placeholder>` with the real token only on requests to `api.anthropic.com`, the one host the policy binds it to. A request without the placeholder gets nothing, a placeholder in any other header or sent to any other host is refused, and other headers (such as `anthropic-beta: oauth-2025-04-20`) pass through unchanged. The token refresh host (`platform.claude.com`) and `claude.ai` are not in the policy; a token from `claude setup-token` is not refreshed.
+- A run gets either the sign-in or the API key, never both: Claude Code prefers `ANTHROPIC_API_KEY` over `CLAUDE_CODE_OAUTH_TOKEN`, so the other one's placeholder is left out.
+- To revoke it: `exeat logout claude` removes it from this Mac (restart the daemon); the token itself stays valid until it expires unless you also sign out or revoke it in your Claude account settings on claude.ai.
+
+## Codex: API keys only, for now
+
+Codex can sign in with a ChatGPT account, but exeat V1 does not offer that; Codex uses an API key (`OPENAI_API_KEY`, also handed to Codex as `CODEX_API_KEY`). The reasons:
+
+- Codex keeps a ChatGPT login in `~/.codex/auth.json` (or the OS keyring) as an `id_token` and an `access_token` (both JWTs), a `refresh_token`, and an `account_id`. It sends `Authorization: Bearer <access_token>` and `chatgpt-account-id` to `https://chatgpt.com/backend-api/codex`, and refreshes itself against `https://auth.openai.com/oauth/token` when the access token is within five minutes of expiry or the last refresh is more than eight days old.
+- A placeholder `auth.json` would need a forged, unsigned JWT that Codex parses for expiry, plan, and account (an internal format that changes often), and the host would have to run the refresh itself against an undocumented endpoint with Codex's client id.
+- OpenAI refresh tokens are single-use, so if exeat refreshed a copy of your login, your own Codex on this Mac would be signed out ("refresh token was already used"). exeat would need its own, separate login.
+- That bearer reaches the whole `chatgpt.com` backend API, not only model calls, so injecting it would need path scoping on a host that also serves the ChatGPT web app.
+
+The plan is to revisit after V1 with a separate exeat-owned Codex login, host-side refresh, and path-scoped injection. ChatGPT Enterprise "Codex access tokens" (`CODEX_ACCESS_TOKEN`) may be a cleaner route, but only for Enterprise.
+
 ## Git hooks and config
 
 The project folder is mounted writable at `/work`, and a coding agent has to be able to commit. Without more, it could also plant something that runs on your Mac the next time you use git there: a script in `.git/hooks`, or a `.git/config` key that runs a command (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.pager`, `core.editor`, `core.askPass`, `core.gitProxy`, `credential.helper`, `gpg.program`, `sequence.editor`, an `alias` starting with `!`, `filter.*.clean/smudge/process`, `diff.*.command/textconv`, `merge.*.driver`, `mergetool`/`difftool` commands, `remote.*.receivepack/uploadpack/vcs`, `include.path` / `includeIf.*.path`, `core.worktree`, `extensions.worktreeConfig`, `pager.*`, and a few more). exeat stops that in two layers.

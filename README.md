@@ -11,10 +11,14 @@ On a Mac, Apple container is the default when `container system status` succeeds
 ```sh
 curl -fsSL https://exeat.dev/install.sh | sh
 exeat init
-# one line in ~/.exeat/secrets.env, for example ANTHROPIC_API_KEY=sk-...
+exeat login claude   # sign in with your Claude Pro/Max subscription (opens your browser)
 exeat doctor
 exeat daemon
 ```
+
+`exeat login claude` runs `claude setup-token` (install Claude Code on the Mac first: `npm install -g @anthropic-ai/claude-code`), which signs you in to Claude in the browser and prints a one-year token. Paste it when asked; it is not shown while you type. exeat keeps it in `~/.exeat/secrets.env` (mode 0600) as `CLAUDE_CODE_OAUTH_TOKEN`, and the agent in the sandbox only ever sees a placeholder: the proxy adds the real token on requests to `api.anthropic.com` and nowhere else. `exeat logout claude` removes it. Restart a running daemon after either.
+
+Using an API key instead: put `ANTHROPIC_API_KEY=sk-ant-...` in `~/.exeat/secrets.env`. With both, Claude uses your sign-in; `exeat run --auth anthropic claude` uses the key for one run. Claude Code's `--bare` mode does not read the sign-in, so do not pass `--bare` to an agent that should use it.
 
 In another terminal, from the project the agent may edit:
 
@@ -25,7 +29,7 @@ exeat run --project . claude
 
 `--project` mounts that folder writable at `/work`, the agent's working directory. Without it the agent works in an empty scratch folder. The Mac app's Start button does the same.
 
-Codex is the backup coder. Put `OPENAI_API_KEY` in the same secrets file, build `images/Dockerfile.codex` as `exeat-codex:local`, start the daemon with `exeat daemon --policy ~/.exeat/policies/codex.yaml`, and run `exeat run --project . codex exec 'your task'`. `exeat inbox` approves or denies the pending `git push`.
+Codex is the backup coder, and signs in with an API key only for now (`exeat login codex` says why; `SECURITY.md` has the detail). Put `OPENAI_API_KEY` in the same secrets file, build `images/Dockerfile.codex` as `exeat-codex:local`, start the daemon with `exeat daemon --policy ~/.exeat/policies/codex.yaml`, and run `exeat run --project . codex exec 'your task'`. `exeat inbox` approves or denies the pending `git push`.
 
 Inside the sandbox a key is only ever a placeholder. A policy secret names the host variable that holds the real key (`env: OPENAI_API_KEY`) and can hand the same placeholder to the agent under more names with `also_env`; `codex.yaml` uses `also_env: [CODEX_API_KEY]` because `codex exec` reads `CODEX_API_KEY`. The proxy swaps the placeholder for the real key only on requests to the hosts the secret lists. An `exeat init` from before this keeps your old `~/.exeat/policies/codex.yaml`; copy `policies/codex.yaml` over it, or add the `also_env` line, so Codex finds its key.
 
