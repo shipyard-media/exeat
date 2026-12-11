@@ -353,11 +353,12 @@ pub const CODEX_SETUP_SCRIPT: &str =
 /// Codex's home in the sandbox: the /tmp tmpfs, gone with the sandbox.
 pub const CODEX_HOME: &str = "/tmp/.codex";
 
-/// A Codex `config.toml` that points at one OpenAI-compatible server and
-/// asks for no API key. `tag` is already validated.
-pub fn codex_chat_config(tag: &str, port: u16) -> String {
+/// A Codex `config.toml` for a server that answered `/v1/responses`.
+/// `wire_api = "chat"` is rejected by current Codex. `tag` is already validated.
+/// Callers must refuse the run before this when the server has no Responses route.
+pub fn codex_responses_config(tag: &str, port: u16) -> String {
     format!(
-        "model_provider = \"exeat-local\"\nmodel = \"{tag}\"\n\n[model_providers.exeat-local]\nname = \"Local server\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nwire_api = \"chat\"\nrequires_openai_auth = false\n"
+        "model_provider = \"exeat-local\"\nmodel = \"{tag}\"\n\n[model_providers.exeat-local]\nname = \"Local server\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\n"
     )
 }
 
@@ -366,9 +367,9 @@ pub fn codex_chat_config(tag: &str, port: u16) -> String {
 /// from the request; `prompt` is the task (may be empty).
 ///
 /// Claude Code is an error unless the server speaks the Anthropic API
-/// (Ollama does). Codex gets `--local-provider ollama` or `lmstudio`. A
-/// generic OpenAI chat server (MLX, anything else) gets a Codex config with
-/// `wire_api = "chat"` and no key, because Codex has no third OSS provider.
+/// (Ollama does). Codex on Ollama or LM Studio's port 1234 uses
+/// `--local-provider`. Any other server gets a Responses-API config, and the
+/// daemon refuses the run first when `/v1/responses` is missing.
 pub fn plan_local_run(
     policy: &Policy,
     harness: &LocalHarness,
@@ -462,7 +463,7 @@ fn plan_codex(
     let port = endpoint.port;
     let origin = &endpoint.url;
     match endpoint.codex_provider() {
-        "chat" => {
+        "responses" => {
             command.extend([
                 "sh".to_string(),
                 "-c".to_string(),
@@ -472,7 +473,10 @@ fn plan_codex(
             command.extend(base.iter().cloned());
             command.extend(["-m".to_string(), tag.to_string()]);
             env.push(("CODEX_HOME".into(), CODEX_HOME.into()));
-            env.push(("EXEAT_CODEX_CONFIG".into(), codex_chat_config(tag, port)));
+            env.push((
+                "EXEAT_CODEX_CONFIG".into(),
+                codex_responses_config(tag, port),
+            ));
         }
         provider => {
             // `--oss` without a provider exits with
@@ -773,7 +777,8 @@ mod tests {
         assert!(mlx.command.contains(&CODEX_SETUP_SCRIPT.to_string()));
         assert!(!mlx.command.iter().any(|arg| arg == "--oss"));
         let chat = env(&mlx, "EXEAT_CODEX_CONFIG").unwrap();
-        assert!(chat.contains("wire_api = \"chat\""));
+        assert!(chat.contains("wire_api = \"responses\""));
+        assert!(!chat.contains("wire_api = \"chat\""));
         assert!(chat.contains("requires_openai_auth = false"));
         assert!(chat.contains("base_url = \"http://127.0.0.1:8080/v1\""));
         assert_eq!(env(&mlx, "CODEX_HOME").as_deref(), Some("/tmp/.codex"));

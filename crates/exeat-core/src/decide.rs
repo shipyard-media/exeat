@@ -124,6 +124,29 @@ pub fn rewrite_headers(
     Ok(out)
 }
 
+/// Paths the sandbox may use on the local model server. Everything else,
+/// including `/api/pull`, is a model download or a change and stays on the host.
+pub fn local_inference_path(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    if path.is_empty() {
+        return true;
+    }
+    const NAMED: &[&str] = &[
+        "/api/version",
+        "/api/tags",
+        "/api/show",
+        "/api/chat",
+        "/api/generate",
+    ];
+    if NAMED
+        .iter()
+        .any(|allowed| path == *allowed || path.starts_with(&format!("{allowed}/")))
+    {
+        return true;
+    }
+    path.starts_with("/api/embed") || path == "/v1" || path.starts_with("/v1/")
+}
+
 /// `ollama` is exactly 127.0.0.1:11434. `ollama://127.0.0.1:port` is that one port.
 fn ollama_endpoint(upstream: &str) -> Option<u16> {
     if upstream == "ollama" {
@@ -183,6 +206,17 @@ pub fn decide_network(policy: &Policy, session: &Session, req: &NetworkRequest<'
                     ollama_rejection(rule.upstream.as_deref(), req.destination_port)
                 {
                     return Decision::Deny { reason };
+                }
+                if ollama_endpoint(rule.upstream.as_deref().unwrap_or("")).is_some()
+                    && method != "CONNECT"
+                    && !local_inference_path(req.path)
+                {
+                    return Decision::Deny {
+                        reason: format!(
+                            "the sandbox may not use {} on the local model server; downloading or changing models stays on the host",
+                            req.path
+                        ),
+                    };
                 }
                 Decision::Allow {
                     mitm: rule.mitm,
@@ -873,6 +907,73 @@ hosts:
             },
         );
         assert!(matches!(other_host, Decision::Deny { .. }));
+    }
+
+    #[test]
+    fn the_sandbox_cannot_pull_or_change_a_local_model() {
+        let policy = load_policy_str(
+            r#"
+version: 1
+default: deny
+hosts:
+  - host: 127.0.0.1
+    action: allow
+    upstream: ollama
+"#,
+        )
+        .unwrap();
+        let session = Session::materialize(&policy, "ses").unwrap();
+        let empty = Vec::new();
+        let decide = |method: &str, path: &str| {
+            decide_network(
+                &policy,
+                &session,
+                &NetworkRequest {
+                    destination_host: "127.0.0.1",
+                    destination_port: 11434,
+                    method,
+                    path,
+                    host_header: None,
+                    headers: &empty,
+                },
+            )
+        };
+        for path in [
+            "/api/version",
+            "/api/tags",
+            "/api/show",
+            "/api/chat",
+            "/api/generate",
+            "/api/embed",
+            "/api/embeddings",
+            "/v1/models",
+            "/v1/chat/completions",
+            "/v1/responses",
+        ] {
+            assert!(
+                matches!(decide("POST", path), Decision::Allow { .. }),
+                "{path} should be allowed"
+            );
+        }
+        for path in [
+            "/api/pull",
+            "/api/push",
+            "/api/delete",
+            "/api/create",
+            "/api/copy",
+            "/api/blobs/sha256:abc",
+        ] {
+            let decision = decide("POST", path);
+            assert!(
+                matches!(decision, Decision::Deny { .. }),
+                "{path} should be denied: {decision:?}"
+            );
+            assert!(
+                decision.reason().contains("downloading or changing models"),
+                "{}",
+                decision.reason()
+            );
+        }
     }
 
     #[test]

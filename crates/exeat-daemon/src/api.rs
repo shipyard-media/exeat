@@ -919,6 +919,20 @@ fn launch(
                 }
             }
         }
+        if harness.name == "codex" && endpoint.kind != crate::localserver::ServerKind::Ollama {
+            match crate::localserver::supports_responses(endpoint.port) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err((400, crate::localserver::CODEX_NEEDS_RESPONSES.into()));
+                }
+                Err(err) => {
+                    return Err((
+                        503,
+                        format!("could not check /v1/responses on {} ({err})", endpoint.url),
+                    ));
+                }
+            }
+        }
         Some((harness, tag, endpoint))
     };
     // Which credential this run gets. An agent with `auth` alternatives

@@ -1144,11 +1144,17 @@ fn a_custom_server_is_one_port_and_claude_needs_anthropic() {
         for mut sock in listener.incoming().flatten() {
             let mut buf = [0u8; 2048];
             let _ = sock.read(&mut buf);
-            let body =
+            let request = String::from_utf8_lossy(&buf);
+            let models =
                 r#"{"data":[{"id":"mlx-community/Llama-3.2-3B-Instruct-4bit"},{"id":"mistral"}]}"#;
+            let (status, body) = if request.contains(" /v1/responses") {
+                (404, "nope")
+            } else {
+                (200, models)
+            };
             let _ = write!(
                 sock,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
         }
@@ -1168,7 +1174,7 @@ fn a_custom_server_is_one_port_and_claude_needs_anthropic() {
     assert_eq!(status["port"], port);
     assert_eq!(status["kind"], "openai");
     assert_eq!(status["claude_supported"], false);
-    assert_eq!(status["codex_provider"], "chat");
+    assert_eq!(status["codex_provider"], "responses");
     assert_eq!(status["running"], true);
 
     let project = temp_project("mlx");
@@ -1201,26 +1207,12 @@ fn a_custom_server_is_one_port_and_claude_needs_anthropic() {
         })
         .to_string(),
     );
-    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
-    let spec = backend.specs.lock().unwrap().last().cloned().unwrap();
-    let config = spec
-        .env
-        .iter()
-        .find(|(k, _)| k == "EXEAT_CODEX_CONFIG")
-        .map(|(_, v)| v.clone())
-        .unwrap_or_default();
-    assert!(config.contains("wire_api = \"chat\""), "{config}");
-    assert!(config.contains(&format!("127.0.0.1:{port}")), "{config}");
-    assert!(spec.env.iter().all(|(name, _)| name != "OPENAI_API_KEY"));
-    let warning = json_body(&reply)["warnings"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+    assert!(body(&reply).contains("Responses"), "{reply}");
+    assert!(body(&reply).contains("Grok Build"), "{reply}");
     assert!(
-        warning
-            .iter()
-            .any(|item| item.as_str().unwrap_or("").contains("tools")),
-        "mistral should warn: {warning:?}"
+        backend.specs.lock().unwrap().is_empty(),
+        "Codex must be refused before a container starts"
     );
 
     // The proxy allows that port and denies the others. Checked in proxy.rs.

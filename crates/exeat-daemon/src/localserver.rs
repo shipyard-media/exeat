@@ -84,15 +84,14 @@ impl LocalEndpoint {
         }
     }
 
-    /// Codex's `--local-provider` value, or `"chat"` when Codex has no
-    /// built-in provider for this server and needs a config.toml instead.
-    /// LM Studio's provider is hard-wired to port 1234, so any other port
-    /// uses the chat config too.
+    /// Codex's `--local-provider` value, or `"responses"` when Codex has no
+    /// built-in provider and the server must be checked for `/v1/responses`.
+    /// LM Studio's provider is hard-wired to port 1234.
     pub fn codex_provider(&self) -> &'static str {
         match self.kind {
             ServerKind::Ollama => "ollama",
             ServerKind::LmStudio if self.port == 1234 => "lmstudio",
-            ServerKind::LmStudio | ServerKind::Openai => "chat",
+            ServerKind::LmStudio | ServerKind::Openai => "responses",
         }
     }
 }
@@ -239,6 +238,16 @@ pub fn policy_with_local_port(policy: &Policy, port: u16) -> Policy {
     policy
 }
 
+/// A policy for a local-model run: the one loopback port, and no other host.
+/// GitHub and the rest of the agent's hosted allow-list are not copied.
+pub fn local_only_policy(policy: &Policy, port: u16) -> Policy {
+    let mut policy = policy_with_local_port(policy, port);
+    policy
+        .hosts
+        .retain(|host| host.host == "127.0.0.1" && is_local_upstream(host.upstream.as_deref()));
+    policy
+}
+
 pub fn is_local_upstream(upstream: Option<&str>) -> bool {
     match upstream {
         Some("ollama" | "local") => true,
@@ -247,15 +256,55 @@ pub fn is_local_upstream(upstream: Option<&str>) -> bool {
     }
 }
 
-/// The policy the proxy should decide with: the file, or that file with the
-/// configured local port substituted.
+/// The policy the proxy should decide with.
+///
+/// A saved server replaces the policy port. While a local-model sandbox is
+/// the active run, every host except that one port is dropped.
 pub fn effective_policy(ctx: &Shared) -> Policy {
     let state = ctx.local_server.lock().expect("local server").clone();
-    match state.current() {
-        Some(endpoint) => policy_with_local_port(&ctx.policy, endpoint.port),
+    let port = state
+        .current()
+        .map(|endpoint| endpoint.port)
+        .or_else(|| crate::ollama::policy_port(&ctx.policy));
+    let shifted = match port {
+        Some(port) => policy_with_local_port(&ctx.policy, port),
         None => ctx.policy.clone(),
+    };
+    if active_run_is_local(ctx) {
+        local_only_policy(&shifted, port.unwrap_or(crate::ollama::DEFAULT_PORT))
+    } else {
+        shifted
     }
 }
+
+fn active_run_is_local(ctx: &Shared) -> bool {
+    let Some(id) = ctx.sandbox_id() else {
+        return false;
+    };
+    ctx.sandboxes
+        .lock()
+        .expect("sandboxes")
+        .get(&id)
+        .is_some_and(|record| record.ollama && record.status == "running")
+}
+
+/// True when the server has a `/v1/responses` route. `404` means it does not.
+/// Any other HTTP status means the route exists (it may still reject the body).
+pub fn supports_responses(port: u16) -> Result<bool, String> {
+    for method in ["POST", "GET"] {
+        let body = (method == "POST").then_some("{}");
+        match http(port, method, "/v1/responses", body) {
+            Ok(_) => return Ok(true),
+            Err(err) if err.contains("answered 404") => continue,
+            Err(err) if err.contains("answered ") => return Ok(true),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(false)
+}
+
+pub const CODEX_NEEDS_RESPONSES: &str = "\
+Codex needs a server that speaks the OpenAI Responses API (/v1/responses). This one does not. Use Grok Build with MLX, or Claude Code with Ollama.";
 
 #[derive(Debug, Clone, Default)]
 pub struct LocalServerState {
@@ -586,14 +635,14 @@ mod tests {
         assert_eq!(local.port, 8080);
         assert_eq!(local.kind, ServerKind::Openai);
         assert_eq!(local.url, "http://127.0.0.1:8080");
-        assert_eq!(local.codex_provider(), "chat");
+        assert_eq!(local.codex_provider(), "responses");
 
         let studio = parse_server_url("http://127.0.0.1:1234/", None).unwrap();
         assert_eq!(studio.kind, ServerKind::LmStudio);
         assert_eq!(studio.codex_provider(), "lmstudio");
         // LM Studio on any other port is not the built-in provider.
         let moved = parse_server_url("http://127.0.0.1:1235", Some(ServerKind::LmStudio)).unwrap();
-        assert_eq!(moved.codex_provider(), "chat");
+        assert_eq!(moved.codex_provider(), "responses");
 
         for bad in [
             "https://127.0.0.1:11434",
@@ -708,5 +757,68 @@ mod tests {
         let closed = exeat_core::load_policy_str("version: 1\ndefault: deny\n").unwrap();
         let still = policy_with_local_port(&closed, 8080);
         assert!(still.hosts.is_empty());
+    }
+
+    #[test]
+    fn a_local_run_policy_allows_only_the_one_port() {
+        let policy = exeat_core::load_policy_str(
+            r#"
+version: 1
+default: deny
+hosts:
+  - host: 127.0.0.1
+    action: allow
+    upstream: ollama
+  - host: github.com
+    action: allow
+  - host: api.openai.com
+    action: allow
+"#,
+        )
+        .unwrap();
+        let local = local_only_policy(&policy, 8080);
+        assert_eq!(local.hosts.len(), 1);
+        assert_eq!(local.hosts[0].host, "127.0.0.1");
+        assert_eq!(
+            local.hosts[0].upstream.as_deref(),
+            Some("ollama://127.0.0.1:8080")
+        );
+        let session = exeat_core::Session::materialize(&local, "ses").unwrap();
+        let empty = Vec::new();
+        let allow = exeat_core::decide_network(
+            &local,
+            &session,
+            &exeat_core::NetworkRequest {
+                destination_host: "127.0.0.1",
+                destination_port: 8080,
+                method: "POST",
+                path: "/v1/chat/completions",
+                host_header: None,
+                headers: &empty,
+            },
+        );
+        assert!(matches!(allow, exeat_core::Decision::Allow { .. }));
+        for (host, port) in [
+            ("github.com", 443u16),
+            ("api.openai.com", 443),
+            ("127.0.0.1", 11434),
+        ] {
+            let decision = exeat_core::decide_network(
+                &local,
+                &session,
+                &exeat_core::NetworkRequest {
+                    destination_host: host,
+                    destination_port: port,
+                    method: "GET",
+                    path: "/openai/plugins.git/info/refs",
+                    host_header: None,
+                    headers: &empty,
+                },
+            );
+            assert!(
+                matches!(decision, exeat_core::Decision::Deny { .. }),
+                "{host}:{port} should be denied, got {decision:?}"
+            );
+        }
     }
 }
