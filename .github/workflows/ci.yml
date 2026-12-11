@@ -54,7 +54,8 @@ jobs:
 
   swift:
     name: swift
-    runs-on: ubuntu-latest
+    # ubuntu-latest is 26.04, which swift-actions/setup-swift does not support.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: swift-actions/setup-swift@v2

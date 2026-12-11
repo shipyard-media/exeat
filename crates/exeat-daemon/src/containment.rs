@@ -1235,12 +1235,14 @@ mod tests {
             !channel_hit.status.success(),
             "agent reached the host channel: {channel_err}"
         );
+        // "403" alone matches a port such as 40353. An answer is an HTTP
+        // status, or the old curl wording for a refused connection.
+        let channel_lower = channel_err.to_ascii_lowercase();
         assert!(
-            !channel_err
-                .to_ascii_lowercase()
-                .contains("connection refused")
+            !channel_lower.contains("connection refused")
                 && !channel_hit.stdout.starts_with(b"HTTP")
-                && !channel_err.contains("403"),
+                && !channel_lower.contains("http/1.")
+                && !channel_lower.contains("403 forbidden"),
             "agent got a response from the channel at {channel}: {channel_err}"
         );
 
