@@ -929,7 +929,8 @@ fn local_model_runs_get_their_harness_setup_and_no_credentials() {
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     let run = json_body(&reply);
     assert_eq!(run["agent"], "codex");
-    assert_eq!(run["model"], "llama3.2");
+    // The run reports the full name Ollama lists, which is what Codex gets.
+    assert_eq!(run["model"], "llama3.2:latest");
     assert_eq!(run["ollama"], true);
     assert!(run.get("credential").is_none());
     assert_eq!(
@@ -943,7 +944,7 @@ fn local_model_runs_get_their_harness_setup_and_no_credentials() {
     assert_eq!(spec.image, "exeat-codex:local");
     let joined = spec.command.join(" ");
     assert!(
-        joined.contains("codex --oss --local-provider ollama -m llama3.2 exec 'fix it'")
+        joined.contains("codex --oss --local-provider ollama -m llama3.2:latest exec 'fix it'")
             || spec.command.windows(8).any(|w| {
                 w.iter().map(String::as_str).collect::<Vec<_>>()
                     == [
@@ -952,7 +953,7 @@ fn local_model_runs_get_their_harness_setup_and_no_credentials() {
                         "--local-provider",
                         "ollama",
                         "-m",
-                        "llama3.2",
+                        "llama3.2:latest",
                         "exec",
                         "fix it",
                     ]
@@ -1029,7 +1030,7 @@ fn local_model_runs_get_their_harness_setup_and_no_credentials() {
     // The feed's start line and the endpoints.
     let decisions = body(&get(harness.api, "/v1/decisions?limit=50")).to_string();
     assert!(
-        decisions.contains("started codex with llama3.2 (local) in"),
+        decisions.contains("started codex with llama3.2:latest (local) in"),
         "{decisions}"
     );
     let ollama = json_body(&get(harness.api, "/v1/ollama"));

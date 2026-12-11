@@ -929,7 +929,9 @@ fn launch(
         if let Some(why) = crate::localserver::capability_error(harness.name, caps) {
             return Err((400, why));
         }
-        Some((harness, tag, endpoint))
+        // Codex compares the tag exactly with Ollama's list, so pass the full
+        // name (`llama3.2:latest`), or it tries to pull the model.
+        Some((harness, found.name.clone(), endpoint))
     };
     // Which credential this run gets. An agent with `auth` alternatives
     // gets exactly one; a run without an agent gets each agent's default.
