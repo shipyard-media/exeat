@@ -350,6 +350,8 @@ public enum SetupFix: Equatable {
     /// "Sign in with Claude": copy the login command to run in Terminal,
     /// with an API key file as the second choice.
     case signIn(command: String, alternativePath: String)
+    /// A button that opens a web page (`Download Ollama`).
+    case openURL(url: String, label: String)
 }
 
 public struct SetupRow: Equatable, Identifiable {
@@ -417,6 +419,8 @@ public enum SetupChecklist {
             ))
         }
 
+        rows.append(contentsOf: ollamaRows(report))
+
         if let claude = claudeRow(report) {
             rows.append(claude)
         }
@@ -426,11 +430,14 @@ public enum SetupChecklist {
         let claudeSignedIn = report.agent(.claude)?.auth == "subscription"
         let keyDetail: String
         let keyStatus: CheckStatus
-        let claudeNeedsSignIn = claudeRow(report)?.status == .problem
+        // The sign-in row is shown (as a problem, or as optional because a
+        // local model works): a missing key is not a second warning.
+        let claudeNeedsSignIn = claudeRow(report).map { $0.status != .ok } ?? false
+        let localUsable = report.ollama?.usable ?? false
         if configured.isEmpty && claudeSignedIn {
             keyDetail = "No API keys; Claude uses your sign-in. Codex needs OPENAI_API_KEY in \(secretsPath)."
             keyStatus = .ok
-        } else if configured.isEmpty && claudeNeedsSignIn {
+        } else if configured.isEmpty && (claudeNeedsSignIn || localUsable) {
             // The sign-in row above is the thing to do; no second warning.
             keyDetail = "No API keys. Optional if you sign in with Claude; a local Ollama model needs none."
             keyStatus = .neutral
@@ -476,13 +483,79 @@ public enum SetupChecklist {
                 symbolName: "person.badge.key"
             )
         default:
+            // With a local model that works, Claude is optional, not a problem.
+            let localUsable = report.ollama?.usable ?? false
             return SetupRow(
-                id: "claude", title: title, status: .problem,
-                detail: "Opens your browser to sign in to Claude, then keeps the sign-in on this Mac, never in the sandbox.",
+                id: "claude", title: title, status: localUsable ? .neutral : .problem,
+                detail: localUsable
+                    ? "Optional. Sign in to use Claude Code with Anthropic's models; local models need no sign-in."
+                    : "Opens your browser to sign in to Claude, then keeps the sign-in on this Mac, never in the sandbox.",
                 symbolName: "person.badge.key",
                 fix: .signIn(command: claudeLoginCommand, alternativePath: secretsPath)
             )
         }
+    }
+
+    public static let ollamaDownloadURL = "https://ollama.com/download"
+    public static let ollamaPullCommand = "ollama pull llama3.2"
+
+    /// Installed, running, models: each row only once the one before is fine.
+    /// Nil `ollama` (an older daemon) gives no rows.
+    public static func ollamaRows(_ report: SetupReport) -> [SetupRow] {
+        guard let ollama = report.ollama else { return [] }
+        var rows: [SetupRow] = []
+        if !ollama.installed {
+            rows.append(SetupRow(
+                id: "ollama-installed", title: "Ollama", status: .warning,
+                detail: "Not installed. Local models run through Ollama, free and on this Mac.",
+                symbolName: "desktopcomputer",
+                fix: .openURL(url: ollamaDownloadURL, label: "Download Ollama")
+            ))
+            return rows
+        }
+        rows.append(SetupRow(
+            id: "ollama-installed", title: "Ollama", status: .ok,
+            detail: ollama.version.map { "Installed, version \($0)" } ?? "Installed",
+            symbolName: "desktopcomputer"
+        ))
+        if !ollama.running {
+            rows.append(SetupRow(
+                id: "ollama-running", title: "Ollama server", status: .warning,
+                detail: "Not running. Open the Ollama app, or run ollama serve in Terminal.",
+                symbolName: "play.circle",
+                fix: .run(arguments: ["open", "-a", "Ollama"], label: "Open Ollama", display: "open -a Ollama")
+            ))
+            return rows
+        }
+        if !ollama.policyAllows {
+            rows.append(SetupRow(
+                id: "ollama-running", title: "Ollama server", status: .warning,
+                detail: "Running, but the daemon's policy does not route sandboxes to it.",
+                symbolName: "play.circle",
+                fix: .copy(command: "exeat daemon --policy ~/.exeat/policies/ollama.yaml")
+            ))
+            return rows
+        }
+        rows.append(SetupRow(
+            id: "ollama-running", title: "Ollama server", status: .ok,
+            detail: "Running on this Mac. Sandboxes reach it through the proxy, and nothing else on this Mac.",
+            symbolName: "play.circle"
+        ))
+        if ollama.models.isEmpty {
+            rows.append(SetupRow(
+                id: "ollama-models", title: "Models", status: .warning,
+                detail: "No models yet. Llama 3.2 is about 2 GB. Larger coding models, such as qwen3-coder:30b at about 19 GB, need a lot of memory. exeat never downloads one for you.",
+                symbolName: "shippingbox",
+                fix: .copy(command: ollamaPullCommand)
+            ))
+        } else {
+            rows.append(SetupRow(
+                id: "ollama-models", title: "Models", status: .ok,
+                detail: "\(Plural.count(ollama.models.count, "model")) available",
+                symbolName: "shippingbox"
+            ))
+        }
+        return rows
     }
 
     /// True when every row is fine (a neutral note is fine).

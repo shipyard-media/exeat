@@ -272,6 +272,8 @@ public struct SandboxSession: Codable, Equatable, Identifiable {
     public var lastLine: String?
     /// Notices from the daemon, such as a worktree `.git` it cannot mount.
     public var warnings: [String]?
+    /// The agent runs against a local Ollama model (`model` names it).
+    public var ollama: Bool?
 
     enum CodingKeys: String, CodingKey {
         case id, status, agent, started, project, model, backend
@@ -280,7 +282,7 @@ public struct SandboxSession: Codable, Equatable, Identifiable {
         case logPath = "log_path"
         case stopRequested = "stop_requested"
         case lastLine = "last_line"
-        case warnings
+        case warnings, ollama
     }
 
     public init(
@@ -296,7 +298,8 @@ public struct SandboxSession: Codable, Equatable, Identifiable {
         backend: String? = nil,
         stopRequested: Bool? = nil,
         lastLine: String? = nil,
-        warnings: [String]? = nil
+        warnings: [String]? = nil,
+        ollama: Bool? = nil
     ) {
         self.id = id
         self.containerId = containerId
@@ -311,7 +314,10 @@ public struct SandboxSession: Codable, Equatable, Identifiable {
         self.stopRequested = stopRequested
         self.lastLine = lastLine
         self.warnings = warnings
+        self.ollama = ollama
     }
+
+    public var isLocal: Bool { ollama ?? false }
 
     /// `lastLine` made safe to draw on one line, or nil.
     public var displayLastLine: String? {
@@ -337,7 +343,7 @@ public struct SandboxSession: Codable, Equatable, Identifiable {
         let named = agent.flatMap { $0.isEmpty ? nil : $0 }
         let base = named.map { AgentChoice(daemonName: $0)?.title ?? $0 } ?? "Sandbox"
         if let model, !model.isEmpty {
-            return "\(base) · \(model)"
+            return isLocal ? "\(base) · \(model) (local)" : "\(base) · \(model)"
         }
         return base
     }

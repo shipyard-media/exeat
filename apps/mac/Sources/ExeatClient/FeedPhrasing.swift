@@ -39,6 +39,8 @@ public struct FeedContext: Equatable {
     public var approvalsById: [String: Approval]
     /// Sandboxes started without an agent (`exeat run --image … -- cmd`).
     public var plainSandboxes: Set<String>
+    /// The Ollama model of each sandbox that runs a local model.
+    public var localModelBySandbox: [String: String] = [:]
 
     public init(
         agentBySandbox: [String: String] = [:],
@@ -70,6 +72,11 @@ public struct FeedContext: Equatable {
             approvalsById: Dictionary(approvals.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }),
             plainSandboxes: plain
         )
+        for session in sessions where session.isLocal {
+            if let model = session.model, !model.isEmpty {
+                localModelBySandbox[session.id] = model
+            }
+        }
     }
 }
 
@@ -188,7 +195,13 @@ public enum FeedPhrasing {
         switch (event.channel, event.decision) {
         case ("session", "start"):
             let folder = event.sandbox.flatMap { context.folderBySandbox[$0] }
-            text = folder.map { "Started \(whoInline) in \($0)" } ?? "Started \(whoInline)"
+            var subject = whoInline
+            if let model = event.sandbox.flatMap({ context.localModelBySandbox[$0] }) {
+                // "Started Codex with llama3.2 (local) in billing-api".
+                let title = AgentChoice(daemonName: whoInline)?.title ?? whoInline
+                subject = "\(title) with \(model) (local)"
+            }
+            text = folder.map { "Started \(subject) in \($0)" } ?? "Started \(subject)"
             symbol = "play.circle"
             tone = .session
         case ("session", _):

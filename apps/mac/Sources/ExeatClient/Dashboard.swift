@@ -247,8 +247,10 @@ public struct SetupReport: Codable, Equatable {
     public var agents: [AgentOption]
     public var policy: String?
     public var warnings: [String]
+    /// Ollama on this Mac; nil from an older daemon.
+    public var ollama: OllamaStatus?
 
-    public init(ready: Bool, backend: BackendCheck, firewall: FirewallCheck, keys: [KeyCheck], agents: [AgentOption], policy: String? = nil, warnings: [String] = []) {
+    public init(ready: Bool, backend: BackendCheck, firewall: FirewallCheck, keys: [KeyCheck], agents: [AgentOption], policy: String? = nil, warnings: [String] = [], ollama: OllamaStatus? = nil) {
         self.ready = ready
         self.backend = backend
         self.firewall = firewall
@@ -256,6 +258,7 @@ public struct SetupReport: Codable, Equatable {
         self.agents = agents
         self.policy = policy
         self.warnings = warnings
+        self.ollama = ollama
     }
 
     public init(from decoder: Decoder) throws {
@@ -267,6 +270,7 @@ public struct SetupReport: Codable, Equatable {
         agents = try c.decodeIfPresent([AgentOption].self, forKey: .agents) ?? []
         policy = try c.decodeIfPresent(String.self, forKey: .policy)
         warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
+        ollama = try c.decodeIfPresent(OllamaStatus.self, forKey: .ollama)
     }
 
     public func agent(_ choice: AgentChoice) -> AgentOption? {
@@ -282,12 +286,145 @@ public struct StartRunRequest: Codable, Equatable {
     public var model: String?
     /// The task. Sent as `prompt`; omitted when nil.
     public var prompt: String?
+    /// An Ollama model tag: run `agent` against the local model.
+    public var ollamaModel: String?
 
-    public init(project: String, agent: String, model: String? = nil, prompt: String? = nil) {
+    enum CodingKeys: String, CodingKey {
+        case project, agent, model, prompt
+        case ollamaModel = "ollama_model"
+    }
+
+    public init(project: String, agent: String, model: String? = nil, prompt: String? = nil, ollamaModel: String? = nil) {
         self.project = project
         self.agent = agent
         self.model = model
         self.prompt = prompt
+        self.ollamaModel = ollamaModel
+    }
+}
+
+// MARK: - GET /v1/ollama
+
+public struct OllamaModel: Codable, Equatable, Identifiable, Hashable {
+    public var name: String
+    public var size: Int64
+    public var parameterSize: String?
+    public var family: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name, size, family
+        case parameterSize = "parameter_size"
+    }
+
+    public var id: String { name }
+
+    public init(name: String, size: Int64 = 0, parameterSize: String? = nil, family: String? = nil) {
+        self.name = name
+        self.size = size
+        self.parameterSize = parameterSize
+        self.family = family
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        size = try c.decodeIfPresent(Int64.self, forKey: .size) ?? 0
+        parameterSize = try c.decodeIfPresent(String.self, forKey: .parameterSize)
+        family = try c.decodeIfPresent(String.self, forKey: .family)
+    }
+
+    /// `llama3.2:latest · 2.0 GB` for the model picker.
+    public var pickerLabel: String {
+        size > 0 ? "\(name) · \(OllamaModel.sizeText(size))" : name
+    }
+
+    /// `2.0 GB`, `850 MB`: decimal units, as Ollama prints them.
+    public static func sizeText(_ bytes: Int64) -> String {
+        let gb = Double(bytes) / 1_000_000_000
+        if gb >= 1 { return String(format: "%.1f GB", gb) }
+        return "\(Int((Double(bytes) / 1_000_000).rounded())) MB"
+    }
+}
+
+/// A coding agent that can run against a local model, and its image.
+public struct HarnessStatus: Codable, Equatable {
+    public var name: String
+    public var title: String
+    public var image: String
+    /// Nil when the daemon could not check (no engine).
+    public var imagePresent: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case name, title, image
+        case imagePresent = "image_present"
+    }
+
+    public init(name: String, title: String, image: String, imagePresent: Bool?) {
+        self.name = name
+        self.title = title
+        self.image = image
+        self.imagePresent = imagePresent
+    }
+}
+
+/// Ollama on this Mac, from `/v1/ollama` or the `ollama` part of `/v1/setup`.
+public struct OllamaStatus: Codable, Equatable {
+    public var installed: Bool
+    public var installPath: String?
+    public var running: Bool
+    public var version: String?
+    public var models: [OllamaModel]
+    public var endpoint: String
+    public var policyAllows: Bool
+    public var error: String?
+    /// Only in `/v1/setup`.
+    public var harnesses: [HarnessStatus]
+
+    enum CodingKeys: String, CodingKey {
+        case installed, running, version, models, endpoint, error, harnesses
+        case installPath = "install_path"
+        case policyAllows = "policy_allows"
+    }
+
+    public init(
+        installed: Bool, installPath: String? = nil, running: Bool, version: String? = nil,
+        models: [OllamaModel] = [], endpoint: String = "http://127.0.0.1:11434",
+        policyAllows: Bool = true, error: String? = nil, harnesses: [HarnessStatus] = []
+    ) {
+        self.installed = installed
+        self.installPath = installPath
+        self.running = running
+        self.version = version
+        self.models = models
+        self.endpoint = endpoint
+        self.policyAllows = policyAllows
+        self.error = error
+        self.harnesses = harnesses
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        installed = try c.decodeIfPresent(Bool.self, forKey: .installed) ?? false
+        installPath = try c.decodeIfPresent(String.self, forKey: .installPath)
+        running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        version = try c.decodeIfPresent(String.self, forKey: .version)
+        models = try c.decodeIfPresent([OllamaModel].self, forKey: .models) ?? []
+        endpoint = try c.decodeIfPresent(String.self, forKey: .endpoint) ?? "http://127.0.0.1:11434"
+        policyAllows = try c.decodeIfPresent(Bool.self, forKey: .policyAllows) ?? false
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        harnesses = try c.decodeIfPresent([HarnessStatus].self, forKey: .harnesses) ?? []
+    }
+
+    /// A local run can start: running, routed, with a model.
+    public var usable: Bool { running && policyAllows && !models.isEmpty }
+
+    public func harness(_ harness: LocalHarness) -> HarnessStatus? {
+        harnesses.first { $0.name == harness.daemonName }
+    }
+
+    /// Harnesses whose image is built, or not known to be missing.
+    public var readyHarnesses: [LocalHarness] {
+        LocalHarness.allCases.filter { harness($0)?.imagePresent != false }
     }
 }
 
@@ -309,8 +446,10 @@ public struct StartRunResponse: Codable, Equatable {
 
 // MARK: - Agent choice and the CLI command
 
+/// The agent tiles, in order: a local model first, then the hosted agents
+/// ("Also works with").
 public enum AgentChoice: String, CaseIterable, Identifiable, Equatable {
-    case claude, codex, ollama
+    case ollama, claude, codex, grok
 
     public var id: String { rawValue }
 
@@ -318,6 +457,7 @@ public enum AgentChoice: String, CaseIterable, Identifiable, Equatable {
         switch daemonName {
         case "claude", "claude-code": self = .claude
         case "codex", "codex-cli": self = .codex
+        case "grok": self = .grok
         case "ollama": self = .ollama
         default: return nil
         }
@@ -326,11 +466,18 @@ public enum AgentChoice: String, CaseIterable, Identifiable, Equatable {
     /// The agent profile name in the policy.
     public var daemonName: String { rawValue }
 
+    /// A model on this Mac, through Ollama.
+    public var isLocal: Bool { self == .ollama }
+
+    /// The hosted agents, shown under "Also works with".
+    public static let hosted: [AgentChoice] = [.claude, .codex, .grok]
+
     public var title: String {
         switch self {
         case .claude: return "Claude Code"
         case .codex: return "Codex"
-        case .ollama: return "Ollama"
+        case .grok: return "Grok Build"
+        case .ollama: return "Local model (Ollama)"
         }
     }
 
@@ -338,15 +485,17 @@ public enum AgentChoice: String, CaseIterable, Identifiable, Equatable {
         switch self {
         case .claude: return "Claude"
         case .codex: return "Codex"
+        case .grok: return "Grok"
         case .ollama: return "Local model"
         }
     }
 
     public var subtitle: String {
         switch self {
-        case .claude: return "Anthropic key stays on this Mac"
+        case .claude: return "Your Claude sign-in or key stays on this Mac"
         case .codex: return "OpenAI key stays on this Mac"
-        case .ollama: return "Runs against Ollama on this Mac; nothing leaves it"
+        case .grok: return "xAI key stays on this Mac"
+        case .ollama: return "Any model you run in Ollama; no account needed"
         }
     }
 
@@ -354,18 +503,20 @@ public enum AgentChoice: String, CaseIterable, Identifiable, Equatable {
         switch self {
         case .claude: return "sparkles"
         case .codex: return "chevron.left.forwardslash.chevron.right"
+        case .grok: return "bolt"
         case .ollama: return "desktopcomputer"
         }
     }
 
     public var needsModel: Bool { self == .ollama }
 
-    /// The tile and button name: `Claude`, `Codex`, `Ollama`.
+    /// The tile and button name.
     public var shortName: String {
         switch self {
         case .claude: return "Claude"
         case .codex: return "Codex"
-        case .ollama: return "Ollama"
+        case .grok: return "Grok"
+        case .ollama: return "Local model"
         }
     }
 
@@ -374,7 +525,8 @@ public enum AgentChoice: String, CaseIterable, Identifiable, Equatable {
         switch self {
         case .claude: return "Claude Code"
         case .codex: return "OpenAI CLI"
-        case .ollama: return "Local model"
+        case .grok: return "Grok Build"
+        case .ollama: return "Ollama, on this Mac"
         }
     }
 
@@ -383,16 +535,40 @@ public enum AgentChoice: String, CaseIterable, Identifiable, Equatable {
         switch self {
         case .claude: return "C"
         case .codex: return "X"
+        case .grok: return "G"
         case .ollama: return "O"
         }
     }
 
     /// Arguments before the task, as the shipped policies declare them:
-    /// `claude -p "task"`, `codex exec "task"`, `codex --oss exec "task"`.
+    /// `claude -p "task"`, `codex exec "task"`, `grok -p "task"`.
     public var promptArgs: [String] {
         switch self {
-        case .claude: return ["-p"]
+        case .claude, .grok: return ["-p"]
         case .codex, .ollama: return ["exec"]
+        }
+    }
+}
+
+/// The coding agent that drives a local model ("Run with").
+public enum LocalHarness: String, CaseIterable, Identifiable, Equatable {
+    case codex, claude, grok
+
+    public var id: String { rawValue }
+    public var daemonName: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .codex: return "Codex"
+        case .claude: return "Claude Code"
+        case .grok: return "Grok Build"
+        }
+    }
+
+    public var promptArgs: [String] {
+        switch self {
+        case .codex: return ["exec"]
+        case .claude, .grok: return ["-p"]
         }
     }
 }
@@ -408,21 +584,27 @@ public enum RunCommand {
         return "'" + word.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    /// `exeat run --project /path [--model m] agent [-p 'task']`, matching
-    /// what `POST /v1/runs` returns. `exeat run` passes everything after
-    /// the agent through to it.
-    public static func cli(project: String, agent: AgentChoice, model: String? = nil, task: String? = nil) -> String {
+    /// `exeat run [--ollama tag] --project /path agent [-p 'task']`,
+    /// matching what `POST /v1/runs` returns. For a local model, `model` is
+    /// the Ollama tag and `harness` the agent that drives it.
+    public static func cli(
+        project: String,
+        agent: AgentChoice,
+        model: String? = nil,
+        task: String? = nil,
+        harness: LocalHarness = .codex
+    ) -> String {
         var parts = ["exeat", "run"]
+        if agent.isLocal, let model, !model.isEmpty {
+            parts += ["--ollama", shellQuote(model)]
+        }
         if !project.isEmpty {
             parts += ["--project", shellQuote(project)]
         }
-        if let model, !model.isEmpty, agent.needsModel {
-            parts += ["--model", shellQuote(model)]
-        }
-        parts.append(shellQuote(agent.daemonName))
+        parts.append(shellQuote(agent.isLocal ? harness.daemonName : agent.daemonName))
         let trimmed = task?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !trimmed.isEmpty {
-            parts += agent.promptArgs.map(shellQuote)
+            parts += (agent.isLocal ? harness.promptArgs : agent.promptArgs).map(shellQuote)
             parts.append(shellQuote(trimmed))
         }
         return parts.joined(separator: " ")
@@ -447,16 +629,47 @@ public enum RunCommand {
 public struct StartRunForm: Equatable {
     public var projectPath: String
     public var agent: AgentChoice
+    /// The Ollama model tag, for a local model.
     public var model: String
     /// What the agent should do. The sandbox has no terminal, so every
     /// agent the app offers runs one task and exits.
     public var task: String
+    /// The agent that drives a local model.
+    public var harness: LocalHarness
+    /// The user picked a tile; defaults no longer move the selection.
+    public var agentChosen: Bool
 
-    public init(projectPath: String = "", agent: AgentChoice = .claude, model: String = "", task: String = "") {
+    public init(
+        projectPath: String = "",
+        agent: AgentChoice = .claude,
+        model: String = "",
+        task: String = "",
+        harness: LocalHarness = .codex,
+        agentChosen: Bool = false
+    ) {
         self.projectPath = projectPath
         self.agent = agent
         self.model = model
         self.task = task
+        self.harness = harness
+        self.agentChosen = agentChosen
+    }
+
+    /// Prefer a local model when Ollama has one, unless the user chose a
+    /// tile; fill in the first model; use a harness whose image is built.
+    public mutating func applyDefaults(setup: SetupReport?) {
+        guard let ollama = setup?.ollama else { return }
+        if !agentChosen && ollama.usable {
+            agent = .ollama
+        }
+        guard agent == .ollama else { return }
+        if model.isEmpty || !ollama.models.contains(where: { $0.name == model }) {
+            model = ollama.models.first?.name ?? model
+        }
+        let ready = ollama.readyHarnesses
+        if !ready.isEmpty && !ready.contains(harness) {
+            harness = ready[0]
+        }
     }
 
     public var trimmedTask: String {
@@ -488,9 +701,27 @@ public struct StartRunForm: Equatable {
         if trimmedTask.contains("\u{0}") {
             return "The task contains a NUL character."
         }
-        if agent.needsModel {
+        if agent.isLocal {
+            if let ollama = setup?.ollama {
+                if !ollama.installed {
+                    return "Install Ollama first (Setup below)."
+                }
+                if !ollama.running {
+                    return "Start Ollama first (Setup below)."
+                }
+                if !ollama.policyAllows {
+                    return "The running daemon does not route sandboxes to Ollama (Setup below)."
+                }
+                if ollama.models.isEmpty {
+                    return "Pull a model first: ollama pull llama3.2 (Setup below)."
+                }
+                if ollama.harness(harness)?.imagePresent == false {
+                    let image = ollama.harness(harness)?.image ?? ""
+                    return "Build the \(harness.title) image first (\(image))."
+                }
+            }
             if trimmedModel.isEmpty {
-                return "Enter the Ollama model name, such as llama3.1."
+                return "Pick a model."
             }
             if !RunCommand.isValidModel(trimmedModel) {
                 return "Model names use letters, digits, and . _ : / @ -"
@@ -510,15 +741,24 @@ public struct StartRunForm: Equatable {
 
     /// The primary button: `Start Claude in acme-web`, following the
     /// selected agent and folder.
+    /// `Start Claude in acme-web`; for a local model, `Start llama3.2 in acme-web`.
     public var startButtonTitle: String {
-        folderName.isEmpty ? "Start \(agent.shortName)" : "Start \(agent.shortName) in \(folderName)"
+        let who = agent.isLocal ? (trimmedModel.isEmpty ? "a local model" : trimmedModel) : agent.shortName
+        return folderName.isEmpty ? "Start \(who)" : "Start \(who) in \(folderName)"
     }
 
     public var request: StartRunRequest {
-        StartRunRequest(
+        if agent.isLocal {
+            return StartRunRequest(
+                project: projectPath,
+                agent: harness.daemonName,
+                prompt: trimmedTask.isEmpty ? nil : trimmedTask,
+                ollamaModel: trimmedModel
+            )
+        }
+        return StartRunRequest(
             project: projectPath,
             agent: agent.daemonName,
-            model: agent.needsModel ? trimmedModel : nil,
             prompt: trimmedTask.isEmpty ? nil : trimmedTask
         )
     }
@@ -527,8 +767,9 @@ public struct StartRunForm: Equatable {
         RunCommand.cli(
             project: projectPath.isEmpty ? "/path/to/project" : projectPath,
             agent: agent,
-            model: agent.needsModel ? (trimmedModel.isEmpty ? "MODEL" : trimmedModel) : nil,
-            task: trimmedTask.isEmpty ? "TASK" : trimmedTask
+            model: agent.isLocal ? (trimmedModel.isEmpty ? "MODEL" : trimmedModel) : nil,
+            task: trimmedTask.isEmpty ? "TASK" : trimmedTask,
+            harness: harness
         )
     }
 }
