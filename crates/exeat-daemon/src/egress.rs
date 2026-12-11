@@ -1,0 +1,945 @@
+//! Frontier-model egress on the daemon Unix socket.
+//!
+//! A trusted local client (skipperd) calls Anthropic, OpenAI, or xAI without
+//! holding the real keys. The upstream host comes from a fixed table. The
+//! placeholder the client sends is checked, stripped, and replaced with the
+//! real credential through the same secret store and [`rewrite_headers`] path
+//! the sandbox proxy uses, including a Claude OAuth token when that is the
+//! credential configured for `api.anthropic.com`.
+//!
+//! The `x-exeat-client` header is advisory: the socket is mode 0600, so only
+//! the same user can connect.
+//!
+//! TODO: optional per-client token file `~/.exeat/clients/<name>.token`.
+//! That would require a secret the client holds. Not implemented.
+
+use crate::httpx::{
+    self, encode_request, find_header_end, write_response, HttpRequest, HttpResponse,
+};
+use crate::state::Shared;
+use anyhow::{anyhow, Context, Result};
+use exeat_core::egress::{
+    self, check_caps, client_name, cost_micros_for, model_from_body, parse_route,
+    placeholder_header, upstream_host, usage_from_json, CapExceeded, ClientUsage, EgressCode,
+    EgressDecisionInput, SseUsageTap, TokenUse, UsageFile,
+};
+use exeat_core::{rewrite_headers, AuditEvent, PlannedInjection, SecretRule, NAME};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConnection, StreamOwned};
+use std::io::{Read, Write};
+use std::net::{IpAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const PASS_HEADERS: &[&str] = &[
+    "anthropic-version",
+    "anthropic-beta",
+    "content-type",
+    "accept",
+    "openai-beta",
+];
+
+/// Counters and the test-only upstream override. Production leaves
+/// `upstream_base` empty; a request cannot set it.
+pub struct Runtime {
+    pub upstream_base: Option<String>,
+    pub usage: UsageFile,
+    pub logs: Vec<String>,
+    pub path: PathBuf,
+}
+
+impl Runtime {
+    pub fn open(dir: &Path) -> Self {
+        let path = dir.join("egress-usage.json");
+        let usage = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        Self {
+            upstream_base: None,
+            usage,
+            logs: Vec::new(),
+            path,
+        }
+    }
+}
+
+/// Providers that have a real credential in the secret store, in a stable order.
+pub fn configured_providers(ctx: &Shared) -> Vec<&'static str> {
+    egress::KNOWN_PROVIDERS
+        .iter()
+        .copied()
+        .filter(|provider| upstream_secret(&ctx.policy, &ctx.secrets, provider).is_some())
+        .collect()
+}
+
+/// Test-only. Egress dials this loopback HTTP base instead of the provider.
+/// The request cannot set it, and the Host header sent upstream stays the
+/// provider host from the fixed table.
+pub fn set_upstream_for_tests(ctx: &Shared, base: &str) -> std::result::Result<(), String> {
+    let base = base.trim().trim_end_matches('/');
+    let rest = base
+        .strip_prefix("http://")
+        .ok_or("egress test upstream must be http://127.0.0.1:<port>")?;
+    if rest.contains('/') || rest.contains('@') || rest.contains('?') || rest.contains('#') {
+        return Err("egress test upstream must be only a loopback host and port".into());
+    }
+    let (host, port) = rest
+        .rsplit_once(':')
+        .ok_or("egress test upstream needs a port")?;
+    if host != "127.0.0.1" && host != "localhost" {
+        return Err("egress test upstream must be loopback".into());
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|_| "egress test upstream has a bad port")?;
+    if port == 0 {
+        return Err("egress test upstream has a bad port".into());
+    }
+    ctx.egress.lock().expect("egress").upstream_base = Some(format!("http://{host}:{port}"));
+    Ok(())
+}
+
+pub fn log_text(ctx: &Shared) -> String {
+    ctx.egress.lock().expect("egress").logs.join("\n")
+}
+
+pub fn handle(client: &mut impl Write, request: &HttpRequest, ctx: &Shared) {
+    let caller = client_name(request.header("x-exeat-client"));
+    match prepare(request, ctx, &caller) {
+        Ok(ready) => {
+            if let Err(err) = forward(client, ctx, &ready) {
+                if !err.started {
+                    let _ = write_response(client, &upstream_error(&err.host, &err.message));
+                }
+                audit(
+                    ctx,
+                    AuditFields {
+                        client: &ready.client,
+                        provider: Some(&ready.provider),
+                        path: Some(&ready.path),
+                        model: ready.model.as_deref(),
+                        status: 502,
+                        usage: err.usage,
+                        decision: "deny",
+                        code: Some("connect_failed"),
+                        reason: "egress upstream connect failed",
+                    },
+                );
+            }
+        }
+        Err(rejection) => {
+            audit(
+                ctx,
+                AuditFields {
+                    client: &caller,
+                    provider: rejection.provider.as_deref(),
+                    path: rejection.path.as_deref(),
+                    model: rejection.model.as_deref(),
+                    status: rejection.status,
+                    usage: TokenUse::default(),
+                    decision: rejection.decision,
+                    code: Some(&rejection.code),
+                    reason: &rejection.reason,
+                },
+            );
+            let _ = write_response(client, &rejection.response);
+        }
+    }
+}
+
+struct Rejection {
+    response: HttpResponse,
+    status: u16,
+    decision: &'static str,
+    code: String,
+    reason: String,
+    provider: Option<String>,
+    path: Option<String>,
+    model: Option<String>,
+}
+
+struct Ready {
+    client: String,
+    provider: String,
+    path: String,
+    model: Option<String>,
+    host: String,
+    payload: Vec<u8>,
+}
+
+struct ForwardErr {
+    started: bool,
+    host: String,
+    message: String,
+    usage: TokenUse,
+}
+
+fn prepare(
+    request: &HttpRequest,
+    ctx: &Shared,
+    caller: &str,
+) -> std::result::Result<Ready, Box<Rejection>> {
+    let route = parse_route(&request.target).map_err(|code| {
+        Box::new(reject(
+            code,
+            caller,
+            None,
+            None,
+            None,
+            code.message(caller, ""),
+        ))
+    })?;
+    let provider = route.provider.as_str();
+    let model = if request.method.eq_ignore_ascii_case("GET") && route.path == "v1/models" {
+        None
+    } else {
+        model_from_body(&request.body)
+    };
+    let credential_ok = credential_matches(provider, &request.headers);
+    let secret = upstream_secret(&ctx.policy, &ctx.secrets, provider);
+    let decision = egress::decide(
+        &ctx.policy,
+        &EgressDecisionInput {
+            provider,
+            path: &route.path,
+            method: &request.method,
+            client: caller,
+            model: model.as_deref(),
+            credential_ok,
+            has_upstream_key: secret.is_some(),
+        },
+    );
+    if let Err(code) = decision {
+        return Err(Box::new(reject(
+            code,
+            caller,
+            Some(provider),
+            Some(&route.path),
+            model.as_deref(),
+            code.message(caller, provider),
+        )));
+    }
+    let rule = ctx
+        .policy
+        .clients
+        .get(caller)
+        .expect("decide allowed the client");
+    let now = chrono::Utc::now();
+    let day = UsageFile::utc_day(now);
+    let used = ctx
+        .egress
+        .lock()
+        .expect("egress")
+        .usage
+        .client(&day, caller);
+    if let Err(cap) = check_caps(rule, &used, now) {
+        return Err(Box::new(cap_rejection(
+            caller,
+            provider,
+            &route.path,
+            model.as_deref(),
+            cap,
+        )));
+    }
+    let secret = secret.expect("decide required a key");
+    let headers = match injected_headers(request, secret, ctx, provider) {
+        Ok(headers) => headers,
+        Err(()) => {
+            return Err(Box::new(reject(
+                EgressCode::NoUpstreamKey,
+                caller,
+                Some(provider),
+                Some(&route.path),
+                model.as_deref(),
+                EgressCode::NoUpstreamKey.message(caller, provider),
+            )));
+        }
+    };
+    let host = upstream_host(provider).expect("known provider").to_string();
+    let path_and_query = if route.query.is_empty() {
+        format!("/{}", route.path)
+    } else {
+        format!("/{}?{}", route.path, route.query)
+    };
+    let payload = encode_request(&request.method, &path_and_query, &headers, &request.body);
+    Ok(Ready {
+        client: caller.to_string(),
+        provider: provider.to_string(),
+        path: route.path,
+        model,
+        host,
+        payload,
+    })
+}
+
+fn credential_matches(provider: &str, headers: &[(String, String)]) -> bool {
+    let Some((name, expected)) = placeholder_header(provider) else {
+        return false;
+    };
+    let mut found = false;
+    for (key, value) in headers {
+        if !key.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        if found || value != expected {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
+fn injected_headers(
+    request: &HttpRequest,
+    secret: &SecretRule,
+    ctx: &Shared,
+    provider: &str,
+) -> std::result::Result<Vec<(String, String)>, ()> {
+    let host = upstream_host(provider).ok_or(())?;
+    let mut headers: Vec<(String, String)> = request
+        .headers
+        .iter()
+        .filter(|(name, _)| {
+            PASS_HEADERS
+                .iter()
+                .any(|allowed| name.eq_ignore_ascii_case(allowed))
+        })
+        .cloned()
+        .collect();
+    headers.insert(0, ("host".into(), host.to_string()));
+    let plan = PlannedInjection {
+        secret_id: secret.id.clone(),
+        header: secret.header.clone(),
+        prefix: secret.prefix.clone(),
+    };
+    let lookup = |id: &str| ctx.secrets.get(id);
+    rewrite_headers(&headers, &[plan], &lookup).map_err(|_| ())
+}
+
+/// The credential the sandbox proxy would inject for this provider's host.
+/// A Claude subscription token wins over an Anthropic API key when both exist,
+/// matching `select_auth` for Claude.
+pub fn upstream_secret<'a>(
+    policy: &'a exeat_core::Policy,
+    secrets: &crate::secrets::SecretStore,
+    provider: &str,
+) -> Option<&'a SecretRule> {
+    let host = upstream_host(provider)?;
+    let matched: Vec<&SecretRule> = policy
+        .secrets
+        .iter()
+        .filter(|secret| {
+            secret
+                .hosts
+                .iter()
+                .any(|pattern| exeat_core::policy::host_matches(pattern, host))
+                && secrets.has(&secret.id)
+        })
+        .collect();
+    if provider == "anthropic" {
+        if let Some(oauth) = matched
+            .iter()
+            .copied()
+            .find(|secret| secret.credential_kind() == "claude-subscription")
+        {
+            return Some(oauth);
+        }
+    }
+    matched.into_iter().next()
+}
+
+fn reject(
+    code: EgressCode,
+    client: &str,
+    provider: Option<&str>,
+    path: Option<&str>,
+    model: Option<&str>,
+    reason: String,
+) -> Rejection {
+    let body = serde_json::json!({
+        "error": {
+            "type": "egress_denied",
+            "code": code.as_str(),
+            "message": code.message(client, provider.unwrap_or("")),
+        }
+    });
+    Rejection {
+        response: json_body(403, "Forbidden", &body.to_string(), &[]),
+        status: 403,
+        decision: "deny",
+        code: code.as_str().to_string(),
+        reason,
+        provider: provider.map(str::to_string),
+        path: path.map(str::to_string),
+        model: safe_model(model),
+    }
+}
+
+fn json_number(value: f64) -> serde_json::Value {
+    if value.is_finite() && value.fract() == 0.0 && value.abs() < (i64::MAX as f64) {
+        serde_json::json!(value as i64)
+    } else {
+        serde_json::json!(value)
+    }
+}
+
+fn cap_rejection(
+    _client: &str,
+    provider: &str,
+    path: &str,
+    model: Option<&str>,
+    cap: CapExceeded,
+) -> Rejection {
+    let retry = cap.retry_after.to_string();
+    let body = serde_json::json!({
+        "error": {
+            "type": "egress_cap_exceeded",
+            "code": cap.code.as_str(),
+            "limit": json_number(cap.limit),
+            "used": json_number(cap.used),
+            "resets_at": cap.resets_at,
+        }
+    });
+    Rejection {
+        response: json_body(
+            429,
+            "Too Many Requests",
+            &body.to_string(),
+            &[("Retry-After", retry.as_str())],
+        ),
+        status: 429,
+        decision: "cap",
+        code: cap.code.as_str().to_string(),
+        reason: "egress daily cap exceeded".into(),
+        provider: Some(provider.to_string()),
+        path: Some(path.to_string()),
+        model: safe_model(model),
+    }
+}
+
+fn upstream_error(host: &str, message: &str) -> HttpResponse {
+    let text = if message.is_empty() {
+        format!("could not connect to {host}")
+    } else {
+        message.to_string()
+    };
+    let body = serde_json::json!({
+        "error": {
+            "type": "egress_upstream",
+            "code": "connect_failed",
+            "message": text,
+        }
+    });
+    json_body(502, "Bad Gateway", &body.to_string(), &[])
+}
+
+fn json_body(status: u16, reason: &str, body: &str, extra: &[(&str, &str)]) -> HttpResponse {
+    let mut headers = vec![("content-type".into(), "application/json".into())];
+    for (name, value) in extra {
+        headers.push(((*name).into(), (*value).into()));
+    }
+    HttpResponse {
+        status,
+        reason: reason.into(),
+        headers,
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+fn forward(
+    client: &mut impl Write,
+    ctx: &Shared,
+    ready: &Ready,
+) -> std::result::Result<(), ForwardErr> {
+    let base = ctx.egress.lock().expect("egress").upstream_base.clone();
+    let mut upstream = match connect(&ready.host, base.as_deref()) {
+        Ok(stream) => stream,
+        Err(_) => {
+            return Err(ForwardErr {
+                started: false,
+                host: ready.host.clone(),
+                message: format!("could not connect to {}", ready.host),
+                usage: TokenUse::default(),
+            });
+        }
+    };
+    if upstream.write_all(&ready.payload).is_err() || upstream.flush().is_err() {
+        return Err(ForwardErr {
+            started: false,
+            host: ready.host.clone(),
+            message: format!("could not connect to {}", ready.host),
+            usage: TokenUse::default(),
+        });
+    }
+    match relay(&mut *upstream, client) {
+        Ok(outcome) => {
+            let cost = cost_micros_for(ready.model.as_deref(), outcome.usage);
+            remember(ctx, &ready.client, outcome.usage, cost);
+            audit(
+                ctx,
+                AuditFields {
+                    client: &ready.client,
+                    provider: Some(&ready.provider),
+                    path: Some(&ready.path),
+                    model: ready.model.as_deref(),
+                    status: outcome.status,
+                    usage: outcome.usage,
+                    decision: "allow",
+                    code: None,
+                    reason: "egress allow",
+                },
+            );
+            Ok(())
+        }
+        Err(err) => Err(ForwardErr {
+            started: err.started,
+            host: ready.host.clone(),
+            message: format!("could not connect to {}", ready.host),
+            usage: err.usage,
+        }),
+    }
+}
+
+struct RelayErr {
+    started: bool,
+    usage: TokenUse,
+}
+
+struct RelayOk {
+    status: u16,
+    usage: TokenUse,
+}
+
+fn relay(upstream: &mut dyn Io, client: &mut impl Write) -> std::result::Result<RelayOk, RelayErr> {
+    let mut buf = [0u8; 8192];
+    let mut pending = Vec::new();
+    let mut started = false;
+    let mut head: Option<Head> = None;
+    let mut decoder: Option<BodyDecoder> = None;
+    let mut tap = SseUsageTap::default();
+    let mut json_body = Vec::new();
+    let mut sse = false;
+
+    loop {
+        let n = match upstream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) if started => break,
+            Err(_) => {
+                return Err(RelayErr {
+                    started: false,
+                    usage: TokenUse::default(),
+                });
+            }
+        };
+        if client.write_all(&buf[..n]).is_err() || client.flush().is_err() {
+            // The local client left. Still count usage we have already seen.
+            break;
+        }
+        started = true;
+        if head.is_none() {
+            pending.extend_from_slice(&buf[..n]);
+            if let Some(end) = find_header_end(&pending) {
+                let parsed = Head::parse(&pending[..end]);
+                let prelude = pending[end..].to_vec();
+                sse = parsed.sse;
+                let mut body = BodyDecoder::new(parsed.framing);
+                feed(&mut body, &prelude, sse, &mut tap, &mut json_body);
+                decoder = Some(body);
+                head = Some(parsed);
+                pending.clear();
+            } else if pending.len() > 64 * 1024 {
+                return Err(RelayErr {
+                    started: true,
+                    usage: TokenUse::default(),
+                });
+            }
+        } else if let Some(body) = decoder.as_mut() {
+            feed(body, &buf[..n], sse, &mut tap, &mut json_body);
+        }
+    }
+
+    if !started {
+        return Err(RelayErr {
+            started: false,
+            usage: TokenUse::default(),
+        });
+    }
+    let status = head.as_ref().map(|head| head.status).unwrap_or(502);
+    let usage = if sse {
+        tap.finish();
+        tap.usage
+    } else {
+        usage_from_json(&String::from_utf8_lossy(&json_body))
+    };
+    Ok(RelayOk { status, usage })
+}
+
+fn feed(
+    body: &mut BodyDecoder,
+    bytes: &[u8],
+    sse: bool,
+    tap: &mut SseUsageTap,
+    json_body: &mut Vec<u8>,
+) {
+    let payload = body.push(bytes);
+    if sse {
+        tap.push(&payload);
+    } else if json_body.len() < httpx::MAX_BODY_BYTES {
+        let room = httpx::MAX_BODY_BYTES - json_body.len();
+        json_body.extend_from_slice(&payload[..payload.len().min(room)]);
+    }
+}
+
+struct Head {
+    status: u16,
+    sse: bool,
+    framing: Framing,
+}
+
+impl Head {
+    fn parse(head: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(head);
+        let mut lines = text.split("\r\n");
+        let status = lines
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(502);
+        let mut content_type = String::new();
+        let mut length = None;
+        let mut chunked = false;
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-type") {
+                content_type = value.to_ascii_lowercase();
+            } else if name.eq_ignore_ascii_case("content-length") {
+                length = value.parse().ok();
+            } else if name.eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+        let framing = if chunked {
+            Framing::Chunked
+        } else if let Some(length) = length {
+            Framing::Length(length)
+        } else {
+            Framing::Eof
+        };
+        Self {
+            status,
+            sse: content_type.contains("text/event-stream"),
+            framing,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Framing {
+    Length(u64),
+    Chunked,
+    Eof,
+}
+
+struct BodyDecoder {
+    framing: Framing,
+    pending: Vec<u8>,
+    seen: u64,
+    chunk_left: u64,
+    size_line: bool,
+    done: bool,
+}
+
+impl BodyDecoder {
+    fn new(framing: Framing) -> Self {
+        let size_line = matches!(framing, Framing::Chunked);
+        Self {
+            framing,
+            pending: Vec::new(),
+            seen: 0,
+            chunk_left: 0,
+            size_line,
+            done: false,
+        }
+    }
+
+    /// Decoded body bytes from this chunk of the raw response body.
+    fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if self.done {
+            return Vec::new();
+        }
+        match self.framing {
+            Framing::Eof => bytes.to_vec(),
+            Framing::Length(length) => {
+                let room = length.saturating_sub(self.seen) as usize;
+                let take = room.min(bytes.len());
+                self.seen += take as u64;
+                if self.seen >= length {
+                    self.done = true;
+                }
+                bytes[..take].to_vec()
+            }
+            Framing::Chunked => {
+                self.pending.extend_from_slice(bytes);
+                self.decode_chunks()
+            }
+        }
+    }
+
+    fn decode_chunks(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            if self.done {
+                break;
+            }
+            if self.size_line {
+                let Some(pos) = self.pending.iter().position(|b| *b == b'\n') else {
+                    break;
+                };
+                let line = self.pending.drain(..=pos).collect::<Vec<_>>();
+                let line = String::from_utf8_lossy(&line);
+                let hex = line.trim().split(';').next().unwrap_or("0");
+                let size = u64::from_str_radix(hex.trim(), 16).unwrap_or(0);
+                if size == 0 {
+                    self.done = true;
+                    break;
+                }
+                self.chunk_left = size;
+                self.size_line = false;
+            } else if self.chunk_left > 0 {
+                let take = (self.chunk_left as usize).min(self.pending.len());
+                if take == 0 {
+                    break;
+                }
+                out.extend_from_slice(&self.pending[..take]);
+                self.pending.drain(..take);
+                self.chunk_left -= take as u64;
+            } else {
+                // The CRLF that follows a chunk.
+                if self.pending.len() < 2 {
+                    break;
+                }
+                let drop_n = if self.pending[0] == b'\r' { 2 } else { 1 };
+                self.pending.drain(..drop_n);
+                self.size_line = true;
+            }
+        }
+        out
+    }
+}
+
+trait Io: Read + Write {}
+impl<T: Read + Write> Io for T {}
+
+fn connect(host: &str, base: Option<&str>) -> Result<Box<dyn Io>> {
+    if let Some(base) = base {
+        let addr = loopback_base(base)?;
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+            .with_context(|| format!("connect {addr}"))?;
+        let _ = stream.set_nodelay(true);
+        stream.set_read_timeout(Some(Duration::from_secs(180)))?;
+        return Ok(Box::new(stream));
+    }
+    let addr = crate::proxy::public_addr(host, 443)?;
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+        .with_context(|| format!("connect {host}"))?;
+    let _ = stream.set_nodelay(true);
+    stream.set_read_timeout(Some(Duration::from_secs(180)))?;
+    crate::ca::install_crypto();
+    let name = ServerName::try_from(host.to_string()).map_err(|_| anyhow!("bad server name"))?;
+    let conn = ClientConnection::new(crate::proxy::tls_client_config(), name)
+        .map_err(|err| anyhow!("tls: {err}"))?;
+    Ok(Box::new(StreamOwned::new(conn, stream)))
+}
+
+fn loopback_base(base: &str) -> Result<std::net::SocketAddr> {
+    let rest = base
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow!("egress upstream override is not http"))?;
+    let (host, port) = rest
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("egress upstream override needs a port"))?;
+    if host != "127.0.0.1" && host != "localhost" {
+        return Err(anyhow!("egress upstream override is not loopback"));
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|_| anyhow!("egress upstream override has a bad port"))?;
+    let ip: IpAddr = if host == "localhost" {
+        IpAddr::from([127, 0, 0, 1])
+    } else {
+        host.parse().map_err(|_| anyhow!("bad host"))?
+    };
+    Ok(std::net::SocketAddr::new(ip, port))
+}
+
+fn remember(ctx: &Shared, client: &str, usage: TokenUse, cost_micros: i64) {
+    let mut runtime = ctx.egress.lock().expect("egress");
+    let day = UsageFile::utc_day(chrono::Utc::now());
+    runtime.usage.add(&day, client, usage, cost_micros);
+    runtime.usage.prune(&day);
+    if let Err(err) = save_usage(&runtime.path, &runtime.usage) {
+        let line = format!("egress usage file could not be saved ({err})");
+        runtime.logs.push(line.clone());
+        eprintln!("{NAME}: {line}");
+    }
+}
+
+fn save_usage(path: &Path, usage: &UsageFile) -> Result<()> {
+    let text = serde_json::to_string(usage)?;
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut file = crate::auditlog::create_private(&tmp, true)?;
+        file.write_all(text.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+struct AuditFields<'a> {
+    client: &'a str,
+    provider: Option<&'a str>,
+    path: Option<&'a str>,
+    model: Option<&'a str>,
+    status: u16,
+    usage: TokenUse,
+    decision: &'a str,
+    code: Option<&'a str>,
+    reason: &'a str,
+}
+
+fn audit(ctx: &Shared, fields: AuditFields<'_>) {
+    let cost = cost_micros_for(fields.model, fields.usage);
+    let mut event = AuditEvent::new(&ctx.session.id, fields.decision, fields.reason, "egress");
+    event.kind = Some("egress".into());
+    event.client = Some(fields.client.to_string());
+    event.provider = fields.provider.map(str::to_string);
+    event.path = fields.path.map(str::to_string);
+    event.model = safe_model(fields.model);
+    event.status = Some(fields.status);
+    event.input_tokens = Some(fields.usage.input_tokens);
+    event.output_tokens = Some(fields.usage.output_tokens);
+    event.cost_usd_micros = Some(cost);
+    event.code = fields.code.map(str::to_string);
+    publish_safe(ctx, &event);
+    let provider = fields.provider.unwrap_or("-");
+    let path = fields.path.unwrap_or("-");
+    let line = format!(
+        "egress decision={} client={} provider={} path={} status={} in={} out={}",
+        fields.decision,
+        fields.client,
+        provider,
+        path,
+        fields.status,
+        fields.usage.input_tokens,
+        fields.usage.output_tokens
+    );
+    note(ctx, &line);
+}
+
+fn publish_safe(ctx: &Shared, event: &AuditEvent) {
+    let line = serde_json::to_string(event).unwrap_or_default();
+    if line_has_secret(ctx, &line) {
+        let mut suppressed = AuditEvent::new(
+            &ctx.session.id,
+            "deny",
+            "egress audit suppressed because it contained a secret",
+            "egress",
+        );
+        suppressed.kind = Some("egress".into());
+        ctx.publish_audit(&suppressed);
+        return;
+    }
+    ctx.publish_audit(event);
+}
+
+fn note(ctx: &Shared, line: &str) {
+    let line = scrub(ctx, line);
+    ctx.egress.lock().expect("egress").logs.push(line.clone());
+    eprintln!("{NAME}: {line}");
+}
+
+fn scrub(ctx: &Shared, line: &str) -> String {
+    exeat_core::redact(line, &secret_needles(ctx))
+}
+
+fn line_has_secret(ctx: &Shared, line: &str) -> bool {
+    secret_needles(ctx)
+        .iter()
+        .any(|needle| !needle.is_empty() && line.contains(needle))
+}
+
+fn secret_needles(ctx: &Shared) -> Vec<String> {
+    let mut needles = ctx.secrets.needles();
+    needles.push(egress::ANTHROPIC_PLACEHOLDER.into());
+    needles.push(egress::OPENAI_PLACEHOLDER.into());
+    needles.push(egress::XAI_PLACEHOLDER.into());
+    needles.push("Bearer exeat-egress-openai-placeholder".into());
+    needles.push("Bearer exeat-egress-xai-placeholder".into());
+    needles
+}
+
+fn safe_model(model: Option<&str>) -> Option<String> {
+    let model = model?.trim();
+    if model.is_empty()
+        || model.len() > 128
+        || !model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-' | '@'))
+    {
+        return None;
+    }
+    if model.contains("exeat-egress-") || model.contains("sk-") {
+        return None;
+    }
+    Some(model.to_string())
+}
+
+/// Today's counters, for `exeat egress status`.
+pub fn today_usage(dir: &Path) -> (String, Vec<(String, ClientUsage)>) {
+    let day = UsageFile::utc_day(chrono::Utc::now());
+    let path = dir.join("egress-usage.json");
+    let file = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<UsageFile>(&text).ok())
+        .unwrap_or_default();
+    let clients = file
+        .days
+        .get(&day)
+        .map(|clients| {
+            clients
+                .iter()
+                .map(|(name, usage)| (name.clone(), usage.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    (day, clients)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_sse_payload_is_decoded_without_the_framing() {
+        let raw = b"5\r\nhello\r\n0\r\n\r\n";
+        let mut decoder = BodyDecoder::new(Framing::Chunked);
+        let got = decoder.push(raw);
+        assert_eq!(got, b"hello");
+    }
+
+    #[test]
+    fn content_length_stops_at_the_body() {
+        let mut decoder = BodyDecoder::new(Framing::Length(5));
+        assert_eq!(decoder.push(b"helloEXTRA"), b"hello");
+        assert!(decoder.push(b"more").is_empty());
+    }
+}

@@ -36,7 +36,14 @@ pub fn api_tcp_loop(
                 // BSD accept() inherits O_NONBLOCK from the listener. Linux does not.
                 stream.set_nonblocking(false).ok();
                 let sandbox = ctx.sandbox_for_ip(&peer.ip().to_string());
-                spawn(stream, Arc::clone(&ctx), surface, backend.clone(), sandbox)
+                spawn(
+                    stream,
+                    Arc::clone(&ctx),
+                    surface,
+                    backend.clone(),
+                    sandbox,
+                    false,
+                )
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(40));
@@ -46,19 +53,29 @@ pub fn api_tcp_loop(
     }
 }
 
+/// `host_socket` is the daemon socket (`~/.exeat/exeat.sock`). Egress is
+/// served only there, not on the sandbox control socket.
 pub fn api_unix_loop(
     listener: UnixListener,
     ctx: Arc<Shared>,
     surface: Surface,
     backend: Option<Arc<dyn Backend>>,
     shutdown: Arc<AtomicBool>,
+    host_socket: bool,
 ) {
     listener.set_nonblocking(true).ok();
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
                 stream.set_nonblocking(false).ok();
-                spawn(stream, Arc::clone(&ctx), surface, backend.clone(), None)
+                spawn(
+                    stream,
+                    Arc::clone(&ctx),
+                    surface,
+                    backend.clone(),
+                    None,
+                    host_socket && surface == Surface::Host,
+                )
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(40));
@@ -74,19 +91,20 @@ fn spawn<S>(
     surface: Surface,
     backend: Option<Arc<dyn Backend>>,
     sandbox: Option<String>,
+    egress: bool,
 ) where
     S: Read + Write + Send + 'static,
 {
     thread::spawn(move || {
         crate::source::set(sandbox);
-        let _ = handle_stream(stream, ctx, surface, backend);
+        let _ = handle_stream(stream, ctx, surface, backend, egress);
         crate::source::set(None);
     });
 }
 
 pub(crate) fn drive_sandbox(stream: TcpStream, ctx: Arc<Shared>) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
-    let _ = handle_stream(stream, ctx, Surface::Sandbox, None);
+    let _ = handle_stream(stream, ctx, Surface::Sandbox, None, false);
 }
 
 fn handle_stream<S: Read + Write>(
@@ -94,12 +112,23 @@ fn handle_stream<S: Read + Write>(
     ctx: Arc<Shared>,
     surface: Surface,
     backend: Option<Arc<dyn Backend>>,
+    egress: bool,
 ) -> std::io::Result<()> {
-    let mut io = IoBuf::new(&mut stream);
-    let request = match io.read_request() {
-        Ok(request) => request,
-        Err(_) => return Ok(()),
+    let request = {
+        let mut io = IoBuf::new(&mut stream);
+        match io.read_request() {
+            Ok(request) => request,
+            Err(_) => return Ok(()),
+        }
     };
+    if is_egress_target(&request.target) {
+        if egress {
+            crate::egress::handle(&mut stream, &request, &ctx);
+        } else {
+            write_response(&mut stream, &text_response(404, "Not Found", "not found\n")).ok();
+        }
+        return Ok(());
+    }
     if request.method == "GET"
         && request.target.split('?').next() == Some("/v1/events")
         && surface == Surface::Host
@@ -109,6 +138,11 @@ fn handle_stream<S: Read + Write>(
     let response = route(&request, &ctx, surface, backend.as_ref());
     write_response(&mut stream, &response).ok();
     Ok(())
+}
+
+fn is_egress_target(target: &str) -> bool {
+    let path = target.split('?').next().unwrap_or(target);
+    path == "/v1/egress" || path.starts_with("/v1/egress/")
 }
 
 fn route(
@@ -196,6 +230,10 @@ fn health(ctx: &Shared) -> crate::httpx::HttpResponse {
             "net_mode": ctx.net_mode.lock().expect("mode").clone(),
             "backend": ctx.backend_name.lock().expect("backend").clone(),
             "warnings": ctx.warnings.lock().expect("warnings").clone(),
+            "capabilities": ["egress.v1"],
+            "egress": {
+                "providers": crate::egress::configured_providers(ctx),
+            },
         })
         .to_string(),
     )

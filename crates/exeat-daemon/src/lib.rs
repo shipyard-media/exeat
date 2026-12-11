@@ -20,6 +20,7 @@ pub mod broker;
 pub mod ca;
 pub mod containment;
 pub mod dns;
+pub mod egress;
 pub mod firewall;
 pub mod git;
 pub mod gitguard;

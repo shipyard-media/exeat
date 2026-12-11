@@ -673,8 +673,8 @@ fn exchange_tls(host: &str, port: u16, payload: &[u8]) -> Result<Vec<u8>> {
     let stream = TcpStream::connect_timeout(&public_addr(host, port)?, Duration::from_secs(10))?;
     install_crypto();
     let name = ServerName::try_from(host.to_string()).map_err(|_| anyhow!("bad server name"))?;
-    let conn =
-        ClientConnection::new(client_config(), name).map_err(|err| anyhow!("tls client: {err}"))?;
+    let conn = ClientConnection::new(tls_client_config(), name)
+        .map_err(|err| anyhow!("tls client: {err}"))?;
     let mut tls = StreamOwned::new(conn, stream);
     tls.write_all(payload)?;
     tls.flush()?;
@@ -686,7 +686,7 @@ fn connect_public(host: &str, port: u16) -> Result<TcpStream> {
         .map_err(Into::into)
 }
 
-fn public_addr(host: &str, port: u16) -> Result<SocketAddr> {
+pub(crate) fn public_addr(host: &str, port: u16) -> Result<SocketAddr> {
     let mut rejected = Vec::new();
     for addr in (host, port)
         .to_socket_addrs()
@@ -786,7 +786,7 @@ fn rid(prefix: &str) -> String {
     format!("{prefix}_{token}")
 }
 
-fn client_config() -> Arc<ClientConfig> {
+pub(crate) fn tls_client_config() -> Arc<ClientConfig> {
     CLIENT
         .get_or_init(|| {
             install_crypto();

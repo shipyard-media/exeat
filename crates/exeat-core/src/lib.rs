@@ -16,9 +16,11 @@ pub mod approval;
 pub mod audit;
 pub mod brand;
 pub mod decide;
+pub mod egress;
 pub mod error;
 pub mod guest;
 pub mod policy;
+pub mod pricing;
 pub mod redact;
 
 pub use approval::{Approval, ApprovalState, Inbox, InboxError, PushCommit, PushDetails};

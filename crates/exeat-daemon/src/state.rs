@@ -156,6 +156,8 @@ pub struct Shared {
     pub local_server: Mutex<crate::localserver::LocalServerState>,
     /// An `mlx_lm.server` process on the host, if exeat started one.
     pub mlx: crate::mlx::MlxHandle,
+    /// Frontier-model egress counters, log lines, and the test upstream.
+    pub egress: Mutex<crate::egress::Runtime>,
 }
 
 impl Shared {

@@ -1,0 +1,815 @@
+//! Frontier-model egress policy: which local client may call which provider,
+//! path, and model. The daemon applies this on its Unix socket only.
+//!
+//! The `x-exeat-client` header is advisory. The socket is mode 0600, so only
+//! the same user can connect.
+//!
+//! TODO: optional per-client token file `~/.exeat/clients/<name>.token`.
+//! A token would require a secret the client holds, instead of trusting the
+//! header. Not implemented.
+
+use crate::policy::{ClientRule, Policy};
+use crate::pricing::{self, format_usd};
+use chrono::{DateTime, NaiveTime, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const KNOWN_PROVIDERS: &[&str] = &["anthropic", "openai", "xai"];
+
+pub const ANTHROPIC_PLACEHOLDER: &str = "exeat-egress-anthropic-placeholder";
+pub const OPENAI_PLACEHOLDER: &str = "exeat-egress-openai-placeholder";
+pub const XAI_PLACEHOLDER: &str = "exeat-egress-xai-placeholder";
+
+/// Header name and exact value the local client must send.
+pub fn placeholder_header(provider: &str) -> Option<(&'static str, &'static str)> {
+    match provider {
+        "anthropic" => Some(("x-api-key", ANTHROPIC_PLACEHOLDER)),
+        "openai" => Some(("authorization", "Bearer exeat-egress-openai-placeholder")),
+        "xai" => Some(("authorization", "Bearer exeat-egress-xai-placeholder")),
+        _ => None,
+    }
+}
+
+/// Upstream origin. The request cannot choose this.
+pub fn upstream_origin(provider: &str) -> Option<&'static str> {
+    match provider {
+        "anthropic" => Some("https://api.anthropic.com"),
+        "openai" => Some("https://api.openai.com"),
+        "xai" => Some("https://api.x.ai"),
+        _ => None,
+    }
+}
+
+pub fn upstream_host(provider: &str) -> Option<&'static str> {
+    upstream_origin(provider).and_then(|origin| origin.strip_prefix("https://"))
+}
+
+fn allowed_paths(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "anthropic" => &["v1/messages", "v1/messages/count_tokens", "v1/models"],
+        "openai" => &["v1/chat/completions", "v1/responses", "v1/models"],
+        "xai" => &[
+            "v1/chat/completions",
+            "v1/responses",
+            "v1/messages",
+            "v1/models",
+        ],
+        _ => &[],
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressCode {
+    BadCredential,
+    UnknownProvider,
+    ClientNotAllowed,
+    ProviderNotAllowed,
+    ModelNotAllowed,
+    PathNotAllowed,
+    NoUpstreamKey,
+}
+
+impl EgressCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EgressCode::BadCredential => "bad_credential",
+            EgressCode::UnknownProvider => "unknown_provider",
+            EgressCode::ClientNotAllowed => "client_not_allowed",
+            EgressCode::ProviderNotAllowed => "provider_not_allowed",
+            EgressCode::ModelNotAllowed => "model_not_allowed",
+            EgressCode::PathNotAllowed => "path_not_allowed",
+            EgressCode::NoUpstreamKey => "no_upstream_key",
+        }
+    }
+
+    /// Human text. It never includes a credential, a header value, or the
+    /// raw model string (a caller could put a key there).
+    pub fn message(self, client: &str, provider: &str) -> String {
+        match self {
+            EgressCode::BadCredential => "egress credential did not match".into(),
+            EgressCode::UnknownProvider => "unknown egress provider".into(),
+            EgressCode::ClientNotAllowed => {
+                format!("client '{client}' is not allowed to use egress")
+            }
+            EgressCode::ProviderNotAllowed => {
+                format!("client '{client}' may not use this provider")
+            }
+            EgressCode::ModelNotAllowed => {
+                format!("model is not allowed for client '{client}'")
+            }
+            EgressCode::PathNotAllowed => "path is not allowed for this provider".into(),
+            EgressCode::NoUpstreamKey => {
+                format!("no upstream credential is configured for {provider}")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressRoute {
+    pub provider: String,
+    pub path: String,
+    pub query: String,
+}
+
+/// Split `/v1/egress/{provider}/{path}` and reject anything that could retarget
+/// the upstream host. `target` is the HTTP request target, including a query.
+pub fn parse_route(target: &str) -> Result<EgressRoute, EgressCode> {
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (target, ""),
+    };
+    if path.contains('#') || query.contains('#') {
+        return Err(EgressCode::PathNotAllowed);
+    }
+    let rest = path
+        .strip_prefix("/v1/egress/")
+        .ok_or(EgressCode::UnknownProvider)?;
+    if rest.is_empty() {
+        return Err(EgressCode::UnknownProvider);
+    }
+    let (provider, upstream) = match rest.split_once('/') {
+        Some((provider, upstream)) => (provider, upstream),
+        None => (rest, ""),
+    };
+    if !KNOWN_PROVIDERS.contains(&provider) {
+        return Err(EgressCode::UnknownProvider);
+    }
+    if !query_ok(query) || !path_ok(upstream) || !allowed_paths(provider).contains(&upstream) {
+        return Err(EgressCode::PathNotAllowed);
+    }
+    Ok(EgressRoute {
+        provider: provider.to_string(),
+        path: upstream.to_string(),
+        query: query.to_string(),
+    })
+}
+
+fn path_ok(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || path.contains("://")
+        || path.starts_with("//")
+        || path.contains('%')
+    {
+        return false;
+    }
+    path.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn query_ok(query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if query.contains("..")
+        || query.contains('\\')
+        || query.contains('\0')
+        || query.contains('\n')
+        || query.contains('\r')
+        || query.contains("://")
+    {
+        return false;
+    }
+    let lower = query.to_ascii_lowercase();
+    if lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+    {
+        return false;
+    }
+    query.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '=' | '&' | '%' | '~' | '+')
+    })
+}
+
+/// `GET` is only the model list. `POST` is every allowed path.
+pub fn method_allowed(method: &str, path: &str) -> bool {
+    if method.eq_ignore_ascii_case("GET") {
+        path == "v1/models"
+    } else {
+        method.eq_ignore_ascii_case("POST")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EgressDecisionInput<'a> {
+    pub provider: &'a str,
+    pub path: &'a str,
+    pub method: &'a str,
+    pub client: &'a str,
+    pub model: Option<&'a str>,
+    pub credential_ok: bool,
+    pub has_upstream_key: bool,
+}
+
+/// Policy checks after the route is known. Order is the order a caller hits
+/// each 403: credential, client, provider, model, then the real key.
+/// `GET .../v1/models` skips the model check.
+pub fn decide(policy: &Policy, input: &EgressDecisionInput<'_>) -> Result<(), EgressCode> {
+    if !KNOWN_PROVIDERS.contains(&input.provider) {
+        return Err(EgressCode::UnknownProvider);
+    }
+    if !method_allowed(input.method, input.path)
+        || !allowed_paths(input.provider).contains(&input.path)
+    {
+        return Err(EgressCode::PathNotAllowed);
+    }
+    if !input.credential_ok {
+        return Err(EgressCode::BadCredential);
+    }
+    let Some(rule) = policy.clients.get(input.client) else {
+        return Err(EgressCode::ClientNotAllowed);
+    };
+    if !rule.providers.iter().any(|name| name == input.provider) {
+        return Err(EgressCode::ProviderNotAllowed);
+    }
+    let models_get = input.method.eq_ignore_ascii_case("GET") && input.path == "v1/models";
+    if !models_get && !model_allowed(rule, input.model) {
+        return Err(EgressCode::ModelNotAllowed);
+    }
+    if !input.has_upstream_key {
+        return Err(EgressCode::NoUpstreamKey);
+    }
+    Ok(())
+}
+
+fn model_allowed(rule: &ClientRule, model: Option<&str>) -> bool {
+    let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return false;
+    };
+    rule.models.iter().any(|pattern| glob_match(pattern, model))
+}
+
+/// `*` is any run of characters, `?` is one character. No character classes.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let pat = pattern.as_bytes();
+    let text = text.as_bytes();
+    let mut pi = 0;
+    let mut ti = 0;
+    let mut star_p: Option<usize> = None;
+    let mut star_t = 0;
+    while ti < text.len() {
+        if pi < pat.len() && (pat[pi] == b'?' || pat[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(saved) = star_p {
+            star_t += 1;
+            ti = star_t;
+            pi = saved + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+/// Header value is a safe client name, or `unknown` when the header is missing
+/// or not a single token. The missing-header case is `unknown`, as specified.
+pub fn client_name(header: Option<&str>) -> String {
+    let Some(value) = header.map(str::trim).filter(|v| !v.is_empty()) else {
+        return "unknown".into();
+    };
+    if value.len() <= 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+    {
+        value.to_string()
+    } else {
+        "unknown".into()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUse {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+impl TokenUse {
+    pub fn total(self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+}
+
+/// Pull token counts out of a non-streaming JSON body. Cache creation and
+/// cache read tokens are added to input so they count against the cap.
+pub fn usage_from_json(body: &str) -> TokenUse {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return TokenUse::default();
+    };
+    let mut use_ = TokenUse::default();
+    apply_value(&value, &mut use_);
+    use_
+}
+
+fn apply_value(value: &serde_json::Value, use_: &mut TokenUse) {
+    let Some(object) = value.as_object() else {
+        return;
+    };
+    if let Some(usage) = object.get("usage") {
+        apply_usage(usage, use_);
+    }
+    if let Some(message) = object.get("message") {
+        if let Some(usage) = message.get("usage") {
+            apply_usage(usage, use_);
+        }
+    }
+    if let Some(response) = object.get("response") {
+        if let Some(usage) = response.get("usage") {
+            apply_usage(usage, use_);
+        }
+    }
+}
+
+fn apply_usage(usage: &serde_json::Value, use_: &mut TokenUse) {
+    let Some(object) = usage.as_object() else {
+        return;
+    };
+    if let Some(input) = json_u64(object.get("input_tokens")) {
+        let cache = json_u64(object.get("cache_creation_input_tokens")).unwrap_or(0)
+            + json_u64(object.get("cache_read_input_tokens")).unwrap_or(0);
+        use_.input_tokens = input.saturating_add(cache);
+    } else if let Some(input) = json_u64(object.get("prompt_tokens")) {
+        use_.input_tokens = input;
+    }
+    if let Some(output) = json_u64(object.get("output_tokens")) {
+        use_.output_tokens = output;
+    } else if let Some(output) = json_u64(object.get("completion_tokens")) {
+        use_.output_tokens = output;
+    }
+}
+
+fn json_u64(value: Option<&serde_json::Value>) -> Option<u64> {
+    value.and_then(|v| v.as_u64())
+}
+
+/// Side tap over an SSE body. Bytes are not modified; the caller forwards
+/// them as they arrived. Incomplete events stay in a bounded buffer.
+#[derive(Debug, Default)]
+pub struct SseUsageTap {
+    pending: String,
+    pub usage: TokenUse,
+}
+
+impl SseUsageTap {
+    pub fn push(&mut self, bytes: &[u8]) {
+        let text = String::from_utf8_lossy(bytes);
+        self.pending.push_str(&text);
+        if self.pending.len() > 1024 * 1024 {
+            // A single event this large is not a usage record we can trust.
+            // Drop the head and keep looking.
+            let keep = self.pending.len() - 64 * 1024;
+            self.pending.drain(..keep);
+        }
+        loop {
+            let split = self
+                .pending
+                .find("\n\n")
+                .map(|idx| idx + 2)
+                .or_else(|| self.pending.find("\r\n\r\n").map(|idx| idx + 4));
+            let Some(end) = split else {
+                break;
+            };
+            let event = self.pending[..end].to_string();
+            self.pending.drain(..end);
+            self.consume_event(&event);
+        }
+    }
+
+    pub fn finish(&mut self) {
+        if !self.pending.is_empty() {
+            let event = std::mem::take(&mut self.pending);
+            self.consume_event(&event);
+        }
+    }
+
+    fn consume_event(&mut self, event: &str) {
+        for line in event.split(['\n', '\r']) {
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(data) {
+                apply_value(&value, &mut self.usage);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapCode {
+    DailyTokens,
+    DailyCost,
+}
+
+impl CapCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CapCode::DailyTokens => "daily_tokens",
+            CapCode::DailyCost => "daily_cost",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapExceeded {
+    pub code: CapCode,
+    pub limit: f64,
+    pub used: f64,
+    pub resets_at: String,
+    pub retry_after: u64,
+}
+
+/// Next UTC midnight, strictly after `now` unless `now` is already midnight,
+/// in which case it is the following midnight (86400 seconds later).
+pub fn next_utc_midnight(now: DateTime<Utc>) -> DateTime<Utc> {
+    let day = now.date_naive() + chrono::Duration::days(1);
+    let naive = day.and_time(NaiveTime::MIN);
+    Utc.from_utc_datetime(&naive)
+}
+
+pub fn seconds_until(now: DateTime<Utc>, then: DateTime<Utc>) -> u64 {
+    then.signed_duration_since(now).num_seconds().max(0) as u64
+}
+
+/// `used >= cap` denies the request before it is forwarded. Tokens are
+/// checked first when both caps are already spent.
+pub fn check_caps(
+    rule: &ClientRule,
+    used: &ClientUsage,
+    now: DateTime<Utc>,
+) -> Result<(), CapExceeded> {
+    let resets = next_utc_midnight(now);
+    let resets_at = resets.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let retry_after = seconds_until(now, resets);
+    let tokens = used.input_tokens.saturating_add(used.output_tokens);
+    if let Some(limit) = rule.daily_token_cap {
+        if tokens >= limit {
+            return Err(CapExceeded {
+                code: CapCode::DailyTokens,
+                limit: limit as f64,
+                used: tokens as f64,
+                resets_at,
+                retry_after,
+            });
+        }
+    }
+    if let Some(limit) = rule.daily_cost_cap_usd {
+        let limit_micros = usd_to_micros(limit);
+        if used.cost_micros >= limit_micros {
+            return Err(CapExceeded {
+                code: CapCode::DailyCost,
+                limit,
+                used: micros_to_usd(used.cost_micros),
+                resets_at,
+                retry_after,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub fn usd_to_micros(usd: f64) -> i64 {
+    if !usd.is_finite() {
+        return i64::MAX;
+    }
+    (usd * 1_000_000.0).round() as i64
+}
+
+pub fn micros_to_usd(micros: i64) -> f64 {
+    format_usd(micros).parse().unwrap_or(0.0)
+}
+
+pub fn cost_micros_for(model: Option<&str>, usage: TokenUse) -> i64 {
+    pricing::cost_micros(model.unwrap_or(""), usage.input_tokens, usage.output_tokens)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClientUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cost_micros: i64,
+}
+
+impl ClientUsage {
+    pub fn add(&mut self, usage: TokenUse, cost_micros: i64) {
+        self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
+        self.cost_micros = self.cost_micros.saturating_add(cost_micros);
+    }
+}
+
+/// On-disk counters. `days` is `YYYY-MM-DD` (UTC) → client name → usage.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsageFile {
+    #[serde(default)]
+    pub days: BTreeMap<String, BTreeMap<String, ClientUsage>>,
+}
+
+impl UsageFile {
+    pub fn utc_day(now: DateTime<Utc>) -> String {
+        now.format("%Y-%m-%d").to_string()
+    }
+
+    pub fn client(&self, day: &str, client: &str) -> ClientUsage {
+        self.days
+            .get(day)
+            .and_then(|clients| clients.get(client))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn add(&mut self, day: &str, client: &str, usage: TokenUse, cost_micros: i64) {
+        let entry = self
+            .days
+            .entry(day.to_string())
+            .or_default()
+            .entry(client.to_string())
+            .or_default();
+        entry.add(usage, cost_micros);
+    }
+
+    /// Drop days other than the latest 14 so the file stays small.
+    pub fn prune(&mut self, today: &str) {
+        let keys: Vec<String> = self.days.keys().cloned().collect();
+        if keys.len() <= 14 {
+            return;
+        }
+        let mut keys = keys;
+        keys.sort();
+        let drop_n = keys.len() - 14;
+        for key in keys.into_iter().take(drop_n) {
+            if key != today {
+                self.days.remove(&key);
+            }
+        }
+    }
+}
+
+/// Model field from a JSON body. Missing, empty, or not a string is `None`.
+pub fn model_from_body(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let model = value.get("model")?.as_str()?.trim();
+    if model.is_empty() {
+        None
+    } else {
+        Some(model.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::load_policy_str;
+
+    const POLICY: &str = r#"
+version: 1
+default: deny
+clients:
+  skipperd:
+    providers: [anthropic, openai, xai]
+    models: ["claude-*", "gpt-*", "grok-*"]
+    daily_token_cap: 2000000
+    daily_cost_cap_usd: 20
+  openai-only:
+    providers: [openai]
+    models: ["gpt-*"]
+"#;
+
+    fn policy() -> Policy {
+        load_policy_str(POLICY).unwrap()
+    }
+
+    fn input<'a>(
+        provider: &'a str,
+        path: &'a str,
+        method: &'a str,
+        client: &'a str,
+        model: Option<&'a str>,
+    ) -> EgressDecisionInput<'a> {
+        EgressDecisionInput {
+            provider,
+            path,
+            method,
+            client,
+            model,
+            credential_ok: true,
+            has_upstream_key: true,
+        }
+    }
+
+    #[test]
+    fn each_deny_code_is_reachable() {
+        let policy = policy();
+        let ok = input(
+            "openai",
+            "v1/chat/completions",
+            "POST",
+            "skipperd",
+            Some("gpt-4o"),
+        );
+        assert!(decide(&policy, &ok).is_ok());
+
+        let mut bad = ok.clone();
+        bad.credential_ok = false;
+        assert_eq!(decide(&policy, &bad), Err(EgressCode::BadCredential));
+
+        let mut bad = ok.clone();
+        bad.provider = "azure";
+        assert_eq!(decide(&policy, &bad), Err(EgressCode::UnknownProvider));
+
+        let mut bad = ok.clone();
+        bad.client = "unknown";
+        assert_eq!(decide(&policy, &bad), Err(EgressCode::ClientNotAllowed));
+
+        let mut bad = ok.clone();
+        bad.client = "openai-only";
+        bad.provider = "anthropic";
+        bad.path = "v1/messages";
+        bad.model = Some("claude-opus-4-5");
+        assert_eq!(decide(&policy, &bad), Err(EgressCode::ProviderNotAllowed));
+
+        let mut bad = ok.clone();
+        bad.model = Some("llama3.2");
+        assert_eq!(decide(&policy, &bad), Err(EgressCode::ModelNotAllowed));
+        let mut missing = ok.clone();
+        missing.model = None;
+        assert_eq!(decide(&policy, &missing), Err(EgressCode::ModelNotAllowed));
+
+        let mut bad = ok.clone();
+        bad.path = "v1/files";
+        assert_eq!(decide(&policy, &bad), Err(EgressCode::PathNotAllowed));
+        let mut get = ok.clone();
+        get.method = "GET";
+        assert_eq!(decide(&policy, &get), Err(EgressCode::PathNotAllowed));
+
+        let mut bad = ok.clone();
+        bad.has_upstream_key = false;
+        assert_eq!(decide(&policy, &bad), Err(EgressCode::NoUpstreamKey));
+    }
+
+    #[test]
+    fn model_list_get_skips_the_model_check() {
+        let policy = policy();
+        let list = input("openai", "v1/models", "GET", "skipperd", None);
+        assert!(decide(&policy, &list).is_ok());
+        let post = input(
+            "anthropic",
+            "v1/messages",
+            "POST",
+            "skipperd",
+            Some("claude-sonnet-4-5"),
+        );
+        assert!(decide(&policy, &post).is_ok());
+        assert!(glob_match("grok-*", "grok-4"));
+        assert!(!glob_match("claude-*", "gpt-4o"));
+    }
+
+    #[test]
+    fn paths_reject_absolute_urls_and_traversal() {
+        assert!(parse_route("/v1/egress/openai/v1/chat/completions").is_ok());
+        assert!(parse_route("/v1/egress/anthropic/v1/messages/count_tokens").is_ok());
+        assert!(parse_route("/v1/egress/xai/v1/messages").is_ok());
+        assert_eq!(
+            parse_route("/v1/egress/nope/v1/messages").unwrap_err(),
+            EgressCode::UnknownProvider
+        );
+        for bad in [
+            "/v1/egress/openai/https://evil.example/v1/chat/completions",
+            "/v1/egress/openai/v1/../../etc/passwd",
+            "/v1/egress/openai/v1/%2e%2e/chat/completions",
+            "/v1/egress/openai/v1/%2fchat/completions",
+            "/v1/egress/openai//v1/chat/completions",
+            "/v1/egress/openai/v1/chat/completions/extra",
+            "/v1/egress/anthropic/v1/messages?..",
+        ] {
+            assert_eq!(
+                parse_route(bad).unwrap_err(),
+                EgressCode::PathNotAllowed,
+                "{bad}"
+            );
+        }
+        let route = parse_route("/v1/egress/openai/v1/chat/completions").unwrap();
+        assert_eq!(upstream_host(&route.provider), Some("api.openai.com"));
+        assert_eq!(
+            upstream_origin("anthropic"),
+            Some("https://api.anthropic.com")
+        );
+        assert_eq!(upstream_origin("xai"), Some("https://api.x.ai"));
+    }
+
+    #[test]
+    fn json_and_sse_usage_do_not_double_count() {
+        let body = r#"{"usage":{"prompt_tokens":3,"completion_tokens":4}}"#;
+        assert_eq!(
+            usage_from_json(body),
+            TokenUse {
+                input_tokens: 3,
+                output_tokens: 4
+            }
+        );
+        let anthropic =
+            r#"{"usage":{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":5}}"#;
+        assert_eq!(usage_from_json(anthropic).input_tokens, 15);
+
+        let mut tap = SseUsageTap::default();
+        let sse = "\
+event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"output_tokens\":1}}}\n\
+\n\
+event: message_delta\n\
+data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\
+\n\
+";
+        let bytes = sse.as_bytes();
+        let mid = bytes.len() / 2;
+        tap.push(&bytes[..mid]);
+        tap.push(&bytes[mid..]);
+        tap.finish();
+        assert_eq!(tap.usage.input_tokens, 11);
+        assert_eq!(tap.usage.output_tokens, 9);
+
+        let mut openai = SseUsageTap::default();
+        openai.push(b"data: {\"choices\":[]}\n\n");
+        openai.push(
+            b"data: {\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":6}}\n\ndata: [DONE]\n\n",
+        );
+        openai.finish();
+        assert_eq!(openai.usage.input_tokens, 2);
+        assert_eq!(openai.usage.output_tokens, 6);
+
+        let mut responses = SseUsageTap::default();
+        responses.push(
+            b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}}\n\n",
+        );
+        responses.finish();
+        assert_eq!(responses.usage.input_tokens, 8);
+        assert_eq!(responses.usage.output_tokens, 1);
+    }
+
+    #[test]
+    fn caps_trip_when_used_reaches_the_limit() {
+        let policy = policy();
+        let rule = policy.clients.get("skipperd").unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-11T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut used = ClientUsage::default();
+        assert!(check_caps(rule, &used, now).is_ok());
+        used.input_tokens = 2_000_000;
+        let err = check_caps(rule, &used, now).unwrap_err();
+        assert_eq!(err.code, CapCode::DailyTokens);
+        assert_eq!(err.limit, 2_000_000.0);
+        assert_eq!(err.used, 2_000_000.0);
+        assert_eq!(err.resets_at, "2026-12-12T00:00:00Z");
+        assert_eq!(err.retry_after, 12 * 3600);
+
+        let used = ClientUsage {
+            cost_micros: usd_to_micros(20.0),
+            ..ClientUsage::default()
+        };
+        let err = check_caps(rule, &used, now).unwrap_err();
+        assert_eq!(err.code, CapCode::DailyCost);
+        assert_eq!(err.limit, 20.0);
+        assert!((err.used - 20.0).abs() < 0.000_001);
+    }
+
+    #[test]
+    fn missing_client_header_is_unknown() {
+        assert_eq!(client_name(None), "unknown");
+        assert_eq!(client_name(Some("  ")), "unknown");
+        assert_eq!(client_name(Some("skipperd")), "skipperd");
+        assert_eq!(client_name(Some("has space")), "unknown");
+        assert_eq!(
+            placeholder_header("openai").unwrap().1,
+            "Bearer exeat-egress-openai-placeholder"
+        );
+    }
+
+    #[test]
+    fn messages_do_not_echo_a_model_or_a_key() {
+        let text = EgressCode::ModelNotAllowed.message("skipperd", "openai");
+        assert!(!text.contains("sk-"));
+        assert!(!text.contains("claude-secret-model"));
+        let text = EgressCode::BadCredential.message("skipperd", "openai");
+        assert!(!text.contains(OPENAI_PLACEHOLDER));
+    }
+}

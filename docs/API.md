@@ -1,8 +1,8 @@
 # Daemon API
 
-The human API is HTTP/1.1 on `127.0.0.1` and on the Unix socket `~/.exeat/exeat.sock` (mode `0600`). Both listeners use the same routes. The Mac app uses the socket. The sandbox has a different listener that can only create an approval and wait for it.
+The human API is HTTP/1.1 on `127.0.0.1` and on the Unix socket `~/.exeat/exeat.sock` (mode `0600`). Both listeners use the same routes, except `/v1/egress`, which is only on the Unix socket. The Mac app uses the socket. The sandbox has a different listener that can only create an approval and wait for it.
 
-Responses are JSON unless noted. A non-2xx body is `{"error":"..."}`.
+Responses are JSON unless noted. A non-2xx body is `{"error":"..."}`, except egress, whose error object is documented below.
 
 ## `GET /v1/health`
 
@@ -14,11 +14,98 @@ Responses are JSON unless noted. A non-2xx body is `{"error":"..."}`.
   "proxy": "http://172.19.0.1:35805",
   "audit": "/Users/me/.exeat/audit.jsonl",
   "policy": "/Users/me/.exeat/claude.yaml",
-  "socket": "/Users/me/.exeat/exeat.sock"
+  "socket": "/Users/me/.exeat/exeat.sock",
+  "capabilities": ["egress.v1"],
+  "egress": { "providers": ["anthropic", "openai"] }
 }
 ```
 
-`proxy` is omitted until a container network exists.
+`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`. `egress.providers` lists the frontier providers that have a real credential configured (`anthropic`, `openai`, `xai`), and is empty when none do. Existing fields are unchanged.
+
+## Frontier egress (`/v1/egress`)
+
+A trusted local client such as skipperd calls Anthropic, OpenAI, or xAI through the daemon without holding the real keys. These routes exist only on the daemon Unix socket `~/.exeat/exeat.sock`. The sandbox control port and every TCP listener, including `127.0.0.1`, answer `404` for `/v1/egress/*`.
+
+`x-exeat-client` names the caller (`skipperd`). A missing header is client `unknown`. The tag is advisory: the socket is mode `0600`, so only the same user can connect.
+
+TODO: an optional per-client token file `~/.exeat/clients/<name>.token` would require a secret the client holds, instead of trusting the header. That file is not implemented.
+
+### Routes
+
+- `POST /v1/egress/{provider}/{path...}`
+- `GET /v1/egress/{provider}/v1/models`
+
+| provider | upstream origin | allowed paths |
+| --- | --- | --- |
+| `anthropic` | `https://api.anthropic.com` | `v1/messages`, `v1/messages/count_tokens`, `v1/models` |
+| `openai` | `https://api.openai.com` | `v1/chat/completions`, `v1/responses`, `v1/models` |
+| `xai` | `https://api.x.ai` | `v1/chat/completions`, `v1/responses`, `v1/messages`, `v1/models` |
+
+`POST` is allowed on every path in that list. `GET` is allowed only for `v1/models`. The upstream host comes only from this table. The client's `Host` header is ignored. An absolute URL, a `..` segment, or percent-encoded traversal (`%2e`, `%2f`, `%5c`, `%00`) is `403 path_not_allowed`. Any other path is `403 path_not_allowed`.
+
+### Credential the client sends
+
+The placeholder must match exactly. The daemon strips it and injects the real credential from the same secrets file and the same header rewrite the sandbox proxy uses. For Anthropic, a configured Claude subscription token (`CLAUDE_CODE_OAUTH_TOKEN`, `Authorization: Bearer`) wins over `ANTHROPIC_API_KEY` (`x-api-key`), which is the same preference as a Claude run.
+
+| provider | header the client sends |
+| --- | --- |
+| `anthropic` | `x-api-key: exeat-egress-anthropic-placeholder` |
+| `openai` | `Authorization: Bearer exeat-egress-openai-placeholder` |
+| `xai` | `Authorization: Bearer exeat-egress-xai-placeholder` |
+
+Anything else is `403 bad_credential`. `x-exeat-client` is stripped before the upstream request. These headers are forwarded: `anthropic-version`, `anthropic-beta`, `content-type`, `accept`, `openai-beta`.
+
+### Policy
+
+Default deny. Clients are not in the shipped policies; copy this into the policy you pass to `exeat daemon` when you want egress. A client with no entry is `403 client_not_allowed`. A provider not in that client's list is `403 provider_not_allowed`. The JSON body's `model` must match one of the globs (`*` any run, `?` one character) or the call is `403 model_not_allowed`. `GET .../v1/models` skips the model check. No real key for that provider is `403 no_upstream_key`.
+
+```yaml
+clients:
+  skipperd:
+    providers: [anthropic, openai, xai]
+    models: ["claude-*", "gpt-*", "grok-*"]
+    daily_token_cap: 2000000
+    daily_cost_cap_usd: 20
+```
+
+### Denials and caps
+
+`403` body, `Content-Type: application/json`:
+
+```json
+{"error":{"type":"egress_denied","code":"bad_credential","message":"egress credential did not match"}}
+```
+
+`code` is one of `bad_credential`, `unknown_provider`, `client_not_allowed`, `provider_not_allowed`, `model_not_allowed`, `path_not_allowed`, `no_upstream_key`. `message` is human text and never contains a key.
+
+Caps are per client, per UTC day, and are stored under the state directory in `egress-usage.json` (mode `0600`) so they survive a daemon restart. The check happens before the request is forwarded. When `used >= limit`, the response is `429` with `Retry-After` set to the seconds until the next UTC midnight:
+
+```json
+{"error":{"type":"egress_cap_exceeded","code":"daily_tokens","limit":2000000,"used":2000000,"resets_at":"2026-12-12T00:00:00Z"}}
+```
+
+`code` is `daily_tokens` or `daily_cost`. Tokens are input plus output. Anthropic cache-creation and cache-read tokens are counted with input. Cost is USD from a built-in price table (`crates/exeat-core/src/pricing.rs`, USD per 1M input and output tokens). An unknown model uses a conservative Opus-class default ($15 / $75 per 1M) so it cannot hide under a cost cap. A token cap that is already spent is reported before a cost cap.
+
+Usage is taken from a non-streaming JSON `usage` object, and from SSE as it streams: Anthropic `message_start` / `message_delta`, the final OpenAI or xAI chunk, and a Responses `response.completed` event. An SSE response is written onward as the bytes arrive, flushed per chunk. The usage parse does not change those bytes.
+
+An upstream HTTP error is forwarded with its status and body unchanged. If the daemon cannot connect, the response is `502`:
+
+```json
+{"error":{"type":"egress_upstream","code":"connect_failed","message":"could not connect to api.openai.com"}}
+```
+
+### Audit
+
+Each request appends one line to `audit.jsonl` and to `GET /v1/events`. `kind` and `channel` are `egress`. The line has `ts`, `client`, `provider`, `path`, `model`, `status`, `input_tokens`, `output_tokens`, `cost_usd`, `decision` (`allow`, `deny`, or `cap`), and `code` when the call was denied or capped. A connect failure is `decision` `deny` and `code` `connect_failed` with `status` 502. Bodies, headers, and keys are never written. `exeat egress status` prints today's totals from the usage file.
+
+```sh
+curl --unix-socket ~/.exeat/exeat.sock \
+  -H "authorization: Bearer exeat-egress-openai-placeholder" \
+  -H "x-exeat-client: skipperd" \
+  -H "content-type: application/json" \
+  -d '{"model":"gpt-4o","messages":[]}' \
+  http://exeat/v1/egress/openai/v1/chat/completions
+```
 
 ## `GET /v1/sessions`
 

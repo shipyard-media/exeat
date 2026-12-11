@@ -1,0 +1,722 @@
+//! Frontier-model egress on the daemon Unix socket.
+//!
+//! The upstream is a local HTTP server. Its address is installed with the
+//! test hook on the daemon, never taken from the request.
+
+use exeat_core::egress::{ANTHROPIC_PLACEHOLDER, OPENAI_PLACEHOLDER, XAI_PLACEHOLDER};
+use exeat_daemon::egress::{log_text, set_upstream_for_tests};
+use exeat_daemon::harness::{start, start_in, Harness};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const OPENAI_KEY: &str = "sk-egress-test-REAL-9f3a";
+const ANTHROPIC_KEY: &str = "sk-ant-egress-test-REAL-9f3a";
+const OAUTH: &str = "oat-egress-test-REAL-9f3a";
+const XAI_KEY: &str = "xai-egress-test-REAL-9f3a";
+
+fn policy() -> &'static str {
+    r#"
+version: 1
+default: deny
+clients:
+  skipperd:
+    providers: [anthropic, openai, xai]
+    models: ["claude-*", "gpt-*", "grok-*"]
+    daily_token_cap: 2000000
+    daily_cost_cap_usd: 20
+  tiny:
+    providers: [openai]
+    models: ["gpt-*"]
+    daily_token_cap: 5
+  costly:
+    providers: [openai]
+    models: ["gpt-*"]
+    daily_cost_cap_usd: 1
+  openai-only:
+    providers: [openai]
+    models: ["gpt-*"]
+secrets:
+  - id: openai
+    env: OPENAI_API_KEY
+    header: authorization
+    prefix: "Bearer "
+    hosts: [api.openai.com]
+    optional: true
+  - id: anthropic
+    env: ANTHROPIC_API_KEY
+    header: x-api-key
+    hosts: [api.anthropic.com]
+    optional: true
+  - id: claude-subscription
+    kind: claude-subscription
+    env: CLAUDE_CODE_OAUTH_TOKEN
+    header: authorization
+    prefix: "Bearer "
+    hosts: [api.anthropic.com]
+    optional: true
+  - id: xai
+    env: XAI_API_KEY
+    header: authorization
+    prefix: "Bearer "
+    hosts: [api.x.ai]
+    optional: true
+"#
+}
+
+fn secrets(oauth: bool, xai: bool) -> String {
+    let mut text = format!("OPENAI_API_KEY={OPENAI_KEY}\nANTHROPIC_API_KEY={ANTHROPIC_KEY}\n");
+    if oauth {
+        text.push_str(&format!("CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\n"));
+    }
+    if xai {
+        text.push_str(&format!("XAI_API_KEY={XAI_KEY}\n"));
+    } else {
+        // Present and empty so an ambient XAI_API_KEY in the environment
+        // is not picked up. Optional empty secrets are not loaded.
+        text.push_str("XAI_API_KEY=\n");
+    }
+    text
+}
+
+struct Mock {
+    addr: std::net::SocketAddr,
+    hits: Arc<Mutex<Vec<String>>>,
+}
+
+fn spawn_mock(response: Vec<u8>) -> Mock {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            let req = read_upstream_request(&mut sock);
+            recorded.lock().unwrap().push(req);
+            let _ = sock.write_all(&response);
+            let _ = sock.flush();
+        }
+    });
+    Mock { addr, hits }
+}
+
+fn read_upstream_request(sock: &mut TcpStream) -> String {
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        let n = sock.read(&mut tmp).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(end) = header_end(&buf) {
+            let len = content_length(&buf[..end]);
+            if buf.len() >= end + len {
+                break;
+            }
+        }
+        if buf.len() > 4_000_000 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+}
+
+fn content_length(head: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(head);
+    text.lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().ok())
+                .flatten()
+        })
+        .unwrap_or(0)
+}
+
+fn arm(harness: &Harness, mock: &Mock) {
+    set_upstream_for_tests(&harness.ctx, &format!("http://{}", mock.addr)).unwrap();
+}
+
+fn unix(path: &Path, request: &str) -> String {
+    let mut stream = std::os::unix::net::UnixStream::connect(path).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn tcp(addr: std::net::SocketAddr, request: &str) -> String {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn post(path: &str, client: Option<&str>, auth: &str, body: &str) -> String {
+    let client = client
+        .map(|name| format!("x-exeat-client: {name}\r\n"))
+        .unwrap_or_default();
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: evil.example\r\n{client}{auth}\r\ncontent-type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn openai_auth() -> String {
+    format!("Authorization: Bearer {OPENAI_PLACEHOLDER}")
+}
+
+fn body_of(response: &str) -> &str {
+    response.split("\r\n\r\n").nth(1).unwrap_or("")
+}
+
+fn status_of(response: &str) -> u16 {
+    response
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0)
+}
+
+fn error_code(response: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body_of(response))
+        .ok()
+        .and_then(|v| v["error"]["code"].as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn header<'a>(response: &'a str, name: &str) -> Option<&'a str> {
+    response
+        .split("\r\n\r\n")
+        .next()
+        .unwrap_or("")
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+}
+
+fn json_ok(usage: &str) -> Vec<u8> {
+    let body = format!(r#"{{"id":"ok","usage":{usage}}}"#);
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn has_header(raw: &str, name: &str, value: &str) -> bool {
+    raw.lines().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(key, got)| key.eq_ignore_ascii_case(name) && got.trim() == value)
+    })
+}
+
+fn no_secret(text: &str) {
+    assert!(
+        !text.contains(OPENAI_KEY)
+            && !text.contains(ANTHROPIC_KEY)
+            && !text.contains(OAUTH)
+            && !text.contains(XAI_KEY)
+            && !text.contains(OPENAI_PLACEHOLDER)
+            && !text.contains(ANTHROPIC_PLACEHOLDER)
+            && !text.contains(XAI_PLACEHOLDER),
+        "a credential leaked into audit or logs"
+    );
+}
+
+#[test]
+fn each_deny_code_and_the_sandbox_port_is_closed() {
+    let mock = spawn_mock(json_ok(r#"{"prompt_tokens":1,"completion_tokens":1}"#));
+    let harness = start(policy(), &secrets(true, true)).unwrap();
+    arm(&harness, &mock);
+    let sock = &harness.socket;
+
+    let cases = [
+        (
+            post(
+                "/v1/egress/openai/v1/chat/completions",
+                Some("skipperd"),
+                "Authorization: Bearer wrong-token",
+                r#"{"model":"gpt-4o"}"#,
+            ),
+            "bad_credential",
+        ),
+        (
+            post(
+                "/v1/egress/azure/v1/chat/completions",
+                Some("skipperd"),
+                &openai_auth(),
+                r#"{"model":"gpt-4o"}"#,
+            ),
+            "unknown_provider",
+        ),
+        (
+            post(
+                "/v1/egress/openai/v1/chat/completions",
+                None,
+                &openai_auth(),
+                r#"{"model":"gpt-4o"}"#,
+            ),
+            "client_not_allowed",
+        ),
+        (
+            post(
+                "/v1/egress/anthropic/v1/messages",
+                Some("openai-only"),
+                &format!("x-api-key: {ANTHROPIC_PLACEHOLDER}"),
+                r#"{"model":"claude-opus-4-5"}"#,
+            ),
+            "provider_not_allowed",
+        ),
+        (
+            post(
+                "/v1/egress/openai/v1/chat/completions",
+                Some("skipperd"),
+                &openai_auth(),
+                r#"{"model":"llama3.2"}"#,
+            ),
+            "model_not_allowed",
+        ),
+        (
+            post(
+                "/v1/egress/openai/v1/chat/completions",
+                Some("skipperd"),
+                &openai_auth(),
+                "{}",
+            ),
+            "model_not_allowed",
+        ),
+        (
+            post(
+                "/v1/egress/openai/https://evil.example/v1/chat/completions",
+                Some("skipperd"),
+                &openai_auth(),
+                r#"{"model":"gpt-4o"}"#,
+            ),
+            "path_not_allowed",
+        ),
+        (
+            post(
+                "/v1/egress/openai/v1/%2e%2e/chat/completions",
+                Some("skipperd"),
+                &openai_auth(),
+                r#"{"model":"gpt-4o"}"#,
+            ),
+            "path_not_allowed",
+        ),
+        (
+            post(
+                "/v1/egress/openai/v1/../../secrets.env",
+                Some("skipperd"),
+                &openai_auth(),
+                r#"{"model":"gpt-4o"}"#,
+            ),
+            "path_not_allowed",
+        ),
+        (
+            post(
+                "/v1/egress/anthropic/v1/files",
+                Some("skipperd"),
+                &format!("x-api-key: {ANTHROPIC_PLACEHOLDER}"),
+                r#"{"model":"claude-sonnet-4-5"}"#,
+            ),
+            "path_not_allowed",
+        ),
+    ];
+    for (request, code) in cases {
+        let response = unix(sock, &request);
+        assert_eq!(status_of(&response), 403, "{code}: {response}");
+        assert_eq!(error_code(&response), code, "{response}");
+        let value: serde_json::Value = serde_json::from_str(body_of(&response)).unwrap();
+        assert_eq!(value["error"]["type"], "egress_denied");
+        assert!(value["error"]["message"].as_str().unwrap().len() > 3);
+    }
+
+    let missing = start(policy(), &secrets(false, false)).unwrap();
+    let response = unix(
+        &missing.socket,
+        &post(
+            "/v1/egress/xai/v1/messages",
+            Some("skipperd"),
+            &format!("Authorization: Bearer {XAI_PLACEHOLDER}"),
+            r#"{"model":"grok-4"}"#,
+        ),
+    );
+    assert_eq!(status_of(&response), 403, "{response}");
+    assert_eq!(error_code(&response), "no_upstream_key");
+
+    let probe = post(
+        "/v1/egress/openai/v1/chat/completions",
+        Some("skipperd"),
+        &openai_auth(),
+        r#"{"model":"gpt-4o"}"#,
+    );
+    let sandbox = tcp(harness.sandbox, &probe);
+    assert_eq!(status_of(&sandbox), 404, "{sandbox}");
+    assert!(!body_of(&sandbox).contains("egress_denied"));
+    let host_tcp = tcp(harness.api, &probe);
+    assert_eq!(status_of(&host_tcp), 404, "{host_tcp}");
+    assert!(
+        mock.hits.lock().unwrap().is_empty(),
+        "a denied request was forwarded"
+    );
+}
+
+#[test]
+fn injects_the_real_credential_and_ignores_the_client_host() {
+    let mock = spawn_mock(json_ok(r#"{"prompt_tokens":2,"completion_tokens":3}"#));
+    let harness = start(policy(), &secrets(true, true)).unwrap();
+    arm(&harness, &mock);
+
+    let response = unix(
+        &harness.socket,
+        &format!(
+            "POST /v1/egress/openai/v1/chat/completions HTTP/1.1\r\nHost: evil.example\r\nx-exeat-upstream: http://evil.example\r\nx-exeat-client: skipperd\r\n{}\r\nanthropic-version: 2023-06-01\r\ncontent-type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            openai_auth(),
+            r#"{"model":"gpt-4o"}"#.len(),
+            r#"{"model":"gpt-4o"}"#
+        ),
+    );
+    assert_eq!(status_of(&response), 200, "{response}");
+    assert!(body_of(&response).contains("\"id\":\"ok\""));
+    let hits = mock.hits.lock().unwrap();
+    let hit = hits.last().expect("upstream was called");
+    assert!(
+        hit.contains("POST /v1/chat/completions HTTP/1.1"),
+        "path was rewritten"
+    );
+    assert!(
+        hit.to_ascii_lowercase().contains("host: api.openai.com"),
+        "client Host was forwarded"
+    );
+    assert!(!hit.to_ascii_lowercase().contains("host: evil.example"));
+    assert!(!hit.contains("x-exeat-client"));
+    assert!(!hit.contains("x-exeat-upstream"));
+    assert!(has_header(
+        hit,
+        "authorization",
+        &format!("Bearer {OPENAI_KEY}")
+    ));
+    assert!(!hit.contains(OPENAI_PLACEHOLDER));
+    drop(hits);
+
+    // Claude OAuth wins over the API key and is injected as Bearer, the
+    // same header the sandbox proxy uses for a subscription token.
+    let response = unix(
+        &harness.socket,
+        &post(
+            "/v1/egress/anthropic/v1/messages",
+            Some("skipperd"),
+            &format!("x-api-key: {ANTHROPIC_PLACEHOLDER}"),
+            r#"{"model":"claude-sonnet-4-5"}"#,
+        )
+        .replace(
+            "content-type: application/json\r\n",
+            "content-type: application/json\r\nanthropic-beta: oauth-2025-04-20\r\n",
+        ),
+    );
+    assert_eq!(status_of(&response), 200, "{response}");
+    let hits = mock.hits.lock().unwrap();
+    let hit = hits.last().unwrap();
+    assert!(has_header(hit, "authorization", &format!("Bearer {OAUTH}")));
+    assert!(!hit.contains(ANTHROPIC_PLACEHOLDER));
+    assert!(!hit.contains(ANTHROPIC_KEY));
+    assert!(hit.contains("anthropic-beta: oauth-2025-04-20"));
+    assert!(hit.to_ascii_lowercase().contains("host: api.anthropic.com"));
+    drop(hits);
+
+    let list = format!(
+        "GET /v1/egress/openai/v1/models HTTP/1.1\r\nHost: evil.example\r\nx-exeat-client: skipperd\r\n{}\r\nConnection: close\r\n\r\n",
+        openai_auth()
+    );
+    let response = unix(&harness.socket, &list);
+    assert_eq!(status_of(&response), 200, "{response}");
+
+    let health = unix(
+        &harness.socket,
+        "GET /v1/health HTTP/1.1\r\nHost: exeat\r\nConnection: close\r\n\r\n",
+    );
+    assert!(body_of(&health).contains("\"ok\":true"), "{health}");
+    assert!(body_of(&health).contains("egress.v1"), "{health}");
+    let value: serde_json::Value = serde_json::from_str(body_of(&health)).unwrap();
+    let providers = value["egress"]["providers"].as_array().unwrap();
+    let names: Vec<&str> = providers.iter().filter_map(|v| v.as_str()).collect();
+    assert!(names.contains(&"openai"));
+    assert!(names.contains(&"anthropic"));
+    assert!(names.contains(&"xai"));
+    assert!(value.get("session").is_some());
+    assert!(value.get("name").is_some());
+
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    let logs = log_text(&harness.ctx);
+    no_secret(&audit);
+    no_secret(&logs);
+    assert!(audit.contains("\"kind\":\"egress\""));
+    assert!(audit.contains("\"decision\":\"allow\""));
+    assert!(audit.contains("\"client\":\"skipperd\""));
+    assert!(!audit.contains("evil.example"));
+    assert!(!logs.contains(OPENAI_KEY));
+}
+
+#[test]
+fn api_key_is_injected_when_there_is_no_oauth_token() {
+    let mock = spawn_mock(json_ok(r#"{"input_tokens":1,"output_tokens":1}"#));
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    arm(&harness, &mock);
+    let response = unix(
+        &harness.socket,
+        &post(
+            "/v1/egress/anthropic/v1/messages/count_tokens",
+            Some("skipperd"),
+            &format!("x-api-key: {ANTHROPIC_PLACEHOLDER}"),
+            r#"{"model":"claude-haiku-4"}"#,
+        ),
+    );
+    assert_eq!(status_of(&response), 200, "{response}");
+    let hit = mock.hits.lock().unwrap().pop().unwrap();
+    assert!(has_header(&hit, "x-api-key", ANTHROPIC_KEY));
+    assert!(!hit.to_ascii_lowercase().contains("authorization:"));
+    assert!(!hit.contains(ANTHROPIC_PLACEHOLDER));
+}
+
+#[test]
+fn caps_return_retry_after_and_survive_restart() {
+    let usage = r#"{"prompt_tokens":5,"completion_tokens":0}"#;
+    let mock = spawn_mock(json_ok(usage));
+    let dir = std::env::temp_dir().join(format!(
+        "exeat-egress-restart-{}-{}",
+        std::process::id(),
+        exeat_core::policy::random_token(4).unwrap()
+    ));
+    let first = start_in(&dir, policy(), &secrets(false, false)).unwrap();
+    arm(&first, &mock);
+    let request = post(
+        "/v1/egress/openai/v1/responses",
+        Some("tiny"),
+        &openai_auth(),
+        r#"{"model":"gpt-4o-mini"}"#,
+    );
+    let ok = unix(&first.socket, &request);
+    assert_eq!(status_of(&ok), 200, "{ok}");
+    drop(first);
+    std::thread::sleep(Duration::from_millis(80));
+
+    let second = start_in(&dir, policy(), &secrets(false, false)).unwrap();
+    arm(&second, &mock);
+    let limited = unix(&second.socket, &request);
+    assert_eq!(status_of(&limited), 429, "{limited}");
+    assert_eq!(error_code(&limited), "daily_tokens");
+    let retry = header(&limited, "retry-after")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(retry > 0 && retry <= 86_400, "{retry}");
+    let value: serde_json::Value = serde_json::from_str(body_of(&limited)).unwrap();
+    assert_eq!(value["error"]["type"], "egress_cap_exceeded");
+    assert_eq!(value["error"]["limit"], serde_json::json!(5));
+    assert_eq!(value["error"]["used"], serde_json::json!(5));
+    assert!(value["error"]["resets_at"]
+        .as_str()
+        .unwrap()
+        .ends_with("T00:00:00Z"));
+
+    let costly = spawn_mock(json_ok(r#"{"prompt_tokens":100000,"completion_tokens":0}"#));
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    arm(&harness, &costly);
+    let request = post(
+        "/v1/egress/openai/v1/chat/completions",
+        Some("costly"),
+        &openai_auth(),
+        r#"{"model":"gpt-4"}"#,
+    );
+    let first = unix(&harness.socket, &request);
+    assert_eq!(status_of(&first), 200, "{first}");
+    let second = unix(&harness.socket, &request);
+    assert_eq!(status_of(&second), 429, "{second}");
+    assert_eq!(error_code(&second), "daily_cost");
+    assert!(header(&second, "retry-after").is_some());
+    let value: serde_json::Value = serde_json::from_str(body_of(&second)).unwrap();
+    assert_eq!(value["error"]["limit"], serde_json::json!(1));
+    assert!(value["error"]["used"].as_f64().unwrap() >= 1.0);
+}
+
+#[test]
+fn sse_is_forwarded_byte_for_byte_and_usage_is_counted() {
+    let sse = "data: EARLY-CHUNK\n\ndata: {\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":6}}\n\ndata: [DONE]\n\n";
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+        sse.len()
+    );
+    let split = response.find("EARLY-CHUNK").unwrap() + "EARLY-CHUNK\n\n".len();
+    let bytes = response.into_bytes();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&hits);
+    let rest_at = Arc::new(Mutex::new(None::<Instant>));
+    let mark_rest = Arc::clone(&rest_at);
+    let payload = bytes.clone();
+    std::thread::spawn(move || {
+        let mut sock = listener.accept().unwrap().0;
+        let req = read_upstream_request(&mut sock);
+        recorded.lock().unwrap().push(req);
+        sock.write_all(&payload[..split]).unwrap();
+        sock.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        *mark_rest.lock().unwrap() = Some(Instant::now());
+        sock.write_all(&payload[split..]).unwrap();
+        sock.flush().unwrap();
+    });
+
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    set_upstream_for_tests(&harness.ctx, &format!("http://{addr}")).unwrap();
+    let mut client = std::os::unix::net::UnixStream::connect(&harness.socket).unwrap();
+    let request = post(
+        "/v1/egress/openai/v1/chat/completions",
+        Some("skipperd"),
+        &openai_auth(),
+        r#"{"model":"gpt-4o","stream":true}"#,
+    );
+    client.write_all(request.as_bytes()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let started = Instant::now();
+    let mut got = Vec::new();
+    let mut tmp = [0u8; 2048];
+    let mut saw_early = None;
+    while started.elapsed() < Duration::from_secs(2) && saw_early.is_none() {
+        match client.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                got.extend_from_slice(&tmp[..n]);
+                if got.windows(11).any(|w| w == b"EARLY-CHUNK") {
+                    saw_early = Some(Instant::now());
+                }
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if saw_early.is_some() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let saw_early = saw_early.expect("the first SSE chunk was held until the upstream finished");
+    match *rest_at.lock().unwrap() {
+        None => {}
+        Some(rest) => assert!(
+            saw_early < rest,
+            "first chunk arrived only after the rest of the body was sent"
+        ),
+    }
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    loop {
+        match client.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => got.extend_from_slice(&tmp[..n]),
+            Err(_) => break,
+        }
+    }
+    assert_eq!(got, bytes, "SSE bytes were modified");
+    let hit = hits.lock().unwrap().pop().unwrap();
+    assert!(hit.to_ascii_lowercase().contains("host: api.openai.com"));
+    assert!(!hit.contains("evil.example"));
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    no_secret(&audit);
+    no_secret(&log_text(&harness.ctx));
+    assert!(audit.contains("\"input_tokens\":4"));
+    assert!(audit.contains("\"output_tokens\":6"));
+}
+
+#[test]
+fn upstream_status_is_forwarded_and_connect_failure_is_502() {
+    let body = "{\"error\":\"nope\"}";
+    let raw = format!(
+        "HTTP/1.1 418 I'm a teapot\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mock = spawn_mock(raw.into_bytes());
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    arm(&harness, &mock);
+    let response = unix(
+        &harness.socket,
+        &post(
+            "/v1/egress/xai/v1/chat/completions",
+            Some("skipperd"),
+            &format!("Authorization: Bearer {XAI_PLACEHOLDER}"),
+            r#"{"model":"grok-4"}"#,
+        ),
+    );
+    // xai key is absent in this harness.
+    assert_eq!(error_code(&response), "no_upstream_key");
+
+    let with_key = start(policy(), &secrets(false, true)).unwrap();
+    arm(&with_key, &mock);
+    let response = unix(
+        &with_key.socket,
+        &post(
+            "/v1/egress/xai/v1/responses",
+            Some("skipperd"),
+            &format!("Authorization: Bearer {XAI_PLACEHOLDER}"),
+            r#"{"model":"grok-3"}"#,
+        ),
+    );
+    assert_eq!(status_of(&response), 418, "{response}");
+    assert_eq!(body_of(&response), body);
+    let hit = mock.hits.lock().unwrap().pop().unwrap();
+    assert!(has_header(
+        &hit,
+        "authorization",
+        &format!("Bearer {XAI_KEY}")
+    ));
+    assert!(hit.to_ascii_lowercase().contains("host: api.x.ai"));
+
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = dead.local_addr().unwrap();
+    drop(dead);
+    set_upstream_for_tests(&with_key.ctx, &format!("http://{addr}")).unwrap();
+    let response = unix(
+        &with_key.socket,
+        &post(
+            "/v1/egress/openai/v1/chat/completions",
+            Some("skipperd"),
+            &openai_auth(),
+            r#"{"model":"gpt-4o"}"#,
+        ),
+    );
+    assert_eq!(status_of(&response), 502, "{response}");
+    assert_eq!(error_code(&response), "connect_failed");
+    let value: serde_json::Value = serde_json::from_str(body_of(&response)).unwrap();
+    assert_eq!(value["error"]["type"], "egress_upstream");
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(message.contains("api.openai.com"));
+    assert!(!message.contains(OPENAI_KEY));
+    assert!(!message.contains(OPENAI_PLACEHOLDER));
+    let audit = std::fs::read_to_string(&with_key.audit_path).unwrap();
+    no_secret(&audit);
+    no_secret(&log_text(&with_key.ctx));
+}

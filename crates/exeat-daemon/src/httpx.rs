@@ -297,7 +297,7 @@ pub(crate) fn parse_response_head(
     Some((len, code, reason, headers))
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
+pub(crate) fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4)
         .position(|window| window == b"\r\n\r\n")
         .map(|pos| pos + 4)

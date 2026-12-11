@@ -71,6 +71,7 @@ fn run() -> Result<()> {
         Some("logout") => cmd_logout(&state, &args[1..]),
         Some("mlx") => cmd_mlx(&state, &args[1..]),
         Some("local-server") => cmd_local_server(&state, &args[1..]),
+        Some("egress") => cmd_egress(&state, &args[1..]),
         Some("setup-firewall") => cmd_firewall(true, &args[1..]),
         Some("prepare-network") => cmd_prepare_network(),
         Some("remove-firewall") | Some("uninstall-firewall") => cmd_firewall(false, &[]),
@@ -102,6 +103,7 @@ fn print_usage() {
   {NAME} mlx status
   {NAME} mlx start mlx-community/Llama-3.2-3B-Instruct-4bit   (stays up until mlx stop)
   {NAME} mlx stop
+  {NAME} egress status                            (today's frontier-model usage)
   {NAME} run --auth anthropic claude -p 'task'    (use the API key, not your sign-in)
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
   {NAME} login claude [--stdin]
@@ -145,6 +147,30 @@ fn take_state(args: &mut Vec<String>) -> PathBuf {
         index += 1;
     }
     state
+}
+
+fn cmd_egress(state: &std::path::Path, args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        Some("status") => {
+            let (day, clients) = exeat_daemon::egress::today_usage(state);
+            outln!("{day} UTC");
+            if clients.is_empty() {
+                outln!("no egress usage recorded");
+                return Ok(());
+            }
+            for (name, usage) in clients {
+                let tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+                outln!(
+                    "{name}  tokens {tokens} (in {}, out {})  cost ${}",
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    exeat_core::pricing::format_usd(usage.cost_micros)
+                );
+            }
+            Ok(())
+        }
+        _ => Err(anyhow!("usage: {NAME} egress status")),
+    }
 }
 
 fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {

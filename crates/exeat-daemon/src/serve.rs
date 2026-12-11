@@ -294,7 +294,14 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         let backend = Arc::clone(&backend);
         let shutdown = Arc::clone(&shutdown);
         std::thread::spawn(move || {
-            api_unix_loop(unix_listener, ctx, Surface::Host, Some(backend), shutdown)
+            api_unix_loop(
+                unix_listener,
+                ctx,
+                Surface::Host,
+                Some(backend),
+                shutdown,
+                true,
+            )
         });
     }
 

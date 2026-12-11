@@ -259,7 +259,14 @@ fn listen_unix(socket_dir: &Path, ctx: Arc<Shared>, shutdown: Arc<AtomicBool>) -
         let ctx = Arc::clone(&ctx);
         let shutdown = Arc::clone(&shutdown);
         std::thread::spawn(move || {
-            api_unix_loop(control_listener, ctx, Surface::Sandbox, None, shutdown)
+            api_unix_loop(
+                control_listener,
+                ctx,
+                Surface::Sandbox,
+                None,
+                shutdown,
+                false,
+            )
         });
     }
     {

@@ -1,4 +1,4 @@
-use crate::api::{api_tcp_loop, Surface};
+use crate::api::{api_tcp_loop, api_unix_loop, Surface};
 use crate::auditlog::AuditLog;
 use crate::backend::Backend;
 use crate::broker::Broker;
@@ -11,7 +11,8 @@ use anyhow::{anyhow, Context, Result};
 use exeat_core::{outgoing_credential, Policy, Session, NAME};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{SocketAddr, TcpListener};
-use std::path::PathBuf;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,6 +22,8 @@ pub struct Harness {
     pub api: SocketAddr,
     /// The sandbox control surface: it can ask for an approval, not grant one.
     pub sandbox: SocketAddr,
+    /// Daemon Unix socket. Egress is served only here.
+    pub socket: PathBuf,
     pub audit_path: PathBuf,
     pub ca_cert: PathBuf,
     pub state: PathBuf,
@@ -45,7 +48,7 @@ pub fn start_with_timeout(
     secrets_env: &str,
     timeout: Duration,
 ) -> Result<Harness> {
-    start_full(policy_yaml, secrets_env, timeout, None)
+    start_full(policy_yaml, secrets_env, timeout, None, None)
 }
 
 /// A harness whose host API can start sandboxes on `backend`. The network
@@ -60,6 +63,20 @@ pub fn start_with_backend(
         secrets_env,
         Duration::from_secs(20),
         Some(backend),
+        None,
+    )
+}
+
+/// Start in an existing state directory so egress counters on disk survive
+/// a daemon restart. The directory is created if it is missing.
+pub fn start_in(dir: &Path, policy_yaml: &str, secrets_env: &str) -> Result<Harness> {
+    std::fs::create_dir_all(dir)?;
+    start_full(
+        policy_yaml,
+        secrets_env,
+        Duration::from_secs(20),
+        None,
+        Some(dir.to_path_buf()),
     )
 }
 
@@ -68,13 +85,17 @@ fn start_full(
     secrets_env: &str,
     timeout: Duration,
     backend: Option<Arc<dyn Backend>>,
+    state_dir: Option<PathBuf>,
 ) -> Result<Harness> {
     let policy = exeat_core::load_policy_str(policy_yaml)?;
-    let dir = std::env::temp_dir().join(format!(
-        "{NAME}-test-{}/{}",
-        std::process::id(),
-        exeat_core::policy::random_token(4).unwrap_or_else(|_| "t".into())
-    ));
+    let dir = match state_dir {
+        Some(dir) => dir,
+        None => std::env::temp_dir().join(format!(
+            "{NAME}-test-{}/{}",
+            std::process::id(),
+            exeat_core::policy::random_token(4).unwrap_or_else(|_| "t".into())
+        )),
+    };
     std::fs::create_dir_all(&dir)?;
     let secrets_path = dir.join("secrets.env");
     std::fs::write(&secrets_path, secrets_env)?;
@@ -92,6 +113,9 @@ fn start_full(
     let proxy_listener = TcpListener::bind("127.0.0.1:0")?;
     let api_listener = TcpListener::bind("127.0.0.1:0")?;
     let sandbox_listener = TcpListener::bind("127.0.0.1:0")?;
+    let socket_path = dir.join(exeat_core::brand::socket_file_name());
+    let _ = std::fs::remove_file(&socket_path);
+    let unix_listener = UnixListener::bind(&socket_path).context("bind test unix socket")?;
     let proxy = proxy_listener.local_addr()?;
     let api = api_listener.local_addr()?;
     let sandbox = sandbox_listener.local_addr()?;
@@ -117,10 +141,18 @@ fn start_full(
             api_tcp_loop(sandbox_listener, ctx, Surface::Sandbox, None, shutdown)
         });
     }
+    {
+        let ctx = Arc::clone(&ctx);
+        let shutdown = Arc::clone(&shutdown);
+        std::thread::spawn(move || {
+            api_unix_loop(unix_listener, ctx, Surface::Host, None, shutdown, true)
+        });
+    }
     Ok(Harness {
         proxy,
         api,
         sandbox,
+        socket: socket_path,
         audit_path,
         ca_cert,
         state: dir,
@@ -175,6 +207,7 @@ pub fn assemble(
             None => {}
         }
     }
+    let egress = Mutex::new(crate::egress::Runtime::open(&state));
     Ok(Arc::new(Shared {
         policy,
         session,
@@ -200,6 +233,7 @@ pub fn assemble(
         git_guards: Mutex::new(BTreeMap::new()),
         local_server: Mutex::new(local_server),
         mlx: crate::mlx::MlxHandle::new(),
+        egress,
     }))
 }
 

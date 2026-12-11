@@ -208,6 +208,51 @@ pub fn default_prompt_args(program_or_agent: &str) -> Vec<String> {
     }
 }
 
+/// A local program allowed to call frontier models through the daemon
+/// socket. Absent clients are denied. This is not on by default.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientRule {
+    /// Provider names: `anthropic`, `openai`, `xai`.
+    #[serde(default)]
+    pub providers: Vec<String>,
+    /// Globs matched against the JSON body's `model` (`claude-*`).
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Input plus output tokens, UTC day. Absent means no token cap.
+    #[serde(default)]
+    pub daily_token_cap: Option<u64>,
+    /// USD, UTC day. Absent means no cost cap. YAML integers are accepted.
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub daily_cost_cap_usd: Option<f64>,
+}
+
+fn de_opt_f64<'de, D>(deserializer: D) -> std::result::Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_yaml::Value::deserialize(deserializer)?;
+    match value {
+        serde_yaml::Value::Null => Ok(None),
+        serde_yaml::Value::Number(number) => {
+            if let Some(value) = number.as_f64() {
+                Ok(Some(value))
+            } else if let Some(value) = number.as_i64() {
+                Ok(Some(value as f64))
+            } else if let Some(value) = number.as_u64() {
+                Ok(Some(value as f64))
+            } else {
+                Err(serde::de::Error::custom("bad daily_cost_cap_usd"))
+            }
+        }
+        serde_yaml::Value::String(text) => text
+            .parse::<f64>()
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+        _ => Err(serde::de::Error::custom("bad daily_cost_cap_usd")),
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
@@ -223,6 +268,9 @@ pub struct Policy {
     pub hosts: Vec<HostRule>,
     #[serde(default)]
     pub commands: Vec<CommandRule>,
+    /// Local egress clients (`skipperd`, …). Empty denies every caller.
+    #[serde(default)]
+    pub clients: BTreeMap<String, ClientRule>,
     /// How long an ask waits for a person, in seconds. Git receives a 403
     /// when this elapses, so the push does not hang past it.
     #[serde(default = "default_approval_timeout")]
@@ -386,8 +434,47 @@ impl Policy {
                 }
             }
         }
+        for (name, client) in &self.clients {
+            if !valid_client_name(name) {
+                return Err(Error::new(format!(
+                    "client '{name}' must be 1-64 of A-Z, a-z, digits, '.', '_' or '-'"
+                )));
+            }
+            for provider in &client.providers {
+                if !crate::egress::KNOWN_PROVIDERS.contains(&provider.as_str()) {
+                    return Err(Error::new(format!(
+                        "client '{name}' lists unknown provider '{provider}'"
+                    )));
+                }
+            }
+            for pattern in &client.models {
+                if pattern.is_empty()
+                    || pattern.chars().any(|c| c.is_control() || c == ' ')
+                    || pattern.len() > 128
+                {
+                    return Err(Error::new(format!(
+                        "client '{name}' has an invalid model glob"
+                    )));
+                }
+            }
+            if let Some(cost) = client.daily_cost_cap_usd {
+                if !cost.is_finite() || cost < 0.0 {
+                    return Err(Error::new(format!(
+                        "client '{name}' has a negative daily_cost_cap_usd"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
+}
+
+fn valid_client_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
 }
 
 pub fn load_policy_str(text: &str) -> Result<Policy> {
@@ -531,5 +618,22 @@ mod tests {
             "raw.githubusercontent.com.evil.test"
         ));
         assert!(!host_matches("github.com", "notgithub.com"));
+    }
+
+    #[test]
+    fn egress_clients_default_to_empty_and_accept_an_integer_cost_cap() {
+        let bare = load_policy_str("version: 1\ndefault: deny\n").unwrap();
+        assert!(bare.clients.is_empty());
+        let policy = load_policy_str(
+            "version: 1\nclients:\n  skipperd:\n    providers: [openai]\n    models: [\"gpt-*\"]\n    daily_token_cap: 10\n    daily_cost_cap_usd: 20\n",
+        )
+        .unwrap();
+        let client = policy.clients.get("skipperd").unwrap();
+        assert_eq!(client.daily_token_cap, Some(10));
+        assert_eq!(client.daily_cost_cap_usd, Some(20.0));
+        assert!(load_policy_str(
+            "version: 1\nclients:\n  skipperd:\n    providers: [azure]\n    models: [\"gpt-*\"]\n"
+        )
+        .is_err());
     }
 }
