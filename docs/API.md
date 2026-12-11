@@ -53,13 +53,21 @@ When a project with a `.git` directory is mounted, `.git` is also mounted at `/w
 
 What `exeat run` sends. `agent` names a profile in the loaded policy; without it, `image` and `command` are required. `mounts` is a list of `{source, target, readonly}`. `project` is a host folder mounted writable at `/work`, the sandbox's working directory, in place of the usual `/work` tmpfs. The sandbox also gets `safe.directory=/work` through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n`, and `GIT_CONFIG_VALUE_n` (appended after any existing entries), because Docker shows the mount with the host owner and git, running as uid 65534, would otherwise refuse it as "dubious ownership". Only `/work` is trusted. `model` is appended to the agent command as `--model NAME` and set as `OLLAMA_MODEL`, with `OLLAMA_HOST` and `CODEX_OSS_BASE_URL` pointing at `http://127.0.0.1:11434`. The response is the session record.
 
-`ollama_model` runs the agent against a local Ollama model instead of a hosted one: `{"agent": "codex", "ollama_model": "llama3.2"}` (`exeat run --ollama llama3.2 codex`). The agent is `codex` (the default, Codex's `--oss` provider), `claude` (Claude Code against Ollama's Anthropic-compatible API, https://docs.ollama.com/api/anthropic-compatibility), or `grok` (Grok Build with a custom model); `ollama` is accepted as Codex. The tag must be letters, digits, and `._:/@-`, and when Ollama answers it must be one of its models (`llama3.2` matches `llama3.2:latest`); otherwise `400` names the models there are. Ollama not answering is `503`, and a policy without the `upstream: ollama` host rule is `400`. A local run gets no credential placeholder at all and needs no key or sign-in; `auth` or `model` with it is `400`. Inside the sandbox, every harness reaches Ollama at `http://127.0.0.1:11434` through the proxy, the only host port it can reach:
+`ollama_model` runs the agent against a local model instead of a hosted one: `{"agent": "codex", "ollama_model": "llama3.2"}` (`exeat run --ollama llama3.2 codex`). The agent is `codex` (the default), `claude`, or `grok`; `ollama` is accepted as Codex. The tag must be letters, digits, and `._:/@-`. When the server answers, the tag must be one of its models (`llama3.2` matches `llama3.2:latest` on Ollama); otherwise `400` names the models there are. The server not answering is `503`. A policy without the `upstream: ollama` host rule is `400`. A local run gets no credential placeholder at all and needs no key or sign-in. The daemon starts with an empty secrets file: the OpenAI and xAI secrets are optional. A hosted Codex or Grok run without its key is `400` and names the variable. `auth` together with a local model is `400`.
 
-- Codex: `codex --oss -m <tag>`, with `OLLAMA_HOST` and `CODEX_OSS_BASE_URL` set.
-- Claude Code: `claude --model <tag>`, with `ANTHROPIC_BASE_URL=http://127.0.0.1:11434`, `ANTHROPIC_AUTH_TOKEN=ollama` (required by Claude Code, ignored by Ollama), and an empty `ANTHROPIC_API_KEY`.
-- Grok Build: `grok --no-auto-update -m ollama-<tag>`, with `GROK_HOME=/tmp/.grok` and a `config.toml` there that defines the model on Ollama's OpenAI-compatible API (`base_url = "http://127.0.0.1:11434/v1"`, `api_backend = "chat_completions"`, `context_window = 32768`).
+`local_server` is `http://127.0.0.1:<port>` or `http://localhost:<port>` (anything else is `400`). `server_kind` is `ollama`, `lmstudio`, or `openai`; empty infers from the port (11434 Ollama, 1234 LM Studio, otherwise OpenAI). Setting it, or `POST /v1/local-server`, is the one host port the proxy will dial until you clear it. Other ports on `127.0.0.1` stay denied, and both the allow and the deny are audited. The response streams with the long idle timeout (ten minutes of silence). `--ollama` with no `local_server` stays on the policy's Ollama port.
 
-The session records `model` and `"ollama": true`, and its start line reads `started codex with llama3.2 (local) in app`. exeat never pulls a model; that is `ollama pull <tag>` on the Mac.
+Inside the sandbox the harness is pointed at that origin:
+
+- Codex on Ollama: `codex --oss --local-provider ollama -m <tag>`, with `OLLAMA_HOST` and `CODEX_OSS_BASE_URL`. Without `--local-provider`, Codex exits with "No default OSS provider configured".
+- Codex on LM Studio at port 1234: `codex --oss --local-provider lmstudio -m <tag>`.
+- Codex on any other OpenAI chat server (MLX, LM Studio on another port): a `config.toml` in `/tmp/.codex` with `wire_api = "chat"` and `requires_openai_auth = false`. No `--oss`, because Codex has no third OSS provider.
+- Claude Code, only when the server is Ollama (it speaks the Anthropic API): `claude --model <tag>`, with `ANTHROPIC_BASE_URL` set to the origin, `ANTHROPIC_AUTH_TOKEN=ollama`, and an empty `ANTHROPIC_API_KEY`. Any other kind is `400` and says to use Codex or Grok Build.
+- Grok Build: `grok --no-auto-update -m <id>`, with `GROK_HOME=/tmp/.grok` and a `config.toml` whose custom model uses `base_url = "http://127.0.0.1:<port>/v1"`, `api_backend = "chat_completions"`, and `context_window = 32768`.
+
+If Ollama's `/api/show` lists capabilities without `tools`, or the name is a known model without tool calling (mistral, codellama, and a short list of others), the session `warnings` say so. The run still starts. exeat never pulls a model.
+
+The session records `model` and `"ollama": true` (the field name is historical; it means a local model), and its start line reads `started codex with llama3.2 (local) in app`.
 
 `auth` picks one of the agent's credentials by secret id (`"auth": "anthropic"`, or `exeat run --auth anthropic claude`). An agent profile can list alternatives in `auth`, most preferred first; Claude's are `claude-subscription` (your Claude sign-in) and `anthropic` (an API key). A run gets the placeholder of exactly one: the one asked for, else the first the host has. The others get no placeholder at all, because Claude Code prefers `ANTHROPIC_API_KEY` over `CLAUDE_CODE_OAUTH_TOKEN`. Asking for one the agent does not list, or the host does not have, is `400`; `auth` without an agent is `400`.
 
@@ -147,14 +155,26 @@ Ollama on this Mac. Never fails: what could not be learned is in `error`.
   "running": true,
   "version": "0.14.2",
   "models": [
-    { "name": "llama3.2:latest", "size": 2019393189, "parameter_size": "3.2B", "family": "llama" }
+    { "name": "llama3.2:latest", "size": 2019393189, "parameter_size": "3.2B", "family": "llama", "tools": true }
   ],
   "endpoint": "http://127.0.0.1:11434",
   "policy_allows": true
 }
 ```
 
-`installed` is an `ollama` binary on the daemon's PATH, in `/usr/local/bin` or `/opt/homebrew/bin`, or `/Applications/Ollama.app` (or a server answering). `running` is `GET /api/version` answering on the policy's Ollama port within 1.5 s; `models` is `GET /api/tags`. `policy_allows` says whether the loaded policy routes sandboxes to Ollama. `/v1/setup` carries the same object as `ollama`, plus `harnesses`: for `codex`, `claude`, and `grok`, the image a local run would use and `image_present` (null when there is no engine to ask).
+`installed` is an `ollama` binary on the daemon's PATH, in `/usr/local/bin` or `/opt/homebrew/bin`, or `/Applications/Ollama.app` (or a server answering). `running` is `GET /api/version` answering on the policy's Ollama port within 1.5 s; `models` is `GET /api/tags`. A model may include `tools` and `tool_warning`. Capabilities from the tags body win; otherwise a known list (mistral, codellama, and a few others) warns, and a model that lists `tools` does not. `policy_allows` says whether the loaded policy routes sandboxes to a local server. `/v1/setup` carries the same object as `ollama`, plus `harnesses`: for `codex`, `claude`, and `grok`, the image a local run would use and `image_present` (null when there is no engine to ask). It also carries `local_server` and `mlx`, the same shapes as the routes below.
+
+## `GET /v1/local-server`
+
+The one loopback server sandboxes may dial. With nothing saved, this is Ollama at the policy port (11434) and `explicit` is false. `kind` is `ollama`, `lmstudio`, or `openai`. `claude_supported` is true only for Ollama. `codex_provider` is `ollama`, `lmstudio`, or `chat` (a Codex config, no `--oss`). `models` comes from `/api/tags` or `/v1/models`. A server that is down sets `running` false and `error`; the call itself is 200.
+
+`POST /v1/local-server` with `{"url":"http://127.0.0.1:8080","kind":"openai"}` saves it (0600, under the state directory) and the proxy allows that port only. `kind` may be omitted. A URL that is not `http://127.0.0.1:<port>` or `http://localhost:<port>` is `400`. A policy with no local route is `400`: the setting cannot open a hole the policy did not allow. `POST /v1/local-server/clear` deletes the setting and the policy port applies again.
+
+## `GET /v1/mlx`
+
+Whether `mlx_lm.server` (or `python3 -m mlx_lm`) is installed on the host, and whether exeat has a server running. `install_hint` is present when it is not installed and names `pip install mlx-lm` and `uv tool install mlx-lm`. exeat does not install it. `curated` is a short list of tool-capable `mlx-community` repo ids. `progress` is the latest download or load line from the server's output. `log_tail` is the last lines.
+
+`POST /v1/mlx/start` with `{"model":"mlx-community/Llama-3.2-3B-Instruct-4bit","port":8080,"keep":false}` starts `mlx_lm.server --model … --host 127.0.0.1 --port …` on the host, in its own process group, never inside a sandbox. `port` omitted picks a free local port. The model id must be `owner/name` (letters, digits, `.`, `_`, `-`). A bad id or a missing install is `400`. Already running is `409`. On success the local server setting moves to that port with kind `openai`, so the proxy allows it. `keep: true` leaves the server up when the sandbox that used it exits; otherwise that sandbox owns it and the server stops when the sandbox exits. `POST /v1/mlx/stop` stops it. The weights stay in the Hugging Face cache.
 
 ## `GET /v1/setup`
 

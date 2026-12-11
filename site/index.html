@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>exeat — a sandbox for AI coding agents</title>
-  <meta name="description" content="Free, open-source sandbox for AI coding agents. Allow-list proxy, real API keys stay on the host, approvals for git push, audit log.">
+  <title>exeat — run any open model as a coding agent, sandboxed</title>
+  <meta name="description" content="Run any open model as a coding agent, sandboxed, with nothing to sign up for. Ollama, MLX, and LM Studio. Allow-list proxy, approvals for git push, audit log.">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -21,25 +21,25 @@
   <main>
     <section class="hero">
       <p class="kicker">EK-see-at</p>
-      <h1>Let the agent out. Not your keys.</h1>
+      <h1>Run any open model as a coding agent.</h1>
       <p class="lede">
-        A free, open-source sandbox for AI coding agents. The only way out of the
-        container is an allow-list proxy. The agent never sees your real API keys.
-        <code>git push</code> waits for you. Every decision is an audit line.
+        Sandboxed, on your machine, with nothing to sign up for. Ollama is the
+        way in. MLX and LM Studio work too. Claude Code, Codex, and Grok Build
+        also work with. exeat is the safe layer, not a model store: it never
+        keeps the weights.
       </p>
     </section>
 
     <section id="install" class="block">
       <h2>Install</h2>
-      <p>Two minutes. On a Mac, Apple container is the default when it is installed and <code>container system status</code> succeeds. Linux uses Docker, and so does a Mac that cannot run Apple container. The script checks the release checksum before it copies the binary.</p>
+      <p>Two minutes. On a Mac, Apple container is the default when it is installed and <code>container system status</code> succeeds. Linux uses Docker, and so does a Mac that cannot run Apple container. The script checks the release checksum before it copies the binary. Pull a model yourself. exeat will not.</p>
       <pre class="cmd"><code>curl -fsSL https://exeat.dev/install.sh | sh
 exeat init
-exeat doctor
+ollama pull llama3.2
 exeat daemon</code></pre>
-      <p>Then, from the project the agent may edit:</p>
-      <pre class="cmd"><code>docker build -f images/Dockerfile.claude -t exeat-claude:local .
-exeat run claude</code></pre>
-      <p>Codex is the same shape: <code>OPENAI_API_KEY</code>, <code>images/Dockerfile.codex</code>, <code>exeat run codex</code>. <code>exeat inbox</code> approves the push.</p>
+      <p>Then, from the project the agent may edit, with a harness image built:</p>
+      <pre class="cmd"><code>exeat run --project . --ollama llama3.2 claude</code></pre>
+      <p>No API key. The sandbox reaches Ollama at <code>127.0.0.1:11434</code> and nothing else on this machine. Small models are weaker at agent work. Verified so far: llama3.2 and qwen3:14b with Claude Code and Grok Build. A sign-in, if you want a hosted model, is <code>exeat login claude</code>. <code>exeat inbox</code> approves a push.</p>
     </section>
 
     <section id="how" class="block">
@@ -55,7 +55,7 @@ exeat run claude</code></pre>
         </li>
         <li>
           <strong>You approve the risky part.</strong>
-          A push, or any host marked ask, waits. Deny returns 403. The JSONL log records allow, deny, and ask. A local Ollama model is one allow rule, <code>127.0.0.1:11434</code>, and that call is logged too. Nothing else on the host is reachable. It stays on the machine.
+          A push, or any host marked ask, waits. Deny returns 403. The JSONL log records allow, deny, and ask. A local model is one allow rule, a single port on <code>127.0.0.1</code> (Ollama's 11434 unless you point it at MLX or LM Studio), and that call is logged too. Nothing else on the host is reachable. It stays on the machine.
         </li>
       </ol>
     </section>
