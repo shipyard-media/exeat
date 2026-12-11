@@ -1,9 +1,10 @@
 use crate::backend::{Backend, Mount, SandboxSpec};
 use crate::httpx::{json_response, text_response, write_response, HttpRequest, IoBuf};
 use crate::state::{SandboxRecord, Shared, WaitEvent};
-use exeat_core::{guest_environment, GuestEndpoints, NAME};
+use exeat_core::{GuestEndpoints, NAME};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixListener;
@@ -367,6 +368,10 @@ struct SessionBody {
     /// profile's `prompt_args` as one argument.
     #[serde(default)]
     prompt: String,
+    /// One of the agent's `auth` secrets by id, to use it rather than the
+    /// first one the host has (`exeat run --auth anthropic claude`).
+    #[serde(default)]
+    auth: String,
 }
 
 /// Where the project folder appears inside the sandbox. It is also the
@@ -484,11 +489,16 @@ pub fn equivalent_command(
     model: Option<&str>,
     prompt_args: &[String],
     prompt: Option<&str>,
+    auth: Option<&str>,
 ) -> String {
     let mut parts = vec![NAME.to_string(), "run".into()];
     if !project.is_empty() {
         parts.push("--project".into());
         parts.push(shell_quote(project));
+    }
+    if let Some(auth) = auth.filter(|a| !a.is_empty()) {
+        parts.push("--auth".into());
+        parts.push(shell_quote(auth));
     }
     if let Some(model) = model.filter(|m| !m.is_empty()) {
         parts.push("--model".into());
@@ -521,6 +531,8 @@ struct RunBody {
     model: String,
     #[serde(default)]
     prompt: String,
+    #[serde(default)]
+    auth: String,
 }
 
 /// `POST /v1/runs`: what the Mac app's Start button sends. Same launch path
@@ -550,6 +562,7 @@ fn start_run(
             (!body.model.is_empty()).then_some(body.model.as_str()),
             &prompt_args,
             Some(body.prompt.as_str()),
+            (!body.auth.is_empty()).then_some(body.auth.as_str()),
         ),
         &ctx.secrets.needles(),
     );
@@ -561,6 +574,7 @@ fn start_run(
         project: body.project,
         model: body.model,
         prompt: body.prompt,
+        auth: body.auth,
         ..SessionBody::default()
     };
     match launch(ctx, session, backend) {
@@ -689,6 +703,10 @@ fn launch(
     if !body.prompt.is_empty() {
         validate_prompt(&prompt, &ctx.secrets.needles()).map_err(|err| (400, err))?;
     }
+    // Which credential this run gets. An agent with `auth` alternatives
+    // gets exactly one; a run without an agent gets each agent's default.
+    let mut selected_auth: BTreeSet<String> = BTreeSet::new();
+    let mut run_auth: Option<String> = None;
     let (image, mut command) = if !body.agent.is_empty() {
         let Some(agent) = ctx.policy.agent(&body.agent) else {
             return Err((404, unknown_agent(ctx, &body.agent)));
@@ -696,6 +714,10 @@ fn launch(
         if agent.image.is_empty() || agent.command.is_empty() {
             return Err((400, "agent profile needs image and command".into()));
         }
+        let forced = (!body.auth.is_empty()).then_some(body.auth.as_str());
+        run_auth = exeat_core::select_auth(agent, |id| ctx.secrets.has(id), forced)
+            .map_err(|err| (400, err))?;
+        selected_auth.extend(run_auth.clone());
         let mut command = agent.command.clone();
         command.extend(body.command);
         if !prompt.is_empty() {
@@ -705,6 +727,17 @@ fn launch(
         }
         (agent.image.clone(), command)
     } else {
+        if !body.auth.is_empty() {
+            return Err((
+                400,
+                "auth picks one of an agent's credentials; name the agent".into(),
+            ));
+        }
+        for agent in ctx.policy.agents.values() {
+            if let Ok(Some(id)) = exeat_core::select_auth(agent, |id| ctx.secrets.has(id), None) {
+                selected_auth.insert(id);
+            }
+        }
         let mut command = body.command;
         if !prompt.is_empty() {
             command.push(prompt.clone());
@@ -728,7 +761,24 @@ fn launch(
     let proxy = format!("http://{}:{}", network.gateway, network.proxy_port);
     let control = format!("http://{}:{}", network.gateway, network.control_port);
     let ca_file = format!("/tmp/{NAME}-ca.crt");
-    let mut guest = guest_environment(
+    // No placeholder for a credential the host does not have, nor for an
+    // agent credential this run did not select: Claude Code prefers
+    // ANTHROPIC_API_KEY over CLAUDE_CODE_OAUTH_TOKEN, so it must not see both.
+    let mut exclude: BTreeSet<String> = ctx
+        .policy
+        .secrets
+        .iter()
+        .filter(|secret| !ctx.secrets.has(&secret.id))
+        .map(|secret| secret.id.clone())
+        .collect();
+    for agent in ctx.policy.agents.values() {
+        for id in &agent.auth {
+            if !selected_auth.contains(id) {
+                exclude.insert(id.clone());
+            }
+        }
+    }
+    let mut guest = exeat_core::guest_environment_excluding(
         &ctx.policy,
         &ctx.session,
         &GuestEndpoints {
@@ -736,6 +786,7 @@ fn launch(
             ca_file: &ca_file,
             control_url: &control,
         },
+        &exclude,
     );
     if project.is_some() {
         // The mount keeps the host owner on Docker; git as 65534 would refuse
@@ -897,6 +948,12 @@ fn launch(
         backend: Some(ctx.backend_name.lock().expect("backend").clone()),
         stop_requested: false,
         warnings,
+        credential: run_auth.as_ref().and_then(|id| {
+            ctx.policy
+                .secret(id)
+                .map(|secret| secret.credential_kind().to_string())
+        }),
+        auth: run_auth.clone(),
     };
     ctx.sandboxes
         .lock()
@@ -1542,6 +1599,8 @@ mod tests {
                 backend: None,
                 stop_requested: false,
                 warnings: Vec::new(),
+                credential: None,
+                auth: None,
             },
         );
         let started = std::time::Instant::now();
@@ -1657,6 +1716,8 @@ mod tests {
                 backend: Some("apple".into()),
                 stop_requested: false,
                 warnings: Vec::new(),
+                credential: None,
+                auth: None,
             },
         );
         let events = session_channel(&ctx, "sbx_s");
@@ -1747,12 +1808,20 @@ mod tests {
                 "claude",
                 None,
                 &claude,
-                Some("Fix the tests")
+                Some("Fix the tests"),
+                None
             ),
             "exeat run --project /Users/me/app claude -p 'Fix the tests'"
         );
         assert_eq!(
-            equivalent_command("/p", "claude", None, &claude, Some("don't break $HOME")),
+            equivalent_command(
+                "/p",
+                "claude",
+                None,
+                &claude,
+                Some("don't break $HOME"),
+                None
+            ),
             "exeat run --project /p claude -p 'don'\\''t break $HOME'"
         );
         assert_eq!(
@@ -1761,12 +1830,17 @@ mod tests {
                 "ollama",
                 Some("llama3.1"),
                 &["exec".to_string()],
-                Some("Summarise README")
+                Some("Summarise README"),
+                None
             ),
             "exeat run --project /p --model llama3.1 ollama exec 'Summarise README'"
         );
         assert_eq!(
-            equivalent_command("/p", "claude", None, &claude, None),
+            equivalent_command("/p", "claude", None, &claude, Some("hi"), Some("anthropic")),
+            "exeat run --project /p --auth anthropic claude -p hi"
+        );
+        assert_eq!(
+            equivalent_command("/p", "claude", None, &claude, None, None),
             "exeat run --project /p claude"
         );
     }

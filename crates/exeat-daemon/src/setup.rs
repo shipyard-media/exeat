@@ -49,6 +49,8 @@ pub struct KeyStatus {
     pub configured: bool,
     /// The loaded policy injects this key.
     pub in_policy: bool,
+    /// `api-key` or `claude-subscription`.
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -65,6 +67,14 @@ pub struct AgentStatus {
     /// The command that starts a daemon with that policy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<String>,
+    /// How the agent signs in, for an agent the policy defines:
+    /// `subscription`, `api-key`, `none` (nothing configured), or
+    /// `not-needed` (a local model).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
+    /// The same as a sentence: "Claude: signed in with your subscription".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -116,6 +126,7 @@ pub fn firewall_not_needed(backend: &str) -> FirewallStatus {
 pub fn provider_name(env: &str, fallback: &str) -> String {
     let upper = env.to_ascii_uppercase();
     let known = [
+        ("CLAUDE_CODE_OAUTH", "Claude subscription"),
         ("ANTHROPIC", "Anthropic"),
         ("OPENAI", "OpenAI"),
         ("CODEX", "OpenAI"),
@@ -153,7 +164,14 @@ pub fn configured_names(text: &str) -> Vec<String> {
 
 /// Keys the policy injects (configured, or the daemon would not have
 /// started), then other provider keys in `secrets.env`.
-pub fn key_statuses(policy: &exeat_core::Policy, secrets_file: &str) -> Vec<KeyStatus> {
+/// Keys the policy injects, configured or not (an optional one may be
+/// missing), then other provider keys in `secrets.env`. `has` says whether
+/// the daemon loaded a secret; values are never looked at here.
+pub fn key_statuses(
+    policy: &exeat_core::Policy,
+    secrets_file: &str,
+    has: &dyn Fn(&str) -> bool,
+) -> Vec<KeyStatus> {
     let mut keys: Vec<KeyStatus> = policy
         .secrets
         .iter()
@@ -163,8 +181,9 @@ pub fn key_statuses(policy: &exeat_core::Policy, secrets_file: &str) -> Vec<KeyS
             also_env: secret.also_env.clone(),
             secret: Some(secret.id.clone()),
             hosts: secret.hosts.clone(),
-            configured: true,
+            configured: has(&secret.id),
             in_policy: true,
+            kind: secret.credential_kind().to_string(),
         })
         .collect();
     for name in configured_names(secrets_file) {
@@ -185,6 +204,7 @@ pub fn key_statuses(policy: &exeat_core::Policy, secrets_file: &str) -> Vec<KeyS
             hosts: Vec::new(),
             configured: true,
             in_policy: false,
+            kind: "api-key".into(),
         });
     }
     keys
@@ -206,8 +226,70 @@ pub fn policy_for_agent(state_dir: &Path, agent: &str) -> Option<PathBuf> {
     })
 }
 
+fn display_name(agent: &str) -> String {
+    let mut chars = agent.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// How an agent signs in, from the policy and which secrets the host has.
+pub fn agent_auth(
+    policy: &exeat_core::Policy,
+    name: &str,
+    profile: &exeat_core::AgentProfile,
+    has: &dyn Fn(&str) -> bool,
+) -> (String, String) {
+    let who = display_name(name);
+    let kind_of = |id: &str| {
+        policy
+            .secret(id)
+            .map(|secret| secret.credential_kind().to_string())
+            .unwrap_or_default()
+    };
+    if !profile.auth.is_empty() {
+        let selected = exeat_core::select_auth(profile, has, None).ok().flatten();
+        return match selected {
+            Some(id) if kind_of(&id) == "claude-subscription" => {
+                let key = profile
+                    .auth
+                    .iter()
+                    .find(|other| **other != id && has(other) && kind_of(other) == "api-key");
+                let detail = match key {
+                    Some(key) => format!(
+                        "{who}: signed in with your subscription. An API key is also set; `{NAME} run --auth {key} {name}` uses it instead."
+                    ),
+                    None => format!("{who}: signed in with your subscription"),
+                };
+                ("subscription".into(), detail)
+            }
+            Some(_) => (
+                "api-key".into(),
+                format!("{who}: API key. `{NAME} login {name}` signs in with your subscription instead."),
+            ),
+            None => (
+                "none".into(),
+                format!("{who}: not signed in. Run `{NAME} login {name}`, or add an API key to ~/.{NAME}/secrets.env."),
+            ),
+        };
+    }
+    if profile.secrets.is_empty() {
+        return ("not-needed".into(), format!("{who}: no key needed"));
+    }
+    if profile.secrets.iter().all(|id| has(id)) {
+        ("api-key".into(), format!("{who}: API key"))
+    } else {
+        ("none".into(), format!("{who}: no API key configured"))
+    }
+}
+
 /// The three agents the app offers, plus any other the policy defines.
-pub fn agent_statuses(policy: &exeat_core::Policy, state_dir: &Path) -> Vec<AgentStatus> {
+pub fn agent_statuses(
+    policy: &exeat_core::Policy,
+    state_dir: &Path,
+    has: &dyn Fn(&str) -> bool,
+) -> Vec<AgentStatus> {
     let mut names: Vec<String> = ["claude", "codex", "ollama"]
         .iter()
         .map(|s| s.to_string())
@@ -220,14 +302,19 @@ pub fn agent_statuses(policy: &exeat_core::Policy, state_dir: &Path) -> Vec<Agen
     names
         .into_iter()
         .map(|name| match policy.agent(&name) {
-            Some(profile) => AgentStatus {
-                description: profile.description.clone(),
-                image: profile.image.clone(),
-                available: true,
-                policy: None,
-                fix: None,
-                name,
-            },
+            Some(profile) => {
+                let (auth, detail) = agent_auth(policy, &name, profile, has);
+                AgentStatus {
+                    description: profile.description.clone(),
+                    image: profile.image.clone(),
+                    available: true,
+                    policy: None,
+                    fix: None,
+                    auth: Some(auth),
+                    auth_detail: Some(detail),
+                    name,
+                }
+            }
             None => {
                 let found = policy_for_agent(state_dir, &name);
                 AgentStatus {
@@ -238,6 +325,8 @@ pub fn agent_statuses(policy: &exeat_core::Policy, state_dir: &Path) -> Vec<Agen
                         .as_ref()
                         .map(|path| format!("{NAME} daemon --policy {}", path.display())),
                     policy: found.map(|path| path.display().to_string()),
+                    auth: None,
+                    auth_detail: None,
                     name,
                 }
             }
@@ -323,9 +412,10 @@ pub fn report(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> SetupReport {
     };
     let secrets_file =
         std::fs::read_to_string(ctx.state_dir.join("secrets.env")).unwrap_or_default();
-    let keys = key_statuses(&ctx.policy, &secrets_file);
+    let has = |id: &str| ctx.secrets.has(id);
+    let keys = key_statuses(&ctx.policy, &secrets_file, &has);
     drop(secrets_file);
-    let agents = agent_statuses(&ctx.policy, &ctx.state_dir);
+    let agents = agent_statuses(&ctx.policy, &ctx.state_dir, &has);
     let ready = backend_status.running
         && (!firewall.applies || firewall.state == "active")
         && agents.iter().any(|agent| agent.available);
@@ -351,6 +441,40 @@ pub fn setup_response(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> HttpR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_reports_how_it_signs_in() {
+        let policy = exeat_core::load_policy_str(
+            "version: 1\nagents:\n  claude:\n    image: i\n    command: [claude]\n    auth: [claude-subscription, anthropic]\n  ollama:\n    image: i\n    command: [codex]\nsecrets:\n  - id: claude-subscription\n    kind: claude-subscription\n    env: CLAUDE_CODE_OAUTH_TOKEN\n    header: authorization\n    prefix: \"Bearer \"\n    hosts: [api.anthropic.com]\n    optional: true\n  - id: anthropic\n    env: ANTHROPIC_API_KEY\n    header: x-api-key\n    hosts: [api.anthropic.com]\n    optional: true\n",
+        )
+        .unwrap();
+        let claude = policy.agent("claude").unwrap();
+        let both = |_: &str| true;
+        let key = |id: &str| id == "anthropic";
+        let sub = |id: &str| id == "claude-subscription";
+        let none = |_: &str| false;
+        let (auth, detail) = agent_auth(&policy, "claude", claude, &sub);
+        assert_eq!(
+            (auth.as_str(), detail.as_str()),
+            ("subscription", "Claude: signed in with your subscription")
+        );
+        let (auth, detail) = agent_auth(&policy, "claude", claude, &both);
+        assert_eq!(auth, "subscription");
+        assert!(detail.contains("--auth anthropic claude"), "{detail}");
+        let (auth, detail) = agent_auth(&policy, "claude", claude, &key);
+        assert_eq!(auth, "api-key");
+        assert!(detail.contains("exeat login claude"), "{detail}");
+        let (auth, detail) = agent_auth(&policy, "claude", claude, &none);
+        assert_eq!(auth, "none");
+        assert!(detail.starts_with("Claude: not signed in"), "{detail}");
+        let (auth, _) = agent_auth(&policy, "ollama", policy.agent("ollama").unwrap(), &none);
+        assert_eq!(auth, "not-needed");
+        let keys = key_statuses(&policy, "", &sub);
+        assert_eq!(keys[0].provider, "Claude subscription");
+        assert_eq!(keys[0].kind, "claude-subscription");
+        assert!(keys[0].configured);
+        assert!(!keys[1].configured, "the optional API key is missing");
+    }
 
     #[test]
     fn firewall_states_map_from_the_bridge_check() {
@@ -384,7 +508,7 @@ mod tests {
         )
         .unwrap();
         let file = "# comment\nANTHROPIC_API_KEY=sk-placeholder-one\nOPENAI_API_KEY=sk-placeholder-two\nEMPTY_KEY=\nSOMETHING=else\n";
-        let keys = key_statuses(&policy, file);
+        let keys = key_statuses(&policy, file, &|_| true);
         assert_eq!(keys.len(), 2);
         assert_eq!(keys[0].provider, "Anthropic");
         assert!(keys[0].in_policy);
@@ -404,6 +528,7 @@ mod tests {
         let keys = key_statuses(
             &codex,
             "OPENAI_API_KEY=sk-placeholder\nCODEX_API_KEY=sk-placeholder\n",
+            &|_| true,
         );
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].provider, "OpenAI");

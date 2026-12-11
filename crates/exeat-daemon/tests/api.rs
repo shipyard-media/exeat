@@ -734,3 +734,126 @@ fn codex_gets_its_key_placeholder_under_codex_api_key_too() {
     assert!(!setup.to_string().contains("sk-proj-placeholder-for-tests"));
     let _ = std::fs::remove_dir_all(&project);
 }
+
+#[test]
+fn claude_gets_the_subscription_or_the_key_never_both() {
+    let policy = include_str!("../../../policies/claude.yaml");
+    let oauth = "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-fake-real-token-for-tests\n";
+    let key = "ANTHROPIC_API_KEY=sk-ant-api03-fake-real-key-for-tests\n";
+    let run = |secrets: &str, auth: &str| {
+        let backend = FakeBackend::new();
+        let harness = exeat_daemon::harness::start_with_backend(policy, secrets, backend.clone())
+            .expect("harness");
+        let project = temp_project(&format!("auth-{}", secrets.len() + auth.len()));
+        let mut body = serde_json::json!({"project": project, "agent": "claude", "prompt": "hi"});
+        if !auth.is_empty() {
+            body["auth"] = serde_json::json!(auth);
+        }
+        let reply = post(harness.api, "/v1/runs", &body.to_string());
+        let names: Vec<String> = backend
+            .specs
+            .lock()
+            .unwrap()
+            .first()
+            .map(|spec| {
+                assert!(
+                    !format!("{:?}", spec.env).contains("fake-real"),
+                    "a real value reached the sandbox"
+                );
+                spec.env.iter().map(|(name, _)| name.clone()).collect()
+            })
+            .unwrap_or_default();
+        let setup = json_body(&get(harness.api, "/v1/setup"));
+        let _ = std::fs::remove_dir_all(&project);
+        (reply, names, setup)
+    };
+    let has = |names: &[String], name: &str| names.iter().any(|n| n == name);
+
+    let (reply, names, setup) = run(oauth, "");
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(
+        has(&names, "CLAUDE_CODE_OAUTH_TOKEN") && !has(&names, "ANTHROPIC_API_KEY"),
+        "{names:?}"
+    );
+    assert_eq!(json_body(&reply)["credential"], "claude-subscription");
+    let claude = setup["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "claude")
+        .unwrap()
+        .clone();
+    assert_eq!(claude["auth"], "subscription");
+    assert_eq!(
+        claude["auth_detail"],
+        "Claude: signed in with your subscription"
+    );
+    assert!(!setup.to_string().contains("fake-real"));
+
+    let (_, names, setup) = run(key, "");
+    assert!(
+        has(&names, "ANTHROPIC_API_KEY") && !has(&names, "CLAUDE_CODE_OAUTH_TOKEN"),
+        "{names:?}"
+    );
+    let claude = setup["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "claude")
+        .unwrap()
+        .clone();
+    assert_eq!(claude["auth"], "api-key");
+
+    let both = format!("{oauth}{key}");
+    let (_, names, setup) = run(&both, "");
+    assert!(
+        has(&names, "CLAUDE_CODE_OAUTH_TOKEN") && !has(&names, "ANTHROPIC_API_KEY"),
+        "subscription preferred: {names:?}"
+    );
+    let claude = setup["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "claude")
+        .unwrap()
+        .clone();
+    assert!(
+        claude["auth_detail"]
+            .as_str()
+            .unwrap()
+            .contains("--auth anthropic"),
+        "{claude}"
+    );
+
+    let (reply, names, _) = run(&both, "anthropic");
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(
+        has(&names, "ANTHROPIC_API_KEY") && !has(&names, "CLAUDE_CODE_OAUTH_TOKEN"),
+        "forced key: {names:?}"
+    );
+    assert!(json_body(&reply)["command"]
+        .as_str()
+        .unwrap()
+        .contains("--auth anthropic claude"));
+
+    let (reply, _, _) = run(oauth, "anthropic");
+    assert!(
+        reply.starts_with("HTTP/1.1 400"),
+        "the key is not configured: {reply}"
+    );
+
+    let (reply, names, setup) = run("", "");
+    assert!(
+        reply.starts_with("HTTP/1.1 200"),
+        "starts, and setup says why it will not sign in: {reply}"
+    );
+    assert!(!has(&names, "CLAUDE_CODE_OAUTH_TOKEN") && !has(&names, "ANTHROPIC_API_KEY"));
+    let claude = setup["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "claude")
+        .unwrap()
+        .clone();
+    assert_eq!(claude["auth"], "none");
+}

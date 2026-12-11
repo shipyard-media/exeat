@@ -41,7 +41,7 @@ Running and recently exited sandboxes started by this daemon.
 }
 ```
 
-`started`, `project` (the host folder mounted at `/work`), `model` (an Ollama run), and `backend` are present for sandboxes started by this version.
+`started`, `project` (the host folder mounted at `/work`), `model` (an Ollama run), and `backend` are present for sandboxes started by this version. `credential` is the kind of credential the agent got (`claude-subscription` or `api-key`) and `auth` the policy secret id behind it; both are absent when the run got none. Never a value.
 
 `warnings` lists things to know about this sandbox, for example "git inside this sandbox can't use this worktree; its git dir is outside the project" for a project whose `.git` is a pointer file, or that the git guard could not find a moved `.git`. It is absent when empty.
 
@@ -52,6 +52,8 @@ When a project with a `.git` directory is mounted, `.git` is also mounted at `/w
 ## `POST /v1/sessions`
 
 What `exeat run` sends. `agent` names a profile in the loaded policy; without it, `image` and `command` are required. `mounts` is a list of `{source, target, readonly}`. `project` is a host folder mounted writable at `/work`, the sandbox's working directory, in place of the usual `/work` tmpfs. The sandbox also gets `safe.directory=/work` through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n`, and `GIT_CONFIG_VALUE_n` (appended after any existing entries), because Docker shows the mount with the host owner and git, running as uid 65534, would otherwise refuse it as "dubious ownership". Only `/work` is trusted. `model` is appended to the agent command as `--model NAME` and set as `OLLAMA_MODEL`, with `OLLAMA_HOST` and `CODEX_OSS_BASE_URL` pointing at `http://127.0.0.1:11434`. The response is the session record.
+
+`auth` picks one of the agent's credentials by secret id (`"auth": "anthropic"`, or `exeat run --auth anthropic claude`). An agent profile can list alternatives in `auth`, most preferred first; Claude's are `claude-subscription` (your Claude sign-in) and `anthropic` (an API key). A run gets the placeholder of exactly one: the one asked for, else the first the host has. The others get no placeholder at all, because Claude Code prefers `ANTHROPIC_API_KEY` over `CLAUDE_CODE_OAUTH_TOKEN`. Asking for one the agent does not list, or the host does not have, is `400`; `auth` without an agent is `400`.
 
 `prompt` is a task for the agent. The sandbox has no terminal, so an interactive agent needs one: Claude Code without a task exits at once ("Input must be provided … when using --print"). The task is appended to the agent command after the profile's `prompt_args`, as a single argument, never through a shell: `claude -p "Fix the failing tests"`, `codex exec "…"`, `codex --oss exec "…" --model llama3.1`. A profile without `prompt_args` gets `["-p"]` when its program is `claude`, `["exec"]` when it is `codex`, and none otherwise. Without an agent, the task is appended to `command`. A task is at most 8 KiB, has no NUL, does not start with `-`, and may not contain one of the real keys; any of those is `400`. From a terminal, the same run is `exeat run --project DIR claude -p 'task'`; `exeat run` passes arguments after the agent through.
 
@@ -156,7 +158,8 @@ Whether this Mac can start an agent now. Key values are never returned, only pro
 
 - `backend.running` comes from `container system status` or `docker info`, with a 3 second limit. `fix` is `container system start` or `open -a Docker`.
 - `firewall.state` is `active`, `stale` (installed but not protecting the bridge in use: pf disabled, a different bridge, or a restart since setup), `missing` (no anchor), or `not_needed` when the backend is Docker. It is the same check every Apple sandbox start runs.
-- `keys` lists the policy's secrets (configured, or the daemon would not have started), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`, by provider and variable name, never a value. `also_env` lists the other names the sandbox sees the same placeholder under (`CODEX_API_KEY` for Codex); a `CODEX_API_KEY` line in `secrets.env` is not listed as a second key.
+- `keys` lists the policy's secrets (`configured` is false for an optional one the host does not have; `kind` is `api-key` or `claude-subscription`), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`, by provider and variable name, never a value. `also_env` lists the other names the sandbox sees the same placeholder under (`CODEX_API_KEY` for Codex); a `CODEX_API_KEY` line in `secrets.env` is not listed as a second key.
+- Each agent the policy defines has `auth`: `subscription`, `api-key`, `none` (nothing configured), or `not-needed` (a local model), and `auth_detail`, the same as a sentence: "Claude: signed in with your subscription", "Claude: API key. `exeat login claude` signs in with your subscription instead.", "Claude: not signed in. Run `exeat login claude`, or add an API key to ~/.exeat/secrets.env." When both are configured, the subscription wins and the sentence says how to use the key instead.
 - `agents` always includes `claude`, `codex`, and `ollama`, plus any other profile in the policy.
 
 `agent` is present when the session was started with `exeat run claude`. `exit_code` appears after the container exits.
@@ -255,11 +258,15 @@ The most recent audit records, oldest first inside the returned window. `limit` 
       "path": "/v1/messages",
       "reason": "credential injected",
       "secret_injected": true,
+      "credential": "api-key",
+      "secret": "anthropic",
       "channel": "proxy"
     }
   ]
 }
 ```
+
+A line with `secret_injected` also has `credential`, the kind of credential the proxy added (`api-key` or `claude-subscription`), and `secret`, the policy secret id. The value is never in the log.
 
 `decision` is `allow`, `deny`, `ask`, or `approve`; on the `session` channel `start` or `exit`; and on the `gitguard` channel `tamper` (the guard put something back; `path` is `.git`, `.git/config`, or the hook, and `reason` says what, such as "restored .git/config after the sandbox added core.fsmonitor") or `warn`. A `session` line has the sandbox in `sandbox`, the agent in `command`, and a reason such as `started claude in app`, `claude exited with code 0`, or `claude stopped by you`.
 
@@ -288,3 +295,13 @@ curl --unix-socket ~/.exeat/exeat.sock \
 ```
 
 The sandbox control port accepts `POST /v1/sandbox/approvals` and `GET /v1/sandbox/approvals/{id}/wait`. It does not serve approve, deny, sessions, or decisions. On Linux that port is bound on the container bridge. In proxy-container mode the forwarder carries it to the daemon on a separate socket from the proxy, and a request from the sandbox to approve still gets 404.
+
+## Policy: credentials
+
+A secret in the policy is `id`, `env` (the host variable with the real value, also the sandbox variable that gets the placeholder), `header`, optional `prefix` (`"Bearer "` for a bearer token), `hosts`, and:
+
+- `kind`: `api-key` (the default) or `claude-subscription`, for the audit log and the setup check.
+- `optional: true`: the daemon starts without it; a missing optional secret gets no placeholder and is never injected.
+- `also_env`: more sandbox variable names for the same placeholder.
+
+A host rule names its credential with `secret: <id>`, or several with `secrets: [<id>, …]`; the proxy injects the one whose exact placeholder the request presents in that secret's header (`Authorization: Bearer <placeholder>` for the Claude sign-in, `x-api-key: <placeholder>` for the key) and refuses a request that presents none. Other headers, such as `anthropic-beta`, pass through unchanged.

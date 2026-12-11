@@ -208,7 +208,7 @@ pub fn decide_network(policy: &Policy, session: &Session, req: &NetworkRequest<'
         return fallback_decision(policy, &host);
     };
 
-    if rule.secret.is_some() && req.destination_port != 443 {
+    if !rule.secrets.is_empty() && req.destination_port != 443 {
         return Decision::Deny {
             reason: format!(
                 "credential host '{host}' is only reachable on port 443 (got {})",
@@ -232,9 +232,7 @@ pub fn decide_network(policy: &Policy, session: &Session, req: &NetworkRequest<'
         None => (rule.action, String::new()),
     };
 
-    if let Some(reason) =
-        placeholder_misuse(policy, session, rule.secret.as_deref(), &host, req.headers)
-    {
+    if let Some(reason) = placeholder_misuse(policy, session, &rule.secrets, &host, req.headers) {
         return Decision::Deny { reason };
     }
 
@@ -252,11 +250,11 @@ pub fn decide_network(policy: &Policy, session: &Session, req: &NetworkRequest<'
                     label
                 },
                 reason: format!("policy asks before contacting {host}"),
-                mitm: rule.mitm || rule.secret.is_some(),
+                mitm: rule.mitm || !rule.secrets.is_empty(),
                 upstream: rule.upstream.clone(),
             },
             Action::Allow => Decision::Allow {
-                mitm: rule.mitm || rule.secret.is_some(),
+                mitm: rule.mitm || !rule.secrets.is_empty(),
                 injections: Vec::new(),
                 upstream: rule.upstream.clone(),
                 reason: format!("intercept {host}"),
@@ -276,41 +274,12 @@ pub fn decide_network(policy: &Policy, session: &Session, req: &NetworkRequest<'
                 label
             },
             reason: format!("policy asks before contacting {host}"),
-            mitm: rule.mitm || rule.secret.is_some(),
+            mitm: rule.mitm || !rule.secrets.is_empty(),
             upstream: rule.upstream.clone(),
         },
         Action::Allow => {
-            if let Some(secret_id) = &rule.secret {
-                let Some(secret) = policy.secret(secret_id) else {
-                    return Decision::Deny {
-                        reason: format!("unknown secret '{secret_id}'"),
-                    };
-                };
-                let Some(placeholder) = session.placeholder(secret_id) else {
-                    return Decision::Deny {
-                        reason: format!("no placeholder for secret '{secret_id}'"),
-                    };
-                };
-                let expected = expected_presented(&secret.prefix, placeholder);
-                match header_value(req.headers, &secret.header) {
-                    Some(value) if value == expected => Decision::Allow {
-                        mitm: true,
-                        injections: vec![PlannedInjection {
-                            secret_id: secret_id.clone(),
-                            header: secret.header.clone(),
-                            prefix: secret.prefix.clone(),
-                        }],
-                        upstream: rule.upstream.clone(),
-                        reason: format!("allow {host} with credential injection"),
-                        label: None,
-                    },
-                    Some(_) => Decision::Deny {
-                        reason: format!("credential placeholder mismatch for secret '{secret_id}'"),
-                    },
-                    None => Decision::Deny {
-                        reason: format!("credential placeholder missing for secret '{secret_id}'"),
-                    },
-                }
+            if !rule.secrets.is_empty() {
+                credential_decision(policy, session, rule, &host, req.headers)
             } else {
                 Decision::Allow {
                     mitm: rule.mitm,
@@ -321,6 +290,58 @@ pub fn decide_network(policy: &Policy, session: &Session, req: &NetworkRequest<'
                 }
             }
         }
+    }
+}
+
+/// A credential host: inject the secret whose exact placeholder the request
+/// presents in that secret's header. A placeholder in the wrong form, or
+/// none, is denied and nothing is injected.
+fn credential_decision(
+    policy: &Policy,
+    session: &Session,
+    rule: &crate::policy::HostRule,
+    host: &str,
+    headers: &[(String, String)],
+) -> Decision {
+    let mut mismatch: Option<String> = None;
+    for secret_id in &rule.secrets {
+        let Some(secret) = policy.secret(secret_id) else {
+            return Decision::Deny {
+                reason: format!("unknown secret '{secret_id}'"),
+            };
+        };
+        let Some(placeholder) = session.placeholder(secret_id) else {
+            continue;
+        };
+        let expected = expected_presented(&secret.prefix, placeholder);
+        match header_value(headers, &secret.header) {
+            Some(value) if value == expected => {
+                return Decision::Allow {
+                    mitm: true,
+                    injections: vec![PlannedInjection {
+                        secret_id: secret_id.clone(),
+                        header: secret.header.clone(),
+                        prefix: secret.prefix.clone(),
+                    }],
+                    upstream: rule.upstream.clone(),
+                    reason: format!("allow {host} with credential injection"),
+                    label: None,
+                };
+            }
+            Some(_) if mismatch.is_none() => {
+                mismatch = Some(secret_id.clone());
+            }
+            _ => {}
+        }
+    }
+    let ids = rule.secrets.join("' or '");
+    match mismatch {
+        Some(id) => Decision::Deny {
+            reason: format!("credential placeholder mismatch for secret '{id}'"),
+        },
+        None => Decision::Deny {
+            reason: format!("credential placeholder missing for secret '{ids}'"),
+        },
     }
 }
 
@@ -450,7 +471,7 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
 fn placeholder_misuse(
     policy: &Policy,
     session: &Session,
-    bound_secret: Option<&str>,
+    bound_secrets: &[String],
     host: &str,
     headers: &[(String, String)],
 ) -> Option<String> {
@@ -462,7 +483,7 @@ fn placeholder_misuse(
             continue;
         }
         let expected = expected_presented(&secret.prefix, placeholder);
-        let bound = bound_secret == Some(secret.id.as_str())
+        let bound = bound_secrets.iter().any(|id| id == &secret.id)
             && secret
                 .hosts
                 .iter()
@@ -555,6 +576,198 @@ commands:
             .iter()
             .map(|(k, v)| ((*k).to_ascii_lowercase(), (*v).to_string()))
             .collect()
+    }
+
+    const CLAUDE: &str = r#"
+version: 1
+default: deny
+agents:
+  claude:
+    image: exeat-claude:local
+    command: ["claude"]
+    auth: ["claude-subscription", "anthropic"]
+secrets:
+  - id: claude-subscription
+    kind: claude-subscription
+    env: CLAUDE_CODE_OAUTH_TOKEN
+    header: authorization
+    prefix: "Bearer "
+    hosts: ["api.anthropic.com"]
+    optional: true
+  - id: anthropic
+    env: ANTHROPIC_API_KEY
+    header: x-api-key
+    hosts: ["api.anthropic.com"]
+    optional: true
+hosts:
+  - host: api.anthropic.com
+    action: allow
+    secrets: ["claude-subscription", "anthropic"]
+  - host: platform.claude.com
+    action: allow
+  - host: claude.ai
+    action: allow
+"#;
+
+    fn ask(policy: &Policy, session: &Session, host: &str, headers: &[(&str, String)]) -> Decision {
+        let headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        decide_network(
+            policy,
+            session,
+            &NetworkRequest {
+                destination_host: host,
+                destination_port: 443,
+                method: "POST",
+                path: "/v1/messages",
+                host_header: Some(host),
+                headers: &headers,
+            },
+        )
+    }
+
+    #[test]
+    fn a_host_can_take_either_of_two_credentials() {
+        let policy = load_policy_str(CLAUDE).unwrap();
+        let session = Session::materialize(&policy, "ses_t").unwrap();
+        let oauth = session
+            .placeholder("claude-subscription")
+            .unwrap()
+            .to_string();
+        let key = session.placeholder("anthropic").unwrap().to_string();
+        assert_eq!(
+            policy
+                .secret("claude-subscription")
+                .unwrap()
+                .credential_kind(),
+            "claude-subscription"
+        );
+        assert_eq!(
+            policy.secret("anthropic").unwrap().credential_kind(),
+            "api-key"
+        );
+
+        // The subscription token as a bearer, with Claude Code's beta header.
+        match ask(
+            &policy,
+            &session,
+            "api.anthropic.com",
+            &[
+                ("authorization", format!("Bearer {oauth}")),
+                ("anthropic-beta", "oauth-2025-04-20".into()),
+            ],
+        ) {
+            Decision::Allow { injections, .. } => {
+                assert_eq!(injections.len(), 1);
+                assert_eq!(injections[0].secret_id, "claude-subscription");
+                assert_eq!(injections[0].header, "authorization");
+                assert_eq!(injections[0].prefix, "Bearer ");
+            }
+            other => panic!("{other:?}"),
+        }
+        // The API key in x-api-key.
+        match ask(
+            &policy,
+            &session,
+            "api.anthropic.com",
+            &[("x-api-key", key.clone())],
+        ) {
+            Decision::Allow { injections, .. } => assert_eq!(injections[0].secret_id, "anthropic"),
+            other => panic!("{other:?}"),
+        }
+        // No placeholder: nothing is injected (the request is refused).
+        assert!(matches!(
+            ask(
+                &policy,
+                &session,
+                "api.anthropic.com",
+                &[("anthropic-beta", "x".into())]
+            ),
+            Decision::Deny { .. }
+        ));
+        // The token placeholder without "Bearer ", or in the key header: refused.
+        assert!(matches!(
+            ask(
+                &policy,
+                &session,
+                "api.anthropic.com",
+                &[("authorization", oauth.clone())]
+            ),
+            Decision::Deny { .. }
+        ));
+        assert!(matches!(
+            ask(
+                &policy,
+                &session,
+                "api.anthropic.com",
+                &[("x-api-key", oauth.clone())]
+            ),
+            Decision::Deny { .. }
+        ));
+        // The refresh and web hosts never get a credential, and a placeholder
+        // sent there is refused outright.
+        for host in ["platform.claude.com", "claude.ai"] {
+            match ask(&policy, &session, host, &[]) {
+                Decision::Allow { injections, .. } => assert!(injections.is_empty()),
+                other => panic!("{host}: {other:?}"),
+            }
+            assert!(matches!(
+                ask(
+                    &policy,
+                    &session,
+                    host,
+                    &[("authorization", format!("Bearer {oauth}"))]
+                ),
+                Decision::Deny { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn auth_selection_prefers_the_first_configured() {
+        let policy = load_policy_str(CLAUDE).unwrap();
+        let agent = policy.agent("claude").unwrap();
+        let both = |_: &str| true;
+        let key_only = |id: &str| id == "anthropic";
+        let none = |_: &str| false;
+        assert_eq!(
+            crate::policy::select_auth(agent, both, None)
+                .unwrap()
+                .as_deref(),
+            Some("claude-subscription")
+        );
+        assert_eq!(
+            crate::policy::select_auth(agent, key_only, None)
+                .unwrap()
+                .as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(crate::policy::select_auth(agent, none, None).unwrap(), None);
+        assert_eq!(
+            crate::policy::select_auth(agent, both, Some("anthropic"))
+                .unwrap()
+                .as_deref(),
+            Some("anthropic")
+        );
+        assert!(crate::policy::select_auth(agent, key_only, Some("claude-subscription")).is_err());
+        assert!(crate::policy::select_auth(agent, both, Some("openai")).is_err());
+        assert!(
+            load_policy_str(&CLAUDE.replace("kind: claude-subscription", "kind: magic")).is_err()
+        );
+        assert!(load_policy_str(&CLAUDE.replace(
+            "auth: [\"claude-subscription\", \"anthropic\"]",
+            "auth: [\"nope\"]"
+        ))
+        .is_err());
+        // `secret:` alone still loads, and becomes the first of `secrets`.
+        let single = load_policy_str(
+            "version: 1\nsecrets:\n  - id: a\n    env: A_KEY\n    header: x-api-key\n    hosts: [a.example.com]\nhosts:\n  - host: a.example.com\n    action: allow\n    secret: a\n",
+        )
+        .unwrap();
+        assert_eq!(single.hosts[0].secrets, vec!["a"]);
+        assert_eq!(single.hosts[0].secret.as_deref(), Some("a"));
     }
 
     #[test]

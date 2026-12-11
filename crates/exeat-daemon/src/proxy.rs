@@ -162,7 +162,7 @@ fn handle_connect<S: ProxyConn>(mut stream: S, request: &HttpRequest, ctx: &Shar
     );
     let opened = match &decision {
         Decision::Deny { reason } => {
-            record(ctx, "deny", &host, "", "CONNECT", reason, false, None, None);
+            record(ctx, "deny", &host, "", "CONNECT", reason, None, None, None);
             write_response(&mut stream, &text_response(403, "Forbidden", reason))?;
             return Ok(());
         }
@@ -195,7 +195,7 @@ fn handle_connect<S: ProxyConn>(mut stream: S, request: &HttpRequest, ctx: &Shar
                     "",
                     "CONNECT",
                     "tunnel",
-                    false,
+                    None,
                     approval_id,
                     None,
                 );
@@ -208,7 +208,7 @@ fn handle_connect<S: ProxyConn>(mut stream: S, request: &HttpRequest, ctx: &Shar
                 "",
                 "CONNECT",
                 &format!("upstream dial failed: {err}"),
-                false,
+                None,
                 approval_id,
                 None,
             ),
@@ -229,7 +229,7 @@ fn handle_connect<S: ProxyConn>(mut stream: S, request: &HttpRequest, ctx: &Shar
                 "",
                 "CONNECT",
                 &format!("mitm read failed: {err}"),
-                false,
+                None,
                 approval_id,
                 None,
             );
@@ -323,7 +323,7 @@ fn finish(
 ) -> Reply {
     match decision {
         Decision::Deny { reason } => {
-            record(ctx, "deny", host, path, method, &reason, false, None, None);
+            record(ctx, "deny", host, path, method, &reason, None, None, None);
             response_bytes(&text_response(403, "Forbidden", &reason)).into()
         }
         Decision::Ask {
@@ -344,7 +344,7 @@ fn finish(
                     headers,
                     body,
                     upstream,
-                    false,
+                    None,
                     None,
                     Some(label),
                 );
@@ -361,7 +361,7 @@ fn finish(
                     headers,
                     body,
                     upstream,
-                    false,
+                    None,
                     id,
                     Some(label),
                 ),
@@ -374,7 +374,7 @@ fn finish(
             label,
             ..
         } => {
-            let injected = !injections.is_empty();
+            let injected = injections.first().map(|plan| plan.secret_id.clone());
             let headers = if injections.is_empty() {
                 headers
             } else {
@@ -389,7 +389,7 @@ fn finish(
                             path,
                             method,
                             &err.to_string(),
-                            false,
+                            None,
                             None,
                             label.clone(),
                         );
@@ -421,7 +421,7 @@ fn forward_and_audit(
     headers: Vec<(String, String)>,
     body: &[u8],
     upstream: Option<String>,
-    injected: bool,
+    injected: Option<String>,
     approval_id: Option<String>,
     label: Option<String>,
 ) -> Reply {
@@ -444,7 +444,7 @@ fn forward_and_audit(
                 host,
                 path,
                 method,
-                if injected {
+                if injected.is_some() {
                     "credential injected"
                 } else {
                     "forwarded"
@@ -467,7 +467,7 @@ fn forward_and_audit(
                 path,
                 method,
                 &format!("forward failed: {err}"),
-                false,
+                None,
                 approval_id,
                 label,
             );
@@ -516,7 +516,7 @@ fn wait_approval(
         path,
         method,
         reason,
-        false,
+        None,
         Some(id.clone()),
         Some(label.to_string()),
     );
@@ -536,7 +536,7 @@ fn wait_approval(
                 path,
                 method,
                 "exeat: approval expired",
-                false,
+                None,
                 Some(id),
                 Some(label.to_string()),
             );
@@ -743,7 +743,7 @@ fn record(
     path: &str,
     method: &str,
     reason: &str,
-    injected: bool,
+    injected: Option<String>,
     approval_id: Option<String>,
     command: Option<String>,
 ) {
@@ -755,12 +755,21 @@ fn record(
     if !method.is_empty() {
         event.method = Some(method.to_string());
     }
-    event.secret_injected = injected;
+    // Which credential, by kind and id. The value never reaches the log.
+    if let Some(id) = &injected {
+        event.secret_injected = true;
+        event.credential = ctx
+            .policy
+            .secret(id)
+            .map(|secret| secret.credential_kind().to_string());
+        event.secret = Some(id.clone());
+    }
     event.approval_id = approval_id;
     event.command = command;
     event.sandbox = ctx.sandbox_id();
     ctx.publish_audit(&event);
-    eprintln!("{NAME}: {decision} host={host} method={method} path={path} injected={injected}");
+    let credential = event.credential.as_deref().unwrap_or("none");
+    eprintln!("{NAME}: {decision} host={host} method={method} path={path} credential={credential}");
 }
 
 fn rid(prefix: &str) -> String {

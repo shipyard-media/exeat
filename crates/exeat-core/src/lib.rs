@@ -30,10 +30,12 @@ pub use decide::{
 };
 pub use error::{Error, Result};
 pub use guest::{
-    add_git_safe_directory, environment_contains_secret, guest_environment, GuestEndpoints,
+    add_git_safe_directory, environment_contains_secret, guest_environment,
+    guest_environment_excluding, GuestEndpoints,
 };
 pub use policy::{
-    default_prompt_args, load_policy_str, Action, AgentProfile, Policy, SecretRule, Session,
+    default_prompt_args, load_policy_str, select_auth, Action, AgentProfile, Policy, SecretRule,
+    Session, CREDENTIAL_KINDS,
 };
 pub use redact::redact;
 

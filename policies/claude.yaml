@@ -1,5 +1,16 @@
-# Policy for Claude Code. The real ANTHROPIC_API_KEY stays on the host.
-# Inside the sandbox that variable holds a generated exeat placeholder.
+# Policy for Claude Code. Your real credential stays on the host.
+#
+# Two ways to sign Claude Code in, most preferred first:
+#   claude-subscription  your Claude Pro/Max login. `exeat login claude` runs
+#                        `claude setup-token` and stores the one-year token in
+#                        ~/.exeat/secrets.env as CLAUDE_CODE_OAUTH_TOKEN.
+#   anthropic            an API key, ANTHROPIC_API_KEY in the same file.
+# A run gets the placeholder of exactly one: the subscription when it is
+# configured, else the key. `exeat run --auth anthropic claude` uses the key.
+# Claude Code prefers ANTHROPIC_API_KEY over CLAUDE_CODE_OAUTH_TOKEN, so the
+# other one is left out of the sandbox entirely.
+# Inside the sandbox the variable holds a generated exeat placeholder. The
+# proxy swaps it for the real value only on requests to api.anthropic.com.
 version: 1
 default: deny
 agents:
@@ -10,17 +21,31 @@ agents:
     # arguments as one argv element: claude -p "Fix the failing tests".
     # The sandbox has no terminal, so Claude Code needs a task to run.
     prompt_args: ["-p"]
-    secrets: ["anthropic"]
+    auth: ["claude-subscription", "anthropic"]
     description: Claude Code CLI
 secrets:
+  - id: claude-subscription
+    kind: claude-subscription
+    env: CLAUDE_CODE_OAUTH_TOKEN
+    # Claude Code sends the token as `Authorization: Bearer <token>`, with
+    # `anthropic-beta: oauth-2025-04-20`, which passes through unchanged.
+    header: authorization
+    prefix: "Bearer "
+    hosts: ["api.anthropic.com"]
+    optional: true
   - id: anthropic
+    kind: api-key
     env: ANTHROPIC_API_KEY
     header: x-api-key
     hosts: ["api.anthropic.com"]
+    optional: true
 hosts:
+  # Only api.anthropic.com gets a credential. The token refresh host
+  # (platform.claude.com) and claude.ai are not listed, so they stay denied;
+  # a token from `claude setup-token` lasts a year and is not refreshed.
   - host: api.anthropic.com
     action: allow
-    secret: anthropic
+    secrets: ["claude-subscription", "anthropic"]
     methods: ["GET", "POST", "HEAD"]
   - host: registry.npmjs.org
     action: allow

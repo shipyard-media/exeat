@@ -20,6 +20,13 @@ pub struct AuditEvent {
     pub reason: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub secret_injected: bool,
+    /// With `secret_injected`: the kind of credential (`api-key`,
+    /// `claude-subscription`). Never the value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+    /// With `secret_injected`: the policy secret id. Never the value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,6 +52,8 @@ impl AuditEvent {
             method: None,
             reason: reason.into(),
             secret_injected: false,
+            credential: None,
+            secret: None,
             approval_id: None,
             command: None,
             channel: channel.into(),

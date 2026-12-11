@@ -37,6 +37,29 @@ pub struct SecretRule {
     #[serde(default)]
     pub placeholder: String,
     pub hosts: Vec<String>,
+    /// What the credential is, for the audit log and the setup check:
+    /// `api-key` (the default) or `claude-subscription` (the one-year
+    /// OAuth token from `claude setup-token`).
+    #[serde(default)]
+    pub kind: String,
+    /// The daemon starts without it. A missing optional secret gets no
+    /// placeholder in any sandbox and is never injected.
+    #[serde(default)]
+    pub optional: bool,
+}
+
+/// Credential kinds a secret may declare.
+pub const CREDENTIAL_KINDS: &[&str] = &["api-key", "claude-subscription"];
+
+impl SecretRule {
+    /// `api-key` unless the policy says otherwise.
+    pub fn credential_kind(&self) -> &str {
+        if self.kind.is_empty() {
+            "api-key"
+        } else {
+            &self.kind
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -64,6 +87,12 @@ pub struct HostRule {
     pub mitm: bool,
     #[serde(default)]
     pub secret: Option<String>,
+    /// More than one credential for the host, for example a Claude
+    /// subscription token or an API key for `api.anthropic.com`. The
+    /// request is injected with the one whose placeholder it carries.
+    /// After loading, this holds `secret` first and `secret` holds the first.
+    #[serde(default)]
+    pub secrets: Vec<String>,
     #[serde(default)]
     pub methods: Vec<String>,
     #[serde(default)]
@@ -105,6 +134,13 @@ pub struct AgentProfile {
     /// [`default_prompt_args`].
     #[serde(default)]
     pub prompt_args: Option<Vec<String>>,
+    /// Alternative credentials, most preferred first. A run gets the
+    /// placeholder of exactly one: the first configured on the host, or
+    /// the one asked for (`exeat run --auth <id>`). The others get none,
+    /// so a client that would prefer them (Claude Code prefers an API key
+    /// over its OAuth token) cannot see them.
+    #[serde(default)]
+    pub auth: Vec<String>,
 }
 
 impl AgentProfile {
@@ -125,6 +161,31 @@ impl AgentProfile {
             by_program
         }
     }
+}
+
+/// Which of an agent's `auth` secrets a run gets. `available` says whether
+/// the host has the secret. `forced` is the one asked for by id; it must be
+/// in the list and available. Otherwise the first available one, or none.
+pub fn select_auth(
+    agent: &AgentProfile,
+    available: impl Fn(&str) -> bool,
+    forced: Option<&str>,
+) -> std::result::Result<Option<String>, String> {
+    if let Some(id) = forced.filter(|id| !id.is_empty()) {
+        if !agent.auth.iter().any(|candidate| candidate == id) {
+            return Err(format!(
+                "'{id}' is not one of this agent's credentials ({})",
+                agent.auth.join(", ")
+            ));
+        }
+        if !available(id) {
+            return Err(format!(
+                "the credential '{id}' is not configured on this Mac"
+            ));
+        }
+        return Ok(Some(id.to_string()));
+    }
+    Ok(agent.auth.iter().find(|id| available(id)).cloned())
 }
 
 /// `A-Z`, `a-z`, digits, and `_`, not starting with a digit.
@@ -224,6 +285,14 @@ impl Policy {
                     )));
                 }
             }
+            if !secret.kind.is_empty() && !CREDENTIAL_KINDS.contains(&secret.kind.as_str()) {
+                return Err(Error::new(format!(
+                    "secret '{}' has unknown kind '{}' (expected {})",
+                    secret.id,
+                    secret.kind,
+                    CREDENTIAL_KINDS.join(" or ")
+                )));
+            }
             secret.header = secret.header.to_ascii_lowercase();
             for host in &mut secret.hosts {
                 *host = normalize_host(host)?;
@@ -237,13 +306,18 @@ impl Policy {
         let mut exact_hosts = BTreeSet::new();
         for host in &mut self.hosts {
             host.host = normalize_host(&host.host)?;
-            if host.secret.is_some() {
+            if let Some(first) = host.secret.clone() {
+                host.secrets.retain(|id| id != &first);
+                host.secrets.insert(0, first);
+            }
+            host.secret = host.secrets.first().cloned();
+            if !host.secrets.is_empty() {
                 host.mitm = true;
             }
             if !host.host.starts_with("*.") && !exact_hosts.insert(host.host.clone()) {
                 return Err(Error::new(format!("duplicate host rule '{}'", host.host)));
             }
-            if let Some(id) = &host.secret {
+            for id in &host.secrets {
                 let Some((_, hosts)) = secret_hosts.iter().find(|(secret_id, _)| secret_id == id)
                 else {
                     return Err(Error::new(format!(
@@ -295,6 +369,13 @@ impl Policy {
             }
         }
         for (name, agent) in &self.agents {
+            for id in &agent.auth {
+                if self.secret(id).is_none() {
+                    return Err(Error::new(format!(
+                        "agent '{name}' lists unknown auth secret '{id}'"
+                    )));
+                }
+            }
             for id in &agent.secrets {
                 if self.secret(id).is_none() {
                     return Err(Error::new(format!(

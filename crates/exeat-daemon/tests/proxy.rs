@@ -459,3 +459,170 @@ fn ollama_ndjson_streams_through_as_it_is_generated() {
     assert!(all.contains("{\"response\":\"lo\",\"done\":true}"), "{all}");
     assert!(all.ends_with("0\r\n\r\n"), "{all}");
 }
+
+const FAKE_OAUTH: &str = "sk-ant-oat01-fake-real-token-for-tests";
+
+/// Records each request it receives, verbatim, and answers 200.
+fn recorder() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match sock.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            log.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf).to_string());
+            let _ = sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+            );
+        }
+    });
+    (port, seen)
+}
+
+#[test]
+fn a_claude_subscription_token_is_injected_as_a_bearer_only_where_it_belongs() {
+    let (port, seen) = recorder();
+    let policy = format!(
+        r#"
+version: 1
+default: deny
+secrets:
+  - id: claude-subscription
+    kind: claude-subscription
+    env: CLAUDE_CODE_OAUTH_TOKEN
+    header: authorization
+    prefix: "Bearer "
+    placeholder: exeat-placeholder-oauth
+    hosts: ["api.claude.exeat.test"]
+    optional: true
+  - id: anthropic
+    env: ANTHROPIC_API_KEY
+    header: x-api-key
+    placeholder: exeat-placeholder-key
+    hosts: ["api.claude.exeat.test"]
+    optional: true
+hosts:
+  - host: api.claude.exeat.test
+    action: allow
+    secrets: ["claude-subscription", "anthropic"]
+    upstream: http://127.0.0.1:{port}
+  - host: platform.claude.exeat.test
+    action: allow
+    mitm: true
+    upstream: http://127.0.0.1:{port}
+"#
+    );
+    let harness = start(&policy, &format!("CLAUDE_CODE_OAUTH_TOKEN={FAKE_OAUTH}\n")).unwrap();
+    let curl = |url: &str, headers: &[&str]| {
+        let mut args: Vec<String> = vec![
+            "-sS".into(),
+            "--max-time".into(),
+            "20".into(),
+            "--proxy".into(),
+            format!("http://{}", harness.proxy),
+            "--cacert".into(),
+            harness.ca_cert.to_str().unwrap().into(),
+            "-X".into(),
+            "POST".into(),
+            url.into(),
+        ];
+        for header in headers {
+            args.push("-H".into());
+            args.push(header.to_string());
+        }
+        let output = Command::new("curl").args(&args).output().expect("curl");
+        String::from_utf8_lossy(&output.stdout).to_string()
+    };
+
+    let ok = curl(
+        "https://api.claude.exeat.test/v1/messages",
+        &[
+            "Authorization: Bearer exeat-placeholder-oauth",
+            "anthropic-beta: oauth-2025-04-20",
+        ],
+    );
+    assert!(ok.contains("\"ok\":true"), "{ok}");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let request = seen[0].to_ascii_lowercase();
+        assert!(
+            request.contains(&format!(
+                "authorization: bearer {}",
+                FAKE_OAUTH.to_ascii_lowercase()
+            )),
+            "{}",
+            seen[0]
+        );
+        assert!(
+            request.contains("anthropic-beta: oauth-2025-04-20"),
+            "{}",
+            seen[0]
+        );
+        assert!(!request.contains("exeat-placeholder-oauth"));
+    }
+
+    // No placeholder: refused, nothing reaches the upstream.
+    let bare = curl(
+        "https://api.claude.exeat.test/v1/messages",
+        &["anthropic-beta: oauth-2025-04-20"],
+    );
+    assert!(!bare.contains("\"ok\":true"), "{bare}");
+    // The placeholder on another host (the token refresh host): refused.
+    let elsewhere = curl(
+        "https://platform.claude.exeat.test/v1/oauth/token",
+        &["Authorization: Bearer exeat-placeholder-oauth"],
+    );
+    assert!(!elsewhere.contains("\"ok\":true"), "{elsewhere}");
+    // That host without a placeholder is reached, with no credential added.
+    let plain = curl("https://platform.claude.exeat.test/v1/oauth/token", &[]);
+    assert!(plain.contains("\"ok\":true"), "{plain}");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            2,
+            "only the two allowed requests arrived: {seen:?}"
+        );
+        assert!(
+            !seen[1].to_ascii_lowercase().contains("authorization"),
+            "{}",
+            seen[1]
+        );
+    }
+    // The key placeholder has no real key behind it (optional, not set):
+    // refused rather than sent on.
+    let keyless = curl(
+        "https://api.claude.exeat.test/v1/messages",
+        &["x-api-key: exeat-placeholder-key"],
+    );
+    assert!(!keyless.contains("\"ok\":true"), "{keyless}");
+
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    assert!(!audit.contains(FAKE_OAUTH), "{audit}");
+    let injected: Vec<&str> = audit
+        .lines()
+        .filter(|l| l.contains("\"secret_injected\":true"))
+        .collect();
+    assert_eq!(injected.len(), 1, "{audit}");
+    assert!(
+        injected[0].contains("\"credential\":\"claude-subscription\""),
+        "{}",
+        injected[0]
+    );
+    assert!(
+        injected[0].contains("\"secret\":\"claude-subscription\""),
+        "{}",
+        injected[0]
+    );
+}

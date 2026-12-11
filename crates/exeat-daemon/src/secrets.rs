@@ -39,10 +39,17 @@ impl SecretStore {
         }
         let mut by_id = BTreeMap::new();
         for secret in &policy.secrets {
-            let value = env_values
+            let found = env_values
                 .get(&secret.env)
                 .cloned()
                 .or_else(|| std::env::var(&secret.env).ok())
+                .filter(|value| !(secret.optional && value.trim().is_empty()));
+            if found.is_none() && secret.optional {
+                // Optional: the daemon runs without it; no sandbox gets its
+                // placeholder and it is never injected.
+                continue;
+            }
+            let value = found
                 .ok_or_else(|| {
                     let name = exeat_core::NAME;
                     anyhow!(
@@ -66,6 +73,11 @@ impl SecretStore {
         Ok(Self { by_id })
     }
 
+    /// The host has this secret.
+    pub fn has(&self, id: &str) -> bool {
+        self.by_id.contains_key(id)
+    }
+
     pub fn get(&self, id: &str) -> Option<String> {
         self.by_id.get(id).map(|value| value.as_str().to_string())
     }
@@ -86,10 +98,12 @@ impl SecretStore {
             let placeholder = session
                 .placeholder(&secret.id)
                 .ok_or_else(|| anyhow!("missing placeholder for '{}'", secret.id))?;
-            let real = self
-                .by_id
-                .get(&secret.id)
-                .ok_or_else(|| anyhow!("missing host secret '{}'", secret.id))?;
+            let Some(real) = self.by_id.get(&secret.id) else {
+                if secret.optional {
+                    continue;
+                }
+                return Err(anyhow!("missing host secret '{}'", secret.id));
+            };
             if real.as_str() == placeholder || real.contains(placeholder) {
                 return Err(anyhow!(
                     "host secret '{}' collides with the sandbox placeholder",

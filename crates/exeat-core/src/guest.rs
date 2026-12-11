@@ -1,6 +1,6 @@
 use crate::brand::{control_env_key, session_env_key};
 use crate::policy::{Policy, Session};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone)]
 pub struct GuestEndpoints<'a> {
@@ -17,6 +17,18 @@ pub fn guest_environment(
     session: &Session,
     endpoints: &GuestEndpoints<'_>,
 ) -> BTreeMap<String, String> {
+    guest_environment_excluding(policy, session, endpoints, &BTreeSet::new())
+}
+
+/// [`guest_environment`] without the placeholders of the secrets in
+/// `exclude`: credentials this run must not see (another agent credential
+/// that the client would prefer, or one the host does not have).
+pub fn guest_environment_excluding(
+    policy: &Policy,
+    session: &Session,
+    endpoints: &GuestEndpoints<'_>,
+    exclude: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let proxy = endpoints.http_proxy.to_string();
     env.insert("http_proxy".into(), proxy.clone());
@@ -31,6 +43,9 @@ pub fn guest_environment(
     env.insert(session_env_key(), session.id.clone());
     env.insert(control_env_key(), endpoints.control_url.into());
     for secret in &policy.secrets {
+        if exclude.contains(&secret.id) {
+            continue;
+        }
         if let Some(placeholder) = session.placeholder(&secret.id) {
             env.insert(secret.env.clone(), placeholder.to_string());
             for name in &secret.also_env {
