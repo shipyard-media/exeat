@@ -130,7 +130,7 @@ impl ProxyPlane {
                 (id, Some(egress_name), Some(dial_host), port)
             }
         };
-        let proxy_ip = match backend.container_ipv4(&forwarder_id, &network_name) {
+        let proxy_ip = match backend.inspect_ipv4(&forwarder_id, &network_name) {
             Ok(ip) => ip,
             Err(err) => {
                 let _ = backend.command().args(["rm", "-f", &forwarder_id]).output();
@@ -574,10 +574,10 @@ pub(crate) fn channel_loop(
 fn drive_channel(mut stream: std::net::TcpStream, ctx: &Arc<Shared>, token: &str) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let line = read_preamble_line(&mut stream)?;
-    let role = accepted_role(&line, token)?;
+    let (role, source) = accepted_role(&line, token)?;
     stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
     match role {
-        "proxy" => drive_proxy(stream, Arc::clone(ctx)),
+        "proxy" => drive_proxy(stream, Arc::clone(ctx), source),
         "control" => {
             crate::api::drive_sandbox(stream, Arc::clone(ctx));
             Ok(())
@@ -609,7 +609,7 @@ fn read_preamble_line(stream: &mut impl Read) -> Result<String> {
     Ok(String::from_utf8_lossy(&line).trim().to_string())
 }
 
-fn accepted_role(line: &str, token: &str) -> Result<&'static str> {
+fn accepted_role(line: &str, token: &str) -> Result<(&'static str, Option<std::net::IpAddr>)> {
     let mut parts = line.split_whitespace();
     let magic = parts.next().unwrap_or("");
     let got = parts.next().unwrap_or("");
@@ -617,10 +617,11 @@ fn accepted_role(line: &str, token: &str) -> Result<&'static str> {
     if magic != "EXEAT1" || !tokens_match(got, token) {
         return Err(anyhow!("rejected channel handshake"));
     }
+    let source = parts.next().and_then(|text| text.parse().ok());
     match role {
-        "proxy" => Ok("proxy"),
-        "control" => Ok("control"),
-        "dns" => Ok("dns"),
+        "proxy" => Ok(("proxy", source)),
+        "control" => Ok(("control", source)),
+        "dns" => Ok(("dns", source)),
         _ => Err(anyhow!("rejected channel handshake")),
     }
 }
@@ -1056,8 +1057,11 @@ mod tests {
     fn handshake_rejects_a_missing_token() {
         assert!(accepted_role("GET / HTTP/1.1", "abc").is_err());
         assert!(accepted_role("EXEAT1 wrong proxy", "abc").is_err());
-        assert_eq!(accepted_role("EXEAT1 abc proxy", "abc").unwrap(), "proxy");
-        assert_eq!(accepted_role("EXEAT1 abc dns", "abc").unwrap(), "dns");
+        assert_eq!(accepted_role("EXEAT1 abc proxy", "abc").unwrap().0, "proxy");
+        assert_eq!(accepted_role("EXEAT1 abc dns", "abc").unwrap().0, "dns");
+        let (role, ip) = accepted_role("EXEAT1 abc proxy 172.21.0.4", "abc").unwrap();
+        assert_eq!(role, "proxy");
+        assert_eq!(ip, Some("172.21.0.4".parse().unwrap()));
     }
 
     #[test]

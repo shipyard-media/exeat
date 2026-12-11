@@ -180,9 +180,14 @@ static int connect_tcp(void) {
     return fd;
 }
 
-static int write_preamble(int fd, const char *role) {
+static int write_preamble(int fd, const char *role, const char *ip) {
     char line[320];
-    int n = snprintf(line, sizeof(line), "EXEAT1 %s %s\n", token, role);
+    int n;
+    if (ip != NULL && ip[0] != 0) {
+        n = snprintf(line, sizeof(line), "EXEAT1 %s %s %s\n", token, role, ip);
+    } else {
+        n = snprintf(line, sizeof(line), "EXEAT1 %s %s\n", token, role);
+    }
     if (n < 0 || (size_t)n >= sizeof(line)) {
         return -1;
     }
@@ -190,17 +195,22 @@ static int write_preamble(int fd, const char *role) {
 }
 
 /* Unix path, or TCP plus a token line. `target` is a socket path or a role. */
-static int open_daemon(const char *target) {
+static int open_daemon(const char *target, const char *ip) {
     int fd;
     if (!tcp_mode()) {
-        return connect_unix(target);
+        fd = connect_unix(target);
+        if (fd >= 0 && ip != NULL && ip[0] != 0 && write_preamble(fd, "proxy", ip) < 0) {
+            close(fd);
+            return -1;
+        }
+        return fd;
     }
     fd = connect_tcp();
     if (fd < 0) {
         perror("connect daemon");
         return -1;
     }
-    if (write_preamble(fd, target) < 0) {
+    if (write_preamble(fd, target, ip) < 0) {
         close(fd);
         return -1;
     }
@@ -325,7 +335,7 @@ static void handle_dns(int udp) {
     if (n < 12) {
         return;
     }
-    fd = open_daemon(tcp_mode() ? "dns" : DNS_PATH);
+    fd = open_daemon(tcp_mode() ? "dns" : DNS_PATH, NULL);
     if (fd >= 0) {
         lenb[0] = (unsigned char)((n >> 8) & 0xff);
         lenb[1] = (unsigned char)(n & 0xff);
@@ -348,7 +358,16 @@ static void handle_dns(int udp) {
 }
 
 static void handle_client(int client, const char *path) {
-    int upstream = open_daemon(path);
+    struct sockaddr_in peer;
+    socklen_t peer_len = sizeof(peer);
+    char ip[64];
+    const char *source = NULL;
+    ip[0] = 0;
+    if (getpeername(client, (struct sockaddr *)&peer, &peer_len) == 0 &&
+        inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip)) != NULL) {
+        source = ip;
+    }
+    int upstream = open_daemon(path, source);
     if (upstream < 0) {
         perror(path);
         close(client);

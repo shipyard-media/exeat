@@ -121,7 +121,7 @@ impl DockerBackend {
         })
     }
 
-    pub(crate) fn container_ipv4(&self, id: &str, network: &str) -> Result<String> {
+    pub(crate) fn inspect_ipv4(&self, id: &str, network: &str) -> Result<String> {
         let inspect = self
             .command()
             .args(["inspect", id, "-f", "{{json .NetworkSettings.Networks}}"])
@@ -270,6 +270,10 @@ impl Backend for DockerBackend {
     fn remove(&self, container_id: &str) -> Result<()> {
         let _ = self.command().args(["rm", "-f", container_id]).output();
         Ok(())
+    }
+
+    fn container_ipv4(&self, id: &str, network: &str) -> Result<String> {
+        self.inspect_ipv4(id, network)
     }
 }
 

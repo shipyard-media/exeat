@@ -37,6 +37,26 @@ pub struct OllamaModel {
     /// Why this model likely cannot work as a coding agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_warning: Option<String>,
+    /// Ollama would run this model off this Mac.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote: bool,
+}
+
+/// A tag Ollama runs in its cloud, so the prompt would leave this Mac.
+pub fn is_cloud_tag(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    name.ends_with("-cloud") || name.ends_with(":cloud")
+}
+
+/// True when a JSON request body names a cloud model.
+pub fn body_requests_cloud_model(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    value
+        .get("model")
+        .and_then(|item| item.as_str())
+        .is_some_and(is_cloud_tag)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -67,7 +87,9 @@ pub fn policy_port(policy: &Policy) -> Option<u16> {
         }
         let rest = upstream.strip_prefix("ollama://")?;
         let (ip, port) = rest.rsplit_once(':')?;
-        (ip == "127.0.0.1").then(|| port.parse().ok()).flatten()
+        (ip == "127.0.0.1" || ip == "localhost")
+            .then(|| port.parse().ok())
+            .flatten()
     })
 }
 
@@ -107,6 +129,10 @@ struct TagModel {
     details: Option<TagDetails>,
     #[serde(default)]
     capabilities: Option<Vec<String>>,
+    #[serde(default)]
+    remote_model: Option<String>,
+    #[serde(default)]
+    remote_host: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -133,6 +159,15 @@ pub fn parse_tags(body: &str) -> Result<Vec<OllamaModel>, String> {
             (!name.is_empty()).then(|| {
                 let (tools, tool_warning) =
                     crate::localserver::tool_fields(&name, model.capabilities.as_deref());
+                let remote = is_cloud_tag(&name)
+                    || model
+                        .remote_model
+                        .as_deref()
+                        .is_some_and(|value| !value.is_empty())
+                    || model
+                        .remote_host
+                        .as_deref()
+                        .is_some_and(|value| !value.is_empty());
                 OllamaModel {
                     name,
                     size: model.size,
@@ -147,6 +182,7 @@ pub fn parse_tags(body: &str) -> Result<Vec<OllamaModel>, String> {
                         .filter(|s| !s.is_empty()),
                     tools,
                     tool_warning,
+                    remote,
                 }
             })
         })
@@ -504,6 +540,18 @@ mod tests {
         {"name":"qwen3-coder:30b","model":"qwen3-coder:30b","size":18556701140,"details":{"family":"qwen3moe","parameter_size":"30.5B"}},
         {"model":"bare:1b","size":1}
     ]}"#;
+
+    #[test]
+    fn a_cloud_tag_is_refused() {
+        assert!(is_cloud_tag("qwen3:cloud"));
+        assert!(is_cloud_tag("gpt-oss-cloud"));
+        assert!(!is_cloud_tag("llama3.2:latest"));
+        assert!(!is_cloud_tag("qwen3-coder:30b"));
+        let tags = r#"{"models":[{"name":"qwen3:latest","remote_host":"https://ollama.com"}]}"#;
+        assert!(parse_tags(tags).unwrap()[0].remote);
+        assert!(body_requests_cloud_model(br#"{"model":"llama3.2:cloud"}"#));
+        assert!(!body_requests_cloud_model(br#"{"model":"llama3.2"}"#));
+    }
 
     #[test]
     fn tags_and_versions_parse() {

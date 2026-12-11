@@ -354,12 +354,20 @@ final class AppModel: ObservableObject {
         form.agent = .ollama
         form.agentChosen = true
         if mockMode { return }
-        let body = try? JSONEncoder().encode(MlxStartBody(model: model))
-        let reply = try? await resolvedSocket().sendRaw(method: "POST", path: "/v1/mlx/start", body: body)
-        if let reply, !(200..<300).contains(reply.status) {
-            snapshot.message = DaemonDecoding.errorMessage(reply.body) ?? "Could not start MLX."
+        do {
+            let body = try JSONEncoder().encode(MlxStartBody(model: model))
+            let reply = try await resolvedSocket().sendRaw(method: "POST", path: "/v1/mlx/start", body: body)
+            if !(200..<300).contains(reply.status) {
+                snapshot.message = DaemonDecoding.errorMessage(reply.body) ?? "Could not start MLX."
+            }
+        } catch {
+            snapshot.message = "Could not start MLX. \(error.localizedDescription)"
         }
         await refresh(forceSetup: true)
+        if let port = snapshot.setup?.mlx?.port {
+            form.serverURL = "http://127.0.0.1:\(port)"
+            form.source = .server
+        }
     }
 
     func stopMlx() async {

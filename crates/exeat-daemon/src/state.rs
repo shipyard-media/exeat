@@ -79,6 +79,19 @@ pub enum WireEvent {
     Approval { approval: exeat_core::Approval },
 }
 
+/// How one sandbox may use the network. Chosen before the container starts
+/// and applied only to connections from that sandbox's address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunEgress {
+    /// One loopback port and no other host.
+    Local { port: u16 },
+    /// The loaded policy with every local-model route removed.
+    Hosted,
+    /// The loaded policy, including a rewritten local port. The test harness
+    /// client uses this. A real sandbox is `Local` or `Hosted`.
+    Inherit,
+}
+
 #[derive(Clone, serde::Serialize)]
 pub struct LiveNetwork {
     pub name: String,
@@ -133,7 +146,16 @@ pub struct Shared {
     pub net_mode: Mutex<String>,
     pub backend_name: Mutex<String>,
     /// `sbx_…` of the sandbox started most recently and not yet exited.
+    /// Not used to choose a network policy.
     pub active_sandbox: Mutex<Option<String>>,
+    /// Egress registered for a sandbox before its container is started.
+    pub run_egress: Mutex<BTreeMap<String, RunEgress>>,
+    /// Source address to sandbox id. An address claimed by two runs is dropped.
+    pub sandbox_ips: Mutex<BTreeMap<String, String>>,
+    /// Ports this daemon is listening on. A local model server must not use one.
+    pub daemon_ports: Mutex<BTreeSet<u16>>,
+    /// The host TCP API port, for the Host header check. None on the Unix socket.
+    pub host_api_port: Mutex<Option<u16>>,
     /// Degraded protections the human should know about. Shown by
     /// `/v1/health` and printed once on stderr.
     pub warnings: Mutex<Vec<String>>,
@@ -205,6 +227,70 @@ impl Shared {
 
     pub fn sandbox_id(&self) -> Option<String> {
         self.active_sandbox.lock().expect("sandbox").clone()
+    }
+
+    pub fn bind_run(&self, id: &str, egress: RunEgress) {
+        self.run_egress
+            .lock()
+            .expect("run egress")
+            .insert(id.to_string(), egress);
+    }
+
+    /// Record `ip` as this run's source address. Loopback is ignored: a
+    /// container that reports 127.0.0.1 is not on the bridge. A second run
+    /// on the same address drops the mapping, so neither is guessed.
+    pub fn bind_run_ip(&self, id: &str, ip: &str) {
+        let ip = ip.trim();
+        if ip.is_empty() || ip == "0.0.0.0" || ip.starts_with("127.") || ip == "::1" {
+            return;
+        }
+        self.bind_client(id, ip);
+    }
+
+    /// Bind any address, including the test harness client on 127.0.0.1.
+    pub fn bind_client(&self, id: &str, ip: &str) {
+        let ip = ip.trim();
+        if ip.is_empty() {
+            return;
+        }
+        let mut map = self.sandbox_ips.lock().expect("sandbox ips");
+        map.retain(|_, existing| existing != id);
+        if map.get(ip).is_some_and(|other| other != id) {
+            map.remove(ip);
+            return;
+        }
+        map.insert(ip.to_string(), id.to_string());
+    }
+
+    pub fn unbind_run(&self, id: &str) {
+        self.run_egress.lock().expect("run egress").remove(id);
+        self.sandbox_ips
+            .lock()
+            .expect("sandbox ips")
+            .retain(|_, existing| existing != id);
+    }
+
+    /// The sandbox at `ip`, when exactly one run owns that address.
+    pub fn sandbox_for_ip(&self, ip: &str) -> Option<String> {
+        self.sandbox_ips
+            .lock()
+            .expect("sandbox ips")
+            .get(ip)
+            .cloned()
+    }
+
+    pub fn egress_of(&self, id: &str) -> Option<RunEgress> {
+        self.run_egress.lock().expect("run egress").get(id).cloned()
+    }
+
+    pub fn reserve_port(&self, port: u16) {
+        if port != 0 {
+            self.daemon_ports.lock().expect("ports").insert(port);
+        }
+    }
+
+    pub fn port_is_reserved(&self, port: u16) -> bool {
+        self.daemon_ports.lock().expect("ports").contains(&port)
     }
 
     pub fn audit_approval(&self, approval: &Approval, decision: &str, reason: &str) {
