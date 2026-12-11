@@ -289,6 +289,14 @@ public struct SetupReport: Codable, Equatable {
     public func agent(_ choice: AgentChoice) -> AgentOption? {
         agents.first { $0.name == choice.daemonName }
     }
+
+    /// A local model can run, so a missing API key is not a warning.
+    public var localRuntimeUp: Bool {
+        if ollama?.usable == true { return true }
+        if mlx?.running == true { return true }
+        if localServer?.explicit == true && localServer?.running == true { return true }
+        return false
+    }
 }
 
 // MARK: - POST /v1/runs
@@ -545,12 +553,14 @@ public struct MlxStatus: Codable, Equatable {
     public var model: String?
     public var progress: String?
     public var logTail: [String]
+    /// `/v1/models` answered.
+    public var ready: Bool
     public var installHint: String?
     public var curated: [CuratedModel]
     public var keep: Bool
 
     enum CodingKeys: String, CodingKey {
-        case installed, running, invoke, port, model, progress, curated, keep
+        case installed, running, invoke, port, model, progress, curated, keep, ready
         case logTail = "log_tail"
         case installHint = "install_hint"
     }
@@ -558,7 +568,7 @@ public struct MlxStatus: Codable, Equatable {
     public init(
         installed: Bool, running: Bool = false, invoke: String? = nil, port: Int? = nil,
         model: String? = nil, progress: String? = nil, logTail: [String] = [],
-        installHint: String? = nil, curated: [CuratedModel] = [], keep: Bool = false
+        ready: Bool = false, installHint: String? = nil, curated: [CuratedModel] = [], keep: Bool = false
     ) {
         self.installed = installed
         self.running = running
@@ -567,6 +577,7 @@ public struct MlxStatus: Codable, Equatable {
         self.model = model
         self.progress = progress
         self.logTail = logTail
+        self.ready = ready
         self.installHint = installHint
         self.curated = curated
         self.keep = keep
@@ -581,6 +592,7 @@ public struct MlxStatus: Codable, Equatable {
         model = try c.decodeIfPresent(String.self, forKey: .model)
         progress = try c.decodeIfPresent(String.self, forKey: .progress)
         logTail = try c.decodeIfPresent([String].self, forKey: .logTail) ?? []
+        ready = try c.decodeIfPresent(Bool.self, forKey: .ready) ?? false
         installHint = try c.decodeIfPresent(String.self, forKey: .installHint)
         curated = try c.decodeIfPresent([CuratedModel].self, forKey: .curated) ?? []
         keep = try c.decodeIfPresent(Bool.self, forKey: .keep) ?? false
@@ -960,8 +972,11 @@ public struct StartRunForm: Equatable {
                 guard resolvedServer != nil else {
                     return "Use a server on 127.0.0.1, such as http://127.0.0.1:8080."
                 }
-                if harness == .claude, resolvedServer?.kind != "ollama" {
-                    return "Claude Code needs a server that speaks the Anthropic API. Ollama does. This server is OpenAI-compatible only, so use Codex or Grok Build."
+                if harness == .claude, !allowsHarness(.claude) {
+                    return "Claude Code needs a server that speaks the Anthropic API. Ollama does. Use Grok Build with MLX."
+                }
+                if harness == .codex, !allowsHarness(.codex) {
+                    return "Codex needs a server that speaks the OpenAI Responses API (/v1/responses). Use Grok Build with MLX, or Claude Code with Ollama."
                 }
             } else if let ollama = setup?.ollama {
                 if !ollama.installed {
@@ -1002,6 +1017,23 @@ public struct StartRunForm: Equatable {
     public var startButtonTitle: String {
         let who = agent.isLocal ? (trimmedModel.isEmpty ? "a local model" : trimmedModel) : agent.shortName
         return folderName.isEmpty ? "Start \(who)" : "Start \(who) in \(folderName)"
+    }
+
+    /// Codex stays on Ollama (Responses API). Claude Code stays on Ollama
+    /// (Anthropic API). MLX and other chat servers run with Grok Build.
+    public func allowsHarness(_ harness: LocalHarness) -> Bool {
+        switch harness {
+        case .grok:
+            return true
+        case .claude, .codex:
+            return source == .ollama || resolvedServer?.kind == "ollama"
+        }
+    }
+
+    public mutating func useAllowedHarness() {
+        if !allowsHarness(harness) {
+            harness = .grok
+        }
     }
 
     /// The parsed custom server, with an explicit kind winning over the port.

@@ -36,7 +36,7 @@ exeat run --server http://127.0.0.1:8080 --ollama mlx-community/Llama-3.2-3B-Ins
 exeat mlx start mlx-community/Llama-3.2-3B-Instruct-4bit   # if mlx_lm.server is installed; exeat does not install it
 ```
 
-The default server is Ollama at `127.0.0.1:11434`. LM Studio is `127.0.0.1:1234`. `mlx_lm.server` is usually `127.0.0.1:8080`. The proxy dials that one port and denies every other port on the host. Claude Code only works when the server speaks the Anthropic API, which Ollama does. Codex and Grok Build speak OpenAI chat completions, so they can use MLX and LM Studio. `exeat mlx stop` stops a server exeat started. It runs on the host, never inside the sandbox, and the weights stay in the Hugging Face cache.
+The default server is Ollama at `127.0.0.1:11434`. LM Studio is `127.0.0.1:1234`. `mlx_lm.server` is usually `127.0.0.1:8080`. A local run's policy allows that one port and no other host. The sandbox can call the read and inference paths, not `/api/pull` or the other routes that download or change a model. Claude Code only works when the server speaks the Anthropic API, which Ollama does. Codex stays on Ollama, which speaks `/v1/responses`; a chat-only server such as MLX is refused up front, and Grok Build is the harness for it. `exeat mlx status` says ready once `GET /v1/models` answers. `exeat mlx stop` stops a server exeat started. It runs on the host, never inside the sandbox, and the weights stay in the Hugging Face cache.
 
 ## Also works with a sign-in
 

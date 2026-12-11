@@ -306,15 +306,17 @@ public struct StartAgentView: View {
         }
 
         Picker("Run with", selection: $form.harness) {
-            ForEach(LocalHarness.allCases) { harness in
+            ForEach(LocalHarness.allCases.filter { form.allowsHarness($0) }) { harness in
                 Text(harness.title).tag(harness)
             }
         }
         .pickerStyle(.segmented)
         .accessibilityLabel("Coding agent")
+        .onChange(of: form.source) { _ in form.useAllowedHarness() }
+        .onChange(of: form.serverURL) { _ in form.useAllowedHarness() }
 
-        if form.harness == .claude, form.source == .server, let kind = form.resolvedServer?.kind, kind != "ollama" {
-            Text("Claude Code needs a server that speaks the Anthropic API. Ollama does. Codex and Grok Build speak OpenAI chat completions.")
+        if form.source == .server, form.resolvedServer?.kind != "ollama" {
+            Text("MLX and other chat servers run with Grok Build. Codex needs the Responses API, which Ollama has. Claude Code needs Ollama's Anthropic API.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -347,9 +349,11 @@ public struct StartAgentView: View {
                 CopyableCommand("pip install mlx-lm")
                 CopyableCommand("uv tool install mlx-lm")
             } else if mlx.running {
-                Text(mlx.model.map { "Running \($0) on port \(mlx.port ?? 0)." } ?? "MLX server is running.")
+                let model = mlx.model ?? "a model"
+                let port = mlx.port ?? 0
+                Text(mlx.ready ? "Ready. \(model) on 127.0.0.1:\(port)." : "Starting \(model) on 127.0.0.1:\(port).")
                     .font(.caption)
-                if let progress = mlx.progress {
+                if !mlx.ready, let progress = mlx.progress {
                     Text(progress)
                         .font(.system(.caption, design: .monospaced))
                         .lineLimit(2)

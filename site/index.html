@@ -24,9 +24,9 @@
       <h1>Run any open model as a coding agent.</h1>
       <p class="lede">
         Sandboxed, on your machine, with nothing to sign up for. Ollama is the
-        way in. MLX and LM Studio work too. Claude Code, Codex, and Grok Build
-        also work with. exeat is the safe layer, not a model store: it never
-        keeps the weights.
+        way in. MLX and LM Studio work too. Grok Build runs MLX. Codex and
+        Claude Code run with Ollama. exeat is the safe layer, not a model
+        store: it never keeps the weights.
       </p>
     </section>
 
@@ -55,7 +55,7 @@ exeat daemon</code></pre>
         </li>
         <li>
           <strong>You approve the risky part.</strong>
-          A push, or any host marked ask, waits. Deny returns 403. The JSONL log records allow, deny, and ask. A local model is one allow rule, a single port on <code>127.0.0.1</code> (Ollama's 11434 unless you point it at MLX or LM Studio), and that call is logged too. Nothing else on the host is reachable. It stays on the machine.
+          A push, or any host marked ask, waits. Deny returns 403. The JSONL log records allow, deny, and ask. A local model is one allow rule, a single port on <code>127.0.0.1</code> (Ollama's 11434 unless you point it at MLX or LM Studio). No other host is allowed on that run, and that call is logged. Nothing else on the host is reachable. It stays on the machine.
         </li>
       </ol>
     </section>

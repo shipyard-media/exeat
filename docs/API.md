@@ -61,7 +61,7 @@ Inside the sandbox the harness is pointed at that origin:
 
 - Codex on Ollama: `codex --oss --local-provider ollama -m <tag>`, with `OLLAMA_HOST` and `CODEX_OSS_BASE_URL`. Without `--local-provider`, Codex exits with "No default OSS provider configured".
 - Codex on LM Studio at port 1234: `codex --oss --local-provider lmstudio -m <tag>`.
-- Codex on any other OpenAI chat server (MLX, LM Studio on another port): a `config.toml` in `/tmp/.codex` with `wire_api = "chat"` and `requires_openai_auth = false`. No `--oss`, because Codex has no third OSS provider.
+- Codex on a server that is not Ollama: the daemon probes `/v1/responses` (POST, then GET) before it starts a container. `404` on both is `400` with a plain error: Codex needs a Responses-API server; use Grok Build with MLX, or Claude Code with Ollama. Any other HTTP status means the route exists. Ollama is not probed; it gets `--local-provider ollama`. A server that does speak Responses and is not Ollama or LM Studio on port 1234 gets a `config.toml` with `wire_api = "responses"`. `wire_api = "chat"` is not used.
 - Claude Code, only when the server is Ollama (it speaks the Anthropic API): `claude --model <tag>`, with `ANTHROPIC_BASE_URL` set to the origin, `ANTHROPIC_AUTH_TOKEN=ollama`, and an empty `ANTHROPIC_API_KEY`. Any other kind is `400` and says to use Codex or Grok Build.
 - Grok Build: `grok --no-auto-update -m <id>`, with `GROK_HOME=/tmp/.grok` and a `config.toml` whose custom model uses `base_url = "http://127.0.0.1:<port>/v1"`, `api_backend = "chat_completions"`, and `context_window = 32768`.
 
@@ -166,7 +166,7 @@ Ollama on this Mac. Never fails: what could not be learned is in `error`.
 
 ## `GET /v1/local-server`
 
-The one loopback server sandboxes may dial. With nothing saved, this is Ollama at the policy port (11434) and `explicit` is false. `kind` is `ollama`, `lmstudio`, or `openai`. `claude_supported` is true only for Ollama. `codex_provider` is `ollama`, `lmstudio`, or `chat` (a Codex config, no `--oss`). `models` comes from `/api/tags` or `/v1/models`. A server that is down sets `running` false and `error`; the call itself is 200.
+The one loopback server sandboxes may dial. With nothing saved, this is Ollama at the policy port (11434) and `explicit` is false. `kind` is `ollama`, `lmstudio`, or `openai`. `claude_supported` is true only for Ollama. `codex_provider` is `ollama`, `lmstudio`, or `responses` (a Codex config, only after `/v1/responses` exists). `models` comes from `/api/tags` or `/v1/models`. A server that is down sets `running` false and `error`; the call itself is 200.
 
 `POST /v1/local-server` with `{"url":"http://127.0.0.1:8080","kind":"openai"}` saves it (0600, under the state directory) and the proxy allows that port only. `kind` may be omitted. A URL that is not `http://127.0.0.1:<port>` or `http://localhost:<port>` is `400`. A policy with no local route is `400`: the setting cannot open a hole the policy did not allow. `POST /v1/local-server/clear` deletes the setting and the policy port applies again.
 

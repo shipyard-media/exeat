@@ -424,6 +424,9 @@ public enum SetupChecklist {
         }
 
         rows.append(contentsOf: ollamaRows(report))
+        if let mlx = mlxRow(report) {
+            rows.append(mlx)
+        }
 
         if let claude = claudeRow(report) {
             rows.append(claude)
@@ -437,7 +440,7 @@ public enum SetupChecklist {
         // The sign-in row is shown (as a problem, or as optional because a
         // local model works): a missing key is not a second warning.
         let claudeNeedsSignIn = claudeRow(report).map { $0.status != .ok } ?? false
-        let localUsable = report.ollama?.usable ?? false
+        let localUsable = report.localRuntimeUp
         if configured.isEmpty && claudeSignedIn {
             keyDetail = "No API keys; Claude uses your sign-in. Codex needs OPENAI_API_KEY in \(secretsPath)."
             keyStatus = .ok
@@ -488,7 +491,7 @@ public enum SetupChecklist {
             )
         default:
             // With a local model that works, Claude is optional, not a problem.
-            let localUsable = report.ollama?.usable ?? false
+            let localUsable = report.localRuntimeUp
             return SetupRow(
                 id: "claude", title: title, status: localUsable ? .neutral : .problem,
                 detail: localUsable
@@ -523,6 +526,11 @@ public enum SetupChecklist {
             symbolName: "desktopcomputer"
         ))
         if !ollama.running {
+            // MLX or another local server is the runtime. Ollama being down
+            // is not a warning, and a local model needs no provider key.
+            if report.mlx?.running == true || report.localServer?.running == true && report.localServer?.explicit == true {
+                return rows
+            }
             rows.append(SetupRow(
                 id: "ollama-running", title: "Ollama server", status: .warning,
                 detail: "Not running. Open the Ollama app, or run ollama serve in Terminal.",
@@ -560,6 +568,21 @@ public enum SetupChecklist {
             ))
         }
         return rows
+    }
+
+    /// MLX on the host, when the daemon reports it running.
+    public static func mlxRow(_ report: SetupReport) -> SetupRow? {
+        guard let mlx = report.mlx, mlx.running else { return nil }
+        let model = mlx.model ?? "a model"
+        let port = mlx.port.map(String.init) ?? "?"
+        let state = mlx.ready ? "Ready" : "Starting"
+        return SetupRow(
+            id: "mlx",
+            title: "MLX",
+            status: .ok,
+            detail: "\(state). \(model) on 127.0.0.1:\(port).",
+            symbolName: "desktopcomputer"
+        )
     }
 
     /// True when every row is fine (a neutral note is fine).

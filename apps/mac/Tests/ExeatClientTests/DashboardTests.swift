@@ -73,9 +73,15 @@ final class FixtureTests: XCTestCase {
                 XCTAssertTrue(snapshot.setup?.mlx?.installHint?.contains("pip install mlx-lm") ?? false)
                 XCTAssertTrue(snapshot.setup?.mlx?.installHint?.contains("uv tool install mlx-lm") ?? false)
             case .mlxRunning:
-                XCTAssertEqual(snapshot.setup?.mlx?.running, true)
-                XCTAssertEqual(snapshot.setup?.mlx?.port, 8080)
-                XCTAssertTrue(snapshot.setup?.mlx?.progress?.contains("40%") ?? false)
+                let setup = snapshot.setup!
+                XCTAssertEqual(setup.mlx?.running, true)
+                XCTAssertEqual(setup.mlx?.ready, true)
+                XCTAssertEqual(setup.mlx?.port, 8080)
+                XCTAssertEqual(setup.mlx?.model, "mlx-community/Llama-3.2-3B-Instruct-4bit")
+                let rows = SetupChecklist.rows(setup)
+                XCTAssertEqual(rows.first { $0.id == "mlx" }?.detail, "Ready. mlx-community/Llama-3.2-3B-Instruct-4bit on 127.0.0.1:8080.")
+                XCTAssertNil(rows.first { $0.id == "ollama-running" })
+                XCTAssertNotEqual(rows.first { $0.id == "keys" }?.status, .warning)
             case .signedOut:
                 XCTAssertTrue(snapshot.isFirstRun)
                 XCTAssertEqual(SetupChecklist.claudeRow(snapshot.setup!)?.status, .problem)
@@ -688,15 +694,19 @@ final class StateTests: XCTestCase {
         XCTAssertEqual(AgentChoice(daemonName: "claude-code"), .claude)
         XCTAssertNil(AgentChoice(daemonName: "aider"))
 
-        var local = StartRunForm(projectPath: "/p", agent: .ollama, model: "mlx-community/Llama-3.2-3B-Instruct-4bit", task: "hi", source: .server, serverURL: "http://127.0.0.1:8080")
+        var local = StartRunForm(projectPath: "/p", agent: .ollama, model: "mlx-community/Llama-3.2-3B-Instruct-4bit", task: "hi", harness: .grok, source: .server, serverURL: "http://127.0.0.1:8080")
         XCTAssertNil(local.problem(setup: nil))
         XCTAssertEqual(local.request.localServer, "http://127.0.0.1:8080")
         XCTAssertEqual(local.request.serverKind, "openai")
-        XCTAssertEqual(local.request.agent, "codex")
+        XCTAssertEqual(local.request.agent, "grok")
+        XCTAssertFalse(local.allowsHarness(.codex))
+        XCTAssertFalse(local.allowsHarness(.claude))
+        local.harness = .codex
+        XCTAssertTrue(local.problem(setup: nil)?.contains("Responses") ?? false)
         local.harness = .claude
         XCTAssertTrue(local.problem(setup: nil)?.contains("Anthropic") ?? false)
         local.serverURL = "http://10.0.0.8:8080"
-        local.harness = .codex
+        local.harness = .grok
         XCTAssertTrue(local.problem(setup: nil)?.contains("127.0.0.1") ?? false)
 
         let ready = try! DaemonDecoding.setup(Data(ExeatFixtures.setupReady.utf8))
