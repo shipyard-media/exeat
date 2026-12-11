@@ -95,6 +95,14 @@ fn start_full(
     let proxy = proxy_listener.local_addr()?;
     let api = api_listener.local_addr()?;
     let sandbox = sandbox_listener.local_addr()?;
+    ctx.reserve_port(proxy.port());
+    ctx.reserve_port(api.port());
+    ctx.reserve_port(sandbox.port());
+    *ctx.host_api_port.lock().expect("api port") = Some(api.port());
+    // The test client connects from 127.0.0.1. A real sandbox is registered
+    // as Local or Hosted before its container starts.
+    ctx.bind_run("sbx_harness", crate::state::RunEgress::Inherit);
+    ctx.bind_client("sbx_harness", "127.0.0.1");
     let shutdown = Arc::new(AtomicBool::new(false));
     let audit_path = ctx.audit.path().to_path_buf();
     let ca_cert = dir.join("ca.crt");
@@ -188,18 +196,25 @@ pub fn assemble(
         events: Events::new(),
         sandboxes: Mutex::new(BTreeMap::new()),
         network: Mutex::new(None),
-        state_dir: state,
+        state_dir: state.clone(),
         session_allows: Mutex::new(BTreeSet::new()),
         net_mode: Mutex::new("host-bridge".into()),
         backend_name: Mutex::new("docker".into()),
         active_sandbox: Mutex::new(None),
+        run_egress: Mutex::new(BTreeMap::new()),
         sandbox_ips: Mutex::new(BTreeMap::new()),
+        daemon_ports: Mutex::new(BTreeSet::new()),
+        host_api_port: Mutex::new(None),
         warnings: Mutex::new(Vec::new()),
         dedup: crate::auditlog::Dedup::new(Duration::from_secs(30)),
         stop_signals: Mutex::new(BTreeMap::new()),
         git_guards: Mutex::new(BTreeMap::new()),
         local_server: Mutex::new(local_server),
-        mlx: crate::mlx::MlxHandle::new(),
+        mlx: {
+            let handle = crate::mlx::MlxHandle::new();
+            handle.set_state_dir(&state);
+            handle
+        },
     }))
 }
 

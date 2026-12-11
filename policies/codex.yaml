@@ -29,7 +29,7 @@ hosts:
   - host: 127.0.0.1
     action: allow
     upstream: ollama
-    description: Ollama on the host. Only port 11434 is dialed.
+    description: Local model server on this Mac. Only a local run may use it, and only this one port.
   - host: api.openai.com
     action: allow
     secret: openai

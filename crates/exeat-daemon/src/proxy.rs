@@ -92,8 +92,9 @@ pub fn proxy_loop(listener: TcpListener, ctx: Arc<Shared>, shutdown: Arc<AtomicB
                 let ctx = Arc::clone(&ctx);
                 thread::spawn(move || {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                    crate::source::set(ctx.sandbox_for_ip(&peer.ip().to_string()));
-                    if let Err(err) = handle_client(stream, ctx) {
+                    let ip = peer.ip();
+                    crate::source::set(ctx.sandbox_for_ip(&ip.to_string()));
+                    if let Err(err) = handle_client(stream, ctx, Some(ip), &[]) {
                         eprintln!("{NAME} proxy: {err:#}");
                     }
                     crate::source::set(None);
@@ -116,10 +117,9 @@ pub fn proxy_unix_loop(listener: UnixListener, ctx: Arc<Shared>, shutdown: Arc<A
                 let ctx = Arc::clone(&ctx);
                 thread::spawn(move || {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                    // A Unix socket has no peer address. The TCP channel
-                    // preamble carries one; this path does not.
-                    crate::source::set(None);
-                    if let Err(err) = handle_client(stream, Arc::clone(&ctx)) {
+                    let (source, prelude) = read_source_preamble(&stream);
+                    crate::source::set(source.and_then(|ip| ctx.sandbox_for_ip(&ip.to_string())));
+                    if let Err(err) = handle_client(stream, ctx, source, &prelude) {
                         eprintln!("{NAME} proxy: {err:#}");
                     }
                     crate::source::set(None);
@@ -133,28 +133,78 @@ pub fn proxy_unix_loop(listener: UnixListener, ctx: Arc<Shared>, shutdown: Arc<A
     }
 }
 
-pub(crate) fn drive_proxy(stream: TcpStream, ctx: Arc<Shared>) -> Result<()> {
+pub(crate) fn drive_proxy(
+    stream: TcpStream,
+    ctx: Arc<Shared>,
+    source: Option<std::net::IpAddr>,
+) -> Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    handle_client(stream, ctx)
+    handle_client(stream, ctx, source, &[])
 }
 
-fn handle_client<S: ProxyConn>(mut stream: S, ctx: Arc<Shared>) -> Result<()> {
+/// `EXEAT1 <token> <role> <ip>` written by the forwarder before the bytes it
+/// copies. Anything else is the start of the HTTP request.
+fn read_source_preamble(
+    stream: &std::os::unix::net::UnixStream,
+) -> (Option<std::net::IpAddr>, Vec<u8>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut dup = match stream.try_clone() {
+        Ok(dup) => dup,
+        Err(_) => return (None, Vec::new()),
+    };
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match std::io::Read::read(&mut dup, &mut byte) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                buf.push(byte[0]);
+                if byte[0] == b'\n' || buf.len() > 240 {
+                    break;
+                }
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    if let Some(ip) = text.strip_prefix("EXEAT1 ").and_then(preamble_ip) {
+        return (Some(ip), Vec::new());
+    }
+    (None, buf)
+}
+
+fn preamble_ip(rest: &str) -> Option<std::net::IpAddr> {
+    // EXEAT1 <token> <role> <ip>
+    rest.split_whitespace().nth(2)?.parse().ok()
+}
+
+fn handle_client<S: ProxyConn>(
+    mut stream: S,
+    ctx: Arc<Shared>,
+    source: Option<std::net::IpAddr>,
+    prelude: &[u8],
+) -> Result<()> {
     let mut io = IoBuf::new(stream.duplicate()?);
+    io.prepend(prelude);
     let request = io.read_request()?;
     stream.set_read_timeout(None).ok();
     if request.method.eq_ignore_ascii_case("CONNECT") {
-        handle_connect(stream, &request, &ctx)
+        handle_connect(stream, &request, &ctx, source)
     } else {
-        deliver(dispatch_absolute(&ctx, &request), &mut stream)?;
+        deliver(dispatch_absolute(&ctx, &request, source), &mut stream)?;
         let _ = stream.shutdown_both();
         Ok(())
     }
 }
 
-fn handle_connect<S: ProxyConn>(mut stream: S, request: &HttpRequest, ctx: &Shared) -> Result<()> {
+fn handle_connect<S: ProxyConn>(
+    mut stream: S,
+    request: &HttpRequest,
+    ctx: &Shared,
+    source: Option<std::net::IpAddr>,
+) -> Result<()> {
     let (host, port) = split_host_port(&request.target, 443)?;
     let empty = Vec::new();
-    let policy = crate::localserver::effective_policy(ctx);
+    let policy = policy_for(ctx, source);
     let decision = decide_network(
         &policy,
         &ctx.session,
@@ -243,12 +293,28 @@ fn handle_connect<S: ProxyConn>(mut stream: S, request: &HttpRequest, ctx: &Shar
             return Ok(());
         }
     };
-    let reply = dispatch_origin(ctx, &host, port, &inner);
+    let reply = dispatch_origin(ctx, &host, port, &inner, source);
     deliver(reply, io.stream)?;
     Ok(())
 }
 
-fn dispatch_absolute(ctx: &Shared, request: &HttpRequest) -> Reply {
+fn local_upstream(upstream: &Option<String>) -> bool {
+    matches!(
+        upstream.as_deref(),
+        Some(value) if value.starts_with("http://127.0.0.1") || value.starts_with("ollama")
+    )
+}
+
+fn policy_for(ctx: &Shared, source: Option<std::net::IpAddr>) -> exeat_core::Policy {
+    let ip = source.map(|addr| addr.to_string());
+    crate::localserver::effective_policy(ctx, ip.as_deref())
+}
+
+fn dispatch_absolute(
+    ctx: &Shared,
+    request: &HttpRequest,
+    source: Option<std::net::IpAddr>,
+) -> Reply {
     let (host, port, path, query, https) = match split_absolute_url(&request.target) {
         Ok(parts) => parts,
         Err(err) => {
@@ -257,7 +323,7 @@ fn dispatch_absolute(ctx: &Shared, request: &HttpRequest) -> Reply {
     };
     let header_name = request.header("host").map(host_header_name);
     let headers = request.lower_headers();
-    let policy = crate::localserver::effective_policy(ctx);
+    let policy = policy_for(ctx, source);
     let decision = decide_network(
         &policy,
         &ctx.session,
@@ -284,14 +350,20 @@ fn dispatch_absolute(ctx: &Shared, request: &HttpRequest) -> Reply {
     )
 }
 
-fn dispatch_origin(ctx: &Shared, host: &str, port: u16, request: &HttpRequest) -> Reply {
+fn dispatch_origin(
+    ctx: &Shared,
+    host: &str,
+    port: u16,
+    request: &HttpRequest,
+    source: Option<std::net::IpAddr>,
+) -> Reply {
     let (path, query) = match request.target.split_once('?') {
         Some((path, query)) => (path.to_string(), query.to_string()),
         None => (request.target.clone(), String::new()),
     };
     let header_name = request.header("host").map(host_header_name);
     let headers = request.lower_headers();
-    let policy = crate::localserver::effective_policy(ctx);
+    let policy = policy_for(ctx, source);
     let decision = decide_network(
         &policy,
         &ctx.session,
@@ -383,6 +455,11 @@ fn finish(
             label,
             ..
         } => {
+            if crate::ollama::body_requests_cloud_model(body) && local_upstream(&upstream) {
+                let reason = "an Ollama cloud model would send the prompt off this Mac";
+                record(ctx, "deny", host, path, method, reason, None, None, None);
+                return response_bytes(&text_response(403, "Forbidden", reason)).into();
+            }
             let injected = injections.first().map(|plan| plan.secret_id.clone());
             let headers = if injections.is_empty() {
                 headers

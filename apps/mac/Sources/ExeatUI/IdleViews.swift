@@ -337,7 +337,7 @@ public struct StartAgentView: View {
         TextField("http://127.0.0.1:8080", text: $form.serverURL)
             .textFieldStyle(.roundedBorder)
             .accessibilityLabel("Local server URL")
-        Text("Ollama is 11434, LM Studio is 1234, mlx_lm.server is 8080. Only 127.0.0.1.")
+        Text("Ollama is 11434, LM Studio is 1234. An MLX server exeat starts picks its own port. Only 127.0.0.1.")
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)

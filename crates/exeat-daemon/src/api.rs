@@ -36,7 +36,14 @@ pub fn api_tcp_loop(
                 // BSD accept() inherits O_NONBLOCK from the listener. Linux does not.
                 stream.set_nonblocking(false).ok();
                 let sandbox = ctx.sandbox_for_ip(&peer.ip().to_string());
-                spawn(stream, Arc::clone(&ctx), surface, backend.clone(), sandbox)
+                spawn(
+                    stream,
+                    Arc::clone(&ctx),
+                    surface,
+                    backend.clone(),
+                    sandbox,
+                    surface == Surface::Host,
+                )
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(40));
@@ -58,7 +65,14 @@ pub fn api_unix_loop(
         match listener.accept() {
             Ok((stream, _)) => {
                 stream.set_nonblocking(false).ok();
-                spawn(stream, Arc::clone(&ctx), surface, backend.clone(), None)
+                spawn(
+                    stream,
+                    Arc::clone(&ctx),
+                    surface,
+                    backend.clone(),
+                    None,
+                    false,
+                )
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(40));
@@ -74,19 +88,20 @@ fn spawn<S>(
     surface: Surface,
     backend: Option<Arc<dyn Backend>>,
     sandbox: Option<String>,
+    check_host: bool,
 ) where
     S: Read + Write + Send + 'static,
 {
     thread::spawn(move || {
         crate::source::set(sandbox);
-        let _ = handle_stream(stream, ctx, surface, backend);
+        let _ = handle_stream(stream, ctx, surface, backend, check_host);
         crate::source::set(None);
     });
 }
 
 pub(crate) fn drive_sandbox(stream: TcpStream, ctx: Arc<Shared>) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
-    let _ = handle_stream(stream, ctx, Surface::Sandbox, None);
+    let _ = handle_stream(stream, ctx, Surface::Sandbox, None, false);
 }
 
 fn handle_stream<S: Read + Write>(
@@ -94,12 +109,19 @@ fn handle_stream<S: Read + Write>(
     ctx: Arc<Shared>,
     surface: Surface,
     backend: Option<Arc<dyn Backend>>,
+    check_host: bool,
 ) -> std::io::Result<()> {
     let mut io = IoBuf::new(&mut stream);
     let request = match io.read_request() {
         Ok(request) => request,
         Err(_) => return Ok(()),
     };
+    if check_host {
+        if let Some(rejection) = reject_browser_request(&ctx, &request) {
+            write_response(&mut stream, &rejection).ok();
+            return Ok(());
+        }
+    }
     if request.method == "GET"
         && request.target.split('?').next() == Some("/v1/events")
         && surface == Surface::Host
@@ -175,6 +197,62 @@ fn route(
             sandbox_wait(ctx, path)
         }
         _ => text_response(404, "Not Found", "not found\n"),
+    }
+}
+
+/// The host TCP API is not for a browser. A present Origin that is not the
+/// string `null` is rejected, and Host must be loopback (with this API's port
+/// when a port is written).
+fn reject_browser_request(
+    ctx: &Shared,
+    request: &HttpRequest,
+) -> Option<crate::httpx::HttpResponse> {
+    if let Some(origin) = request.header("origin") {
+        if !origin.is_empty() && !origin.eq_ignore_ascii_case("null") {
+            return Some(text_response(
+                403,
+                "Forbidden",
+                "a browser origin is not allowed on the host API\n",
+            ));
+        }
+    }
+    let Some(host) = request.header("host") else {
+        return Some(text_response(
+            400,
+            "Bad Request",
+            "host must be 127.0.0.1 or localhost\n",
+        ));
+    };
+    let api_port = *ctx.host_api_port.lock().expect("api port");
+    if host_is_this_api(host, api_port) {
+        None
+    } else {
+        Some(text_response(
+            403,
+            "Forbidden",
+            "host must be 127.0.0.1:<port> or localhost:<port>\n",
+        ))
+    }
+}
+
+fn host_is_this_api(host: &str, api_port: Option<u16>) -> bool {
+    let host = host.trim();
+    if host.starts_with('[') {
+        return false;
+    }
+    let (name, given) = match host.rsplit_once(':') {
+        Some((name, port)) if !name.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (name, Some(port))
+        }
+        _ => (host, None),
+    };
+    if name != "127.0.0.1" && !name.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    match (given, api_port) {
+        (None, _) => true,
+        (Some(text), Some(port)) => text.parse::<u16>().ok() == Some(port),
+        (Some(_), None) => false,
     }
 }
 
@@ -897,9 +975,9 @@ fn launch(
                 crate::localserver::ServerKind::Ollama,
             );
         }
-        if let Err(err) = crate::localserver::save(ctx, &endpoint) {
-            return Err((500, err));
-        }
+        let plain_ollama = body.local_server.trim().is_empty()
+            && !body.ollama_model.trim().is_empty()
+            && kind.is_none();
         let models = crate::localserver::list_models(&endpoint).map_err(|err| {
             let hint = match endpoint.kind {
                 crate::localserver::ServerKind::Ollama => {
@@ -934,6 +1012,14 @@ fn launch(
                 format!("no model '{tag}' on {}. Models there: {have}", endpoint.url),
             ));
         };
+        if crate::ollama::is_cloud_tag(&tag) || found.remote {
+            return Err((
+                400,
+                format!(
+                    "{tag} is an Ollama cloud model, so the prompt would leave this Mac. Pick a model that runs locally."
+                ),
+            ));
+        }
         if let Some(warning) = found.tool_warning.clone() {
             tool_warnings.push(warning);
         } else if endpoint.kind == crate::localserver::ServerKind::Ollama && found.tools.is_none() {
@@ -952,6 +1038,14 @@ fn launch(
             })?;
         if let Some(why) = crate::localserver::capability_error(harness.name, caps) {
             return Err((400, why));
+        }
+        // A plain `--ollama` run uses Ollama for this run and leaves a saved
+        // custom server alone. An explicit server is stored only after the
+        // model list and the route probe both succeed.
+        if !plain_ollama {
+            if let Err(err) = crate::localserver::save(ctx, &endpoint) {
+                return Err((500, err));
+            }
         }
         // Codex compares the tag exactly with Ollama's list, so pass the full
         // name (`llama3.2:latest`), or it tries to pull the model.
@@ -1181,14 +1275,27 @@ fn launch(
         command,
         forbidden_substrings: ctx.secrets.needles(),
     };
+    let egress = match &local {
+        Some((_, _, endpoint)) => crate::state::RunEgress::Local {
+            port: endpoint.port,
+        },
+        None => crate::state::RunEgress::Hosted,
+    };
+    // Before the container exists, so the first packet cannot see another
+    // run's policy. Until its address is known, that packet is deny-all.
+    ctx.bind_run(&id, egress);
     let container_id = match backend.run(&spec) {
         Ok(id) => id,
         Err(err) => {
+            ctx.unbind_run(&id);
             let _ = std::fs::remove_dir_all(&run_dir.dir);
             let _ = std::fs::remove_dir_all(ctx.state_dir.join("guard").join(&id));
             return Err((500, err.to_string()));
         }
     };
+    if let Ok(ip) = backend.container_ipv4(&container_id, &network.name) {
+        ctx.bind_run_ip(&id, &ip);
+    }
     for warning in backend.take_warnings() {
         ctx.warn(warning);
     }
@@ -1196,6 +1303,7 @@ fn launch(
     let logs = match backend.logs_to_file(&container_id, &log_path) {
         Ok(child) => child,
         Err(err) => {
+            ctx.unbind_run(&id);
             let _ = backend.remove(&container_id);
             let _ = std::fs::remove_dir_all(&run_dir.dir);
             return Err((500, err.to_string()));
@@ -1239,9 +1347,6 @@ fn launch(
         .expect("sandboxes")
         .insert(id.clone(), record.clone());
     *ctx.active_sandbox.lock().expect("sandbox") = Some(id.clone());
-    if let Ok(ip) = backend.container_ipv4(&container_id, &network.name) {
-        ctx.remember_sandbox_ip(&id, &ip);
-    }
     if let Some((_, _, endpoint)) = &local {
         crate::mlx::note_session(ctx, &id, endpoint.port);
     }
@@ -1765,7 +1870,7 @@ pub fn mark_exited(ctx: &Shared, id: &str, code: Option<i32>) {
         })
     };
     if let Some(record) = exited {
-        ctx.forget_sandbox_ip(id);
+        ctx.unbind_run(id);
         audit_session(ctx, &record, "exit", exit_reason(&record));
     }
     let mut active = ctx.active_sandbox.lock().expect("sandbox");

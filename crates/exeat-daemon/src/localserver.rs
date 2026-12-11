@@ -253,36 +253,51 @@ pub fn is_local_upstream(upstream: Option<&str>) -> bool {
     }
 }
 
-/// The policy the proxy should decide with.
+/// The policy for a connection from `source` (a container address).
 ///
-/// A saved server replaces the policy port. While a local-model sandbox is
-/// the active run, every host except that one port is dropped.
-pub fn effective_policy(ctx: &Shared) -> Policy {
+/// Each run registers its egress before the container starts, then its
+/// address once the runtime reports one. An unknown address, or one that
+/// belongs to more than one run, is deny-all. A local run may use only its
+/// one loopback port. A hosted run keeps the rest of its policy and loses
+/// the local-model route.
+pub fn effective_policy(ctx: &Shared, source: Option<&str>) -> Policy {
+    let Some(ip) = source.map(str::trim).filter(|ip| !ip.is_empty()) else {
+        return deny_all();
+    };
+    let Some(id) = ctx.sandbox_for_ip(ip) else {
+        return deny_all();
+    };
+    match ctx.egress_of(&id) {
+        Some(crate::state::RunEgress::Local { port }) => local_only_policy(&ctx.policy, port),
+        Some(crate::state::RunEgress::Hosted) => hosted_policy(&ctx.policy),
+        Some(crate::state::RunEgress::Inherit) => inherit_policy(ctx),
+        None => deny_all(),
+    }
+}
+
+fn deny_all() -> Policy {
+    exeat_core::load_policy_str("version: 1\ndefault: deny\n").expect("deny-all policy")
+}
+
+/// The loaded policy with every local-model route removed.
+pub fn hosted_policy(policy: &Policy) -> Policy {
+    let mut policy = policy.clone();
+    policy
+        .hosts
+        .retain(|host| !(host.host == "127.0.0.1" && is_local_upstream(host.upstream.as_deref())));
+    policy
+}
+
+fn inherit_policy(ctx: &Shared) -> Policy {
     let state = ctx.local_server.lock().expect("local server").clone();
     let port = state
         .current()
         .map(|endpoint| endpoint.port)
         .or_else(|| crate::ollama::policy_port(&ctx.policy));
-    let shifted = match port {
+    match port {
         Some(port) => policy_with_local_port(&ctx.policy, port),
         None => ctx.policy.clone(),
-    };
-    if active_run_is_local(ctx) {
-        local_only_policy(&shifted, port.unwrap_or(crate::ollama::DEFAULT_PORT))
-    } else {
-        shifted
     }
-}
-
-fn active_run_is_local(ctx: &Shared) -> bool {
-    let Some(id) = ctx.sandbox_id() else {
-        return false;
-    };
-    ctx.sandboxes
-        .lock()
-        .expect("sandboxes")
-        .get(&id)
-        .is_some_and(|record| record.ollama && record.status == "running")
 }
 
 /// Which agent routes this server answered with anything but 404.
@@ -355,6 +370,8 @@ const PROBE_TTL: Duration = Duration::from_secs(30);
 pub struct LocalServerState {
     /// Written by `exeat local-server set` and by a run's `--server`.
     pub saved: Option<LocalEndpoint>,
+    /// An MLX port exeat chose. Not written to disk. `current` prefers it.
+    pub memory: Option<LocalEndpoint>,
     probes: HashMap<u16, (Instant, ServerCapabilities)>,
 }
 
@@ -367,16 +384,23 @@ impl LocalServerState {
         let saved = serde_json::from_str::<LocalEndpoint>(&text).ok();
         Self {
             saved,
+            memory: None,
             probes: HashMap::new(),
         }
     }
 
     pub fn current(&self) -> Option<LocalEndpoint> {
-        self.saved.clone()
+        self.memory.clone().or_else(|| self.saved.clone())
     }
 }
 
 pub fn save(ctx: &Shared, endpoint: &LocalEndpoint) -> Result<(), String> {
+    if ctx.port_is_reserved(endpoint.port) {
+        return Err(format!(
+            "port {} belongs to exeat itself; pick another port for the model server",
+            endpoint.port
+        ));
+    }
     let path = ctx.state_dir.join(FILE_NAME);
     let body = serde_json::to_string_pretty(endpoint).map_err(|err| err.to_string())?;
     fs::write(&path, body + "\n").map_err(|err| format!("write {}: {err}", path.display()))?;
@@ -414,6 +438,20 @@ pub fn cached_capabilities(
         .probes
         .insert(port, (Instant::now(), caps));
     Ok(caps)
+}
+
+/// Remember a port for this process only. Used for an MLX server whose port
+/// was chosen for it. Not written to `local-server.json`.
+pub fn hold_in_memory(ctx: &Shared, endpoint: &LocalEndpoint) {
+    ctx.local_server.lock().expect("local server").memory = Some(endpoint.clone());
+}
+
+/// Drop the in-memory port when it is `port`. The saved server is left as it was.
+pub fn release_memory(ctx: &Shared, port: u16) {
+    let mut state = ctx.local_server.lock().expect("local server");
+    if state.memory.as_ref().is_some_and(|item| item.port == port) {
+        state.memory = None;
+    }
 }
 
 pub fn clear(ctx: &Shared) -> Result<(), String> {
@@ -470,6 +508,9 @@ pub struct ListedModel {
     pub tools: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_warning: Option<String>,
+    /// The server says this model runs off this machine.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote: bool,
 }
 
 impl ListedModel {
@@ -492,6 +533,7 @@ pub fn list_models(endpoint: &LocalEndpoint) -> Result<Vec<ListedModel>, String>
                     size: Some(model.size),
                     tools: model.tools,
                     tool_warning: model.tool_warning,
+                    remote: model.remote,
                 })
                 .collect())
         }
@@ -539,11 +581,13 @@ pub fn parse_openai_models(body: &str) -> Result<Vec<ListedModel>, String> {
         .filter(|item| !item.id.is_empty())
         .map(|item| {
             let (tools, tool_warning) = tool_fields(&item.id, None);
+            let remote = crate::ollama::is_cloud_tag(&item.id);
             ListedModel {
                 name: item.id,
                 size: None,
                 tools,
                 tool_warning,
+                remote,
             }
         })
         .collect())
@@ -1018,5 +1062,61 @@ hosts:
         let dead = closed.local_addr().unwrap().port();
         drop(closed);
         assert!(cached_capabilities(&state, dead).is_err());
+    }
+
+    #[test]
+    fn each_run_keeps_its_own_policy_and_an_unknown_source_is_denied() {
+        let dir = std::env::temp_dir().join(format!("exeat-egress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy = exeat_core::load_policy_str(
+            "version: 1\ndefault: deny\nhosts:\n  - host: 127.0.0.1\n    action: allow\n    upstream: ollama\n  - host: github.com\n    action: allow\n",
+        )
+        .unwrap();
+        let secrets = crate::secrets::SecretStore::load(&policy, None).unwrap();
+        let ctx = crate::harness::assemble(
+            policy,
+            secrets,
+            dir.clone(),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        ctx.bind_run("sbx_local", crate::state::RunEgress::Local { port: 8080 });
+        ctx.bind_run("sbx_hosted", crate::state::RunEgress::Hosted);
+        // Registered, but no address yet: the container has not reported one.
+        let gap = effective_policy(&ctx, Some("10.0.0.8"));
+        assert!(gap.hosts.is_empty(), "startup gap is deny-all");
+        ctx.bind_run_ip("sbx_local", "10.0.0.8");
+        ctx.bind_run_ip("sbx_hosted", "10.0.0.9");
+        let local = effective_policy(&ctx, Some("10.0.0.8"));
+        assert_eq!(local.hosts.len(), 1);
+        assert_eq!(
+            local.hosts[0].upstream.as_deref(),
+            Some("ollama://127.0.0.1:8080")
+        );
+        let hosted = effective_policy(&ctx, Some("10.0.0.9"));
+        assert!(
+            hosted.hosts.iter().all(|host| host.host != "127.0.0.1"),
+            "a hosted run does not reach the local model server"
+        );
+        assert!(hosted.hosts.iter().any(|host| host.host == "github.com"));
+        ctx.unbind_run("sbx_hosted");
+        let still = effective_policy(&ctx, Some("10.0.0.8"));
+        assert_eq!(
+            still.hosts.len(),
+            1,
+            "the other run exiting leaves this one"
+        );
+        assert!(effective_policy(&ctx, Some("10.0.0.9")).hosts.is_empty());
+        ctx.bind_run("sbx_other", crate::state::RunEgress::Hosted);
+        ctx.bind_run_ip("sbx_other", "10.0.0.8");
+        assert!(
+            effective_policy(&ctx, Some("10.0.0.8")).hosts.is_empty(),
+            "two runs on one address is deny-all"
+        );
+        ctx.reserve_port(17331);
+        let own = LocalEndpoint::new(17331, ServerKind::Openai);
+        assert!(save(&ctx, &own).unwrap_err().contains("exeat"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -574,11 +574,11 @@ pub(crate) fn channel_loop(
 fn drive_channel(mut stream: std::net::TcpStream, ctx: &Arc<Shared>, token: &str) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let line = read_preamble_line(&mut stream)?;
-    let (role, source_ip) = accepted_role(&line, token)?;
+    let (role, source) = accepted_role(&line, token)?;
     stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    crate::source::set(source_ip.and_then(|ip| ctx.sandbox_for_ip(&ip.to_string())));
+    crate::source::set(source.and_then(|ip| ctx.sandbox_for_ip(&ip.to_string())));
     let result = match role {
-        "proxy" => drive_proxy(stream, Arc::clone(ctx)),
+        "proxy" => drive_proxy(stream, Arc::clone(ctx), source),
         "control" => {
             crate::api::drive_sandbox(stream, Arc::clone(ctx));
             Ok(())
@@ -1062,8 +1062,8 @@ mod tests {
         assert!(accepted_role("EXEAT1 wrong proxy", "abc").is_err());
         assert_eq!(accepted_role("EXEAT1 abc proxy", "abc").unwrap().0, "proxy");
         assert_eq!(accepted_role("EXEAT1 abc dns", "abc").unwrap().0, "dns");
-        let (role, ip) = accepted_role("EXEAT1 abc control 172.21.0.4", "abc").unwrap();
-        assert_eq!(role, "control");
+        let (role, ip) = accepted_role("EXEAT1 abc proxy 172.21.0.4", "abc").unwrap();
+        assert_eq!(role, "proxy");
         assert_eq!(ip, Some("172.21.0.4".parse().unwrap()));
     }
 

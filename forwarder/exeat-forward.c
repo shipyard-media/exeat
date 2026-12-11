@@ -195,12 +195,18 @@ static int write_preamble(int fd, const char *role, const char *ip) {
 }
 
 /* Unix path, or TCP plus a token line. `target` is a socket path or a role.
- * `ip` is the sandbox address, when getpeername could read it. */
+ * `ip` is the sandbox address, when getpeername could read it. DNS on a
+ * Unix socket stays length-prefixed, so it does not get the preamble. */
 static int open_daemon(const char *target, const char *ip) {
     int fd;
     if (!tcp_mode()) {
-        (void)ip;
-        return connect_unix(target);
+        fd = connect_unix(target);
+        if (fd >= 0 && ip != NULL && ip[0] != 0 && strcmp(target, DNS_PATH) != 0 &&
+            write_preamble(fd, "proxy", ip) < 0) {
+            close(fd);
+            return -1;
+        }
+        return fd;
     }
     fd = connect_tcp();
     if (fd < 0) {

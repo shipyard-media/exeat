@@ -128,8 +128,14 @@ pub fn rewrite_headers(
 /// including `/api/pull`, is a model download or a change and stays on the host.
 pub fn local_inference_path(path: &str) -> bool {
     let path = path.split('?').next().unwrap_or(path);
-    if path.is_empty() {
-        return true;
+    if path.is_empty()
+        || path.contains('%')
+        || path.contains("..")
+        || path.contains("//")
+        || path.contains('\\')
+        || path.split('/').any(|segment| segment == ".")
+    {
+        return false;
     }
     const NAMED: &[&str] = &[
         "/api/version",
@@ -208,7 +214,15 @@ pub fn decide_network(policy: &Policy, session: &Session, req: &NetworkRequest<'
                     return Decision::Deny { reason };
                 }
                 if ollama_endpoint(rule.upstream.as_deref().unwrap_or("")).is_some()
-                    && method != "CONNECT"
+                    && method == "CONNECT"
+                {
+                    return Decision::Deny {
+                        reason:
+                            "the local model server is not a tunnel; the proxy has to see the path"
+                                .into(),
+                    };
+                }
+                if ollama_endpoint(rule.upstream.as_deref().unwrap_or("")).is_some()
                     && !local_inference_path(req.path)
                 {
                     return Decision::Deny {
@@ -954,6 +968,21 @@ hosts:
             assert!(
                 matches!(decide("POST", path), Decision::Allow { .. }),
                 "{path} should be allowed"
+            );
+        }
+        for path in [
+            "",
+            "/api/tags/../pull",
+            "/api/./tags",
+            "/api//tags",
+            "/api/tags%2fchat",
+            "/api\\tags",
+            "/API/pull",
+            "/Api/tags",
+        ] {
+            assert!(
+                matches!(decide("POST", path), Decision::Deny { .. }),
+                "{path} should be denied"
             );
         }
         for path in [

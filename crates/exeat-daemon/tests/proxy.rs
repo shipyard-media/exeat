@@ -685,3 +685,77 @@ fn a_local_server_allows_exactly_one_host_port_and_is_audited() {
     );
     assert!(audit.contains("\"decision\":\"deny\""), "{audit}");
 }
+
+#[test]
+fn the_proxy_denies_model_changes_and_a_hosted_run_cannot_reach_the_local_port() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf);
+            let body = "nope";
+            let _ = write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let harness = start(&ollama_policy(port), "").unwrap();
+    harness
+        .ctx
+        .bind_run("sbx_local", exeat_daemon::state::RunEgress::Local { port });
+    harness.ctx.unbind_run("sbx_harness");
+    harness.ctx.bind_client("sbx_local", "127.0.0.1");
+    for path in [
+        "/api/pull",
+        "/api/push",
+        "/api/delete",
+        "/api/create",
+        "/api/copy",
+        "/api/tags/../pull",
+        "/API/PULL",
+        "/api/tags%2Fpull",
+    ] {
+        let reply = http(
+            harness.proxy,
+            &format!("POST http://127.0.0.1:{port}{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 2\r\n\r\n{{}}"),
+        );
+        assert!(reply.starts_with("HTTP/1.1 403"), "{path}: {reply}");
+    }
+    let connect = http(
+        harness.proxy,
+        &format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
+    assert!(
+        connect.starts_with("HTTP/1.1 403"),
+        "CONNECT to the model port: {connect}"
+    );
+    let other = http(
+        harness.proxy,
+        "CONNECT 127.0.0.1:22 HTTP/1.1\r\nHost: 127.0.0.1:22\r\n\r\n",
+    );
+    assert!(other.starts_with("HTTP/1.1 403"), "{other}");
+    let weird = http(
+        harness.proxy,
+        &format!("GET http://localhost:{port}/api/tags HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
+    assert!(weird.starts_with("HTTP/1.1 403"), "localhost dest: {weird}");
+    let userinfo = http(
+        harness.proxy,
+        &format!("GET http://user:pass@127.0.0.1:{port}/api/tags HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
+    assert!(userinfo.starts_with("HTTP/1.1 4"), "userinfo: {userinfo}");
+
+    harness.ctx.unbind_run("sbx_local");
+    harness
+        .ctx
+        .bind_run("sbx_hosted", exeat_daemon::state::RunEgress::Hosted);
+    harness.ctx.bind_client("sbx_hosted", "127.0.0.1");
+    let hosted = http(
+        harness.proxy,
+        &format!("GET http://127.0.0.1:{port}/api/tags HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
+    assert!(hosted.starts_with("HTTP/1.1 403"), "hosted run: {hosted}");
+}

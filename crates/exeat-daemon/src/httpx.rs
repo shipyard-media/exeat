@@ -48,6 +48,15 @@ impl<S> IoBuf<S> {
             pending: Vec::new(),
         }
     }
+
+    pub fn prepend(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut pending = bytes.to_vec();
+        pending.append(&mut self.pending);
+        self.pending = pending;
+    }
 }
 
 impl<S: Read> IoBuf<S> {
