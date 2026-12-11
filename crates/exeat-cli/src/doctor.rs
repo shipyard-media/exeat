@@ -66,6 +66,11 @@ pub struct Snapshot {
     pub secrets_exists: bool,
     pub secrets_mode: u32,
     pub secrets_has_assignment: bool,
+    /// A Claude subscription token (`CLAUDE_CODE_OAUTH_TOKEN`) is set, in
+    /// secrets.env or the environment. Names only; values are not read.
+    pub claude_subscription: bool,
+    /// An Anthropic API key (`ANTHROPIC_API_KEY`) is set.
+    pub anthropic_key: bool,
     pub policy_claude: bool,
     pub policy_codex: bool,
     pub socket_exists: bool,
@@ -103,6 +108,8 @@ impl Snapshot {
             secrets_exists: false,
             secrets_mode: 0,
             secrets_has_assignment: false,
+            claude_subscription: false,
+            anthropic_key: false,
             policy_claude: false,
             policy_codex: false,
             socket_exists: false,
@@ -404,6 +411,7 @@ pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
             fix: None,
         });
     }
+    findings.push(claude_sign_in(snapshot));
 
     if snapshot.daemon_reachable {
         let mode = snapshot.net_mode.as_deref().unwrap_or("unknown");
@@ -514,6 +522,34 @@ pub fn has_failure(findings: &[Finding]) -> bool {
 
 fn state_hint() -> String {
     format!("~/.{NAME}")
+}
+
+/// How Claude Code will sign in, from which names are set.
+pub fn claude_sign_in(snapshot: &Snapshot) -> Finding {
+    let (status, detail, fix) = match (snapshot.claude_subscription, snapshot.anthropic_key) {
+        (true, false) => (Status::Ok, "Claude: signed in with your subscription".to_string(), None),
+        (true, true) => (
+            Status::Ok,
+            "Claude: signed in with your subscription (an API key is also set; `exeat run --auth anthropic claude` uses it)".to_string(),
+            None,
+        ),
+        (false, true) => (
+            Status::Ok,
+            "Claude: API key".to_string(),
+            Some("`exeat login claude` signs in with your Claude subscription instead.".to_string()),
+        ),
+        (false, false) => (
+            Status::Warn,
+            "Claude: not signed in".to_string(),
+            Some("Run `exeat login claude` to sign in with your Claude subscription, or add ANTHROPIC_API_KEY= to secrets.env.".to_string()),
+        ),
+    };
+    Finding {
+        name: "claude",
+        status,
+        detail,
+        fix,
+    }
 }
 
 pub fn render(findings: &[Finding]) -> String {
@@ -735,6 +771,16 @@ pub fn collect(state: &Path) -> Snapshot {
                 !line.is_empty() && !line.starts_with('#') && line.contains('=')
             });
     }
+    let names =
+        exeat_daemon::setup::configured_names(&fs::read_to_string(&secrets).unwrap_or_default());
+    let set = |name: &str| {
+        names.iter().any(|n| n == name)
+            || std::env::var(name)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+    };
+    snapshot.claude_subscription = set("CLAUDE_CODE_OAUTH_TOKEN");
+    snapshot.anthropic_key = set("ANTHROPIC_API_KEY");
     snapshot.policy_claude = state.join("policies/claude.yaml").is_file();
     snapshot.policy_codex = state.join("policies/codex.yaml").is_file();
     let socket = state.join(exeat_core::brand::socket_file_name());
@@ -847,6 +893,7 @@ mod tests {
         snapshot.secrets_exists = true;
         snapshot.secrets_mode = 0o600;
         snapshot.secrets_has_assignment = true;
+        snapshot.claude_subscription = true;
         snapshot.policy_claude = true;
         snapshot.policy_codex = true;
         snapshot.socket_exists = true;
@@ -857,6 +904,24 @@ mod tests {
         snapshot.claude_image = true;
         snapshot.codex_image = true;
         snapshot
+    }
+
+    #[test]
+    fn doctor_says_how_claude_signs_in() {
+        let mut snapshot = Snapshot::unavailable();
+        let detail = |s: &Snapshot| claude_sign_in(s).detail;
+        assert_eq!(detail(&snapshot), "Claude: not signed in");
+        assert!(matches!(claude_sign_in(&snapshot).status, Status::Warn));
+        snapshot.anthropic_key = true;
+        assert_eq!(detail(&snapshot), "Claude: API key");
+        snapshot.claude_subscription = true;
+        assert!(detail(&snapshot).starts_with("Claude: signed in with your subscription ("));
+        snapshot.anthropic_key = false;
+        assert_eq!(
+            detail(&snapshot),
+            "Claude: signed in with your subscription"
+        );
+        assert!(matches!(claude_sign_in(&snapshot).status, Status::Ok));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 mod doctor;
+mod login;
 
 /// `println!` panics when stdout is a closed pipe (`exeat approvals | head`).
 /// These exit 0 quietly instead.
@@ -66,6 +67,8 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
+        Some("login") => cmd_login(&state, &args[1..]),
+        Some("logout") => cmd_logout(&state, &args[1..]),
         Some("setup-firewall") => cmd_firewall(true, &args[1..]),
         Some("prepare-network") => cmd_prepare_network(),
         Some("remove-firewall") | Some("uninstall-firewall") => cmd_firewall(false, &[]),
@@ -90,7 +93,11 @@ fn print_usage() {
   {NAME} run codex
   {NAME} run --project ~/code/app claude
   {NAME} run --project ~/code/app --model llama3.1 ollama
+  {NAME} run --auth anthropic claude -p 'task'    (use the API key, not your sign-in)
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
+  {NAME} login claude [--stdin]
+  {NAME} logout claude
+  {NAME} login codex
   {NAME} --version
   {NAME} inbox
   {NAME} setup-firewall [--iface bridge100] [--print | --print-conf]
@@ -177,6 +184,11 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
     if policy.is_none() {
         ensure_initialized(&state)?;
     }
+    // `exeat init` and `exeat login` write keys here; read it unless told
+    // otherwise.
+    if secrets.is_none() && state.join("secrets.env").exists() {
+        secrets = Some(state.join("secrets.env"));
+    }
     let policy_path = resolve_policy(policy.as_deref(), &state).map_err(|err| anyhow!(err))?;
     let backend = match backend.as_deref() {
         None => BackendChoice::Auto,
@@ -195,6 +207,34 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
         approval_timeout,
         net_mode,
     })
+}
+
+/// True when a daemon answers on this state directory's endpoint.
+fn daemon_running(state: &std::path::Path) -> bool {
+    api(state, "GET", "/v1/health", None).is_ok()
+}
+
+fn cmd_login(state: &std::path::Path, args: &[String]) -> Result<()> {
+    let options = login::LoginOptions {
+        stdin: args.iter().any(|arg| arg == "--stdin"),
+    };
+    match args.first().map(String::as_str) {
+        Some("claude") => login::login_claude(state, &options, daemon_running(state)),
+        Some("codex") => {
+            outln!("{}", login::CODEX_DECISION);
+            Ok(())
+        }
+        _ => Err(anyhow!(
+            "usage: {NAME} login claude [--stdin] | {NAME} login codex"
+        )),
+    }
+}
+
+fn cmd_logout(state: &std::path::Path, args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        Some("claude") => login::logout_claude(state, daemon_running(state)),
+        _ => Err(anyhow!("usage: {NAME} logout claude")),
+    }
 }
 
 fn cmd_init(state: &std::path::Path) -> Result<()> {
@@ -533,6 +573,7 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<i32> {
     let mut command = Vec::new();
     let mut project = None;
     let mut model = None;
+    let mut auth: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -547,6 +588,14 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<i32> {
                 let path =
                     fs::canonicalize(value).with_context(|| format!("project folder {value}"))?;
                 project = Some(path.display().to_string());
+                index += 2;
+            }
+            "--auth" => {
+                auth = Some(
+                    args.get(index + 1)
+                        .ok_or_else(|| anyhow!("--auth needs a credential id, such as anthropic"))?
+                        .clone(),
+                );
                 index += 2;
             }
             "--model" => {
@@ -602,6 +651,9 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<i32> {
     }
     if let Some(model) = model {
         body["model"] = serde_json::json!(model);
+    }
+    if let Some(auth) = auth {
+        body["auth"] = serde_json::json!(auth);
     }
     let value = api(&state, "POST", "/v1/sessions", Some(&body.to_string())).map_err(|err| {
         let backend = api(&state, "GET", "/v1/health", None)
