@@ -29,7 +29,7 @@ Packaging items below are **done** in this tree. They stay inert until the owner
 | Linux host-bridge firewall and Docker Desktop proxy-container mode | done | Desktop 4.25 failed the Unix-socket design. The TCP channel above replaces it. Linux host-bridge is unchanged |
 | `exeat doctor` reports loose socket and secrets modes | done | Mode `0600` / `0700` is the access control on the local API. Docker Desktop 4.25+ is named in the docker line |
 | Signed, notarized DMG | done | Identity is `Developer ID Application: Todd Williams (5JJZ666ZG4)`. `scripts/build-dmg.sh` signs when that identity is in the keychain and notarizes with the `exeat-notary` profile. No installer package. The tag is not cut |
-| Vulnerability reports | done | GitHub private vulnerability reporting on toddw/exeat. No email address. `SECURITY.md` is the threat model |
+| Vulnerability reports | done | GitHub private vulnerability reporting on shipyard-media/exeat. No email address. `SECURITY.md` is the threat model |
 | Apple `container` backend | done in tree; corrected anchor verified on a Mac (fe80, ULA, and port 5000 blocked on bridge100) | Every apple start requires pf enabled and the loaded anchor's inet6 rules to name the live bridge. Otherwise auto falls back to Docker and forced apple fails. `setup-firewall` brings the bridge up itself, as `SUDO_USER` |
 | pf rule syntax | done | `setup-firewall` runs `pfctl -nf` before changing anything; a unit test checks pf.conf(5) token order; macOS CI parses `--print` and `--print-conf` with `sudo pfctl -nvf` |
 | Exit codes and logs on Apple container | done in tree | Status file from the run wrapper, 128+n for signals, `exeat run` exits with it. The log follower is reaped and its missed tail recovered |
@@ -41,11 +41,11 @@ Packaging items below are **done** in this tree. They stay inert until the owner
 | Item | Status | Notes |
 | --- | --- | --- |
 | Apache-2.0 core, MIT Mac app, copyright "a software engineer" | done | No employer in the license headers |
-| `install.sh` verifies a published checksum before it copies the binary | done | Default repo is `toddw/exeat`. `EXEAT_REPO` still overrides it |
+| `install.sh` verifies a published checksum before it copies the binary | done | Default repo is `shipyard-media/exeat`. `EXEAT_REPO` still overrides it |
 | Tag-triggered release workflow, four targets, `SHA256SUMS`, optional Apple signing | done | macOS arm64 and x86_64, Linux x86_64 and arm64, plus a DMG. Signing secrets are skipped when unset. `docs/RELEASING.md` |
-| Homebrew formula | done | Tap `toddw/homebrew-exeat`, install `brew install toddw/exeat/exeat`. Checksums stay `REPLACE_ON_RELEASE` until the tag |
+| Homebrew formula | done | Tap `shipyard-media/homebrew-exeat`, install `brew install shipyard-media/exeat/exeat`. Checksums stay `REPLACE_ON_RELEASE` until the tag |
 | Registries | done | GitHub Releases and the Homebrew tap. crates.io stays `publish = false` |
-| Publishing github.com/toddw/exeat and exeat.dev | needs owner | The URLs are set. The first push that includes `.github/workflows` needs SSH because the token has no `workflow` scope. The tag is not created |
+| Publishing github.com/shipyard-media/exeat and exeat.dev | needs owner | The URLs are set. The first push that includes `.github/workflows` needs SSH because the token has no `workflow` scope. The tag is not created |
 
 ## Install and first run
 
@@ -66,7 +66,7 @@ Packaging items below are **done** in this tree. They stay inert until the owner
 | `SECURITY.md`, API, architecture, Mac app, Docker Desktop, Apple container notes | done | Apple container gaps are named, not folded into the Docker claim |
 | README: one-line pitch, 60-second quickstart, diagram, threat-model link | done | |
 | `CHANGELOG.md`, `CONTRIBUTING.md`, GitHub issue templates | done | |
-| Static `site/` for exeat.dev, Workers static assets, no framework | done | GitHub link is github.com/toddw/exeat. Author is "a software engineer". `site/wrangler.jsonc` is assets-only |
+| Static `site/` for exeat.dev, Workers static assets, no framework | done | GitHub link is github.com/shipyard-media/exeat. Author is "a software engineer". `site/wrangler.jsonc` is assets-only |
 | Menu-bar app polish beyond what `docs/MAC_APP.md` already verified on a Mac | needs owner | This environment cannot run SwiftUI. Notifications and the menu bar image were rewritten after the Mac audit and are uncompiled |
 
 ## Tests and CI

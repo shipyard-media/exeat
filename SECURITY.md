@@ -88,6 +88,6 @@ What this does not cover:
 
 ## Reporting
 
-Report a vulnerability through GitHub private vulnerability reporting on [toddw/exeat](https://github.com/toddw/exeat/security): open the Security tab and choose Report a vulnerability. Do not open a public issue, and do not send the report to an email address.
+Report a vulnerability through GitHub private vulnerability reporting on [shipyard-media/exeat](https://github.com/shipyard-media/exeat/security): open the Security tab and choose Report a vulnerability. Do not open a public issue, and do not send the report to an email address.
 
 Describe the request the sandbox can make and where the secret or the packet ends up. Do not include a live key. The gaps already known are the list above.
