@@ -4,7 +4,7 @@
 set -eu
 
 VERSION="${EXEAT_VERSION:-0.1.0}"
-REPO="${EXEAT_REPO:-toddw/exeat}"
+REPO="${EXEAT_REPO:-shipyard-media/exeat}"
 BASE="https://github.com/${REPO}/releases/download/v${VERSION}"
 
 os=$(uname -s)

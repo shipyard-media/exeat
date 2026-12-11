@@ -1,5 +1,5 @@
 name: Bug
-description: Something exeat (github.com/toddw/exeat) did that it should not have done. Vulnerabilities go through the Security tab, Report a vulnerability, not this form.
+description: Something exeat (github.com/shipyard-media/exeat) did that it should not have done. Vulnerabilities go through the Security tab, Report a vulnerability, not this form.
 title: ""
 labels: ["bug"]
 body:

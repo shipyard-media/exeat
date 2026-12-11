@@ -23,6 +23,6 @@ The network containment in `crates/exeat-daemon/src/containment.rs` and `forward
 
 ## Reporting a bypass
 
-Use GitHub private vulnerability reporting on [toddw/exeat](https://github.com/toddw/exeat/security): Security tab, Report a vulnerability. Do not open a public issue and do not email a key. Describe the request the sandbox can make and where the packet or the secret ends up. `SECURITY.md` is the threat model and lists the gaps that are already known.
+Use GitHub private vulnerability reporting on [shipyard-media/exeat](https://github.com/shipyard-media/exeat/security): Security tab, Report a vulnerability. Do not open a public issue and do not email a key. Describe the request the sandbox can make and where the packet or the secret ends up. `SECURITY.md` is the threat model and lists the gaps that are already known.
 
-The repository is [github.com/toddw/exeat](https://github.com/toddw/exeat). The site is [exeat.dev](https://exeat.dev).
+The repository is [github.com/shipyard-media/exeat](https://github.com/shipyard-media/exeat). The site is [exeat.dev](https://exeat.dev).
