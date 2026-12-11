@@ -1,6 +1,6 @@
 # Releasing exeat
 
-The public repository is [github.com/toddw/exeat](https://github.com/toddw/exeat). The site is [exeat.dev](https://exeat.dev). Version 0.1.0 is not tagged until the steps below are finished. There is no installer package: the Mac download is a signed and notarized DMG. The signing identity is `Developer ID Application: Todd Williams (5JJZ666ZG4)`, team ID `5JJZ666ZG4`. There is no Developer ID Installer certificate.
+The public repository is [github.com/shipyard-media/exeat](https://github.com/shipyard-media/exeat). The site is [exeat.dev](https://exeat.dev). Version 0.1.0 is not tagged until the steps below are finished. There is no installer package: the Mac download is a signed and notarized DMG. The signing identity is `Developer ID Application: Todd Williams (5JJZ666ZG4)`, team ID `5JJZ666ZG4`. There is no Developer ID Installer certificate.
 
 ## One-time notarization credentials
 
@@ -56,15 +56,15 @@ The team ID in the workflow is `5JJZ666ZG4`. A release built without those secre
 
 ## Push the tag
 
-The GitHub token available from the Origin environment does not have the `workflow` scope. The first push of this branch to `github.com/toddw/exeat`, including `.github/workflows`, has to use SSH:
+The GitHub token available from the Origin environment does not have the `workflow` scope. The first push of this branch to `github.com/shipyard-media/exeat`, including `.github/workflows`, has to use SSH:
 
 ```sh
-git remote add github git@github.com:toddw/exeat.git
+git remote add github git@github.com:shipyard-media/exeat.git
 git push github cursor/exeat-mac-client-74ae:main
 git tag v0.1.0
 git push github v0.1.0
 ```
 
-Do not create the tag until the changelog date is no longer TBD and the DMG above has been notarized. After the release exists, replace each `REPLACE_ON_RELEASE` in `contrib/homebrew/exeat.rb` with the matching line from `SHA256SUMS`, and copy that file to [toddw/homebrew-exeat](https://github.com/toddw/homebrew-exeat) as `Formula/exeat.rb`. Install is `brew install toddw/exeat/exeat`.
+Do not create the tag until the changelog date is no longer TBD and the DMG above has been notarized. After the release exists, replace each `REPLACE_ON_RELEASE` in `contrib/homebrew/exeat.rb` with the matching line from `SHA256SUMS`, and copy that file to [shipyard-media/homebrew-exeat](https://github.com/shipyard-media/homebrew-exeat) as `Formula/exeat.rb`. Install is `brew install shipyard-media/exeat/exeat`.
 
-`install.sh` downloads from `https://github.com/toddw/exeat/releases` and checks `SHA256SUMS` before it copies the binary.
+`install.sh` downloads from `https://github.com/shipyard-media/exeat/releases` and checks `SHA256SUMS` before it copies the binary.
