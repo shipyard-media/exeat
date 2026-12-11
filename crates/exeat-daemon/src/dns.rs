@@ -22,7 +22,9 @@ pub fn spawn(bind: &str, ctx: Arc<Shared>) -> std::io::Result<std::net::SocketAd
                 continue;
             }
             let query = &buf[..n];
+            crate::source::set(ctx.sandbox_for_ip(&peer.ip().to_string()));
             let _ = socket.send_to(&record_and_answer(&ctx, query), peer);
+            crate::source::set(None);
         }
     });
     Ok(addr)
@@ -85,6 +87,7 @@ pub fn record_and_answer(ctx: &Shared, query: &[u8]) -> Vec<u8> {
             &name,
             &name,
             format!("dns query for {name} answered with a non-routable sink address"),
+            crate::source::current(),
         );
     }
     sink_a(query)
@@ -211,7 +214,29 @@ mod tests {
         let secrets = crate::secrets::SecretStore::load(&policy, None).unwrap();
         let ctx =
             crate::harness::assemble(policy, secrets, dir.clone(), Duration::from_secs(5)).unwrap();
-        *ctx.active_sandbox.lock().unwrap() = Some("sbx_dns".into());
+        ctx.remember_sandbox_ip("sbx_dns", "172.21.0.2");
+        ctx.sandboxes.lock().unwrap().insert(
+            "sbx_dns".into(),
+            crate::state::SandboxRecord {
+                id: "sbx_dns".into(),
+                container_id: "c".into(),
+                status: "running".into(),
+                exit_code: None,
+                log_path: dir.join("sbx_dns.log").display().to_string(),
+                agent: None,
+                guest_ipv6: None,
+                started: None,
+                project: None,
+                model: None,
+                backend: None,
+                stop_requested: false,
+                warnings: Vec::new(),
+                credential: None,
+                auth: None,
+                ollama: false,
+            },
+        );
+        crate::source::set(ctx.sandbox_for_ip("172.21.0.2"));
         for qtype in [1u16, 28, 1, 28] {
             let answer = record_and_answer(&ctx, &query("example.com", qtype));
             assert_eq!(&answer[answer.len() - 4..], &[203, 0, 113, 10]);
@@ -226,6 +251,13 @@ mod tests {
         assert_eq!(event.decision, "deny");
         assert_eq!(event.host.as_deref(), Some("example.com"));
         assert_eq!(event.sandbox.as_deref(), Some("sbx_dns"));
+        crate::source::set(None);
+        record_and_answer(&ctx, &query("other.example", 1));
+        let again = std::fs::read_to_string(ctx.audit.path()).unwrap();
+        let last: exeat_core::AuditEvent =
+            serde_json::from_str(again.lines().next_back().unwrap()).unwrap();
+        assert_eq!(last.host.as_deref(), Some("other.example"));
+        assert!(last.sandbox.is_none(), "no source address, so no sandbox");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

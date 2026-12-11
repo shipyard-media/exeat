@@ -86,15 +86,17 @@ pub fn proxy_loop(listener: TcpListener, ctx: Arc<Shared>, shutdown: Arc<AtomicB
     listener.set_nonblocking(true).ok();
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((stream, peer)) => {
                 // BSD accept() inherits O_NONBLOCK from the listener. Linux does not.
                 stream.set_nonblocking(false).ok();
                 let ctx = Arc::clone(&ctx);
                 thread::spawn(move || {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                    crate::source::set(ctx.sandbox_for_ip(&peer.ip().to_string()));
                     if let Err(err) = handle_client(stream, ctx) {
                         eprintln!("{NAME} proxy: {err:#}");
                     }
+                    crate::source::set(None);
                 });
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -114,9 +116,13 @@ pub fn proxy_unix_loop(listener: UnixListener, ctx: Arc<Shared>, shutdown: Arc<A
                 let ctx = Arc::clone(&ctx);
                 thread::spawn(move || {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                    if let Err(err) = handle_client(stream, ctx) {
+                    // A Unix socket has no peer address. The TCP channel
+                    // preamble carries one; this path does not.
+                    crate::source::set(None);
+                    if let Err(err) = handle_client(stream, Arc::clone(&ctx)) {
                         eprintln!("{NAME} proxy: {err:#}");
                     }
+                    crate::source::set(None);
                 });
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -502,7 +508,7 @@ fn wait_approval(
     let approval = Approval {
         id: id.clone(),
         session_id: ctx.session.id.clone(),
-        sandbox_id: ctx.sandbox_id(),
+        sandbox_id: crate::source::current(),
         label: label.to_string(),
         detail: format!("{method} {path} host={host}"),
         created: chrono::Utc::now().to_rfc3339(),
@@ -769,7 +775,7 @@ fn record(
     }
     event.approval_id = approval_id;
     event.command = command;
-    event.sandbox = ctx.sandbox_id();
+    event.sandbox = crate::source::current();
     ctx.publish_audit(&event);
     let credential = event.credential.as_deref().unwrap_or("none");
     eprintln!("{NAME}: {decision} host={host} method={method} path={path} credential={credential}");

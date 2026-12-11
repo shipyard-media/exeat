@@ -72,7 +72,7 @@ The session records `model` and `"ollama": true` (the field name is historical; 
 
 `auth` picks one of the agent's credentials by secret id (`"auth": "anthropic"`, or `exeat run --auth anthropic claude`). An agent profile can list alternatives in `auth`, most preferred first; Claude's are `claude-subscription` (your Claude sign-in) and `anthropic` (an API key). A run gets the placeholder of exactly one: the one asked for, else the first the host has. The others get no placeholder at all, because Claude Code prefers `ANTHROPIC_API_KEY` over `CLAUDE_CODE_OAUTH_TOKEN`. Asking for one the agent does not list, or the host does not have, is `400`; `auth` without an agent is `400`.
 
-`prompt` is a task for the agent. The sandbox has no terminal, so an interactive agent needs one: Claude Code without a task exits at once ("Input must be provided … when using --print"). The task is appended to the agent command after the profile's `prompt_args`, as a single argument, never through a shell: `claude -p "Fix the failing tests"`, `codex exec "…"`, `codex --oss exec "…" --model llama3.1`. A profile without `prompt_args` gets `["-p"]` when its program is `claude`, `["exec"]` when it is `codex`, and none otherwise. Without an agent, the task is appended to `command`. A task is at most 8 KiB, has no NUL, does not start with `-`, and may not contain one of the real keys; any of those is `400`. From a terminal, the same run is `exeat run --project DIR claude -p 'task'`; `exeat run` passes arguments after the agent through.
+`prompt` is the task for the agent. `task` is accepted as an alias and used only when `prompt` is empty; if both are set, `prompt` wins. `task` is not a second field the daemon stores. The sandbox has no terminal, so an interactive agent needs one: Claude Code without a task exits at once ("Input must be provided … when using --print"). The task is appended to the agent command after the profile's `prompt_args`, as a single argument, never through a shell: `claude -p "Fix the failing tests"`, `codex exec "…"`, `codex --oss exec "…" --model llama3.1`. A profile without `prompt_args` gets `["-p"]` when its program is `claude`, `["exec"]` when it is `codex`, and none otherwise. Without an agent, the task is appended to `command`. A task is at most 8 KiB, has no NUL, does not start with `-`, and may not contain one of the real keys; any of those is `400`. From a terminal, the same run is `exeat run --project DIR claude -p 'task'`; `exeat run` passes arguments after the agent through.
 
 A project folder must be an absolute path to an existing directory. `/`, your home folder, and any folder that holds or sits inside the exeat state directory (which holds `secrets.env`) are refused with `400`. A model name is letters, digits, and `._:/@-`, up to 128 characters.
 
@@ -100,6 +100,12 @@ What the Mac app's Start button sends. The same launch path as `exeat run --proj
 Without `prompt`, the run still starts (a terminal user may pass their own arguments through `/v1/sessions`), and the response adds `"needs_task": true` when the agent has prompt arguments, because it will most likely exit at once. Real keys are redacted from `command` in every response.
 
 Errors carry `command` too. An agent the loaded policy does not define is `404`, and the error names the policy under `~/.exeat/policies` that does, for example `exeat daemon --policy ~/.exeat/policies/codex.yaml`. No container backend or no network is `503`.
+
+## `GET /v1/sessions/{id}/log`
+
+Host surface only. The sandbox's log file as `text/plain; charset=utf-8`. This is the sandbox's own output: treat it as untrusted text. Known real keys the daemon holds are replaced with `[redacted]`. ANSI sequences are left in the body.
+
+With no query, the whole file is returned. A file larger than 4 MiB (4194304 bytes) is `413` with a one-line note telling the caller to pass `tail_bytes`. `?tail_bytes=N` returns the last N bytes, capped at 4 MiB. When the response is not the whole file, the header `x-exeat-truncated: true` is set. A session that exists but has not written a log yet is `200` with an empty body. An unknown id is `404`.
 
 ## `POST /v1/sessions/{id}/stop`
 
@@ -223,6 +229,7 @@ Pending approval requests only. When the wait elapses, the approval becomes `exp
     {
       "id": "ap_b55ede4be63b",
       "session_id": "ses_123",
+      "sandbox": "sbx_7f3a",
       "label": "git push",
       "detail": "POST /repo.git/git-receive-pack host=github.com",
       "created": "2026-12-09T23:23:49Z",
@@ -272,6 +279,7 @@ Body is optional. `{}` or an empty body records the decision. `"always": true` o
 {
   "id": "ap_b55ede4be63b",
   "session_id": "ses_123",
+  "sandbox": "sbx_7f3a",
   "label": "git push",
   "detail": "POST /repo.git/git-receive-pack host=github.com",
   "created": "2026-12-09T23:23:49Z",
@@ -281,6 +289,8 @@ Body is optional. `{}` or an empty body records the decision. `"always": true` o
 ```
 
 A second decision for the same id is `409`.
+
+`session_id` is the daemon's `ses_…` id and does not change. `sandbox` is the `sbx_…` the ask came from. It is present on `GET /v1/approvals`, on the approve and deny responses, and on the SSE `approval` event, and it is omitted when the caller cannot be tied to one sandbox. The proxy and the sandbox control port use the source address, and only when that address was recorded for exactly one running sandbox. The daemon does not fill it from "whichever sandbox started last".
 
 ## `GET /v1/decisions?limit=50`
 
@@ -317,7 +327,7 @@ The most recent audit records, oldest first inside the returned window. `limit` 
 
 A line with `secret_injected` also has `credential`, the kind of credential the proxy added (`api-key` or `claude-subscription`), and `secret`, the policy secret id. The value is never in the log.
 
-`decision` is `allow`, `deny`, `ask`, or `approve`; on the `session` channel `start` or `exit`; and on the `gitguard` channel `tamper` (the guard put something back; `path` is `.git`, `.git/config`, or the hook, and `reason` says what, such as "restored .git/config after the sandbox added core.fsmonitor") or `warn`. A `session` line has the sandbox in `sandbox`, the agent in `command`, and a reason such as `started claude in app`, `claude exited with code 0`, or `claude stopped by you`.
+`decision` is `allow`, `deny`, `ask`, or `approve`; on the `session` channel `start` or `exit`; and on the `gitguard` channel `tamper` (the guard put something back; `path` is `.git`, `.git/config`, or the hook, and `reason` says what, such as "restored .git/config after the sandbox added core.fsmonitor") or `warn`. A `session` or `gitguard` line has the sandbox in `sandbox`, because that line is about one sandbox the daemon started. A `proxy`, `dns`, `firewall`, or `approval` line has `sandbox` only when the source address matched exactly one running sandbox; otherwise the field is omitted. `session` on every line stays the daemon's `ses_…` id. A `session` line also has the agent in `command`, and a reason such as `started claude in app`, `claude exited with code 0`, or `claude stopped by you`.
 
 ## `GET /v1/events`
 
@@ -326,7 +336,7 @@ A line with `secret_injected` also has `credential`, the kind of credential the 
 ```
 data: {"type":"audit","event":{"ts":"2026-12-09T23:23:40.100Z","session":"ses_123","decision":"deny","host":"example.com","reason":"example.com is not on the allow list","channel":"proxy"}}
 
-data: {"type":"approval","approval":{"id":"ap_1","session_id":"ses_123","label":"git push","detail":"POST /repo.git/git-receive-pack host=github.com","created":"2026-12-09T23:23:49Z","state":"pending","host":"github.com"}}
+data: {"type":"approval","approval":{"id":"ap_1","session_id":"ses_123","sandbox":"sbx_7f3a","label":"git push","detail":"POST /repo.git/git-receive-pack host=github.com","created":"2026-12-09T23:23:49Z","state":"pending","host":"github.com"}}
 ```
 
 ## `GET /v1/audit`

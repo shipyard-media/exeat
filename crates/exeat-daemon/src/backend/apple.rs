@@ -251,6 +251,14 @@ impl Backend for AppleBackend {
         }
     }
 
+    fn container_ipv4(&self, id: &str, _network: &str) -> Result<String> {
+        let text = self.checked(&["container".into(), "inspect".into(), id.into()])?;
+        parse_inspect(&text)?
+            .ipv4
+            .filter(|ip| !ip.is_empty())
+            .ok_or_else(|| anyhow!("container {id} has no IPv4"))
+    }
+
     fn logs_snapshot(&self, container_id: &str) -> Result<Vec<u8>> {
         let output = self.output(&["container".into(), "logs".into(), container_id.into()])?;
         if output.status.success() {

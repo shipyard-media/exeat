@@ -59,6 +59,12 @@ pub trait Backend: Send + Sync {
     fn logs_snapshot(&self, _container_id: &str) -> Result<Vec<u8>> {
         Err(anyhow::anyhow!("no log snapshot for this backend"))
     }
+    /// The container's address on `network`, when the runtime reports one.
+    fn container_ipv4(&self, _container_id: &str, _network: &str) -> Result<String> {
+        Err(anyhow::anyhow!(
+            "this backend does not report a container address"
+        ))
+    }
     /// Degraded protections noticed while starting containers.
     fn take_warnings(&self) -> Vec<String> {
         Vec::new()

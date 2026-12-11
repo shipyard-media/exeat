@@ -536,7 +536,8 @@ fn print_pending(items: &[Value]) -> Result<()> {
     outln!("pending approvals:");
     for (index, item) in items.iter().enumerate() {
         let sandbox = item
-            .get("sandbox_id")
+            .get("sandbox")
+            .or_else(|| item.get("sandbox_id"))
             .and_then(|value| value.as_str())
             .unwrap_or("");
         emit(&format!(

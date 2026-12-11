@@ -32,10 +32,11 @@ pub fn api_tcp_loop(
     listener.set_nonblocking(true).ok();
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((stream, peer)) => {
                 // BSD accept() inherits O_NONBLOCK from the listener. Linux does not.
                 stream.set_nonblocking(false).ok();
-                spawn(stream, Arc::clone(&ctx), surface, backend.clone())
+                let sandbox = ctx.sandbox_for_ip(&peer.ip().to_string());
+                spawn(stream, Arc::clone(&ctx), surface, backend.clone(), sandbox)
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(40));
@@ -57,7 +58,7 @@ pub fn api_unix_loop(
         match listener.accept() {
             Ok((stream, _)) => {
                 stream.set_nonblocking(false).ok();
-                spawn(stream, Arc::clone(&ctx), surface, backend.clone())
+                spawn(stream, Arc::clone(&ctx), surface, backend.clone(), None)
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(40));
@@ -67,12 +68,19 @@ pub fn api_unix_loop(
     }
 }
 
-fn spawn<S>(stream: S, ctx: Arc<Shared>, surface: Surface, backend: Option<Arc<dyn Backend>>)
-where
+fn spawn<S>(
+    stream: S,
+    ctx: Arc<Shared>,
+    surface: Surface,
+    backend: Option<Arc<dyn Backend>>,
+    sandbox: Option<String>,
+) where
     S: Read + Write + Send + 'static,
 {
     thread::spawn(move || {
+        crate::source::set(sandbox);
         let _ = handle_stream(stream, ctx, surface, backend);
+        crate::source::set(None);
     });
 }
 
@@ -152,6 +160,11 @@ fn route(
         ("GET", "/v1/mlx", Surface::Host) => crate::mlx::status_response(ctx),
         ("POST", "/v1/mlx/start", Surface::Host) => crate::mlx::start_response(ctx, request),
         ("POST", "/v1/mlx/stop", Surface::Host) => crate::mlx::stop_response(ctx),
+        ("GET", path, Surface::Host)
+            if path.starts_with("/v1/sessions/") && path.ends_with("/log") =>
+        {
+            session_log(ctx, request)
+        }
         ("GET", path, Surface::Host) if path.starts_with("/v1/sessions/") => {
             session_status(ctx, path)
         }
@@ -322,7 +335,7 @@ fn sandbox_submit(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpResp
     let approval = exeat_core::Approval {
         id: id.clone(),
         session_id: ctx.session.id.clone(),
-        sandbox_id: ctx.sandbox_id(),
+        sandbox_id: crate::source::current(),
         label: if ask.label.is_empty() {
             "command".into()
         } else {
@@ -383,6 +396,9 @@ struct SessionBody {
     /// profile's `prompt_args` as one argument.
     #[serde(default)]
     prompt: String,
+    /// Alias of `prompt`, used only when `prompt` is empty.
+    #[serde(default)]
+    task: String,
     /// One of the agent's `auth` secrets by id, to use it rather than the
     /// first one the host has (`exeat run --auth anthropic claude`).
     #[serde(default)]
@@ -569,6 +585,9 @@ struct RunBody {
     model: String,
     #[serde(default)]
     prompt: String,
+    /// Alias of `prompt`, used only when `prompt` is empty.
+    #[serde(default)]
+    task: String,
     #[serde(default)]
     auth: String,
     #[serde(default)]
@@ -586,10 +605,11 @@ fn start_run(
     request: &HttpRequest,
     backend: Option<&Arc<dyn Backend>>,
 ) -> crate::httpx::HttpResponse {
-    let body: RunBody = match serde_json::from_slice(&request.body) {
+    let mut body: RunBody = match serde_json::from_slice(&request.body) {
         Ok(body) => body,
         Err(err) => return json_response(400, &json!({"error": err.to_string()}).to_string()),
     };
+    body.prompt = coalesce_prompt(body.prompt, body.task.clone());
     if body.agent.is_empty() && body.ollama_model.is_empty() && body.local_server.is_empty() {
         return json_response(400, &json!({"error":"choose an agent"}).to_string());
     }
@@ -718,10 +738,14 @@ fn start_session(
     request: &HttpRequest,
     backend: Option<&Arc<dyn Backend>>,
 ) -> crate::httpx::HttpResponse {
-    let body: SessionBody = match serde_json::from_slice(&request.body) {
+    let mut body: SessionBody = match serde_json::from_slice(&request.body) {
         Ok(body) => body,
         Err(err) => return json_response(400, &json!({"error": err.to_string()}).to_string()),
     };
+    body.prompt = coalesce_prompt(
+        std::mem::take(&mut body.prompt),
+        std::mem::take(&mut body.task),
+    );
     match launch(ctx, body, backend) {
         Ok(record) => json_response(
             200,
@@ -1215,6 +1239,9 @@ fn launch(
         .expect("sandboxes")
         .insert(id.clone(), record.clone());
     *ctx.active_sandbox.lock().expect("sandbox") = Some(id.clone());
+    if let Ok(ip) = backend.container_ipv4(&container_id, &network.name) {
+        ctx.remember_sandbox_ip(&id, &ip);
+    }
     if let Some((_, _, endpoint)) = &local {
         crate::mlx::note_session(ctx, &id, endpoint.port);
     }
@@ -1342,6 +1369,81 @@ fn audit_session(ctx: &Shared, record: &SandboxRecord, decision: &str, reason: S
     event.sandbox = Some(record.id.clone());
     event.command = record.agent.clone();
     ctx.publish_audit(&event);
+}
+
+/// `prompt` wins. `task` is the same field under the other name.
+fn coalesce_prompt(prompt: String, task: String) -> String {
+    if prompt.trim().is_empty() {
+        task
+    } else {
+        prompt
+    }
+}
+
+/// Largest log body returned. A larger file needs `tail_bytes`.
+const LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// `GET /v1/sessions/{id}/log`. The bytes are whatever the sandbox printed.
+/// Real keys the daemon holds are redacted. ANSI sequences are left in.
+/// Host surface only.
+fn session_log(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpResponse {
+    let path = request.target.split('?').next().unwrap_or("/");
+    let id = path
+        .trim_start_matches("/v1/sessions/")
+        .trim_end_matches("/log")
+        .trim_matches('/');
+    if id.is_empty() || id.contains('/') {
+        return json_response(404, &json!({"error":"no such session"}).to_string());
+    }
+    let record = ctx.sandboxes.lock().expect("sandboxes").get(id).cloned();
+    let Some(record) = record else {
+        return json_response(404, &json!({"error":"no such session"}).to_string());
+    };
+    let tail = crate::api::query_value(&request.target, "tail_bytes")
+        .and_then(|value| value.parse::<u64>().ok());
+    let mut file = match std::fs::File::open(&record.log_path) {
+        Ok(file) => file,
+        Err(_) => return log_response(200, "", false),
+    };
+    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    if tail.is_none() && len > LOG_MAX_BYTES {
+        return log_response(
+            413,
+            &format!("log is {len} bytes; pass tail_bytes up to {LOG_MAX_BYTES}\n"),
+            true,
+        );
+    }
+    let want = tail.unwrap_or(len).min(LOG_MAX_BYTES);
+    let start = len.saturating_sub(want);
+    if std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start)).is_err() {
+        return log_response(200, "", false);
+    }
+    let mut buf = Vec::new();
+    if std::io::Read::take(&mut file, want)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return log_response(200, "", start > 0);
+    }
+    let text = exeat_core::redact(&String::from_utf8_lossy(&buf), &ctx.secrets.needles());
+    log_response(200, &text, start > 0)
+}
+
+fn log_response(status: u16, body: &str, truncated: bool) -> crate::httpx::HttpResponse {
+    let mut headers = vec![("content-type".into(), "text/plain; charset=utf-8".into())];
+    if truncated {
+        headers.push(("x-exeat-truncated".into(), "true".into()));
+    }
+    crate::httpx::HttpResponse {
+        status,
+        reason: if status == 413 {
+            "Payload Too Large".into()
+        } else {
+            "OK".into()
+        },
+        headers,
+        body: body.as_bytes().to_vec(),
+    }
 }
 
 fn session_status(ctx: &Shared, path: &str) -> crate::httpx::HttpResponse {
@@ -1663,6 +1765,7 @@ pub fn mark_exited(ctx: &Shared, id: &str, code: Option<i32>) {
         })
     };
     if let Some(record) = exited {
+        ctx.forget_sandbox_ip(id);
         audit_session(ctx, &record, "exit", exit_reason(&record));
     }
     let mut active = ctx.active_sandbox.lock().expect("sandbox");
@@ -1676,6 +1779,140 @@ mod tests {
     use super::*;
     use crate::backend::NetworkInfo;
     use std::sync::Mutex;
+
+    fn bare_ctx(name: &str) -> (Arc<Shared>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "exeat-{name}-{}-{}",
+            std::process::id(),
+            exeat_core::policy::random_token(4).unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy = exeat_core::load_policy_str("version: 1\ndefault: deny\n").unwrap();
+        let secrets = crate::secrets::SecretStore::load(&policy, None).unwrap();
+        let ctx =
+            crate::harness::assemble(policy, secrets, dir.clone(), Duration::from_secs(5)).unwrap();
+        (ctx, dir)
+    }
+
+    fn running(id: &str, log: &std::path::Path) -> SandboxRecord {
+        SandboxRecord {
+            id: id.into(),
+            container_id: "c".into(),
+            status: "running".into(),
+            exit_code: None,
+            log_path: log.display().to_string(),
+            agent: None,
+            guest_ipv6: None,
+            started: None,
+            project: None,
+            model: None,
+            backend: None,
+            stop_requested: false,
+            warnings: Vec::new(),
+            credential: None,
+            auth: None,
+            ollama: false,
+        }
+    }
+
+    #[test]
+    fn an_address_names_one_sandbox_or_none() {
+        let (ctx, dir) = bare_ctx("ip");
+        ctx.sandboxes
+            .lock()
+            .unwrap()
+            .insert("sbx_a".into(), running("sbx_a", &dir.join("a.log")));
+        ctx.remember_sandbox_ip("sbx_a", "172.21.0.2");
+        ctx.remember_sandbox_ip("sbx_a", "127.0.0.1");
+        assert_eq!(ctx.sandbox_for_ip("172.21.0.2").as_deref(), Some("sbx_a"));
+        assert!(ctx.sandbox_for_ip("127.0.0.1").is_none());
+        ctx.sandboxes
+            .lock()
+            .unwrap()
+            .insert("sbx_b".into(), running("sbx_b", &dir.join("b.log")));
+        ctx.remember_sandbox_ip("sbx_b", "172.21.0.2");
+        assert!(
+            ctx.sandbox_for_ip("172.21.0.2").is_none(),
+            "two sandboxes on one address is not a guess"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_session_log_redacts_keys_and_refuses_an_unbounded_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "exeat-log-{}-{}",
+            std::process::id(),
+            exeat_core::policy::random_token(4).unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secrets_path = dir.join("secrets.env");
+        std::fs::write(&secrets_path, "ANTHROPIC_API_KEY=sk-real-key\n").unwrap();
+        let policy = exeat_core::load_policy_str(
+            "version: 1\ndefault: deny\nsecrets:\n  - id: anthropic\n    env: ANTHROPIC_API_KEY\n    header: x-api-key\n    hosts: [api.anthropic.com]\n",
+        )
+        .unwrap();
+        let secrets = crate::secrets::SecretStore::load(&policy, Some(&secrets_path)).unwrap();
+        let ctx =
+            crate::harness::assemble(policy, secrets, dir.clone(), Duration::from_secs(5)).unwrap();
+        let log = dir.join("sbx_log.log");
+        std::fs::write(&log, "hello \u{1b}[31msk-real-key\u{1b}[0m\n").unwrap();
+        ctx.sandboxes
+            .lock()
+            .unwrap()
+            .insert("sbx_log".into(), running("sbx_log", &log));
+        let request = crate::httpx::HttpRequest {
+            method: "GET".into(),
+            target: "/v1/sessions/sbx_log/log".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let response = session_log(&ctx, &request);
+        assert_eq!(response.status, 200);
+        let text = String::from_utf8(response.body).unwrap();
+        assert!(text.contains("\u{1b}[31m"), "ANSI stays: {text}");
+        assert!(text.contains("[redacted]"));
+        assert!(!text.contains("sk-real-key"));
+        let big = dir.join("big.log");
+        std::fs::write(&big, vec![b'x'; (LOG_MAX_BYTES as usize) + 8]).unwrap();
+        ctx.sandboxes
+            .lock()
+            .unwrap()
+            .insert("sbx_big".into(), running("sbx_big", &big));
+        let too_big = crate::httpx::HttpRequest {
+            method: "GET".into(),
+            target: "/v1/sessions/sbx_big/log".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        assert_eq!(session_log(&ctx, &too_big).status, 413);
+        let tail = crate::httpx::HttpRequest {
+            method: "GET".into(),
+            target: "/v1/sessions/sbx_big/log?tail_bytes=4".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let tailed = session_log(&ctx, &tail);
+        assert_eq!(tailed.status, 200);
+        assert_eq!(tailed.body, b"xxxx");
+        assert!(tailed
+            .headers
+            .iter()
+            .any(|(name, value)| name == "x-exeat-truncated" && value == "true"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_is_an_alias_for_prompt() {
+        assert_eq!(
+            coalesce_prompt(String::new(), "from task".into()),
+            "from task"
+        );
+        assert_eq!(
+            coalesce_prompt("from prompt".into(), "from task".into()),
+            "from prompt"
+        );
+    }
 
     #[test]
     fn the_runtime_code_wins_and_an_unknown_status_stays_unknown() {

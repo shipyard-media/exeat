@@ -515,7 +515,13 @@ pub fn spawn_drop_audit(
                 DropSource::Kmsg => parse_drop_line(&line),
             };
             if let Some(dropped) = dropped {
-                ctx.audit_edge("firewall", &dropped.key(), &dropped.dst, dropped.reason());
+                ctx.audit_edge(
+                    "firewall",
+                    &dropped.key(),
+                    &dropped.dst,
+                    dropped.reason(),
+                    ctx.sandbox_for_ip(&dropped.src),
+                );
             }
         }
         let _ = child.wait();

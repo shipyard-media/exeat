@@ -468,7 +468,7 @@ pub fn for_request(
     body: &[u8],
 ) -> Option<PushDetails> {
     let repo_path = path.strip_suffix("/git-receive-pack")?;
-    let project = ctx.sandbox_id().and_then(|id| {
+    let project = crate::source::current().and_then(|id| {
         ctx.sandboxes
             .lock()
             .expect("sandboxes")

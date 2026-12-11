@@ -193,6 +193,7 @@ pub fn assemble(
         net_mode: Mutex::new("host-bridge".into()),
         backend_name: Mutex::new("docker".into()),
         active_sandbox: Mutex::new(None),
+        sandbox_ips: Mutex::new(BTreeMap::new()),
         warnings: Mutex::new(Vec::new()),
         dedup: crate::auditlog::Dedup::new(Duration::from_secs(30)),
         stop_signals: Mutex::new(BTreeMap::new()),

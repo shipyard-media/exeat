@@ -15,8 +15,14 @@ pub struct Approval {
     pub id: String,
     /// Daemon session (`ses_…`).
     pub session_id: String,
-    /// Sandbox the ask came from (`sbx_…`), when one was running.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Sandbox the ask came from (`sbx_…`). Omitted when the caller cannot
+    /// be tied to one sandbox. Never filled in by guessing.
+    #[serde(
+        rename = "sandbox",
+        alias = "sandbox_id",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub sandbox_id: Option<String>,
     pub label: String,
     pub detail: String,
@@ -154,6 +160,8 @@ mod tests {
             push: None,
         });
         assert_eq!(inbox.pending().len(), 1);
+        let json = serde_json::to_string(inbox.get("ap_1").unwrap()).unwrap();
+        assert!(!json.contains("sandbox"), "{json}");
         inbox.resolve("ap_1", true).unwrap();
         assert!(inbox.pending().is_empty());
         assert!(matches!(
@@ -168,7 +176,7 @@ mod tests {
         inbox.submit(Approval {
             id: "ap_2".into(),
             session_id: "ses".into(),
-            sandbox_id: None,
+            sandbox_id: Some("sbx_1".into()),
             label: "git push".into(),
             detail: "wait".into(),
             created: "2026-12-09T00:00:00Z".into(),
@@ -177,6 +185,9 @@ mod tests {
             expires: Some("2026-12-09T00:10:00Z".into()),
             push: None,
         });
+        let json = serde_json::to_string(inbox.get("ap_2").unwrap()).unwrap();
+        assert!(json.contains("\"sandbox\":\"sbx_1\""), "{json}");
+        assert!(!json.contains("sandbox_id"), "{json}");
         assert_eq!(inbox.expire("ap_2").unwrap().state, ApprovalState::Expired);
         assert!(inbox.pending().is_empty());
         assert!(matches!(

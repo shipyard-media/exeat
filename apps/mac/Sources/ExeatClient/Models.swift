@@ -41,6 +41,7 @@ public struct Approval: Codable, Equatable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case id, label, detail, created, state, host, expires, push
         case sessionId = "session_id"
+        case sandbox
         case sandboxId = "sandbox_id"
     }
 
@@ -55,6 +56,35 @@ public struct Approval: Codable, Equatable, Identifiable {
         self.expires = expires
         self.sandboxId = sandboxId
         self.push = push
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        sessionId = try c.decode(String.self, forKey: .sessionId)
+        label = try c.decode(String.self, forKey: .label)
+        detail = try c.decode(String.self, forKey: .detail)
+        created = try c.decode(String.self, forKey: .created)
+        state = try c.decode(String.self, forKey: .state)
+        host = try c.decodeIfPresent(String.self, forKey: .host)
+        expires = try c.decodeIfPresent(String.self, forKey: .expires)
+        sandboxId = try c.decodeIfPresent(String.self, forKey: .sandbox)
+            ?? c.decodeIfPresent(String.self, forKey: .sandboxId)
+        push = try c.decodeIfPresent(PushDetails.self, forKey: .push)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(sessionId, forKey: .sessionId)
+        try c.encode(label, forKey: .label)
+        try c.encode(detail, forKey: .detail)
+        try c.encode(created, forKey: .created)
+        try c.encode(state, forKey: .state)
+        try c.encodeIfPresent(host, forKey: .host)
+        try c.encodeIfPresent(expires, forKey: .expires)
+        try c.encodeIfPresent(sandboxId, forKey: .sandbox)
+        try c.encodeIfPresent(push, forKey: .push)
     }
 
     public var isPending: Bool { state == "pending" }

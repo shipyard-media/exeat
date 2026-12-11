@@ -133,7 +133,12 @@ pub struct Shared {
     pub net_mode: Mutex<String>,
     pub backend_name: Mutex<String>,
     /// `sbx_…` of the sandbox started most recently and not yet exited.
+    /// Not a source of attribution: a request is tied to a sandbox only
+    /// when its address matches one recorded here.
     pub active_sandbox: Mutex<Option<String>>,
+    /// Container address to sandbox id. An address that belongs to two
+    /// sandboxes is left out, so a lookup never picks one of them.
+    pub sandbox_ips: Mutex<BTreeMap<String, String>>,
     /// Degraded protections the human should know about. Shown by
     /// `/v1/health` and printed once on stderr.
     pub warnings: Mutex<Vec<String>>,
@@ -184,13 +189,20 @@ impl Shared {
     /// One deny line for a DNS lookup or a firewall drop. The same key within
     /// 30 seconds is not written again. The event carries the sandbox and goes
     /// to `/v1/events` like proxy decisions do.
-    pub fn audit_edge(&self, channel: &str, key: &str, host: &str, reason: String) {
+    pub fn audit_edge(
+        &self,
+        channel: &str,
+        key: &str,
+        host: &str,
+        reason: String,
+        sandbox: Option<String>,
+    ) {
         if !self.dedup.first(&format!("{channel}|{key}")) {
             return;
         }
         let mut event = AuditEvent::new(&self.session.id, "deny", reason, channel);
         event.host = Some(host.to_string());
-        event.sandbox = self.sandbox_id();
+        event.sandbox = sandbox;
         self.publish_audit(&event);
     }
 
@@ -207,12 +219,52 @@ impl Shared {
         self.active_sandbox.lock().expect("sandbox").clone()
     }
 
+    /// Remember `ip` as belonging to `id`. A second sandbox on the same
+    /// address drops the mapping: the next lookup will not guess.
+    pub fn remember_sandbox_ip(&self, id: &str, ip: &str) {
+        let ip = ip.trim();
+        if ip.is_empty() || ip == "0.0.0.0" || ip.starts_with("127.") {
+            return;
+        }
+        let mut map = self.sandbox_ips.lock().expect("sandbox ips");
+        map.retain(|_, existing| existing != id);
+        if map.get(ip).is_some_and(|other| other != id) {
+            map.remove(ip);
+            return;
+        }
+        map.insert(ip.to_string(), id.to_string());
+    }
+
+    pub fn forget_sandbox_ip(&self, id: &str) {
+        self.sandbox_ips
+            .lock()
+            .expect("sandbox ips")
+            .retain(|_, existing| existing != id);
+    }
+
+    /// The running sandbox at `ip`, when exactly one was recorded there.
+    pub fn sandbox_for_ip(&self, ip: &str) -> Option<String> {
+        let id = self
+            .sandbox_ips
+            .lock()
+            .expect("sandbox ips")
+            .get(ip)?
+            .clone();
+        let running = self
+            .sandboxes
+            .lock()
+            .expect("sandboxes")
+            .get(&id)
+            .is_some_and(|record| record.status == "running");
+        running.then_some(id)
+    }
+
     pub fn audit_approval(&self, approval: &Approval, decision: &str, reason: &str) {
         let mut event = AuditEvent::new(&approval.session_id, decision, reason, "approval");
         event.approval_id = Some(approval.id.clone());
         event.command = Some(approval.label.clone());
         event.host = approval.host.clone();
-        event.sandbox = approval.sandbox_id.clone().or_else(|| self.sandbox_id());
+        event.sandbox = approval.sandbox_id.clone();
         self.publish_audit(&event);
     }
 }
