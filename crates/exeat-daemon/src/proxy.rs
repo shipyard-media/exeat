@@ -184,6 +184,10 @@ fn handle_client<S: ProxyConn>(
     source: Option<std::net::IpAddr>,
     prelude: &[u8],
 ) -> Result<()> {
+    // The sandbox id comes from this connection's source address, not from
+    // whichever run was started most recently. The accept loops set the same
+    // value; doing it here covers every caller that already knows the source.
+    crate::source::set(source.and_then(|ip| ctx.sandbox_for_ip(&ip.to_string())));
     let mut io = IoBuf::new(stream.duplicate()?);
     io.prepend(prelude);
     let request = io.read_request()?;
@@ -877,4 +881,106 @@ pub(crate) fn tls_client_config() -> Arc<ClientConfig> {
             )
         })
         .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::handle_client;
+    use crate::harness::assemble;
+    use crate::secrets::SecretStore;
+    use crate::state::Shared;
+    use exeat_core::{load_policy_str, AuditEvent};
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::Duration;
+
+    fn ctx() -> (Arc<Shared>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "exeat-audit-{}-{}",
+            std::process::id(),
+            exeat_core::policy::random_token(4).unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy = load_policy_str("version: 1\ndefault: deny\n").unwrap();
+        let secrets = SecretStore::load(&policy, None).unwrap();
+        let ctx = assemble(policy, secrets, dir.clone(), Duration::from_secs(5)).unwrap();
+        (ctx, dir)
+    }
+
+    fn deny(ctx: &Arc<Shared>, ip: &str, path: &str) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let request = format!("GET http://example.com{path} HTTP/1.1\r\nHost: example.com\r\n\r\n");
+        client.write_all(request.as_bytes()).unwrap();
+        handle_client(server, Arc::clone(ctx), ip.parse().ok(), &[]).unwrap();
+    }
+
+    #[test]
+    fn overlapping_runs_keep_their_own_audit_sandbox() {
+        let (ctx, dir) = ctx();
+        ctx.bind_run("sbx_local", crate::state::RunEgress::Local { port: 11434 });
+        ctx.bind_run("sbx_hosted", crate::state::RunEgress::Hosted);
+        ctx.bind_client("sbx_local", "10.1.0.8");
+        ctx.bind_client("sbx_hosted", "10.1.0.9");
+        // The bug was tagging every line with this global, then leaving it
+        // blank once that run exited.
+        *ctx.active_sandbox.lock().expect("sandbox") = Some("sbx_hosted".into());
+        let gate = Arc::new(Barrier::new(2));
+        let local_ctx = Arc::clone(&ctx);
+        let hosted_ctx = Arc::clone(&ctx);
+        let local_gate = Arc::clone(&gate);
+        let hosted_gate = Arc::clone(&gate);
+        let local = thread::spawn(move || {
+            local_gate.wait();
+            deny(&local_ctx, "10.1.0.8", "/from-local");
+        });
+        let hosted = thread::spawn(move || {
+            hosted_gate.wait();
+            deny(&hosted_ctx, "10.1.0.9", "/from-hosted");
+        });
+        local.join().unwrap();
+        hosted.join().unwrap();
+        let during = std::fs::read_to_string(ctx.audit.path()).unwrap();
+        let sandbox_of = |path: &str| -> Option<String> {
+            during.lines().find_map(|line| {
+                if !line.contains(path) {
+                    return None;
+                }
+                let event: AuditEvent = serde_json::from_str(line).unwrap();
+                event.sandbox
+            })
+        };
+        assert_eq!(sandbox_of("/from-local").as_deref(), Some("sbx_local"));
+        assert_eq!(sandbox_of("/from-hosted").as_deref(), Some("sbx_hosted"));
+        ctx.unbind_run("sbx_hosted");
+        *ctx.active_sandbox.lock().expect("sandbox") = None;
+        deny(&ctx, "10.1.0.8", "/local-after");
+        deny(&ctx, "10.1.0.9", "/hosted-after");
+        let after = std::fs::read_to_string(ctx.audit.path()).unwrap();
+        let sandbox_after = |path: &str| -> Option<String> {
+            after.lines().find_map(|line| {
+                if !line.contains(path) {
+                    return None;
+                }
+                let event: AuditEvent = serde_json::from_str(line).unwrap();
+                event.sandbox
+            })
+        };
+        assert_eq!(
+            sandbox_after("/local-after").as_deref(),
+            Some("sbx_local"),
+            "the local run is still named after the hosted run exits"
+        );
+        assert_eq!(
+            sandbox_after("/hosted-after"),
+            None,
+            "an address that no longer belongs to a run is not given the other run's id"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

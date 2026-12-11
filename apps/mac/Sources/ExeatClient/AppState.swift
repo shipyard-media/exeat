@@ -574,7 +574,7 @@ public enum SetupChecklist {
     public static func mlxRow(_ report: SetupReport) -> SetupRow? {
         guard let mlx = report.mlx, mlx.running else { return nil }
         let model = mlx.model ?? "a model"
-        let port = mlx.port.map(String.init) ?? "?"
+        let port = mlx.port.map(PortText.decimal) ?? "?"
         let state = mlx.ready ? "Ready" : "Starting"
         return SetupRow(
             id: "mlx",

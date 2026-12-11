@@ -365,7 +365,7 @@ final class AppModel: ObservableObject {
         }
         await refresh(forceSetup: true)
         if let port = snapshot.setup?.mlx?.port {
-            form.serverURL = "http://127.0.0.1:\(port)"
+            form.serverURL = "http://\(PortText.loopback(port))"
             form.source = .server
         }
     }

@@ -1119,4 +1119,79 @@ hosts:
         assert!(save(&ctx, &own).unwrap_err().contains("exeat"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn each_network_mode_refuses_the_daemons_own_ports() {
+        use crate::state::HostListeners;
+
+        // api, proxy, control, bridge. Zero is a socket that mode does not have.
+        // 3128 and 3129 are the forwarder's in-guest ports, not host listeners,
+        // except where a case below says that port is the host channel.
+        let cases = [
+            (
+                "host-bridge",
+                HostListeners {
+                    api: 18080,
+                    proxy: 18081,
+                    control: 18082,
+                    bridge: 18081,
+                },
+                vec![18080u16, 18081, 18082],
+            ),
+            (
+                "proxy-container",
+                HostListeners {
+                    api: 18080,
+                    proxy: 18090,
+                    control: 18090,
+                    bridge: 0,
+                },
+                vec![18080u16, 18090],
+            ),
+            (
+                "apple-container",
+                HostListeners {
+                    api: 18080,
+                    proxy: 17332,
+                    control: 17332,
+                    bridge: 17332,
+                },
+                vec![18080u16, 17332],
+            ),
+        ];
+        for (mode, listeners, reserved) in cases {
+            let dir =
+                std::env::temp_dir().join(format!("exeat-ports-{}-{}", mode, std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let policy = exeat_core::load_policy_str("version: 1\ndefault: deny\n").unwrap();
+            let secrets = crate::secrets::SecretStore::load(&policy, None).unwrap();
+            let ctx = crate::harness::assemble(
+                policy,
+                secrets,
+                dir.clone(),
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap();
+            ctx.reserve_host_listeners(listeners);
+            for port in &reserved {
+                assert!(ctx.port_is_reserved(*port), "{mode} reserves {port}");
+                let err = save(&ctx, &LocalEndpoint::new(*port, ServerKind::Ollama)).unwrap_err();
+                assert!(
+                    err.contains(&format!("port {port} belongs to exeat itself")),
+                    "{mode}: {err}"
+                );
+            }
+            for port in [11434u16, 3128, 3129] {
+                if reserved.contains(&port) {
+                    continue;
+                }
+                assert!(
+                    !ctx.port_is_reserved(port),
+                    "{mode} does not reserve {port}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

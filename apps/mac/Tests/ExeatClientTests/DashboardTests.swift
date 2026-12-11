@@ -747,6 +747,20 @@ final class StateTests: XCTestCase {
             XCTAssertFalse(HuggingFaceRepo.isValid(bad), bad)
         }
 
+        XCTAssertEqual(PortText.decimal(50443), "50443")
+        XCTAssertEqual(PortText.loopback(50443), "127.0.0.1:50443")
+        XCTAssertFalse(PortText.loopback(50443).contains(","))
+        let mlxStatus = MlxStatus(installed: true, running: true, port: 50443, model: "demo", ready: true)
+        let report = SetupReport(
+            ready: true,
+            backend: BackendCheck(name: "apple", running: true, detail: ""),
+            firewall: FirewallCheck(applies: false, state: "off", detail: ""),
+            keys: [],
+            agents: [],
+            mlx: mlxStatus
+        )
+        XCTAssertEqual(SetupChecklist.mlxRow(report)?.detail, "Ready. demo on 127.0.0.1:50443.")
+
         let ollama = LocalServerURL.parse("http://127.0.0.1:11434")
         XCTAssertEqual(ollama?.port, 11434)
         XCTAssertEqual(ollama?.kind, "ollama")

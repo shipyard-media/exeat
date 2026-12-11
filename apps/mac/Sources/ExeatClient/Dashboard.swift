@@ -844,6 +844,18 @@ public enum HuggingFaceRepo {
     }
 }
 
+/// Ports as digits, with no thousands separator. SwiftUI's `Text("\(int)")`
+/// formats an integer for the locale, so 50443 renders as 50,443.
+public enum PortText {
+    public static func decimal(_ port: Int) -> String {
+        String(port)
+    }
+
+    public static func loopback(_ port: Int) -> String {
+        "127.0.0.1:\(decimal(port))"
+    }
+}
+
 /// `http://127.0.0.1:<port>` or `http://localhost:<port>`.
 public enum LocalServerURL {
     public static func parse(_ raw: String) -> (url: String, port: Int, kind: String)? {

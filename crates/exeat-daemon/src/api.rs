@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Surface {
@@ -1310,8 +1310,10 @@ fn launch(
         },
         None => crate::state::RunEgress::Hosted,
     };
-    // Before the container exists, so the first packet cannot see another
-    // run's policy. Until its address is known, that packet is deny-all.
+    // Before the container exists, so a packet cannot see another run's
+    // policy. The address itself is published before the wrapped command
+    // starts the agent. Until then an unknown source is deny-all, and the
+    // agent is still waiting on the ready file.
     ctx.bind_run(&id, egress);
     let container_id = match backend.run(&spec) {
         Ok(id) => id,
@@ -1322,8 +1324,19 @@ fn launch(
             return Err((500, err.to_string()));
         }
     };
-    if let Ok(ip) = backend.container_ipv4(&container_id, &network.name) {
-        ctx.bind_run_ip(&id, &ip);
+    if let Err(err) = publish_sandbox_address(
+        ctx,
+        &id,
+        backend.as_ref(),
+        &container_id,
+        &network.name,
+        &run_dir.out.join("ready"),
+    ) {
+        ctx.unbind_run(&id);
+        let _ = backend.remove(&container_id);
+        let _ = std::fs::remove_dir_all(&run_dir.dir);
+        let _ = std::fs::remove_dir_all(ctx.state_dir.join("guard").join(&id));
+        return Err((500, err));
     }
     for warning in backend.take_warnings() {
         ctx.warn(warning);
@@ -1623,6 +1636,71 @@ fn write_events<S: Write>(stream: &mut S, ctx: &Shared) -> std::io::Result<()> {
 pub const GUEST_STATUS_DIR: &str = "/run/exeat-out";
 pub const GUEST_STATUS_PATH: &str = "/run/exeat-out/exit";
 
+/// How long the guest waits for the host to register its address. The host
+/// inspect is much shorter than this; the bound is only so a missing address
+/// ends the container instead of leaving the agent blocked. 100 polls of
+/// 0.1s is 10s, past the host's own deadline below.
+const READY_POLLS: u32 = 100;
+
+/// Bind `id` to the container address and write `ready` so the guest wrapper
+/// may start the agent. Docker and Apple container both assign that address
+/// when the container is created, which is after `run` has started the
+/// wrapper and before the wrapper execs the agent. Loopback or a shared
+/// address does not publish `ready`; the caller removes the container. A
+/// runtime that has no per-container address publishes `ready` immediately.
+fn publish_sandbox_address(
+    ctx: &Shared,
+    id: &str,
+    backend: &dyn Backend,
+    container_id: &str,
+    network: &str,
+    ready: &std::path::Path,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut last = String::from("no address yet");
+    while Instant::now() < deadline {
+        match backend.container_ipv4(container_id, network) {
+            Ok(ip) => {
+                ctx.bind_run_ip(id, &ip);
+                if ctx.sandbox_for_ip(&ip).as_deref() == Some(id) {
+                    return write_ready(ready);
+                }
+                // Loopback and a shared address will not become valid by waiting.
+                return Err(format!("address {ip} was not registered for this sandbox"));
+            }
+            // A runtime with no per-container address (the test double). There
+            // is nothing to put in the source map, so the agent is not held.
+            // Docker and Apple container override this and return an address.
+            Err(err)
+                if err
+                    .to_string()
+                    .contains("does not report a container address") =>
+            {
+                return write_ready(ready);
+            }
+            Err(err) => last = err.to_string(),
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err(format!(
+        "sandbox address was not registered before the agent started ({last})"
+    ))
+}
+
+fn write_ready(ready: &std::path::Path) -> Result<(), String> {
+    let mut file = std::fs::File::create(ready)
+        .map_err(|err| format!("could not publish sandbox readiness: {err}"))?;
+    file.write_all(b"ready\n")
+        .map_err(|err| format!("could not publish sandbox readiness: {err}"))?;
+    let _ = file.sync_all();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(ready, std::fs::Permissions::from_mode(0o644));
+    }
+    Ok(())
+}
+
 /// Run `command` under `sh` and record the result in `status_path`:
 /// `ipv6=off|on` first, then `exit=<code>` when the command returns. A signal
 /// death is `128+n`, as `$?` reports it. Apple container 1.7.1 does not put
@@ -1630,9 +1708,21 @@ pub const GUEST_STATUS_PATH: &str = "/run/exeat-out/exit";
 /// the container stops. The wrapper also checks that IPv6 is off in the
 /// guest: no `/proc/sys/net/ipv6` (ipv6.disable=1) or every non-loopback
 /// `disable_ipv6` is 1.
+///
+/// The agent command does not start until `ready` appears beside `status_path`.
+/// The host writes that file only after this sandbox's address is in the
+/// source map, so the first probe is not denied for lack of a policy. Docker
+/// and Apple container both report the address after the container exists,
+/// which is why the wait is in the guest rather than before `run`.
 pub fn wrap_command(command: &[String], status_path: &str) -> Vec<String> {
+    let ready = std::path::Path::new(status_path)
+        .parent()
+        .map(|dir| dir.join("ready"))
+        .unwrap_or_else(|| std::path::PathBuf::from("ready"));
+    let ready = ready.display();
     let script = format!(
-        "v6=off; for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do [ -r \"$f\" ] || continue; case \"$f\" in */lo/*) continue;; esac; [ \"$(cat \"$f\")\" = 1 ] || v6=on; done; \
+        "ready='{ready}'; n=0; while [ ! -f \"$ready\" ]; do n=$((n+1)); [ \"$n\" -ge {READY_POLLS} ] && echo 'exeat: the sandbox address was not registered before the agent started' >&2 && exit 75; sleep 0.1; done; \
+v6=off; for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do [ -r \"$f\" ] || continue; case \"$f\" in */lo/*) continue;; esac; [ \"$(cat \"$f\")\" = 1 ] || v6=on; done; \
 [ \"$v6\" = on ] && echo 'exeat: warning: IPv6 is enabled inside this sandbox' >&2; \
 printf 'ipv6=%s\\n' \"$v6\" > '{status_path}' 2>/dev/null; \
 code=0; \"$@\" || code=$?; \
@@ -2076,6 +2166,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let status = dir.join("status");
+        std::fs::write(dir.join("ready"), b"ready\n").unwrap();
         let owned: Vec<String> = command.iter().map(|part| part.to_string()).collect();
         let wrapped = wrap_command(&owned, status.to_str().unwrap());
         let out = std::process::Command::new(&wrapped[0])
@@ -2105,6 +2196,60 @@ mod tests {
         let (code, guest) = run_wrapped(&["/nonexistent/agent"]);
         assert_eq!(code, 127);
         assert_eq!(guest.exit, Some(127));
+    }
+
+    #[test]
+    fn the_agent_does_not_start_until_its_address_is_registered() {
+        let dir = std::env::temp_dir().join(format!(
+            "exeat-ready-{}-{}",
+            std::process::id(),
+            exeat_core::policy::random_token(4).unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = dir.join("status");
+        let marker = dir.join("marker");
+        let ready = dir.join("ready");
+        let owned = vec!["touch".into(), marker.display().to_string()];
+        let wrapped = wrap_command(&owned, status.to_str().unwrap());
+        let mut child = std::process::Command::new(&wrapped[0])
+            .args(&wrapped[1..])
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            !marker.exists(),
+            "the agent ran before its address was registered"
+        );
+        std::fs::write(&ready, b"ready\n").unwrap();
+        let finished = child.wait().unwrap();
+        assert!(finished.success(), "{finished}");
+        assert!(marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_agent_stops_when_the_address_is_never_registered() {
+        let dir = std::env::temp_dir().join(format!(
+            "exeat-noready-{}-{}",
+            std::process::id(),
+            exeat_core::policy::random_token(4).unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = dir.join("status");
+        let marker = dir.join("marker");
+        let owned = vec!["touch".into(), marker.display().to_string()];
+        let wrapped = wrap_command(&owned, status.to_str().unwrap());
+        let out = std::process::Command::new(&wrapped[0])
+            .args(&wrapped[1..])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(75));
+        assert!(!marker.exists());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("not registered"), "{stderr}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

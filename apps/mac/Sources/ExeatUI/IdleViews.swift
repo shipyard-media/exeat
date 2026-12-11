@@ -352,8 +352,8 @@ public struct StartAgentView: View {
                 CopyableCommand("uv tool install mlx-lm")
             } else if mlx.running {
                 let model = mlx.model ?? "a model"
-                let port = mlx.port ?? 0
-                Text(mlx.ready ? "Ready. \(model) on 127.0.0.1:\(port)." : "Starting \(model) on 127.0.0.1:\(port).")
+                let address = PortText.loopback(mlx.port ?? 0)
+                Text(verbatim: mlx.ready ? "Ready. \(model) on \(address)." : "Starting \(model) on \(address).")
                     .font(.caption)
                 if !mlx.ready, let progress = mlx.progress {
                     Text(progress)

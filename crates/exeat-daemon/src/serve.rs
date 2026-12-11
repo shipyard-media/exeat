@@ -154,8 +154,13 @@ pub fn serve(config: ServeConfig) -> Result<()> {
                         .with_context(|| format!("bind control on {}", info.gateway))?;
                 let proxy_port = proxy_listener.local_addr()?.port();
                 let control_port = control_listener.local_addr()?.port();
-                ctx.reserve_port(proxy_port);
-                ctx.reserve_port(control_port);
+                // The proxy socket is the one on the bridge gateway.
+                ctx.reserve_host_listeners(crate::state::HostListeners {
+                    api: 0,
+                    proxy: proxy_port,
+                    control: control_port,
+                    bridge: proxy_port,
+                });
                 let (dns_addr, redirect_dns) =
                     match dns::spawn(&format!("{}:53", info.gateway), Arc::clone(&ctx)) {
                         Ok(addr) => (addr, false),
@@ -218,6 +223,27 @@ pub fn serve(config: ServeConfig) -> Result<()> {
     } else {
         "apple-container".to_string()
     };
+    // Host-bridge reserved its gateway sockets above. The other modes listen
+    // on one host channel that carries proxy, control, and DNS. Apple binds
+    // that channel on the bridge. A port of 0 (the Unix forwarder link) is
+    // not a TCP socket and is not reserved.
+    if mode_name == "apple-container" {
+        let port = crate::pf::CHANNEL_PORT;
+        ctx.reserve_host_listeners(crate::state::HostListeners {
+            api: 0,
+            proxy: port,
+            control: port,
+            bridge: port,
+        });
+    } else if let Some(plane) = &plane {
+        let port = plane.channel_port;
+        ctx.reserve_host_listeners(crate::state::HostListeners {
+            api: 0,
+            proxy: port,
+            control: port,
+            bridge: 0,
+        });
+    }
 
     // pf logs exeat's blocks to pflog0 on macOS; iptables LOG lines land in
     // the Linux kernel log. Either follower starts only when it can run

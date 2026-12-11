@@ -92,6 +92,19 @@ pub enum RunEgress {
     Inherit,
 }
 
+/// Host sockets the daemon itself is listening on. Zero means this mode has
+/// no separate socket of that kind. In proxy-container mode the forwarder's
+/// in-guest 3128/3129 are not host sockets; the host socket is the channel
+/// the forwarder dials, and that port is both `proxy` and `control`. On
+/// Apple container that channel is the bridge listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostListeners {
+    pub api: u16,
+    pub proxy: u16,
+    pub control: u16,
+    pub bridge: u16,
+}
+
 #[derive(Clone, serde::Serialize)]
 pub struct LiveNetwork {
     pub name: String,
@@ -306,6 +319,16 @@ impl Shared {
         if port != 0 {
             self.daemon_ports.lock().expect("ports").insert(port);
         }
+    }
+
+    /// Reserve every host socket this daemon is listening on. A zero port is
+    /// a mode that has no socket of that kind. `local-server set` then refuses
+    /// the port in every network mode, the same way it refuses the API port.
+    pub fn reserve_host_listeners(&self, listeners: HostListeners) {
+        self.reserve_port(listeners.api);
+        self.reserve_port(listeners.proxy);
+        self.reserve_port(listeners.control);
+        self.reserve_port(listeners.bridge);
     }
 
     pub fn port_is_reserved(&self, port: u16) -> bool {
