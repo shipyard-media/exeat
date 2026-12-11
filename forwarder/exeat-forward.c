@@ -183,10 +183,12 @@ static int connect_tcp(void) {
 static int write_preamble(int fd, const char *role, const char *ip) {
     char line[320];
     int n;
+    /* Unix mode has no session token. A dash keeps the field positions. */
+    const char *tok = token[0] != 0 ? token : "-";
     if (ip != NULL && ip[0] != 0) {
-        n = snprintf(line, sizeof(line), "EXEAT1 %s %s %s\n", token, role, ip);
+        n = snprintf(line, sizeof(line), "EXEAT1 %s %s %s\n", tok, role, ip);
     } else {
-        n = snprintf(line, sizeof(line), "EXEAT1 %s %s\n", token, role);
+        n = snprintf(line, sizeof(line), "EXEAT1 %s %s\n", tok, role);
     }
     if (n < 0 || (size_t)n >= sizeof(line)) {
         return -1;
@@ -201,7 +203,9 @@ static int open_daemon(const char *target, const char *ip) {
     int fd;
     if (!tcp_mode()) {
         fd = connect_unix(target);
-        if (fd >= 0 && ip != NULL && ip[0] != 0 && strcmp(target, DNS_PATH) != 0 &&
+        /* Only the proxy socket carries a source line. Control stays HTTP
+         * and DNS stays length-prefixed. */
+        if (fd >= 0 && strcmp(target, SOCK_PATH) == 0 && ip != NULL && ip[0] != 0 &&
             write_preamble(fd, "proxy", ip) < 0) {
             close(fd);
             return -1;
