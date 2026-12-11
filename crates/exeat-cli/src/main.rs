@@ -69,6 +69,8 @@ fn run() -> Result<()> {
         }
         Some("login") => cmd_login(&state, &args[1..]),
         Some("logout") => cmd_logout(&state, &args[1..]),
+        Some("mlx") => cmd_mlx(&state, &args[1..]),
+        Some("local-server") => cmd_local_server(&state, &args[1..]),
         Some("setup-firewall") => cmd_firewall(true, &args[1..]),
         Some("prepare-network") => cmd_prepare_network(),
         Some("remove-firewall") | Some("uninstall-firewall") => cmd_firewall(false, &[]),
@@ -94,6 +96,12 @@ fn print_usage() {
   {NAME} run --project ~/code/app claude
   {NAME} run --project ~/code/app --model llama3.1 ollama
   {NAME} run --ollama llama3.2 --project . codex exec 'task'   (a local model; also claude or grok)
+  {NAME} run --server http://127.0.0.1:8080 --ollama MODEL codex   (OpenAI-compatible; Claude only on Ollama)
+  {NAME} local-server                         (the one host port sandboxes may dial)
+  {NAME} local-server set http://127.0.0.1:1234 --kind lmstudio
+  {NAME} mlx status
+  {NAME} mlx start mlx-community/Llama-3.2-3B-Instruct-4bit
+  {NAME} mlx stop
   {NAME} run --auth anthropic claude -p 'task'    (use the API key, not your sign-in)
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
   {NAME} login claude [--stdin]
@@ -581,6 +589,145 @@ fn watch_approvals(state: &std::path::Path, tx: &std::sync::mpsc::Sender<InboxNo
     Ok(())
 }
 
+fn cmd_mlx(state: &std::path::Path, args: &[String]) -> Result<()> {
+    let action = args.first().map(String::as_str).unwrap_or("status");
+    match action {
+        "status" => {
+            let text = api(state, "GET", "/v1/mlx", None)?;
+            print_mlx(&text);
+            Ok(())
+        }
+        "start" => {
+            let model = args
+                .get(1)
+                .ok_or_else(|| anyhow!("mlx start needs a Hugging Face repo id"))?;
+            let mut port: Option<u16> = None;
+            let mut keep = false;
+            let mut index = 2;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--port" => {
+                        let text = args
+                            .get(index + 1)
+                            .ok_or_else(|| anyhow!("--port needs a number"))?;
+                        port = Some(text.parse().map_err(|_| anyhow!("--port needs a number"))?);
+                        index += 2;
+                    }
+                    "--keep" => {
+                        keep = true;
+                        index += 1;
+                    }
+                    other => return Err(anyhow!("unknown mlx flag {other}")),
+                }
+            }
+            let body = serde_json::json!({"model": model, "port": port, "keep": keep});
+            let text = api(state, "POST", "/v1/mlx/start", Some(&body.to_string()))?;
+            print_mlx(&text);
+            Ok(())
+        }
+        "stop" => {
+            let text = api(state, "POST", "/v1/mlx/stop", Some("{}"))?;
+            print_mlx(&text);
+            Ok(())
+        }
+        other => Err(anyhow!(
+            "unknown mlx command '{other}'. Try status, start, or stop"
+        )),
+    }
+}
+
+fn print_mlx(text: &str) {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        outln!("{text}");
+        return;
+    };
+    if let Some(err) = value.get("error").and_then(|item| item.as_str()) {
+        eprintln!("{NAME}: {err}");
+        return;
+    }
+    let installed = value.get("installed").and_then(|item| item.as_bool()) == Some(true);
+    let running = value.get("running").and_then(|item| item.as_bool()) == Some(true);
+    if !installed {
+        if let Some(hint) = value.get("install_hint").and_then(|item| item.as_str()) {
+            eprintln!("{NAME}: {hint}");
+        }
+        return;
+    }
+    let invoke = value
+        .get("invoke")
+        .and_then(|item| item.as_str())
+        .unwrap_or("");
+    if running {
+        let model = value
+            .get("model")
+            .and_then(|item| item.as_str())
+            .unwrap_or("");
+        let port = value
+            .get("port")
+            .and_then(|item| item.as_u64())
+            .unwrap_or(0);
+        outln!("{NAME}: MLX server running, {model} on 127.0.0.1:{port} ({invoke})");
+        if let Some(progress) = value.get("progress").and_then(|item| item.as_str()) {
+            outln!("{NAME}: {progress}");
+        }
+    } else {
+        outln!("{NAME}: mlx-lm is installed ({invoke}) and no server is running");
+        outln!("{NAME}: models stay in the Hugging Face cache. exeat does not download them.");
+    }
+    if let Some(curated) = value.get("curated").and_then(|item| item.as_array()) {
+        outln!("{NAME}: tool-capable models you can start:");
+        for model in curated {
+            let id = model.get("id").and_then(|item| item.as_str()).unwrap_or("");
+            let note = model
+                .get("note")
+                .and_then(|item| item.as_str())
+                .unwrap_or("");
+            outln!("  {id}  {note}");
+        }
+    }
+}
+
+fn cmd_local_server(state: &std::path::Path, args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        None | Some("status") => {
+            outln!("{}", api(state, "GET", "/v1/local-server", None)?);
+            Ok(())
+        }
+        Some("clear") => {
+            outln!(
+                "{}",
+                api(state, "POST", "/v1/local-server/clear", Some("{}"))?
+            );
+            Ok(())
+        }
+        Some("set") => {
+            let url = args.get(1).ok_or_else(|| {
+                anyhow!("local-server set needs a URL, such as http://127.0.0.1:8080")
+            })?;
+            let mut kind = String::new();
+            let mut index = 2;
+            while index < args.len() {
+                if args[index] == "--kind" {
+                    kind = args
+                        .get(index + 1)
+                        .ok_or_else(|| anyhow!("--kind needs ollama, lmstudio, or openai"))?
+                        .clone();
+                    index += 2;
+                } else {
+                    return Err(anyhow!("unknown local-server flag {}", args[index]));
+                }
+            }
+            let body = serde_json::json!({"url": url, "kind": kind});
+            outln!(
+                "{}",
+                api(state, "POST", "/v1/local-server", Some(&body.to_string()))?
+            );
+            Ok(())
+        }
+        Some(other) => Err(anyhow!("unknown local-server command '{other}'")),
+    }
+}
+
 fn cmd_run(state: PathBuf, args: &[String]) -> Result<i32> {
     ensure_initialized(&state)?;
     let mut image = None;
@@ -591,6 +738,8 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<i32> {
     let mut model = None;
     let mut auth: Option<String> = None;
     let mut ollama: Option<String> = None;
+    let mut server: Option<String> = None;
+    let mut kind: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -611,6 +760,24 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<i32> {
                 ollama = Some(
                     args.get(index + 1)
                         .ok_or_else(|| anyhow!("--ollama needs a model tag, such as llama3.2"))?
+                        .clone(),
+                );
+                index += 2;
+            }
+            "--server" => {
+                server = Some(
+                    args.get(index + 1)
+                        .ok_or_else(|| {
+                            anyhow!("--server needs a URL, such as http://127.0.0.1:8080")
+                        })?
+                        .clone(),
+                );
+                index += 2;
+            }
+            "--kind" => {
+                kind = Some(
+                    args.get(index + 1)
+                        .ok_or_else(|| anyhow!("--kind needs ollama, lmstudio, or openai"))?
                         .clone(),
                 );
                 index += 2;
@@ -661,8 +828,8 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<i32> {
             "readonly": mode != "rw",
         }));
     }
-    // A local model with no agent named runs Codex (`codex --oss`).
-    let agent = if ollama.is_some() && agent.is_none() {
+    // A local model with no agent named runs Codex (`codex --oss --local-provider …`).
+    let agent = if (ollama.is_some() || server.is_some()) && agent.is_none() {
         Some("codex".to_string())
     } else {
         agent
@@ -688,6 +855,12 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<i32> {
     }
     if let Some(tag) = ollama {
         body["ollama_model"] = serde_json::json!(tag);
+    }
+    if let Some(server) = server {
+        body["local_server"] = serde_json::json!(server);
+    }
+    if let Some(kind) = kind {
+        body["server_kind"] = serde_json::json!(kind);
     }
     let value = api(&state, "POST", "/v1/sessions", Some(&body.to_string())).map_err(|err| {
         let backend = api(&state, "GET", "/v1/health", None)
@@ -716,6 +889,13 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<i32> {
         .and_then(|item| item.as_str())
         .unwrap_or("")
         .to_string();
+    if let Some(warnings) = parsed.get("warnings").and_then(|item| item.as_array()) {
+        for warning in warnings {
+            if let Some(text) = warning.as_str() {
+                eprintln!("{NAME}: {text}");
+            }
+        }
+    }
     eprintln!("{NAME}: session {id}");
     let mut log = LogTail::new(&log_path);
     loop {

@@ -25,6 +25,9 @@ secrets:
     header: authorization
     prefix: "Bearer "
     hosts: ["api.x.ai"]
+    # A local model needs no key, so the daemon starts without this.
+    # A hosted Grok run without it is refused.
+    optional: true
 hosts:
   # Ollama on this Mac, for runs with a local model (`exeat run --ollama
   # <tag> grok`). The proxy dials only 127.0.0.1:11434.

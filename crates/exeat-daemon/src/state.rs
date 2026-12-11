@@ -147,6 +147,10 @@ pub struct Shared {
     /// `finish_session` takes it out for one last check before the record
     /// is marked exited.
     pub git_guards: Mutex<BTreeMap<String, crate::gitguard::GuardHandle>>,
+    /// The one local model server sandboxes may dial, when set.
+    pub local_server: Mutex<crate::localserver::LocalServerState>,
+    /// An `mlx_lm.server` process on the host, if exeat started one.
+    pub mlx: crate::mlx::MlxHandle,
 }
 
 impl Shared {

@@ -626,3 +626,62 @@ hosts:
         injected[0]
     );
 }
+
+#[test]
+fn a_local_server_allows_exactly_one_host_port_and_is_audited() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            let body = "from-local";
+            let _ = write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let harness = start(include_str!("../../../policies/ollama.yaml"), "").expect("no secrets");
+    let set = format!("{{\"url\":\"http://127.0.0.1:{port}\",\"kind\":\"openai\"}}");
+    let saved = http(
+        harness.api,
+        &format!(
+            "POST /v1/local-server HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{set}",
+            set.len()
+        ),
+    );
+    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+
+    let allowed = http(
+        harness.proxy,
+        &format!(
+            "GET http://127.0.0.1:{port}/v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        ),
+    );
+    assert!(
+        allowed.contains("from-local"),
+        "the configured port is streamed through the proxy: {allowed}"
+    );
+    for other in [11434_u16, 22] {
+        if other == port {
+            continue;
+        }
+        let denied = http(
+            harness.proxy,
+            &format!("GET http://127.0.0.1:{other}/ HTTP/1.1\r\nHost: 127.0.0.1:{other}\r\n\r\n"),
+        );
+        assert!(denied.starts_with("HTTP/1.1 403"), "port {other}: {denied}");
+        assert!(
+            denied.contains(&port.to_string()) || denied.contains("only"),
+            "{denied}"
+        );
+    }
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    assert!(
+        audit.contains("\"decision\":\"allow\"") && audit.contains("127.0.0.1"),
+        "{audit}"
+    );
+    assert!(audit.contains("\"decision\":\"deny\""), "{audit}");
+}

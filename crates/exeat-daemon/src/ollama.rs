@@ -30,6 +30,13 @@ pub struct OllamaModel {
     pub parameter_size: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
+    /// `Some(true)` when Ollama lists a tools capability, `Some(false)` when
+    /// it lists capabilities without tools, `None` when it did not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<bool>,
+    /// Why this model likely cannot work as a coding agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -98,6 +105,8 @@ struct TagModel {
     size: u64,
     #[serde(default)]
     details: Option<TagDetails>,
+    #[serde(default)]
+    capabilities: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -121,18 +130,24 @@ pub fn parse_tags(body: &str) -> Result<Vec<OllamaModel>, String> {
             } else {
                 model.name
             };
-            (!name.is_empty()).then(|| OllamaModel {
-                name,
-                size: model.size,
-                parameter_size: model
-                    .details
-                    .as_ref()
-                    .and_then(|d| d.parameter_size.clone())
-                    .filter(|s| !s.is_empty()),
-                family: model
-                    .details
-                    .and_then(|d| d.family)
-                    .filter(|s| !s.is_empty()),
+            (!name.is_empty()).then(|| {
+                let (tools, tool_warning) =
+                    crate::localserver::tool_fields(&name, model.capabilities.as_deref());
+                OllamaModel {
+                    name,
+                    size: model.size,
+                    parameter_size: model
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.parameter_size.clone())
+                        .filter(|s| !s.is_empty()),
+                    family: model
+                        .details
+                        .and_then(|d| d.family)
+                        .filter(|s| !s.is_empty()),
+                    tools,
+                    tool_warning,
+                }
             })
         })
         .collect())
@@ -320,27 +335,54 @@ pub fn grok_model_id(tag: &str) -> String {
     format!("ollama-{body}")
 }
 
-/// A Grok Build `config.toml` with one custom model on Ollama's
-/// OpenAI-compatible API. `tag` is already validated (letters, digits,
-/// `._:/@-`), so it needs no TOML escaping.
-pub fn grok_config(tag: &str, port: u16) -> String {
+/// A Grok Build `config.toml` with one custom model on a local
+/// OpenAI-compatible server. `tag` is already validated (letters, digits,
+/// `._:/@-`), so it needs no TOML escaping. `label` is "Ollama" or "local".
+pub fn grok_config(tag: &str, port: u16, label: &str) -> String {
     format!(
-        "[model.{id}]\nmodel = \"{tag}\"\nname = \"{tag} (Ollama)\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\napi_key = \"ollama\"\napi_backend = \"chat_completions\"\ncontext_window = 32768\n",
+        "[model.{id}]\nmodel = \"{tag}\"\nname = \"{tag} ({label})\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\napi_key = \"local\"\napi_backend = \"chat_completions\"\ncontext_window = 32768\n",
         id = grok_model_id(tag)
     )
 }
 
-/// How to run `harness` against Ollama model `tag`. The policy's profile
-/// for the agent supplies image and command when it has one. `extra` are
-/// arguments from the request; `prompt` is the task (may be empty).
+/// Writes `$EXEAT_CODEX_CONFIG` to `$CODEX_HOME/config.toml`, then runs the
+/// rest. Used for a local server Codex's built-in providers do not cover
+/// (anything that is not Ollama or LM Studio). The config is data, not shell.
+pub const CODEX_SETUP_SCRIPT: &str =
+    "mkdir -p \"$CODEX_HOME\" && printf '%s' \"$EXEAT_CODEX_CONFIG\" > \"$CODEX_HOME/config.toml\" && exec \"$@\"";
+/// Codex's home in the sandbox: the /tmp tmpfs, gone with the sandbox.
+pub const CODEX_HOME: &str = "/tmp/.codex";
+
+/// A Codex `config.toml` that points at one OpenAI-compatible server and
+/// asks for no API key. `tag` is already validated.
+pub fn codex_chat_config(tag: &str, port: u16) -> String {
+    format!(
+        "model_provider = \"exeat-local\"\nmodel = \"{tag}\"\n\n[model_providers.exeat-local]\nname = \"Local server\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nwire_api = \"chat\"\nrequires_openai_auth = false\n"
+    )
+}
+
+/// How to run `harness` against a local model. The policy's profile for the
+/// agent supplies image and command when it has one. `extra` are arguments
+/// from the request; `prompt` is the task (may be empty).
+///
+/// Claude Code is an error unless the server speaks the Anthropic API
+/// (Ollama does). Codex gets `--local-provider ollama` or `lmstudio`. A
+/// generic OpenAI chat server (MLX, anything else) gets a Codex config with
+/// `wire_api = "chat"` and no key, because Codex has no third OSS provider.
 pub fn plan_local_run(
     policy: &Policy,
     harness: &LocalHarness,
     tag: &str,
-    port: u16,
+    endpoint: &crate::localserver::LocalEndpoint,
     extra: &[String],
     prompt: &str,
-) -> LocalRun {
+) -> Result<LocalRun, String> {
+    if harness.name == "claude" && !endpoint.kind.speaks_anthropic() {
+        return Err(
+            "Claude Code needs a server that speaks the Anthropic API. Ollama does. This server is OpenAI-compatible only, so use Codex or Grok Build."
+                .into(),
+        );
+    }
     let profile = policy
         .agent(harness.name)
         .filter(|p| !p.image.is_empty() && !p.command.is_empty());
@@ -353,7 +395,8 @@ pub fn plan_local_run(
     let prompt_args = profile
         .map(|p| p.effective_prompt_args(harness.name))
         .unwrap_or_else(|| exeat_core::default_prompt_args(harness.name));
-    let ollama = format!("http://127.0.0.1:{port}");
+    let port = endpoint.port;
+    let origin = endpoint.url.clone();
     let mut command = Vec::new();
     let mut env: Vec<(String, String)> = Vec::new();
     match harness.name {
@@ -362,11 +405,16 @@ pub fn plan_local_run(
             // is required by Claude Code and ignored by Ollama.
             command.extend(base);
             command.extend(["--model".to_string(), tag.to_string()]);
-            env.push(("ANTHROPIC_BASE_URL".into(), ollama.clone()));
+            env.push(("ANTHROPIC_BASE_URL".into(), origin.clone()));
             env.push(("ANTHROPIC_AUTH_TOKEN".into(), "ollama".into()));
             env.push(("ANTHROPIC_API_KEY".into(), String::new()));
         }
         "grok" => {
+            let label = if endpoint.kind == crate::localserver::ServerKind::Ollama {
+                "Ollama"
+            } else {
+                "local"
+            };
             command.extend([
                 "sh".to_string(),
                 "-c".to_string(),
@@ -380,19 +428,9 @@ pub fn plan_local_run(
             }
             command.extend(["-m".to_string(), grok_model_id(tag)]);
             env.push(("GROK_HOME".into(), GROK_HOME.into()));
-            env.push(("EXEAT_GROK_CONFIG".into(), grok_config(tag, port)));
+            env.push(("EXEAT_GROK_CONFIG".into(), grok_config(tag, port, label)));
         }
-        _ => {
-            // Codex: `--oss` is its local provider; flags go before `exec`.
-            let has_oss = base.iter().any(|arg| arg == "--oss");
-            command.extend(base);
-            if !has_oss {
-                command.push("--oss".into());
-            }
-            command.extend(["-m".to_string(), tag.to_string()]);
-            env.push(("OLLAMA_HOST".into(), ollama.clone()));
-            env.push(("CODEX_OSS_BASE_URL".into(), format!("{ollama}/v1")));
-        }
+        _ => plan_codex(&mut command, &mut env, &base, tag, endpoint)?,
     }
     env.push(("OLLAMA_MODEL".into(), tag.to_string()));
     command.extend(extra.iter().cloned());
@@ -400,11 +438,57 @@ pub fn plan_local_run(
         command.extend(prompt_args);
         command.push(prompt.to_string());
     }
-    LocalRun {
+    Ok(LocalRun {
         image,
         command,
         env,
+    })
+}
+
+fn push_once(command: &mut Vec<String>, flag: &str) {
+    if !command.iter().any(|arg| arg == flag) {
+        command.push(flag.to_string());
     }
+}
+
+/// Codex flags that must precede the `exec` subcommand.
+fn plan_codex(
+    command: &mut Vec<String>,
+    env: &mut Vec<(String, String)>,
+    base: &[String],
+    tag: &str,
+    endpoint: &crate::localserver::LocalEndpoint,
+) -> Result<(), String> {
+    let port = endpoint.port;
+    let origin = &endpoint.url;
+    match endpoint.codex_provider() {
+        "chat" => {
+            command.extend([
+                "sh".to_string(),
+                "-c".to_string(),
+                CODEX_SETUP_SCRIPT.to_string(),
+                "exeat-codex".to_string(),
+            ]);
+            command.extend(base.iter().cloned());
+            command.extend(["-m".to_string(), tag.to_string()]);
+            env.push(("CODEX_HOME".into(), CODEX_HOME.into()));
+            env.push(("EXEAT_CODEX_CONFIG".into(), codex_chat_config(tag, port)));
+        }
+        provider => {
+            // `--oss` without a provider exits with
+            // "No default OSS provider configured".
+            command.extend(base.iter().cloned());
+            push_once(command, "--oss");
+            if !command.iter().any(|arg| arg == "--local-provider") {
+                command.push("--local-provider".into());
+                command.push(provider.to_string());
+            }
+            command.extend(["-m".to_string(), tag.to_string()]);
+            env.push(("OLLAMA_HOST".into(), origin.clone()));
+            env.push(("CODEX_OSS_BASE_URL".into(), format!("{origin}/v1")));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -542,6 +626,13 @@ mod tests {
         assert!(bare.running && bare.models.is_empty() && bare.error.is_none());
     }
 
+    fn endpoint(
+        port: u16,
+        kind: crate::localserver::ServerKind,
+    ) -> crate::localserver::LocalEndpoint {
+        crate::localserver::LocalEndpoint::new(port, kind)
+    }
+
     #[test]
     fn each_harness_gets_its_local_model_setup() {
         let none = exeat_core::load_policy_str("version: 1\ndefault: deny\n").unwrap();
@@ -550,10 +641,11 @@ mod tests {
                 &none,
                 harness(name).unwrap(),
                 "llama3.2",
-                4242,
+                &endpoint(4242, crate::localserver::ServerKind::Ollama),
                 &[],
                 "fix it",
             )
+            .unwrap()
         };
         let env = |run: &LocalRun, key: &str| {
             run.env
@@ -566,7 +658,16 @@ mod tests {
         assert_eq!(codex.image, "exeat-codex:local");
         assert_eq!(
             codex.command,
-            ["codex", "--oss", "-m", "llama3.2", "exec", "fix it"]
+            [
+                "codex",
+                "--oss",
+                "--local-provider",
+                "ollama",
+                "-m",
+                "llama3.2",
+                "exec",
+                "fix it"
+            ]
         );
         assert_eq!(
             env(&codex, "CODEX_OSS_BASE_URL").as_deref(),
@@ -613,7 +714,7 @@ mod tests {
         assert!(config.starts_with("[model.ollama-llama3-2]\n"), "{config}");
         assert!(config.contains("model = \"llama3.2\""));
         assert!(config.contains("base_url = \"http://127.0.0.1:4242/v1\""));
-        assert!(config.contains("api_key = \"ollama\""));
+        assert!(config.contains("api_key = \"local\""));
         assert!(config.contains("api_backend = \"chat_completions\""));
         assert!(config.contains("context_window = 32768"));
         assert_eq!(grok_model_id("qwen3-coder:30b"), "ollama-qwen3-coder-30b");
@@ -627,12 +728,65 @@ mod tests {
             &policy,
             harness("codex").unwrap(),
             "m",
-            11434,
+            &endpoint(11434, crate::localserver::ServerKind::Ollama),
             &["--full-auto".into()],
             "",
-        );
+        )
+        .unwrap();
         assert_eq!(mine.image, "my-codex");
-        assert_eq!(mine.command, ["codex", "--oss", "-m", "m", "--full-auto"]);
+        assert_eq!(
+            mine.command,
+            [
+                "codex",
+                "--oss",
+                "--local-provider",
+                "ollama",
+                "-m",
+                "m",
+                "--full-auto"
+            ]
+        );
+
+        let lm = plan_local_run(
+            &none,
+            harness("codex").unwrap(),
+            "granite",
+            &endpoint(1234, crate::localserver::ServerKind::LmStudio),
+            &[],
+            "",
+        )
+        .unwrap();
+        assert!(lm
+            .command
+            .windows(2)
+            .any(|w| w == ["--local-provider", "lmstudio"]));
+
+        let mlx = plan_local_run(
+            &none,
+            harness("codex").unwrap(),
+            "mlx-community/Llama-3.2-3B-Instruct-4bit",
+            &endpoint(8080, crate::localserver::ServerKind::Openai),
+            &[],
+            "fix it",
+        )
+        .unwrap();
+        assert!(mlx.command.contains(&CODEX_SETUP_SCRIPT.to_string()));
+        assert!(!mlx.command.iter().any(|arg| arg == "--oss"));
+        let chat = env(&mlx, "EXEAT_CODEX_CONFIG").unwrap();
+        assert!(chat.contains("wire_api = \"chat\""));
+        assert!(chat.contains("requires_openai_auth = false"));
+        assert!(chat.contains("base_url = \"http://127.0.0.1:8080/v1\""));
+        assert_eq!(env(&mlx, "CODEX_HOME").as_deref(), Some("/tmp/.codex"));
+
+        let refused = plan_local_run(
+            &none,
+            harness("claude").unwrap(),
+            "m",
+            &endpoint(8080, crate::localserver::ServerKind::Openai),
+            &[],
+            "",
+        );
+        assert!(refused.unwrap_err().contains("Anthropic"));
     }
 
     #[test]

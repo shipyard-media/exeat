@@ -142,6 +142,16 @@ fn route(
             &serde_json::to_string(&crate::ollama::status(&ctx.policy))
                 .unwrap_or_else(|_| "{}".into()),
         ),
+        ("GET", "/v1/local-server", Surface::Host) => crate::localserver::status_response(ctx),
+        ("POST", "/v1/local-server", Surface::Host) => {
+            crate::localserver::set_response(ctx, request)
+        }
+        ("POST", "/v1/local-server/clear", Surface::Host) => {
+            crate::localserver::clear_response(ctx)
+        }
+        ("GET", "/v1/mlx", Surface::Host) => crate::mlx::status_response(ctx),
+        ("POST", "/v1/mlx/start", Surface::Host) => crate::mlx::start_response(ctx, request),
+        ("POST", "/v1/mlx/stop", Surface::Host) => crate::mlx::stop_response(ctx),
         ("GET", path, Surface::Host) if path.starts_with("/v1/sessions/") => {
             session_status(ctx, path)
         }
@@ -377,10 +387,19 @@ struct SessionBody {
     /// first one the host has (`exeat run --auth anthropic claude`).
     #[serde(default)]
     auth: String,
-    /// An Ollama model tag: run the agent (`codex`, `claude`, `grok`;
+    /// A local model tag: run the agent (`codex`, `claude`, `grok`;
     /// Codex when none) against the local model, with no credential.
+    /// The name is historical; the model can come from Ollama or from
+    /// `local_server`.
     #[serde(default)]
     ollama_model: String,
+    /// `http://127.0.0.1:<port>` for this run. Empty uses the saved server,
+    /// or Ollama at the policy port.
+    #[serde(default)]
+    local_server: String,
+    /// `ollama`, `lmstudio`, or `openai`. Empty infers from the port.
+    #[serde(default)]
+    server_kind: String,
 }
 
 /// Where the project folder appears inside the sandbox. It is also the
@@ -500,8 +519,13 @@ pub fn equivalent_command(
     prompt: Option<&str>,
     auth: Option<&str>,
     ollama: Option<&str>,
+    server: Option<&str>,
 ) -> String {
     let mut parts = vec![NAME.to_string(), "run".into()];
+    if let Some(server) = server.filter(|s| !s.is_empty()) {
+        parts.push("--server".into());
+        parts.push(shell_quote(server));
+    }
     if let Some(tag) = ollama.filter(|t| !t.is_empty()) {
         parts.push("--ollama".into());
         parts.push(shell_quote(tag));
@@ -549,6 +573,10 @@ struct RunBody {
     auth: String,
     #[serde(default)]
     ollama_model: String,
+    #[serde(default)]
+    local_server: String,
+    #[serde(default)]
+    server_kind: String,
 }
 
 /// `POST /v1/runs`: what the Mac app's Start button sends. Same launch path
@@ -562,7 +590,7 @@ fn start_run(
         Ok(body) => body,
         Err(err) => return json_response(400, &json!({"error": err.to_string()}).to_string()),
     };
-    if body.agent.is_empty() && body.ollama_model.is_empty() {
+    if body.agent.is_empty() && body.ollama_model.is_empty() && body.local_server.is_empty() {
         return json_response(400, &json!({"error":"choose an agent"}).to_string());
     }
     let agent_name = if body.agent.is_empty() {
@@ -573,7 +601,8 @@ fn start_run(
     if body.project.is_empty() {
         return json_response(400, &json!({"error":"choose a project folder"}).to_string());
     }
-    let prompt_args = if body.ollama_model.is_empty() {
+    let local_run = !body.ollama_model.is_empty() || !body.local_server.is_empty();
+    let prompt_args = if !local_run {
         prompt_args_for(ctx, &agent_name)
     } else {
         crate::ollama::harness(&agent_name)
@@ -591,6 +620,7 @@ fn start_run(
             Some(body.prompt.as_str()),
             (!body.auth.is_empty()).then_some(body.auth.as_str()),
             (!body.ollama_model.is_empty()).then_some(body.ollama_model.as_str()),
+            (!body.local_server.is_empty()).then_some(body.local_server.as_str()),
         ),
         &ctx.secrets.needles(),
     );
@@ -600,6 +630,8 @@ fn start_run(
     let session = SessionBody {
         agent: agent_name,
         ollama_model: body.ollama_model,
+        local_server: body.local_server,
+        server_kind: body.server_kind,
         project: body.project,
         model: body.model,
         prompt: body.prompt,
@@ -713,6 +745,33 @@ fn unknown_agent(ctx: &Shared, agent: &str) -> String {
     format!("this daemon's policy has no '{agent}' agent.{hint}")
 }
 
+/// A hosted run whose agent lists secrets, and the host has none of them.
+/// Local runs never call this. Claude's `auth` list is not checked here:
+/// a missing sign-in is reported by setup, and the run still starts.
+fn hosted_credential_error(ctx: &Shared, agent_name: &str) -> Option<String> {
+    let agent = ctx.policy.agent(agent_name)?;
+    if !agent.auth.is_empty() || agent.secrets.is_empty() {
+        return None;
+    }
+    if agent.secrets.iter().any(|id| ctx.secrets.has(id)) {
+        return None;
+    }
+    let names: Vec<&str> = agent
+        .secrets
+        .iter()
+        .map(|id| {
+            ctx.policy
+                .secret(id)
+                .map(|rule| rule.env.as_str())
+                .unwrap_or(id.as_str())
+        })
+        .collect();
+    Some(format!(
+        "{agent_name} needs {} in the secrets file for the hosted API (`{NAME} login {agent_name}`). A local model needs no key: `{NAME} run --ollama llama3.2 {agent_name}`.",
+        names.join(", ")
+    ))
+}
+
 /// Start one sandbox. Shared by `POST /v1/sessions` (`exeat run`) and
 /// `POST /v1/runs` (the Mac app).
 fn launch(
@@ -732,14 +791,32 @@ fn launch(
     if !body.prompt.is_empty() {
         validate_prompt(&prompt, &ctx.secrets.needles()).map_err(|err| (400, err))?;
     }
-    // A run against a local Ollama model: no credential at all.
+    // A run against a local model: no credential at all.
     let mut local_env: Vec<(String, String)> = Vec::new();
-    let local = if body.ollama_model.trim().is_empty() {
+    let mut tool_warnings: Vec<String> = Vec::new();
+    let model_is_the_local_tag = body.ollama_model.trim().is_empty()
+        && !body.local_server.trim().is_empty()
+        && !body.model.trim().is_empty();
+    let local_tag = if !body.ollama_model.trim().is_empty() {
+        body.ollama_model.trim().to_string()
+    } else if model_is_the_local_tag {
+        body.model.trim().to_string()
+    } else {
+        String::new()
+    };
+    let local = if local_tag.is_empty() && body.local_server.trim().is_empty() {
         None
     } else {
-        let tag = body.ollama_model.trim().to_string();
+        if local_tag.is_empty() {
+            return Err((
+                400,
+                "name the local model with ollama_model (or model, when local_server is set)"
+                    .into(),
+            ));
+        }
+        let tag = local_tag;
         validate_model(&tag).map_err(|err| (400, err))?;
-        if !body.auth.is_empty() || !body.model.is_empty() {
+        if !body.auth.is_empty() || (!body.model.is_empty() && !model_is_the_local_tag) {
             return Err((
                 400,
                 "a local model needs no credential; leave out auth and model".into(),
@@ -756,41 +833,108 @@ fn launch(
                 format!("local models run with codex, claude, or grok, not '{name}'"),
             ));
         };
-        let Some(port) = crate::ollama::policy_port(&ctx.policy) else {
+        if crate::ollama::policy_port(&ctx.policy).is_none() {
             return Err((
                 400,
-                "this daemon's policy does not let sandboxes reach Ollama; add the `upstream: ollama` host rule (policies/ollama.yaml has it)".into(),
+                "this daemon's policy does not let sandboxes reach a local model server; add the `upstream: ollama` host rule (policies/ollama.yaml has it)".into(),
             ));
+        }
+        let kind = if body.server_kind.trim().is_empty() {
+            None
+        } else {
+            Some(
+                crate::localserver::ServerKind::parse(body.server_kind.trim()).ok_or_else(
+                    || {
+                        (
+                            400,
+                            "server_kind must be ollama, lmstudio, or openai".to_string(),
+                        )
+                    },
+                )?,
+            )
         };
-        let models = crate::ollama::get(port, "/api/tags")
-            .and_then(|body| crate::ollama::parse_tags(&body))
-            .map_err(|err| {
-                (
-                    503,
-                    format!("Ollama is not answering on 127.0.0.1:{port} ({err}). Start it with `open -a Ollama` or `ollama serve`."),
-                )
-            })?;
-        if !crate::ollama::has_model(&models, &tag) {
+        // `--ollama` with no server URL is Ollama, even if a different
+        // server was saved earlier. `--server` (or a saved server, when
+        // the model was not sent as an Ollama tag alone) names the port.
+        let server_url =
+            if body.local_server.trim().is_empty() && !body.ollama_model.trim().is_empty() {
+                String::new()
+            } else {
+                body.local_server.clone()
+            };
+        let mut endpoint = crate::localserver::endpoint_for_run(ctx, &server_url, kind)
+            .map_err(|err| (400, err))?;
+        if body.local_server.trim().is_empty()
+            && !body.ollama_model.trim().is_empty()
+            && kind.is_none()
+        {
+            endpoint = crate::localserver::LocalEndpoint::new(
+                crate::ollama::policy_port(&ctx.policy).unwrap_or(crate::ollama::DEFAULT_PORT),
+                crate::localserver::ServerKind::Ollama,
+            );
+        }
+        if let Err(err) = crate::localserver::save(ctx, &endpoint) {
+            return Err((500, err));
+        }
+        let models = crate::localserver::list_models(&endpoint).map_err(|err| {
+            let hint = match endpoint.kind {
+                crate::localserver::ServerKind::Ollama => {
+                    "Start it with `open -a Ollama` or `ollama serve`.".to_string()
+                }
+                crate::localserver::ServerKind::LmStudio => {
+                    "Start LM Studio's local server, or `lms server start`.".to_string()
+                }
+                crate::localserver::ServerKind::Openai => {
+                    format!("Start the server, or `exeat mlx start {tag}` if this is an MLX model.")
+                }
+            };
+            (
+                503,
+                format!("nothing answers on {} ({err}). {hint}", endpoint.url),
+            )
+        })?;
+        let Some(found) = models.iter().find(|model| model.matches(&tag)) else {
             let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).take(12).collect();
             let have = if names.is_empty() {
-                "none yet; `ollama pull llama3.2` gets a small one".to_string()
+                match endpoint.kind {
+                    crate::localserver::ServerKind::Ollama => {
+                        "none yet; `ollama pull llama3.2` gets a small one".to_string()
+                    }
+                    _ => "none yet".to_string(),
+                }
             } else {
                 names.join(", ")
             };
             return Err((
                 400,
-                format!("Ollama has no model '{tag}'. Models on this Mac: {have}"),
+                format!("no model '{tag}' on {}. Models there: {have}", endpoint.url),
             ));
+        };
+        if let Some(warning) = found.tool_warning.clone() {
+            tool_warnings.push(warning);
+        } else if endpoint.kind == crate::localserver::ServerKind::Ollama && found.tools.is_none() {
+            if let Ok(Some(caps)) = crate::localserver::show_capabilities(endpoint.port, &tag) {
+                if let Some(warning) = crate::localserver::tool_warning(&tag, Some(&caps)) {
+                    tool_warnings.push(warning);
+                }
+            }
         }
-        Some((harness, tag, port))
+        Some((harness, tag, endpoint))
     };
     // Which credential this run gets. An agent with `auth` alternatives
     // gets exactly one; a run without an agent gets each agent's default.
     let mut selected_auth: BTreeSet<String> = BTreeSet::new();
     let mut run_auth: Option<String> = None;
-    let (image, mut command) = if let Some((harness, tag, port)) = &local {
-        let plan =
-            crate::ollama::plan_local_run(&ctx.policy, harness, tag, *port, &body.command, &prompt);
+    let (image, mut command) = if let Some((harness, tag, endpoint)) = &local {
+        let plan = crate::ollama::plan_local_run(
+            &ctx.policy,
+            harness,
+            tag,
+            endpoint,
+            &body.command,
+            &prompt,
+        )
+        .map_err(|err| (400, err))?;
         local_env = plan.env;
         (plan.image, plan.command)
     } else if !body.agent.is_empty() {
@@ -799,6 +943,9 @@ fn launch(
         };
         if agent.image.is_empty() || agent.command.is_empty() {
             return Err((400, "agent profile needs image and command".into()));
+        }
+        if let Some(err) = hosted_credential_error(ctx, &body.agent) {
+            return Err((400, err));
         }
         let forced = (!body.auth.is_empty()).then_some(body.auth.as_str());
         run_auth = exeat_core::select_auth(agent, |id| ctx.secrets.has(id), forced)
@@ -836,7 +983,7 @@ fn launch(
     let Some(backend) = backend else {
         return Err((503, "no container backend".into()));
     };
-    if !body.model.is_empty() {
+    if !body.model.is_empty() && local.is_none() {
         command.push("--model".into());
         command.push(body.model.clone());
     }
@@ -884,9 +1031,9 @@ fn launch(
     env.push(("HOME".into(), "/tmp".into()));
     env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
     env.extend(local_env);
-    if !body.model.is_empty() {
-        // Read by Ollama clients. The proxy carries 127.0.0.1:11434 to the
-        // host when the policy has the `ollama` upstream.
+    if !body.model.is_empty() && local.is_none() {
+        // The old `ollama` agent profile appends `--model` and these
+        // variables. A local run sets its own, from the configured server.
         env.push(("OLLAMA_HOST".into(), "http://127.0.0.1:11434".into()));
         env.push(("OLLAMA_MODEL".into(), body.model.clone()));
         env.push((
@@ -1039,7 +1186,11 @@ fn launch(
         ollama: local.is_some(),
         backend: Some(ctx.backend_name.lock().expect("backend").clone()),
         stop_requested: false,
-        warnings,
+        warnings: {
+            let mut all = warnings.clone();
+            all.extend(tool_warnings.iter().cloned());
+            all
+        },
         credential: run_auth.as_ref().and_then(|id| {
             ctx.policy
                 .secret(id)
@@ -1052,8 +1203,11 @@ fn launch(
         .expect("sandboxes")
         .insert(id.clone(), record.clone());
     *ctx.active_sandbox.lock().expect("sandbox") = Some(id.clone());
+    if let Some((_, _, endpoint)) = &local {
+        crate::mlx::note_session(ctx, &id, endpoint.port);
+    }
     audit_session(ctx, &record, "start", start_reason(&record));
-    for warning in &record.warnings {
+    for warning in &warnings {
         audit_guard(
             ctx,
             &record,
@@ -1480,6 +1634,7 @@ pub(crate) fn finish_session(
     if let Some(record) = ctx.sandboxes.lock().expect("sandboxes").get_mut(id) {
         record.guest_ipv6 = guest.ipv6;
     }
+    crate::mlx::session_ended(ctx, id);
     mark_exited(ctx, id, code);
     let _ = backend.remove(container_id);
     let _ = std::fs::remove_dir_all(run_dir);
@@ -1910,6 +2065,7 @@ mod tests {
                 &claude,
                 Some("Fix the tests"),
                 None,
+                None,
                 None
             ),
             "exeat run --project /Users/me/app claude -p 'Fix the tests'"
@@ -1921,6 +2077,7 @@ mod tests {
                 None,
                 &claude,
                 Some("don't break $HOME"),
+                None,
                 None,
                 None
             ),
@@ -1934,6 +2091,7 @@ mod tests {
                 &["exec".to_string()],
                 Some("Summarise README"),
                 None,
+                None,
                 None
             ),
             "exeat run --project /p --model llama3.1 ollama exec 'Summarise README'"
@@ -1946,12 +2104,13 @@ mod tests {
                 &claude,
                 Some("hi"),
                 Some("anthropic"),
+                None,
                 None
             ),
             "exeat run --project /p --auth anthropic claude -p hi"
         );
         assert_eq!(
-            equivalent_command("/p", "claude", None, &claude, None, None, None),
+            equivalent_command("/p", "claude", None, &claude, None, None, None, None),
             "exeat run --project /p claude"
         );
     }

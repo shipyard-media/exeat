@@ -941,15 +941,24 @@ fn local_model_runs_get_their_harness_setup_and_no_credentials() {
     );
     let spec = last_spec();
     assert_eq!(spec.image, "exeat-codex:local");
-    let tail: Vec<&str> = spec
-        .command
-        .iter()
-        .rev()
-        .take(6)
-        .rev()
-        .map(String::as_str)
-        .collect();
-    assert_eq!(tail, ["codex", "--oss", "-m", "llama3.2", "exec", "fix it"]);
+    let joined = spec.command.join(" ");
+    assert!(
+        joined.contains("codex --oss --local-provider ollama -m llama3.2 exec 'fix it'")
+            || spec.command.windows(8).any(|w| {
+                w.iter().map(String::as_str).collect::<Vec<_>>()
+                    == [
+                        "codex",
+                        "--oss",
+                        "--local-provider",
+                        "ollama",
+                        "-m",
+                        "llama3.2",
+                        "exec",
+                        "fix it",
+                    ]
+            }),
+        "{joined}"
+    );
     assert_eq!(
         env_of(&spec, "CODEX_OSS_BASE_URL"),
         Some(format!("http://127.0.0.1:{port}/v1"))
@@ -1084,6 +1093,143 @@ fn local_runs_say_why_they_cannot_start() {
         .as_str()
         .unwrap()
         .contains("nothing answers"));
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn a_local_codex_run_needs_no_api_key() {
+    let port = fake_ollama();
+    let policy = include_str!("../../../policies/codex.yaml").replace(
+        "upstream: ollama\n",
+        &format!("upstream: ollama://127.0.0.1:{port}\n"),
+    );
+    let backend = FakeBackend::new();
+    let harness = exeat_daemon::harness::start_with_backend(&policy, "", backend.clone())
+        .expect("codex.yaml starts with an empty secrets file");
+    let project = temp_project("nokey");
+    let hosted = post(
+        harness.api,
+        "/v1/runs",
+        &serde_json::json!({"project": project, "agent": "codex", "prompt": "hi"}).to_string(),
+    );
+    assert!(hosted.starts_with("HTTP/1.1 400"), "{hosted}");
+    assert!(body(&hosted).contains("OPENAI_API_KEY"), "{hosted}");
+    assert!(body(&hosted).contains("needs no key"), "{hosted}");
+
+    let local = post(
+        harness.api,
+        "/v1/runs",
+        &serde_json::json!({"project": project, "agent": "codex", "ollama_model": "llama3.2", "prompt": "hi"}).to_string(),
+    );
+    assert!(local.starts_with("HTTP/1.1 200"), "{local}");
+    let spec = backend.specs.lock().unwrap().last().cloned().unwrap();
+    assert!(spec
+        .command
+        .windows(2)
+        .any(|w| w == ["--local-provider", "ollama"]));
+    for key in ["OPENAI_API_KEY", "CODEX_API_KEY"] {
+        assert!(
+            spec.env.iter().all(|(name, _)| name != key),
+            "{key} must not be set"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn a_custom_server_is_one_port_and_claude_needs_anthropic() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            let body =
+                r#"{"data":[{"id":"mlx-community/Llama-3.2-3B-Instruct-4bit"},{"id":"mistral"}]}"#;
+            let _ = write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let policy = include_str!("../../../policies/codex.yaml")
+        .replace("upstream: ollama\n", "upstream: ollama\n");
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(&policy, "", backend.clone()).expect("harness");
+    let set = post(
+        harness.api,
+        "/v1/local-server",
+        &serde_json::json!({"url": format!("http://127.0.0.1:{port}")}).to_string(),
+    );
+    assert!(set.starts_with("HTTP/1.1 200"), "{set}");
+    let status = json_body(&set);
+    assert_eq!(status["port"], port);
+    assert_eq!(status["kind"], "openai");
+    assert_eq!(status["claude_supported"], false);
+    assert_eq!(status["codex_provider"], "chat");
+    assert_eq!(status["running"], true);
+
+    let project = temp_project("mlx");
+    let claude = post(
+        harness.api,
+        "/v1/runs",
+        &serde_json::json!({
+            "project": project,
+            "agent": "claude",
+            "local_server": format!("http://127.0.0.1:{port}"),
+            "ollama_model": "mlx-community/Llama-3.2-3B-Instruct-4bit",
+            "prompt": "hi"
+        })
+        .to_string(),
+    );
+    assert!(claude.starts_with("HTTP/1.1 400"), "{claude}");
+    assert!(body(&claude).contains("Anthropic"), "{claude}");
+
+    // Codex's policy has no claude agent, so use the codex agent against the server.
+    let reply = post(
+        harness.api,
+        "/v1/runs",
+        &serde_json::json!({
+            "project": project,
+            "agent": "codex",
+            "local_server": format!("http://127.0.0.1:{port}"),
+            "server_kind": "openai",
+            "ollama_model": "mistral",
+            "prompt": "hi"
+        })
+        .to_string(),
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let spec = backend.specs.lock().unwrap().last().cloned().unwrap();
+    let config = spec
+        .env
+        .iter()
+        .find(|(k, _)| k == "EXEAT_CODEX_CONFIG")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    assert!(config.contains("wire_api = \"chat\""), "{config}");
+    assert!(config.contains(&format!("127.0.0.1:{port}")), "{config}");
+    assert!(spec.env.iter().all(|(name, _)| name != "OPENAI_API_KEY"));
+    let warning = json_body(&reply)["warnings"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        warning
+            .iter()
+            .any(|item| item.as_str().unwrap_or("").contains("tools")),
+        "mistral should warn: {warning:?}"
+    );
+
+    // The proxy allows that port and denies the others. Checked in proxy.rs.
+    let bad = post(
+        harness.api,
+        "/v1/local-server",
+        &serde_json::json!({"url": "http://10.1.2.3:8080"}).to_string(),
+    );
+    assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
     let _ = std::fs::remove_dir_all(&project);
 }
 

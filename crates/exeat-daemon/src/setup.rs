@@ -89,6 +89,10 @@ pub struct SetupReport {
     pub warnings: Vec<String>,
     /// Ollama on this Mac, and which coding agents can run against it.
     pub ollama: OllamaSetup,
+    /// The one local server sandboxes may dial. The default is Ollama.
+    pub local_server: crate::localserver::LocalServerStatus,
+    /// `mlx_lm.server` on the host, if it is installed or running.
+    pub mlx: crate::mlx::MlxStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -488,6 +492,8 @@ pub fn report(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> SetupReport {
             status: crate::ollama::status(&ctx.policy),
             harnesses: harness_statuses(&ctx.policy, backend),
         },
+        local_server: crate::localserver::status(ctx),
+        mlx: crate::mlx::status_of(&ctx.mlx),
     }
 }
 

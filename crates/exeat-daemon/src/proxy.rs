@@ -148,8 +148,9 @@ fn handle_client<S: ProxyConn>(mut stream: S, ctx: Arc<Shared>) -> Result<()> {
 fn handle_connect<S: ProxyConn>(mut stream: S, request: &HttpRequest, ctx: &Shared) -> Result<()> {
     let (host, port) = split_host_port(&request.target, 443)?;
     let empty = Vec::new();
+    let policy = crate::localserver::effective_policy(ctx);
     let decision = decide_network(
-        &ctx.policy,
+        &policy,
         &ctx.session,
         &NetworkRequest {
             destination_host: &host,
@@ -250,8 +251,9 @@ fn dispatch_absolute(ctx: &Shared, request: &HttpRequest) -> Reply {
     };
     let header_name = request.header("host").map(host_header_name);
     let headers = request.lower_headers();
+    let policy = crate::localserver::effective_policy(ctx);
     let decision = decide_network(
-        &ctx.policy,
+        &policy,
         &ctx.session,
         &NetworkRequest {
             destination_host: &host,
@@ -283,8 +285,9 @@ fn dispatch_origin(ctx: &Shared, host: &str, port: u16, request: &HttpRequest) -
     };
     let header_name = request.header("host").map(host_header_name);
     let headers = request.lower_headers();
+    let policy = crate::localserver::effective_policy(ctx);
     let decision = decide_network(
-        &ctx.policy,
+        &policy,
         &ctx.session,
         &NetworkRequest {
             destination_host: host,

@@ -19,6 +19,9 @@ secrets:
     header: authorization
     prefix: "Bearer "
     hosts: ["api.openai.com"]
+    # A local model needs no key, so the daemon starts without this.
+    # A hosted Codex run without it is refused.
+    optional: true
 hosts:
   # Ollama on this Mac, for runs with a local model (`exeat run --ollama
   # <tag>`). The proxy dials only 127.0.0.1:11434; nothing else on the host

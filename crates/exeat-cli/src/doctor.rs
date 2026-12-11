@@ -404,7 +404,7 @@ pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
             status: Status::Warn,
             detail: "secrets.env has no KEY=value line yet".into(),
             fix: Some(
-                "Add ANTHROPIC_API_KEY= (or OPENAI_API_KEY=) for the agent you will run.".into(),
+                "A local model needs no key. Add ANTHROPIC_API_KEY= or OPENAI_API_KEY= only for a hosted agent.".into(),
             ),
         });
     } else {

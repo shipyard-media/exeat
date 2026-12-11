@@ -143,6 +143,7 @@ pub fn assemble(
     )?);
     let ca = CertificateAuthority::generate()?;
     ca.write_files(&state)?;
+    let local_server = crate::localserver::LocalServerState::load(&state);
     let mut upstreams = BTreeMap::new();
     let mut git_root = state.join("git");
     for host in &policy.hosts {
@@ -196,6 +197,8 @@ pub fn assemble(
         dedup: crate::auditlog::Dedup::new(Duration::from_secs(30)),
         stop_signals: Mutex::new(BTreeMap::new()),
         git_guards: Mutex::new(BTreeMap::new()),
+        local_server: Mutex::new(local_server),
+        mlx: crate::mlx::MlxHandle::new(),
     }))
 }
 
