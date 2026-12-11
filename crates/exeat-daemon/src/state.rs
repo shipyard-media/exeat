@@ -58,6 +58,9 @@ pub struct SandboxRecord {
     /// The policy secret id behind `credential`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<String>,
+    /// The agent runs against a local Ollama model (`model` names it).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ollama: bool,
 }
 
 /// What ends the wait for a sandbox: the backend saw it stop, or a human

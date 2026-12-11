@@ -197,11 +197,13 @@ fn valid_env_name(name: &str) -> bool {
 
 /// Non-interactive task arguments for the agents exeat knows: Claude Code
 /// prints one answer with `-p`, Codex CLI (also under `--oss` for Ollama)
-/// runs one task with `exec`. Anything else gets none.
+/// runs one task with `exec`, Grok Build runs one with `-p`. Anything else
+/// gets none.
 pub fn default_prompt_args(program_or_agent: &str) -> Vec<String> {
     match program_or_agent {
         "claude" | "claude-code" => vec!["-p".into()],
         "codex" | "codex-cli" | "ollama" => vec!["exec".into()],
+        "grok" => vec!["-p".into()],
         _ => Vec::new(),
     }
 }

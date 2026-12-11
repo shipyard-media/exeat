@@ -53,6 +53,14 @@ When a project with a `.git` directory is mounted, `.git` is also mounted at `/w
 
 What `exeat run` sends. `agent` names a profile in the loaded policy; without it, `image` and `command` are required. `mounts` is a list of `{source, target, readonly}`. `project` is a host folder mounted writable at `/work`, the sandbox's working directory, in place of the usual `/work` tmpfs. The sandbox also gets `safe.directory=/work` through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n`, and `GIT_CONFIG_VALUE_n` (appended after any existing entries), because Docker shows the mount with the host owner and git, running as uid 65534, would otherwise refuse it as "dubious ownership". Only `/work` is trusted. `model` is appended to the agent command as `--model NAME` and set as `OLLAMA_MODEL`, with `OLLAMA_HOST` and `CODEX_OSS_BASE_URL` pointing at `http://127.0.0.1:11434`. The response is the session record.
 
+`ollama_model` runs the agent against a local Ollama model instead of a hosted one: `{"agent": "codex", "ollama_model": "llama3.2"}` (`exeat run --ollama llama3.2 codex`). The agent is `codex` (the default, Codex's `--oss` provider), `claude` (Claude Code against Ollama's Anthropic-compatible API, https://docs.ollama.com/api/anthropic-compatibility), or `grok` (Grok Build with a custom model); `ollama` is accepted as Codex. The tag must be letters, digits, and `._:/@-`, and when Ollama answers it must be one of its models (`llama3.2` matches `llama3.2:latest`); otherwise `400` names the models there are. Ollama not answering is `503`, and a policy without the `upstream: ollama` host rule is `400`. A local run gets no credential placeholder at all and needs no key or sign-in; `auth` or `model` with it is `400`. Inside the sandbox, every harness reaches Ollama at `http://127.0.0.1:11434` through the proxy, the only host port it can reach:
+
+- Codex: `codex --oss -m <tag>`, with `OLLAMA_HOST` and `CODEX_OSS_BASE_URL` set.
+- Claude Code: `claude --model <tag>`, with `ANTHROPIC_BASE_URL=http://127.0.0.1:11434`, `ANTHROPIC_AUTH_TOKEN=ollama` (required by Claude Code, ignored by Ollama), and an empty `ANTHROPIC_API_KEY`.
+- Grok Build: `grok --no-auto-update -m ollama-<tag>`, with `GROK_HOME=/tmp/.grok` and a `config.toml` there that defines the model on Ollama's OpenAI-compatible API (`base_url = "http://127.0.0.1:11434/v1"`, `api_backend = "chat_completions"`, `context_window = 32768`).
+
+The session records `model` and `"ollama": true`, and its start line reads `started codex with llama3.2 (local) in app`. exeat never pulls a model; that is `ollama pull <tag>` on the Mac.
+
 `auth` picks one of the agent's credentials by secret id (`"auth": "anthropic"`, or `exeat run --auth anthropic claude`). An agent profile can list alternatives in `auth`, most preferred first; Claude's are `claude-subscription` (your Claude sign-in) and `anthropic` (an API key). A run gets the placeholder of exactly one: the one asked for, else the first the host has. The others get no placeholder at all, because Claude Code prefers `ANTHROPIC_API_KEY` over `CLAUDE_CODE_OAUTH_TOKEN`. Asking for one the agent does not list, or the host does not have, is `400`; `auth` without an agent is `400`.
 
 `prompt` is a task for the agent. The sandbox has no terminal, so an interactive agent needs one: Claude Code without a task exits at once ("Input must be provided … when using --print"). The task is appended to the agent command after the profile's `prompt_args`, as a single argument, never through a shell: `claude -p "Fix the failing tests"`, `codex exec "…"`, `codex --oss exec "…" --model llama3.1`. A profile without `prompt_args` gets `["-p"]` when its program is `claude`, `["exec"]` when it is `codex`, and none otherwise. Without an agent, the task is appended to `command`. A task is at most 8 KiB, has no NUL, does not start with `-`, and may not contain one of the real keys; any of those is `400`. From a terminal, the same run is `exeat run --project DIR claude -p 'task'`; `exeat run` passes arguments after the agent through.
@@ -127,6 +135,26 @@ Counts read from the audit log (and its rotated `.1` file) at or after `since`: 
 - `by_session` is keyed by sandbox id. Lines without a sandbox count only in `totals`.
 
 A bad `since` is `400`.
+
+## `GET /v1/ollama`
+
+Ollama on this Mac. Never fails: what could not be learned is in `error`.
+
+```json
+{
+  "installed": true,
+  "install_path": "/opt/homebrew/bin/ollama",
+  "running": true,
+  "version": "0.14.2",
+  "models": [
+    { "name": "llama3.2:latest", "size": 2019393189, "parameter_size": "3.2B", "family": "llama" }
+  ],
+  "endpoint": "http://127.0.0.1:11434",
+  "policy_allows": true
+}
+```
+
+`installed` is an `ollama` binary on the daemon's PATH, in `/usr/local/bin` or `/opt/homebrew/bin`, or `/Applications/Ollama.app` (or a server answering). `running` is `GET /api/version` answering on the policy's Ollama port within 1.5 s; `models` is `GET /api/tags`. `policy_allows` says whether the loaded policy routes sandboxes to Ollama. `/v1/setup` carries the same object as `ollama`, plus `harnesses`: for `codex`, `claude`, and `grok`, the image a local run would use and `image_present` (null when there is no engine to ask).
 
 ## `GET /v1/setup`
 

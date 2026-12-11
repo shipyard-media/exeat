@@ -137,6 +137,11 @@ fn route(
         }
         ("GET", "/v1/stats", Surface::Host) => crate::stats::stats_response(ctx, request),
         ("GET", "/v1/setup", Surface::Host) => crate::setup::setup_response(ctx, backend),
+        ("GET", "/v1/ollama", Surface::Host) => json_response(
+            200,
+            &serde_json::to_string(&crate::ollama::status(&ctx.policy))
+                .unwrap_or_else(|_| "{}".into()),
+        ),
         ("GET", path, Surface::Host) if path.starts_with("/v1/sessions/") => {
             session_status(ctx, path)
         }
@@ -372,6 +377,10 @@ struct SessionBody {
     /// first one the host has (`exeat run --auth anthropic claude`).
     #[serde(default)]
     auth: String,
+    /// An Ollama model tag: run the agent (`codex`, `claude`, `grok`;
+    /// Codex when none) against the local model, with no credential.
+    #[serde(default)]
+    ollama_model: String,
 }
 
 /// Where the project folder appears inside the sandbox. It is also the
@@ -490,8 +499,13 @@ pub fn equivalent_command(
     prompt_args: &[String],
     prompt: Option<&str>,
     auth: Option<&str>,
+    ollama: Option<&str>,
 ) -> String {
     let mut parts = vec![NAME.to_string(), "run".into()];
+    if let Some(tag) = ollama.filter(|t| !t.is_empty()) {
+        parts.push("--ollama".into());
+        parts.push(shell_quote(tag));
+    }
     if !project.is_empty() {
         parts.push("--project".into());
         parts.push(shell_quote(project));
@@ -533,6 +547,8 @@ struct RunBody {
     prompt: String,
     #[serde(default)]
     auth: String,
+    #[serde(default)]
+    ollama_model: String,
 }
 
 /// `POST /v1/runs`: what the Mac app's Start button sends. Same launch path
@@ -546,23 +562,35 @@ fn start_run(
         Ok(body) => body,
         Err(err) => return json_response(400, &json!({"error": err.to_string()}).to_string()),
     };
-    if body.agent.is_empty() {
+    if body.agent.is_empty() && body.ollama_model.is_empty() {
         return json_response(400, &json!({"error":"choose an agent"}).to_string());
     }
+    let agent_name = if body.agent.is_empty() {
+        "codex".to_string()
+    } else {
+        body.agent.clone()
+    };
     if body.project.is_empty() {
         return json_response(400, &json!({"error":"choose a project folder"}).to_string());
     }
-    let prompt_args = prompt_args_for(ctx, &body.agent);
+    let prompt_args = if body.ollama_model.is_empty() {
+        prompt_args_for(ctx, &agent_name)
+    } else {
+        crate::ollama::harness(&agent_name)
+            .map(|h| prompt_args_for(ctx, h.name))
+            .unwrap_or_default()
+    };
     // The command echoes the task, and a task refused for holding a real
     // key must not hand the key back in the error.
     let command = exeat_core::redact(
         &equivalent_command(
             &body.project,
-            &body.agent,
+            &agent_name,
             (!body.model.is_empty()).then_some(body.model.as_str()),
             &prompt_args,
             Some(body.prompt.as_str()),
             (!body.auth.is_empty()).then_some(body.auth.as_str()),
+            (!body.ollama_model.is_empty()).then_some(body.ollama_model.as_str()),
         ),
         &ctx.secrets.needles(),
     );
@@ -570,7 +598,8 @@ fn start_run(
     // terminal and nothing to do; Claude Code exits at once.
     let needs_task = body.prompt.trim().is_empty() && !prompt_args.is_empty();
     let session = SessionBody {
-        agent: body.agent,
+        agent: agent_name,
+        ollama_model: body.ollama_model,
         project: body.project,
         model: body.model,
         prompt: body.prompt,
@@ -703,11 +732,68 @@ fn launch(
     if !body.prompt.is_empty() {
         validate_prompt(&prompt, &ctx.secrets.needles()).map_err(|err| (400, err))?;
     }
+    // A run against a local Ollama model: no credential at all.
+    let mut local_env: Vec<(String, String)> = Vec::new();
+    let local = if body.ollama_model.trim().is_empty() {
+        None
+    } else {
+        let tag = body.ollama_model.trim().to_string();
+        validate_model(&tag).map_err(|err| (400, err))?;
+        if !body.auth.is_empty() || !body.model.is_empty() {
+            return Err((
+                400,
+                "a local model needs no credential; leave out auth and model".into(),
+            ));
+        }
+        let name = if body.agent.is_empty() {
+            "codex"
+        } else {
+            body.agent.as_str()
+        };
+        let Some(harness) = crate::ollama::harness(name) else {
+            return Err((
+                400,
+                format!("local models run with codex, claude, or grok, not '{name}'"),
+            ));
+        };
+        let Some(port) = crate::ollama::policy_port(&ctx.policy) else {
+            return Err((
+                400,
+                "this daemon's policy does not let sandboxes reach Ollama; add the `upstream: ollama` host rule (policies/ollama.yaml has it)".into(),
+            ));
+        };
+        let models = crate::ollama::get(port, "/api/tags")
+            .and_then(|body| crate::ollama::parse_tags(&body))
+            .map_err(|err| {
+                (
+                    503,
+                    format!("Ollama is not answering on 127.0.0.1:{port} ({err}). Start it with `open -a Ollama` or `ollama serve`."),
+                )
+            })?;
+        if !crate::ollama::has_model(&models, &tag) {
+            let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).take(12).collect();
+            let have = if names.is_empty() {
+                "none yet; `ollama pull llama3.2` gets a small one".to_string()
+            } else {
+                names.join(", ")
+            };
+            return Err((
+                400,
+                format!("Ollama has no model '{tag}'. Models on this Mac: {have}"),
+            ));
+        }
+        Some((harness, tag, port))
+    };
     // Which credential this run gets. An agent with `auth` alternatives
     // gets exactly one; a run without an agent gets each agent's default.
     let mut selected_auth: BTreeSet<String> = BTreeSet::new();
     let mut run_auth: Option<String> = None;
-    let (image, mut command) = if !body.agent.is_empty() {
+    let (image, mut command) = if let Some((harness, tag, port)) = &local {
+        let plan =
+            crate::ollama::plan_local_run(&ctx.policy, harness, tag, *port, &body.command, &prompt);
+        local_env = plan.env;
+        (plan.image, plan.command)
+    } else if !body.agent.is_empty() {
         let Some(agent) = ctx.policy.agent(&body.agent) else {
             return Err((404, unknown_agent(ctx, &body.agent)));
         };
@@ -768,7 +854,8 @@ fn launch(
         .policy
         .secrets
         .iter()
-        .filter(|secret| !ctx.secrets.has(&secret.id))
+        // A local-model run gets no credential placeholder at all.
+        .filter(|secret| local.is_some() || !ctx.secrets.has(&secret.id))
         .map(|secret| secret.id.clone())
         .collect();
     for agent in ctx.policy.agents.values() {
@@ -796,6 +883,7 @@ fn launch(
     let mut env: Vec<(String, String)> = guest.into_iter().collect();
     env.push(("HOME".into(), "/tmp".into()));
     env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+    env.extend(local_env);
     if !body.model.is_empty() {
         // Read by Ollama clients. The proxy carries 127.0.0.1:11434 to the
         // host when the policy has the `ollama` upstream.
@@ -936,15 +1024,19 @@ fn launch(
         status: "running".into(),
         exit_code: None,
         log_path: log_path.display().to_string(),
-        agent: if body.agent.is_empty() {
-            None
-        } else {
-            Some(body.agent.clone())
+        agent: match &local {
+            Some((harness, _, _)) => Some(harness.name.to_string()),
+            None if body.agent.is_empty() => None,
+            None => Some(body.agent.clone()),
         },
         guest_ipv6: None,
         started: Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         project: project.as_ref().map(|path| path.display().to_string()),
-        model: (!body.model.is_empty()).then(|| body.model.clone()),
+        model: match &local {
+            Some((_, tag, _)) => Some(tag.clone()),
+            None => (!body.model.is_empty()).then(|| body.model.clone()),
+        },
+        ollama: local.is_some(),
         backend: Some(ctx.backend_name.lock().expect("backend").clone()),
         stop_requested: false,
         warnings,
@@ -1035,9 +1127,15 @@ fn folder_name(record: &SandboxRecord) -> Option<String> {
 }
 
 fn start_reason(record: &SandboxRecord) -> String {
+    let mut what = subject(record);
+    if record.ollama {
+        if let Some(model) = &record.model {
+            what = format!("{what} with {model} (local)");
+        }
+    }
     match folder_name(record) {
-        Some(folder) => format!("started {} in {folder}", subject(record)),
-        None => format!("started {}", subject(record)),
+        Some(folder) => format!("started {what} in {folder}"),
+        None => format!("started {what}"),
     }
 }
 
@@ -1601,6 +1699,7 @@ mod tests {
                 warnings: Vec::new(),
                 credential: None,
                 auth: None,
+                ollama: false,
             },
         );
         let started = std::time::Instant::now();
@@ -1718,6 +1817,7 @@ mod tests {
                 warnings: Vec::new(),
                 credential: None,
                 auth: None,
+                ollama: false,
             },
         );
         let events = session_channel(&ctx, "sbx_s");
@@ -1809,6 +1909,7 @@ mod tests {
                 None,
                 &claude,
                 Some("Fix the tests"),
+                None,
                 None
             ),
             "exeat run --project /Users/me/app claude -p 'Fix the tests'"
@@ -1820,6 +1921,7 @@ mod tests {
                 None,
                 &claude,
                 Some("don't break $HOME"),
+                None,
                 None
             ),
             "exeat run --project /p claude -p 'don'\\''t break $HOME'"
@@ -1831,16 +1933,25 @@ mod tests {
                 Some("llama3.1"),
                 &["exec".to_string()],
                 Some("Summarise README"),
+                None,
                 None
             ),
             "exeat run --project /p --model llama3.1 ollama exec 'Summarise README'"
         );
         assert_eq!(
-            equivalent_command("/p", "claude", None, &claude, Some("hi"), Some("anthropic")),
+            equivalent_command(
+                "/p",
+                "claude",
+                None,
+                &claude,
+                Some("hi"),
+                Some("anthropic"),
+                None
+            ),
             "exeat run --project /p --auth anthropic claude -p hi"
         );
         assert_eq!(
-            equivalent_command("/p", "claude", None, &claude, None, None),
+            equivalent_command("/p", "claude", None, &claude, None, None, None),
             "exeat run --project /p claude"
         );
     }

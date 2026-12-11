@@ -857,3 +857,232 @@ fn claude_gets_the_subscription_or_the_key_never_both() {
         .clone();
     assert_eq!(claude["auth"], "none");
 }
+
+const OLLAMA_TAGS: &str = r#"{"models":[{"name":"llama3.2:latest","size":2019393189,"details":{"family":"llama","parameter_size":"3.2B"}},{"name":"qwen3-coder:30b","size":18556701140,"details":{"family":"qwen3moe","parameter_size":"30.5B"}}]}"#;
+
+/// Answers /api/version and /api/tags like a local Ollama.
+fn fake_ollama() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 2048];
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                }
+            }
+            let request = String::from_utf8_lossy(&seen).to_string();
+            let body = if request.starts_with("GET /api/version") {
+                r#"{"version":"0.14.2"}"#
+            } else {
+                OLLAMA_TAGS
+            };
+            let _ = write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    port
+}
+
+#[test]
+fn local_model_runs_get_their_harness_setup_and_no_credentials() {
+    let port = fake_ollama();
+    // Claude's policy, with the Ollama route on the fake's port.
+    let policy = include_str!("../../../policies/claude.yaml").replace(
+        "upstream: ollama\n",
+        &format!("upstream: ollama://127.0.0.1:{port}\n"),
+    );
+    assert!(
+        policy.contains(&format!("ollama://127.0.0.1:{port}")),
+        "claude.yaml has the Ollama route"
+    );
+    let secrets = "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-fake-real-token-for-tests\nANTHROPIC_API_KEY=sk-ant-api03-fake-real-key-for-tests\n";
+    let backend = FakeBackend::new();
+    let harness = exeat_daemon::harness::start_with_backend(&policy, secrets, backend.clone())
+        .expect("harness");
+    let project = temp_project("local");
+
+    let start = |agent: &str, tag: &str| {
+        let mut body =
+            serde_json::json!({"project": project, "ollama_model": tag, "prompt": "fix it"});
+        if !agent.is_empty() {
+            body["agent"] = serde_json::json!(agent);
+        }
+        post(harness.api, "/v1/runs", &body.to_string())
+    };
+    let last_spec = || backend.specs.lock().unwrap().last().cloned().unwrap();
+    let env_of = |spec: &exeat_daemon::backend::SandboxSpec, key: &str| {
+        spec.env
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    };
+
+    // Codex is the default harness.
+    let reply = start("", "llama3.2");
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let run = json_body(&reply);
+    assert_eq!(run["agent"], "codex");
+    assert_eq!(run["model"], "llama3.2");
+    assert_eq!(run["ollama"], true);
+    assert!(run.get("credential").is_none());
+    assert_eq!(
+        run["command"],
+        format!(
+            "exeat run --ollama llama3.2 --project {} codex exec 'fix it'",
+            project.display()
+        )
+    );
+    let spec = last_spec();
+    assert_eq!(spec.image, "exeat-codex:local");
+    let tail: Vec<&str> = spec
+        .command
+        .iter()
+        .rev()
+        .take(6)
+        .rev()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(tail, ["codex", "--oss", "-m", "llama3.2", "exec", "fix it"]);
+    assert_eq!(
+        env_of(&spec, "CODEX_OSS_BASE_URL"),
+        Some(format!("http://127.0.0.1:{port}/v1"))
+    );
+    for key in ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"] {
+        assert!(
+            env_of(&spec, key).is_none(),
+            "{key} must not reach a local run"
+        );
+    }
+    assert!(!format!("{:?}", spec.env).contains("fake-real"));
+
+    // Claude Code against Ollama's Anthropic API: no credential, empty key.
+    let reply = start("claude", "qwen3-coder:30b");
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let spec = last_spec();
+    assert_eq!(
+        env_of(&spec, "ANTHROPIC_BASE_URL"),
+        Some(format!("http://127.0.0.1:{port}"))
+    );
+    assert_eq!(
+        env_of(&spec, "ANTHROPIC_AUTH_TOKEN").as_deref(),
+        Some("ollama")
+    );
+    assert_eq!(env_of(&spec, "ANTHROPIC_API_KEY").as_deref(), Some(""));
+    assert!(env_of(&spec, "CLAUDE_CODE_OAUTH_TOKEN").is_none());
+    assert!(spec
+        .command
+        .windows(2)
+        .any(|w| w == ["--model", "qwen3-coder:30b"]));
+
+    // Grok Build with a generated config.
+    let reply = start("grok", "llama3.2:latest");
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let spec = last_spec();
+    assert_eq!(spec.image, "exeat-grok:local");
+    assert_eq!(env_of(&spec, "GROK_HOME").as_deref(), Some("/tmp/.grok"));
+    assert!(env_of(&spec, "EXEAT_GROK_CONFIG")
+        .unwrap()
+        .contains(&format!("http://127.0.0.1:{port}/v1")));
+    assert!(spec
+        .command
+        .windows(2)
+        .any(|w| w == ["-m", "ollama-llama3-2-latest"]));
+
+    // The old `ollama` agent name is Codex --oss.
+    let reply = start("ollama", "llama3.2");
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert_eq!(json_body(&reply)["agent"], "codex");
+
+    // A tag Ollama does not have, a bad tag, a harness that cannot, a credential.
+    let reply = start("codex", "mistral");
+    assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+    assert!(
+        body(&reply).contains("llama3.2:latest"),
+        "names what is there: {reply}"
+    );
+    assert!(start("codex", "--rm").starts_with("HTTP/1.1 400"));
+    assert!(start("codex", "a b").starts_with("HTTP/1.1 400"));
+    assert!(start("aider", "llama3.2").starts_with("HTTP/1.1 400"));
+    let forced = post(
+        harness.api,
+        "/v1/runs",
+        &serde_json::json!({"project": project, "agent": "claude", "ollama_model": "llama3.2", "auth": "anthropic", "prompt": "x"}).to_string(),
+    );
+    assert!(forced.starts_with("HTTP/1.1 400"), "{forced}");
+
+    // The feed's start line and the endpoints.
+    let decisions = body(&get(harness.api, "/v1/decisions?limit=50")).to_string();
+    assert!(
+        decisions.contains("started codex with llama3.2 (local) in"),
+        "{decisions}"
+    );
+    let ollama = json_body(&get(harness.api, "/v1/ollama"));
+    assert_eq!(ollama["running"], true);
+    assert_eq!(ollama["version"], "0.14.2");
+    assert_eq!(ollama["models"][0]["name"], "llama3.2:latest");
+    assert_eq!(ollama["models"][0]["parameter_size"], "3.2B");
+    assert_eq!(ollama["policy_allows"], true);
+    let setup = json_body(&get(harness.api, "/v1/setup"));
+    assert_eq!(setup["ollama"]["running"], true);
+    let harnesses: Vec<&str> = setup["ollama"]["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(harnesses, ["codex", "claude", "grok"]);
+    assert!(!setup.to_string().contains("fake-real"));
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn local_runs_say_why_they_cannot_start() {
+    // A policy without the Ollama route.
+    let backend = FakeBackend::new();
+    let harness = exeat_daemon::harness::start_with_backend(RUN_POLICY, RUN_SECRETS, backend)
+        .expect("harness");
+    let project = temp_project("noroute");
+    let reply = post(
+        harness.api,
+        "/v1/runs",
+        &serde_json::json!({"project": project, "ollama_model": "llama3.2", "prompt": "x"})
+            .to_string(),
+    );
+    assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+    assert!(body(&reply).contains("upstream: ollama"), "{reply}");
+    let ollama = json_body(&get(harness.api, "/v1/ollama"));
+    assert_eq!(ollama["policy_allows"], false);
+
+    // The route is there but nothing answers.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = closed.local_addr().unwrap().port();
+    drop(closed);
+    let policy = format!(
+        "{RUN_POLICY}hosts:\n  - host: 127.0.0.1\n    action: allow\n    upstream: ollama://127.0.0.1:{dead}\n"
+    );
+    let harness =
+        exeat_daemon::harness::start_with_backend(&policy, RUN_SECRETS, FakeBackend::new())
+            .expect("harness");
+    let reply = post(
+        harness.api,
+        "/v1/runs",
+        &serde_json::json!({"project": project, "ollama_model": "llama3.2", "prompt": "x"})
+            .to_string(),
+    );
+    assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+    assert!(body(&reply).contains("ollama serve"), "{reply}");
+    let ollama = json_body(&get(harness.api, "/v1/ollama"));
+    assert_eq!(ollama["running"], false);
+    assert!(ollama["error"]
+        .as_str()
+        .unwrap()
+        .contains("nothing answers"));
+    let _ = std::fs::remove_dir_all(&project);
+}

@@ -40,6 +40,13 @@ secrets:
     hosts: ["api.anthropic.com"]
     optional: true
 hosts:
+  # Ollama on this Mac, for runs with a local model (`exeat run --ollama
+  # <tag>`). The proxy dials only 127.0.0.1:11434; nothing else on the host
+  # is reachable. No credential is involved.
+  - host: 127.0.0.1
+    action: allow
+    upstream: ollama
+    description: Ollama on the host. Only port 11434 is dialed.
   # Only api.anthropic.com gets a credential. The token refresh host
   # (platform.claude.com) and claude.ai are not listed, so they stay denied;
   # a token from `claude setup-token` lasts a year and is not refreshed.

@@ -87,6 +87,27 @@ pub struct SetupReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
     pub warnings: Vec<String>,
+    /// Ollama on this Mac, and which coding agents can run against it.
+    pub ollama: OllamaSetup,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OllamaSetup {
+    #[serde(flatten)]
+    pub status: crate::ollama::OllamaStatus,
+    pub harnesses: Vec<HarnessStatus>,
+}
+
+/// A coding agent that can run against a local model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HarnessStatus {
+    /// `codex`, `claude`, `grok`.
+    pub name: String,
+    pub title: String,
+    pub image: String,
+    /// The image is built for the running engine. Null when it could not
+    /// be checked (no engine).
+    pub image_present: Option<bool>,
 }
 
 pub const FIREWALL_FIX: &str = "sudo exeat setup-firewall";
@@ -290,7 +311,7 @@ pub fn agent_statuses(
     state_dir: &Path,
     has: &dyn Fn(&str) -> bool,
 ) -> Vec<AgentStatus> {
-    let mut names: Vec<String> = ["claude", "codex", "ollama"]
+    let mut names: Vec<String> = ["claude", "codex", "grok", "ollama"]
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -399,6 +420,42 @@ fn backend_status(name: &str, backend: Option<&Arc<dyn Backend>>) -> BackendStat
     }
 }
 
+/// The image each local harness would use (the policy's profile, else the
+/// built-in one) and whether the engine has it.
+pub fn harness_statuses(
+    policy: &exeat_core::Policy,
+    backend: Option<&Arc<dyn Backend>>,
+) -> Vec<HarnessStatus> {
+    crate::ollama::HARNESSES
+        .iter()
+        .map(|harness| {
+            let image = policy
+                .agent(harness.name)
+                .map(|profile| profile.image.clone())
+                .filter(|image| !image.is_empty())
+                .unwrap_or_else(|| harness.image.to_string());
+            let image_present = backend.map(|backend| image_present(backend.as_ref(), &image));
+            HarnessStatus {
+                name: harness.name.into(),
+                title: harness.title.into(),
+                image,
+                image_present,
+            }
+        })
+        .collect()
+}
+
+fn image_present(backend: &dyn Backend, image: &str) -> bool {
+    let mut command = if backend.name() == "container" {
+        Command::new(crate::backend::apple::container_bin())
+    } else {
+        Command::new(backend.name())
+    };
+    command.args(["image", "inspect", image]);
+    command.env("PATH", std::env::var("PATH").unwrap_or_default());
+    quick_ok(command, Duration::from_secs(3))
+}
+
 pub fn report(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> SetupReport {
     let name = ctx.backend_name.lock().expect("backend").clone();
     let backend_status = backend_status(&name, backend);
@@ -427,6 +484,10 @@ pub fn report(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> SetupReport {
         agents,
         policy: ctx.policy.source.clone(),
         warnings: ctx.warnings.lock().expect("warnings").clone(),
+        ollama: OllamaSetup {
+            status: crate::ollama::status(&ctx.policy),
+            harnesses: harness_statuses(&ctx.policy, backend),
+        },
     }
 }
 

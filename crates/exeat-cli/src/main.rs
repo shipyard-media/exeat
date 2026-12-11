@@ -93,6 +93,7 @@ fn print_usage() {
   {NAME} run codex
   {NAME} run --project ~/code/app claude
   {NAME} run --project ~/code/app --model llama3.1 ollama
+  {NAME} run --ollama llama3.2 --project . codex exec 'task'   (a local model; also claude or grok)
   {NAME} run --auth anthropic claude -p 'task'    (use the API key, not your sign-in)
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
   {NAME} login claude [--stdin]
@@ -574,6 +575,7 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<i32> {
     let mut project = None;
     let mut model = None;
     let mut auth: Option<String> = None;
+    let mut ollama: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -588,6 +590,14 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<i32> {
                 let path =
                     fs::canonicalize(value).with_context(|| format!("project folder {value}"))?;
                 project = Some(path.display().to_string());
+                index += 2;
+            }
+            "--ollama" => {
+                ollama = Some(
+                    args.get(index + 1)
+                        .ok_or_else(|| anyhow!("--ollama needs a model tag, such as llama3.2"))?
+                        .clone(),
+                );
                 index += 2;
             }
             "--auth" => {
@@ -636,6 +646,12 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<i32> {
             "readonly": mode != "rw",
         }));
     }
+    // A local model with no agent named runs Codex (`codex --oss`).
+    let agent = if ollama.is_some() && agent.is_none() {
+        Some("codex".to_string())
+    } else {
+        agent
+    };
     let agent_name = agent.clone();
     let mut body = if let Some(agent) = agent {
         serde_json::json!({"agent": agent, "command": command, "mounts": mount_json})
@@ -654,6 +670,9 @@ fn cmd_run(state: PathBuf, args: &[String]) -> Result<i32> {
     }
     if let Some(auth) = auth {
         body["auth"] = serde_json::json!(auth);
+    }
+    if let Some(tag) = ollama {
+        body["ollama_model"] = serde_json::json!(tag);
     }
     let value = api(&state, "POST", "/v1/sessions", Some(&body.to_string())).map_err(|err| {
         let backend = api(&state, "GET", "/v1/health", None)

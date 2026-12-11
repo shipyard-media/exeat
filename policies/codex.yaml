@@ -20,6 +20,13 @@ secrets:
     prefix: "Bearer "
     hosts: ["api.openai.com"]
 hosts:
+  # Ollama on this Mac, for runs with a local model (`exeat run --ollama
+  # <tag>`). The proxy dials only 127.0.0.1:11434; nothing else on the host
+  # is reachable. No credential is involved.
+  - host: 127.0.0.1
+    action: allow
+    upstream: ollama
+    description: Ollama on the host. Only port 11434 is dialed.
   - host: api.openai.com
     action: allow
     secret: openai

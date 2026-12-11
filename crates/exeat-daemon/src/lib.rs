@@ -28,6 +28,7 @@ pub mod httpx;
 pub mod logtail;
 pub mod mock;
 pub mod netmode;
+pub mod ollama;
 pub mod pf;
 pub mod proxy;
 pub mod pushinfo;
