@@ -647,6 +647,7 @@ fn print_mlx(text: &str) {
     }
     let installed = value.get("installed").and_then(|item| item.as_bool()) == Some(true);
     let running = value.get("running").and_then(|item| item.as_bool()) == Some(true);
+    let ready = value.get("ready").and_then(|item| item.as_bool()) == Some(true);
     if !installed {
         if let Some(hint) = value.get("install_hint").and_then(|item| item.as_str()) {
             eprintln!("{NAME}: {hint}");
@@ -666,9 +667,13 @@ fn print_mlx(text: &str) {
             .get("port")
             .and_then(|item| item.as_u64())
             .unwrap_or(0);
-        outln!("{NAME}: MLX server running, {model} on 127.0.0.1:{port} ({invoke})");
-        if let Some(progress) = value.get("progress").and_then(|item| item.as_str()) {
-            outln!("{NAME}: {progress}");
+        if ready {
+            outln!("{NAME}: MLX server ready, {model} on 127.0.0.1:{port}");
+        } else {
+            outln!("{NAME}: MLX server starting, {model} on 127.0.0.1:{port} ({invoke})");
+            if let Some(progress) = value.get("progress").and_then(|item| item.as_str()) {
+                outln!("{NAME}: {progress}");
+            }
         }
     } else {
         outln!("{NAME}: mlx-lm is installed ({invoke}) and no server is running");

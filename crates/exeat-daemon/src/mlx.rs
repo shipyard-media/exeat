@@ -8,7 +8,8 @@ use crate::httpx::{json_response, HttpRequest};
 use crate::localserver::{self, LocalEndpoint, ServerKind};
 use crate::state::Shared;
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -193,7 +194,11 @@ impl MlxInner {
             return false;
         };
         match child.try_wait() {
-            Ok(Some(_)) => {
+            Ok(Some(status)) => {
+                // 141 is SIGPIPE (128 + 13). The log file is what keeps the
+                // server from dying that way; if it still happens, the daemon
+                // just reports the server stopped.
+                let _sigpipe = status.code() == Some(141);
                 self.child = None;
                 self.owner = None;
                 false
@@ -236,6 +241,8 @@ pub struct MlxStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<String>,
     pub log_tail: Vec<String>,
+    /// `/v1/models` answered, so the server is past the download.
+    pub ready: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub install_hint: Option<String>,
     pub curated: &'static [CuratedModel],
@@ -270,23 +277,36 @@ fn python_imports_mlx() -> bool {
 }
 
 pub fn status_of(handle: &MlxHandle) -> MlxStatus {
-    let mut inner = handle.inner.lock().expect("mlx");
-    let invoke = discover(&mut inner);
-    let running = inner.running();
+    let (invoke, running, port, model, progress, log, keep) = {
+        let mut inner = handle.inner.lock().expect("mlx");
+        let invoke = discover(&mut inner);
+        let running = inner.running();
+        (
+            invoke,
+            running,
+            inner.port,
+            inner.model.clone(),
+            inner.progress.clone(),
+            inner.log.clone(),
+            inner.keep,
+        )
+    };
+    // Do not hold the lock across the probe. A download line is not readiness.
+    let ready = running
+        && port
+            .is_some_and(|port| crate::localserver::http(port, "GET", "/v1/models", None).is_ok());
     MlxStatus {
         installed: invoke.is_some(),
         running,
         invoke: invoke.as_ref().map(MlxInvoke::display),
-        port: inner.port.filter(|_| running),
-        model: inner
-            .model
-            .clone()
-            .filter(|_| running || inner.progress.is_some()),
-        progress: inner.progress.clone(),
-        log_tail: inner.log.clone(),
+        port: port.filter(|_| running),
+        model: model.filter(|_| running || progress.is_some()),
+        progress,
+        log_tail: log,
+        ready,
         install_hint: invoke.is_none().then(|| INSTALL_HINT.to_string()),
         curated: CURATED,
-        keep: inner.keep,
+        keep,
     }
 }
 
@@ -309,12 +329,57 @@ fn note_line(inner: &mut MlxInner, raw: &str) {
     }
 }
 
-fn read_output(handle: Arc<Mutex<MlxInner>>, stream: impl std::io::Read + Send + 'static) {
+/// stdout and stderr go to a file, not a pipe. A pipe reader that stops
+/// (invalid UTF-8, a dropped tail, a full buffer) closes the write end and
+/// mlx-lm's keepalive thread dies with BrokenPipeError. A file never does.
+pub(crate) fn spawn_logged(mut command: Command, log_path: &Path) -> Result<Child, String> {
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    File::create(log_path).map_err(|err| format!("create {}: {err}", log_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(log_path, std::fs::Permissions::from_mode(0o600));
+    }
+    let out = OpenOptions::new()
+        .append(true)
+        .open(log_path)
+        .map_err(|err| err.to_string())?;
+    let err = out.try_clone().map_err(|err| err.to_string())?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::from(err));
+    command.spawn().map_err(|err| err.to_string())
+}
+
+/// Keep reading the log for as long as the child is ours. A read error does
+/// not stop the loop, and stopping the loop does not close the child's output.
+fn follow_log(path: PathBuf, handle: Arc<Mutex<MlxInner>>) {
     std::thread::spawn(move || {
-        let reader = BufReader::new(stream);
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            note_line(&mut handle.lock().expect("mlx"), &line);
+        let mut offset = 0u64;
+        loop {
+            if let Ok(mut file) = File::open(&path) {
+                if file.seek(SeekFrom::Start(offset)).is_ok() {
+                    let mut buf = Vec::new();
+                    // Lossy: a progress bar is not a reason to drop the reader.
+                    if file.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                        offset += buf.len() as u64;
+                        let text = String::from_utf8_lossy(&buf);
+                        for line in text.split(['\n', '\r']) {
+                            if !line.is_empty() {
+                                note_line(&mut handle.lock().expect("mlx"), line);
+                            }
+                        }
+                    }
+                }
+            }
+            let alive = handle.lock().expect("mlx").child.is_some();
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
         }
     });
 }
@@ -353,11 +418,7 @@ pub fn start(
         .ok_or_else(|| (400, INSTALL_HINT.to_string()))?;
     let argv = build_argv(&invoke, model, port);
     let mut command = Command::new(&argv[0]);
-    command
-        .args(&argv[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(&argv[1..]);
     // Its own process group, so stop can signal the server and anything it
     // spawned, and so it is never a child of a sandbox.
     #[cfg(unix)]
@@ -365,11 +426,9 @@ pub fn start(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command
-        .spawn()
+    let log_path = ctx.state_dir.join("mlx-server.log");
+    let child = spawn_logged(command, &log_path)
         .map_err(|err| (500, format!("could not start {}: {err}", invoke.display())))?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
     {
         let mut inner = handle.inner.lock().expect("mlx");
         inner.child = Some(child);
@@ -380,12 +439,7 @@ pub fn start(
         inner.owner = None;
         inner.keep = keep;
     }
-    if let Some(stdout) = stdout {
-        read_output(Arc::clone(&handle.inner), stdout);
-    }
-    if let Some(stderr) = stderr {
-        read_output(Arc::clone(&handle.inner), stderr);
-    }
+    follow_log(log_path, Arc::clone(&handle.inner));
     // The proxy may dial this one port and no other host port.
     let endpoint = LocalEndpoint::new(port, ServerKind::Openai);
     if crate::ollama::policy_port(&ctx.policy).is_some() {
@@ -623,5 +677,38 @@ mod tests {
         );
         assert_eq!(inner.log.len(), 3);
         assert!(inner.log[0].contains("Listening"));
+    }
+
+    #[test]
+    fn the_server_keeps_running_after_it_writes_output() {
+        let dir = std::env::temp_dir().join(format!("exeat-mlx-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("server.log");
+        let mut command = Command::new("sh");
+        // A second write after the first would SIGPIPE if stdout were a pipe
+        // whose reader had stopped. The process then sleeps, still alive.
+        command.args([
+            "-c",
+            "echo line-one; echo line-two; sleep 3; echo line-three",
+        ]);
+        let mut child = spawn_logged(command, &log).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw = String::new();
+        while std::time::Instant::now() < deadline {
+            saw = std::fs::read_to_string(&log).unwrap_or_default();
+            if saw.contains("line-two") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw.contains("line-two"), "log was {saw:?}");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the server exited after writing"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
