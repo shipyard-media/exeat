@@ -30,6 +30,13 @@ pub struct Tally {
     pub seconds_running: u64,
     /// Times the git guard put back a hook, `.git/config`, or `.git`.
     pub git_tamper: u64,
+    /// Sandboxes started without an agent (`exeat run --image … -- cmd`).
+    /// Included in `sessions`.
+    pub plain_sessions: u64,
+    /// Wall-clock time at least one sandbox was running, at or after
+    /// `since`: overlapping runs count once. Set on `totals` only;
+    /// `seconds_running` is the plain sum.
+    pub active_seconds: u64,
 }
 
 #[derive(Deserialize)]
@@ -54,7 +61,12 @@ fn is_push(command: Option<&str>) -> bool {
 impl Tally {
     fn add(&mut self, line: &Line) {
         match (line.channel, line.decision) {
-            ("session", "start") => self.sessions += 1,
+            ("session", "start") => {
+                self.sessions += 1;
+                if line.command.as_deref().unwrap_or("").is_empty() {
+                    self.plain_sessions += 1;
+                }
+            }
             ("gitguard", "tamper") => self.git_tamper += 1,
             ("gitguard", _) => {}
             ("session", _) | ("audit", _) => {}
@@ -130,6 +142,29 @@ struct SessionLine<'a> {
 }
 
 /// Seconds of `[start, end]` that fall at or after `since`.
+/// Total length of the union of `intervals`, in seconds. Overlapping and
+/// nested intervals count once.
+pub fn union_seconds(mut intervals: Vec<(DateTime<Utc>, DateTime<Utc>)>) -> u64 {
+    intervals.retain(|(from, to)| to > from);
+    intervals.sort();
+    let mut total = 0i64;
+    let mut current: Option<(DateTime<Utc>, DateTime<Utc>)> = None;
+    for (from, to) in intervals {
+        match current {
+            Some((start, end)) if from <= end => current = Some((start, end.max(to))),
+            Some((start, end)) => {
+                total += (end - start).num_seconds();
+                current = Some((from, to));
+            }
+            None => current = Some((from, to)),
+        }
+    }
+    if let Some((start, end)) = current {
+        total += (end - start).num_seconds();
+    }
+    total.max(0) as u64
+}
+
 fn overlap(start: DateTime<Utc>, end: DateTime<Utc>, since: DateTime<Utc>) -> u64 {
     let from = start.max(since);
     if end <= from {
@@ -151,6 +186,14 @@ pub fn add_running_time<'a>(
     running: &BTreeMap<String, DateTime<Utc>>,
 ) {
     let mut starts: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
+    let mut intervals: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+    let mut span = |start: DateTime<Utc>, end: DateTime<Utc>| {
+        let from = start.max(since);
+        if end > from {
+            intervals.push((from, end));
+        }
+        overlap(start, end, since)
+    };
     let add = |stats: &mut Stats, sandbox: &str, seconds: u64| {
         if seconds == 0 {
             return;
@@ -185,7 +228,7 @@ pub fn add_running_time<'a>(
             }
             "exit" => {
                 if let Some(start) = starts.remove(sandbox) {
-                    add(stats, sandbox, overlap(start, ts, since));
+                    add(stats, sandbox, span(start, ts));
                 }
             }
             _ => {}
@@ -193,8 +236,9 @@ pub fn add_running_time<'a>(
     }
     for (sandbox, started) in running {
         let start = starts.remove(sandbox).unwrap_or(*started);
-        add(stats, sandbox, overlap(start, now, since));
+        add(stats, sandbox, span(start, now));
     }
+    stats.totals.active_seconds = union_seconds(intervals);
 }
 
 /// `today` (local midnight, the default), or an RFC3339 time.
@@ -370,6 +414,66 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn active_time_merges_overlapping_runs() {
+        let t = |hm: &str| {
+            DateTime::parse_from_rfc3339(&format!("2026-12-10T{hm}:00Z"))
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        // Disjoint: 1h + 30m.
+        assert_eq!(
+            union_seconds(vec![(t("09:00"), t("10:00")), (t("11:00"), t("11:30"))]),
+            90 * 60
+        );
+        // Overlapping: 09:00-10:00 and 09:30-10:30 is 1h30m of wall clock.
+        assert_eq!(
+            union_seconds(vec![(t("09:30"), t("10:30")), (t("09:00"), t("10:00"))]),
+            90 * 60
+        );
+        // Nested: the outer one.
+        assert_eq!(
+            union_seconds(vec![(t("09:00"), t("12:00")), (t("10:00"), t("10:15"))]),
+            180 * 60
+        );
+        // Touching end to start: no gap, no double count.
+        assert_eq!(
+            union_seconds(vec![(t("09:00"), t("10:00")), (t("10:00"), t("10:30"))]),
+            90 * 60
+        );
+        assert_eq!(union_seconds(vec![]), 0);
+        assert_eq!(union_seconds(vec![(t("10:00"), t("09:00"))]), 0);
+
+        let lines = [
+            r#"{"ts":"2026-12-10T09:00:00Z","session":"s","sandbox":"sbx_a","decision":"start","reason":"","command":"claude","channel":"session"}"#,
+            r#"{"ts":"2026-12-10T09:30:00Z","session":"s","sandbox":"sbx_b","decision":"start","reason":"","command":"codex","channel":"session"}"#,
+            r#"{"ts":"2026-12-10T10:00:00Z","session":"s","sandbox":"sbx_a","decision":"exit","reason":"","channel":"session"}"#,
+            r#"{"ts":"2026-12-10T10:30:00Z","session":"s","sandbox":"sbx_b","decision":"exit","reason":"","channel":"session"}"#,
+            // A plain sandbox, still running from 11:00; now is 11:20.
+            r#"{"ts":"2026-12-10T11:00:00Z","session":"s","sandbox":"sbx_c","decision":"start","reason":"","channel":"session"}"#,
+        ];
+        let since = t("00:00");
+        let mut running = BTreeMap::new();
+        running.insert("sbx_c".to_string(), t("11:00"));
+        let mut stats = tally(lines.iter().copied(), since);
+        add_running_time(
+            &mut stats,
+            lines.iter().copied(),
+            since,
+            t("11:20"),
+            &running,
+        );
+        assert_eq!(stats.totals.sessions, 3);
+        assert_eq!(stats.totals.plain_sessions, 1);
+        assert_eq!(
+            stats.totals.seconds_running,
+            (60 + 60 + 20) * 60,
+            "the plain sum"
+        );
+        assert_eq!(stats.totals.active_seconds, (90 + 20) * 60, "wall clock");
+        assert_eq!(stats.by_session["sbx_b"].seconds_running, 60 * 60);
     }
 
     #[test]

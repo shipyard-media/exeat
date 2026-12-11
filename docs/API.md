@@ -104,6 +104,8 @@ Counts read from the audit log (and its rotated `.1` file) at or after `since`: 
     "approvals_denied": 1,
     "sessions": 3,
     "seconds_running": 6120,
+    "active_seconds": 4500,
+    "plain_sessions": 0,
     "git_tamper": 0
   },
   "by_session": {
@@ -116,6 +118,8 @@ Counts read from the audit log (and its rotated `.1` file) at or after `since`: 
 - `blocked`: `deny` lines on the proxy, DNS, firewall, and command channels.
 - `approvals_*`: `approve` and `deny` lines on the `approval` channel. An expired ask is a deny. `pushes_*` are those whose label mentions `push`.
 - `sessions`: `start` lines on the `session` channel.
+- `active_seconds` (`totals` only): wall-clock time at or after `since` when at least one sandbox was running. Overlapping runs count once, so two agents running side by side for an hour give 3600, where `seconds_running` gives 7200.
+- `plain_sessions`: sandboxes started without an agent (`exeat run --image … -- cmd`); they are included in `sessions`.
 - `git_tamper`: `tamper` lines on the `gitguard` channel, one per hook, config file, or `.git` the guard put back or disarmed.
 - `seconds_running`: how long sandboxes ran at or after `since`, from the `session` start and exit lines. A sandbox still running counts up to now; one that started before `since` counts from `since`. A start with no exit whose sandbox is no longer running (the daemon stopped under it) is not counted.
 - `by_session` is keyed by sandbox id. Lines without a sandbox count only in `totals`.
