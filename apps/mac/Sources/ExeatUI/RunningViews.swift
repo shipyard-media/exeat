@@ -68,7 +68,8 @@ public struct SessionCardView: View {
                 } label: {
                     Label("Stop", systemImage: "stop.fill")
                 }
-                .buttonStyle(QuietButtonStyle(compact: true))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
                 .help("Stop this sandbox. The agent is ended and its container removed; the project folder keeps its changes.")
                 .accessibilityLabel("Stop \(session.agentDisplayName)")
             }
@@ -150,16 +151,16 @@ public struct ProtectionStripView: View {
 
     public var body: some View {
         HStack(spacing: 0) {
-            tile(tally.allowed, "Allowed", "checkmark.circle", ExeatTheme.green,
+            tile(tally.allowed, "Allowed", "checkmark.circle", AnyShapeStyle(ExeatTheme.green),
                  help: "Requests to allow-listed hosts that went through")
             Divider()
-            tile(tally.blocked, "Blocked", "nosign", ExeatTheme.red,
+            tile(tally.blocked, "Blocked", "nosign", AnyShapeStyle(ExeatTheme.red),
                  help: "Requests, lookups, and connections exeat refused")
             Divider()
             tile(tally.keysKeptOut, "Keys kept out", "key.fill", .blue,
                  help: "Requests where exeat added your real key on the way out. The sandbox only ever held a placeholder.")
             Divider()
-            tile(tally.awaiting, "Awaiting you", "hand.raised", tally.awaiting > 0 ? ExeatTheme.accentText : .secondary,
+            tile(tally.awaiting, "Awaiting you", "hand.raised", tally.awaiting > 0 ? ExeatTheme.accent : AnyShapeStyle(HierarchicalShapeStyle.secondary),
                  help: "Requests paused until you approve or deny them")
         }
         .fixedSize(horizontal: false, vertical: true)
@@ -167,7 +168,7 @@ public struct ProtectionStripView: View {
         .modifier(CardSurface())
     }
 
-    private func tile(_ value: Int, _ label: String, _ symbol: String, _ color: Color, help: String) -> some View {
+    private func tile(_ value: Int, _ label: String, _ symbol: String, _ color: AnyShapeStyle, help: String) -> some View {
         VStack(spacing: 3) {
             Image(systemName: symbol)
                 .font(.caption)
@@ -211,7 +212,7 @@ public struct FeedView: View {
                 Spacer()
                 Button("Audit log") { actions.openAuditLog() }
                     .buttonStyle(.plain)
-                    .foregroundStyle(ExeatTheme.accentText)
+                    .foregroundStyle(ExeatTheme.accent)
                     .font(.caption.weight(.medium))
                     .help("Open the full audit log")
             }

@@ -2,44 +2,25 @@ import AppKit
 import ExeatClient
 import SwiftUI
 
-/// exeat's colors as SwiftUI colors that follow light and dark mode. The
-/// values and their contrast checks live in `ExeatPalette` (ExeatClient).
+/// exeat's colors: the system accent and semantic system colors, so the
+/// window follows System Settings and light and dark mode. Accent-colored
+/// elements draw with the `.tint` shape style, which is the system accent
+/// unless a parent sets `.tint(…)` (the snapshot tool sets blue).
 public enum ExeatTheme {
-    /// Primary buttons, the selected agent tile, the running dot.
-    public static let accent = Color(palette: ExeatPalette.accent)
-    /// Orange text and symbols on a surface.
-    public static let accentText = Color(palette: ExeatPalette.accentText)
-    /// Text on an accent fill.
-    public static let onAccent = Color(palette: ExeatPalette.onAccent)
-    /// The faint fill under a selected tile or an orange pill.
-    public static let accentSoft = Color(palette: ExeatPalette.accentSoft)
-    /// The window behind the cards.
-    public static let surface = Color(palette: ExeatPalette.surface)
-    public static let card = Color(palette: ExeatPalette.card)
-    public static let border = Color(palette: ExeatPalette.border)
+    /// Selected tile border, running dot, header door, countdown, links.
+    public static var accent: AnyShapeStyle { AnyShapeStyle(TintShapeStyle.tint) }
+    /// The faint fill under a selected tile.
+    public static var accentSoft: AnyShapeStyle { AnyShapeStyle(TintShapeStyle.tint.opacity(0.12)) }
+    /// Behind fields inside a card.
+    public static let surface = Color(nsColor: .windowBackgroundColor)
+    /// Cards and tiles.
+    public static let card = Color(nsColor: .controlBackgroundColor)
+    /// Card and tile borders.
+    public static let border = Color(nsColor: .separatorColor)
     /// Protected / OK.
-    public static let green = Color(palette: ExeatPalette.green)
+    public static let green = Color.green
     /// Blocked.
-    public static let red = Color(palette: ExeatPalette.red)
-}
-
-extension Color {
-    /// A fixed sRGB color.
-    init(rgba: RGBA) {
-        self.init(.sRGB, red: rgba.red / 255, green: rgba.green / 255, blue: rgba.blue / 255, opacity: rgba.alpha)
-    }
-
-    /// Resolves to the light or dark value for the appearance it is drawn in.
-    init(palette: PaletteColor) {
-        func ns(_ rgba: RGBA) -> NSColor {
-            NSColor(srgbRed: rgba.red / 255, green: rgba.green / 255, blue: rgba.blue / 255, alpha: rgba.alpha)
-        }
-        let light = ns(palette.light)
-        let dark = ns(palette.dark)
-        self.init(nsColor: NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
-        })
-    }
+    public static let red = Color.red
 }
 
 /// Layout constants and color roles shared by every popover view.
@@ -51,23 +32,23 @@ public enum Theme {
     public static let padding: CGFloat = 12
     public static let spacing: CGFloat = 11
 
-    static func color(for tone: FeedTone) -> Color {
+    static func color(for tone: FeedTone) -> AnyShapeStyle {
         switch tone {
-        case .allowed: return ExeatTheme.green
-        case .blocked: return ExeatTheme.red
-        case .keyInjected: return .blue
-        case .waiting: return ExeatTheme.accentText
-        case .approved: return ExeatTheme.green
-        case .denied: return ExeatTheme.red
-        case .session: return .secondary
-        case .neutral: return .secondary
+        case .allowed: return AnyShapeStyle(ExeatTheme.green)
+        case .blocked: return AnyShapeStyle(ExeatTheme.red)
+        case .keyInjected: return AnyShapeStyle(Color.blue)
+        case .waiting: return ExeatTheme.accent
+        case .approved: return AnyShapeStyle(ExeatTheme.green)
+        case .denied: return AnyShapeStyle(ExeatTheme.red)
+        case .session: return AnyShapeStyle(HierarchicalShapeStyle.secondary)
+        case .neutral: return AnyShapeStyle(HierarchicalShapeStyle.secondary)
         }
     }
 
     static func color(for status: CheckStatus) -> Color {
         switch status {
         case .ok: return ExeatTheme.green
-        case .warning: return .orange
+        case .warning: return .yellow
         case .problem: return ExeatTheme.red
         }
     }
@@ -81,12 +62,12 @@ public enum Theme {
     }
 
     /// The header pill's text and dot color.
-    static func color(for state: MenuBarState) -> Color {
+    static func color(for state: MenuBarState) -> AnyShapeStyle {
         switch state {
-        case .disconnected: return .secondary
-        case .idle: return ExeatTheme.green
-        case .running: return ExeatTheme.accentText
-        case .needsYou: return ExeatTheme.accentText
+        case .disconnected: return AnyShapeStyle(HierarchicalShapeStyle.secondary)
+        case .idle: return AnyShapeStyle(ExeatTheme.green)
+        case .running: return ExeatTheme.accent
+        case .needsYou: return ExeatTheme.accent
         }
     }
 
@@ -95,11 +76,11 @@ public enum Theme {
     }
 }
 
-/// A white (light) or elevated (dark) rounded card with a full hairline
-/// border. A tinted card fills and borders all the way round in the tint;
-/// emphasis is never a one-sided stripe.
+/// A rounded card in the control background color with a full hairline
+/// separator border. A tinted card fills and borders all the way round in
+/// the tint; emphasis is never a one-sided stripe.
 struct CardBackground: ViewModifier {
-    var tint: Color?
+    var tint: AnyShapeStyle?
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
@@ -114,7 +95,11 @@ struct CardBackground: ViewModifier {
                 }
             }
             .overlay {
-                shape.strokeBorder(tint.map { $0.opacity(0.45) } ?? ExeatTheme.border, lineWidth: 1)
+                if let tint {
+                    shape.strokeBorder(tint.opacity(0.5), lineWidth: 1)
+                } else {
+                    shape.strokeBorder(ExeatTheme.border, lineWidth: 1)
+                }
             }
     }
 }
@@ -131,69 +116,11 @@ struct CardSurface: ViewModifier {
     }
 }
 
-/// The one orange action on a screen: Start, Approve. Dark text on the
-/// accent (white on #FF5700 is under 4.5:1).
-public struct PrimaryButtonStyle: ButtonStyle {
-    var fullWidth: Bool
-
-    public init(fullWidth: Bool = true) {
-        self.fullWidth = fullWidth
-    }
-
-    public func makeBody(configuration: Configuration) -> some View {
-        PrimaryButtonBody(configuration: configuration, fullWidth: fullWidth)
-    }
-
-    struct PrimaryButtonBody: View {
-        let configuration: ButtonStyleConfiguration
-        let fullWidth: Bool
-        @Environment(\.isEnabled) private var isEnabled
-
-        var body: some View {
-            let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
-            configuration.label
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(ExeatTheme.onAccent.opacity(isEnabled ? 1 : 0.55))
-                .lineLimit(1)
-                .padding(.horizontal, 14)
-                .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 32)
-                .background(shape.fill(ExeatTheme.accent.opacity(isEnabled ? 1 : 0.35)))
-                .opacity(configuration.isPressed ? 0.82 : 1)
-                .contentShape(shape)
-        }
-    }
-}
-
-/// A secondary action next to a primary one: Deny, Stop, Choose…. Card
-/// fill with a full border.
-public struct QuietButtonStyle: ButtonStyle {
-    var fullWidth: Bool
-    var compact: Bool
-
-    public init(fullWidth: Bool = false, compact: Bool = false) {
-        self.fullWidth = fullWidth
-        self.compact = compact
-    }
-
-    public func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: compact ? 6 : Theme.controlRadius, style: .continuous)
-        return configuration.label
-            .font(.system(size: compact ? 11.5 : 13, weight: .medium))
-            .foregroundStyle(Color.primary)
-            .lineLimit(1)
-            .padding(.horizontal, compact ? 9 : 14)
-            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: compact ? 22 : 32)
-            .background(shape.fill(configuration.isPressed ? ExeatTheme.border : ExeatTheme.card))
-            .overlay(shape.strokeBorder(ExeatTheme.border, lineWidth: 1))
-            .contentShape(shape)
-    }
-}
-
 /// A small capsule: header status, countdown. Filled, or filled with a
 /// full border; never edged on one side.
 struct Pill: View {
     var text: String
-    var color: Color
+    var color: AnyShapeStyle
     var systemImage: String?
     var showsDot = false
     var bordered = false
@@ -222,7 +149,7 @@ struct Pill: View {
 }
 
 extension View {
-    func card(tint: Color? = nil) -> some View {
+    func card(tint: AnyShapeStyle? = nil) -> some View {
         modifier(CardBackground(tint: tint))
     }
 }

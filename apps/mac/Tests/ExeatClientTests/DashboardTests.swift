@@ -29,7 +29,7 @@ final class FixtureTests: XCTestCase {
         XCTAssertEqual(push.moreFiles, 0)
 
         XCTAssertEqual(try DaemonDecoding.decisions(Data(ExeatFixtures.decisionsLive.utf8)).count, 9)
-        XCTAssertEqual(try DaemonDecoding.decisions(Data(ExeatFixtures.decisionsFinished.utf8)).count, 3)
+        XCTAssertEqual(try DaemonDecoding.decisions(Data(ExeatFixtures.decisionsFinished.utf8)).count, 5)
         let stats = try DaemonDecoding.stats(Data(ExeatFixtures.statsLive.utf8))
         XCTAssertEqual(stats.totals.keysInjected, 180)
         XCTAssertEqual(stats.bySession["sbx_91c0"]?.pushesApproved, 0, "missing keys decode as zero")
@@ -414,20 +414,37 @@ final class StateTests: XCTestCase {
         XCTAssertNil(none.outcome)
         XCTAssertTrue(none.isEmpty)
 
-        let one = TodaySummary(Tally(allowed: 3, sessions: 1, secondsRunning: 420))
+        let one = TodaySummary(Tally(allowed: 3, sessions: 1, secondsRunning: 420, activeSeconds: 420))
         XCTAssertEqual(one.headline, "1 agent ran for 7m.")
         XCTAssertEqual(one.outcome, "Nothing escaped.")
 
-        let two = TodaySummary(Tally(allowed: 212, blocked: 14, keysInjected: 180, sessions: 2, secondsRunning: 6120))
-        XCTAssertEqual(two.headline, "2 agents ran for 1h 42m.")
-        XCTAssertEqual(two.outcome, "Blocked 14 requests. Nothing escaped.")
-        XCTAssertEqual(TodaySummary(Tally(blocked: 1, sessions: 1, secondsRunning: 42)).outcome, "Blocked 1 request. Nothing escaped.")
+        // Two agents side by side: the wall clock, not the sum.
+        let overlapping = TodaySummary(Tally(allowed: 212, blocked: 14, keysInjected: 180, sessions: 2, secondsRunning: 10800, activeSeconds: 6120))
+        XCTAssertEqual(overlapping.headline, "2 agents ran for 1h 42m.")
+        XCTAssertEqual(overlapping.outcome, "Blocked 14 requests. Nothing escaped.")
+        XCTAssertEqual(TodaySummary(Tally(blocked: 1, sessions: 1, secondsRunning: 42, activeSeconds: 42)).outcome, "Blocked 1 request. Nothing escaped.")
+
+        let mixed = TodaySummary(Tally(sessions: 3, secondsRunning: 9000, plainSessions: 1, activeSeconds: 6120))
+        XCTAssertEqual(mixed.headline, "2 agents and 1 sandbox ran for 1h 42m.")
+        XCTAssertEqual(TodaySummary(Tally(sessions: 1, plainSessions: 1, activeSeconds: 420)).headline, "1 sandbox ran for 7m.")
+        XCTAssertEqual(TodaySummary(Tally(sessions: 2, plainSessions: 2, activeSeconds: 60)).headline, "2 sandboxes ran for 1m.")
+        XCTAssertEqual(TodaySummary(Tally(sessions: 1, activeSeconds: 0)).headline, "1 agent ran.")
 
         // Started before midnight and still running: it ran today.
-        let carried = TodaySummary(Tally(secondsRunning: 600), runningNow: 1)
+        let carried = TodaySummary(Tally(secondsRunning: 600, activeSeconds: 600), runningNow: 1)
         XCTAssertEqual(carried.headline, "1 agent ran for 10m.")
-        // An older daemon with no running time.
+        let carriedPlain = TodaySummary(Tally(activeSeconds: 600), runningNow: 1, runningPlainNow: 1)
+        XCTAssertEqual(carriedPlain.headline, "1 sandbox ran for 10m.")
+        // An older daemon: no active time, so the sum; no running time at all.
+        XCTAssertEqual(TodaySummary(Tally(sessions: 1, secondsRunning: 420)).headline, "1 agent ran for 7m.")
         XCTAssertEqual(TodaySummary(Tally(sessions: 3)).headline, "3 agents ran.")
+    }
+
+    func testTheTodayFixtureShowsWallClockNotTheSum() {
+        let today = ExeatFixtures.snapshot(.today).today
+        XCTAssertEqual(today.secondsRunning, 7200, "two one-hour runs")
+        XCTAssertEqual(today.activeSeconds, 5400, "that overlapped by half an hour")
+        XCTAssertEqual(today.headline, "2 agents ran for 1h 30m.")
     }
 
     func testRunTimeAndLogLine() {
@@ -464,25 +481,6 @@ final class StateTests: XCTestCase {
             [MenuBarState.idle, .running(agents: 2), .needsYou(pending: 1), .disconnected].map(\.pillText),
             ["Ready", "2 running", "1 pending", "Not running"]
         )
-    }
-
-    func testPaletteContrast() {
-        let p = ExeatPalette.self
-        for mode in [\PaletteColor.light, \PaletteColor.dark] {
-            // Text on the accent fill (primary buttons, the badge count).
-            XCTAssertGreaterThanOrEqual(RGBA.contrast(p.onAccent[keyPath: mode], p.accent[keyPath: mode]), 4.5)
-            // Orange text on the window and on cards.
-            XCTAssertGreaterThanOrEqual(RGBA.contrast(p.accentText[keyPath: mode], p.surface[keyPath: mode]), 4.5)
-            XCTAssertGreaterThanOrEqual(RGBA.contrast(p.accentText[keyPath: mode], p.card[keyPath: mode]), 4.5)
-            XCTAssertGreaterThanOrEqual(RGBA.contrast(p.green[keyPath: mode], p.card[keyPath: mode]), 4.5)
-            XCTAssertGreaterThanOrEqual(RGBA.contrast(p.red[keyPath: mode], p.card[keyPath: mode]), 4.5)
-        }
-        // Why the button text is dark: white on #FF5700 falls short.
-        XCTAssertLessThan(RGBA.contrast(RGBA(hex: 0xFFFFFF), p.accent.light), 4.5)
-        XCTAssertEqual(RGBA.contrast(RGBA(hex: 0x000000), RGBA(hex: 0xFFFFFF)), 21, accuracy: 0.01)
-        for agent in AgentChoice.allCases {
-            XCTAssertGreaterThanOrEqual(RGBA.contrast(RGBA(hex: 0xFFFFFF), p.badge(agent)), 4.5, "\(agent)")
-        }
     }
 
     func testElapsedAndCountdown() {

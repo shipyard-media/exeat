@@ -124,6 +124,9 @@ struct ExeatSnapshots {
         view
             .fixedSize(horizontal: false, vertical: true)
             .background(Color(nsColor: .windowBackgroundColor))
+            // A fixed blue accent, so images do not depend on this Mac's
+            // System Settings. The app itself uses the system accent.
+            .tint(.blue)
             .environment(\.colorScheme, dark ? .dark : .light)
     }
 

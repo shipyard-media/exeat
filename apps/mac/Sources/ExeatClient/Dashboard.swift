@@ -18,11 +18,17 @@ public struct Tally: Codable, Equatable {
     public var secondsRunning: Int
     /// Times the git guard put back a hook, config file, or `.git`.
     public var gitTamper: Int
+    /// Runs started without an agent; included in `sessions`.
+    public var plainSessions: Int
+    /// Wall-clock seconds when at least one sandbox ran (totals only).
+    public var activeSeconds: Int
 
     enum CodingKeys: String, CodingKey {
         case allowed, blocked, sessions
         case secondsRunning = "seconds_running"
         case gitTamper = "git_tamper"
+        case plainSessions = "plain_sessions"
+        case activeSeconds = "active_seconds"
         case keysInjected = "keys_injected"
         case pendingApprovals = "pending_approvals"
         case pushesApproved = "pushes_approved"
@@ -44,7 +50,9 @@ public struct Tally: Codable, Equatable {
         approvalsDenied: Int = 0,
         sessions: Int = 0,
         secondsRunning: Int = 0,
-        gitTamper: Int = 0
+        gitTamper: Int = 0,
+        plainSessions: Int = 0,
+        activeSeconds: Int = 0
     ) {
         self.allowed = allowed
         self.blocked = blocked
@@ -57,6 +65,8 @@ public struct Tally: Codable, Equatable {
         self.sessions = sessions
         self.secondsRunning = secondsRunning
         self.gitTamper = gitTamper
+        self.plainSessions = plainSessions
+        self.activeSeconds = activeSeconds
     }
 
     public init(from decoder: Decoder) throws {
@@ -75,6 +85,8 @@ public struct Tally: Codable, Equatable {
         sessions = try int(.sessions)
         secondsRunning = try int(.secondsRunning)
         gitTamper = try int(.gitTamper)
+        plainSessions = try int(.plainSessions)
+        activeSeconds = try int(.activeSeconds)
     }
 }
 

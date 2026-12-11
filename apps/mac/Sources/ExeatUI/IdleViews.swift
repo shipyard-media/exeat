@@ -33,7 +33,7 @@ public struct WelcomeView: View {
                 .fixedSize(horizontal: false, vertical: true)
         } icon: {
             Image(systemName: symbol)
-                .foregroundStyle(ExeatTheme.accentText)
+                .foregroundStyle(ExeatTheme.accent)
                 .frame(width: 18)
         }
     }
@@ -51,7 +51,7 @@ struct AgentBadge: View {
                     .font(.system(size: size * 0.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(Color.white)
                     .frame(width: size, height: size)
-                    .background(RoundedRectangle(cornerRadius: size * 0.27, style: .continuous).fill(Color(rgba: ExeatPalette.badge(agent))))
+                    .background(RoundedRectangle(cornerRadius: size * 0.27, style: .continuous).fill(Color(nsColor: .systemGray)))
             } else {
                 Image(systemName: "shippingbox")
                     .font(.system(size: size * 0.5, weight: .semibold))
@@ -90,8 +90,8 @@ struct AgentTile: View {
             .padding(.vertical, 9)
             .padding(.horizontal, 4)
             .background(shape.fill(ExeatTheme.card))
-            .overlay(shape.fill(selected ? ExeatTheme.accentSoft : Color.clear))
-            .overlay(shape.strokeBorder(selected ? ExeatTheme.accent : ExeatTheme.border, lineWidth: selected ? 1.5 : 1))
+            .overlay(shape.fill(selected ? ExeatTheme.accentSoft : AnyShapeStyle(Color.clear)))
+            .overlay(shape.strokeBorder(selected ? ExeatTheme.accent : AnyShapeStyle(ExeatTheme.border), lineWidth: selected ? 2 : 1))
             .opacity(available || selected ? 1 : 0.75)
             .contentShape(shape)
         }
@@ -198,8 +198,10 @@ public struct StartAgentView: View {
                             Text(form.startButtonTitle)
                                 .truncationMode(.middle)
                         }
+                        .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(PrimaryButtonStyle())
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
                     .disabled(problem != nil || isStarting)
                     .keyboardShortcut(.defaultAction)
                     .accessibilityHint(problem ?? "Starts the agent in a sandbox on this folder")
@@ -242,7 +244,8 @@ public struct StartAgentView: View {
             Button(form.projectPath.isEmpty ? "Choose…" : "Change…") {
                 actions.chooseFolder()
             }
-            .buttonStyle(QuietButtonStyle(compact: true))
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
         .font(.callout)
         .padding(.horizontal, 10)
@@ -449,9 +452,13 @@ struct WarningsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("Reduced protection", systemImage: "exclamationmark.triangle.fill")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.orange)
+            Label {
+                Text("Reduced protection")
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(Color.yellow)
+            }
+            .font(.subheadline.weight(.semibold))
             ForEach(warnings, id: \.self) { warning in
                 Text(warning)
                     .font(.caption)
@@ -459,6 +466,6 @@ struct WarningsView: View {
                     .textSelection(.enabled)
             }
         }
-        .card(tint: .orange)
+        .card(tint: AnyShapeStyle(Color.yellow))
     }
 }

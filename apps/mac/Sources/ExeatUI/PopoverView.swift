@@ -51,10 +51,6 @@ public struct PopoverView: View {
             )
         }
         .frame(width: Theme.popoverWidth)
-        // Warm off-white (light) or a dark warm gray behind white or
-        // elevated cards. Controls that take a tint follow the accent.
-        .background(ExeatTheme.surface)
-        .tint(ExeatTheme.accent)
     }
 
     private var content: some View {
@@ -134,8 +130,7 @@ public struct PopoverView: View {
                 } label: {
                     Label("Start an agent", systemImage: "play.fill")
                 }
-                .buttonStyle(PrimaryButtonStyle(fullWidth: false))
-                .fixedSize()
+                .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
             }
             .card()
@@ -164,7 +159,7 @@ struct HeaderView: View {
             // The same door as the menu bar item, in the accent.
             Image(systemName: "door.left.hand.open")
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(ExeatTheme.accentText)
+                .foregroundStyle(ExeatTheme.accent)
                 .frame(width: 20, height: 20)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 0) {
@@ -219,7 +214,7 @@ struct FooterView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(ExeatTheme.accentText)
+                .foregroundStyle(ExeatTheme.accent)
             }
         }
         .padding(.horizontal, Theme.padding)

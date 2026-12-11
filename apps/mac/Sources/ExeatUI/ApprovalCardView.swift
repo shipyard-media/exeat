@@ -25,11 +25,11 @@ public struct ApprovalCardView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "hand.raised.fill")
-                    .foregroundStyle(ExeatTheme.accentText)
+                    .foregroundStyle(ExeatTheme.accent)
                     .accessibilityHidden(true)
                 Text("Needs you")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(ExeatTheme.accentText)
+                    .foregroundStyle(ExeatTheme.accent)
                 Spacer()
                 if let expires = approval.expiresDate {
                     CountdownLabel(expires: expires)
@@ -60,7 +60,7 @@ public struct ApprovalCardView: View {
                     actions.approve(approval, true)
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(ExeatTheme.accentText)
+                .foregroundStyle(ExeatTheme.accent)
                 .font(.caption)
                 .help("Approve this and let later requests to \(host) through without asking, for this daemon session only. The policy file is not changed.")
             }
@@ -76,8 +76,10 @@ public struct ApprovalCardView: View {
             actions.approve(approval, false)
         } label: {
             Label("Approve", systemImage: "checkmark")
+                .frame(maxWidth: .infinity)
         }
-        .buttonStyle(PrimaryButtonStyle())
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
         .help(hasShortcuts ? "Approve (⌘↩)" : "Approve")
         .accessibilityHint("Lets the agent go ahead with this request")
         if hasShortcuts {
@@ -93,8 +95,10 @@ public struct ApprovalCardView: View {
             actions.deny(approval)
         } label: {
             Label("Deny", systemImage: "xmark")
+                .frame(maxWidth: .infinity)
         }
-        .buttonStyle(QuietButtonStyle(fullWidth: true))
+        .buttonStyle(.bordered)
+        .controlSize(.large)
         .help(hasShortcuts ? "Deny (⌘⌫)" : "Deny")
         .accessibilityHint("Refuses the request; the agent sees it fail")
         if hasShortcuts {
@@ -200,7 +204,7 @@ struct CountdownLabel: View {
             let urgent = ApprovalTiming.isUrgent(until: expires, now: now)
             Pill(
                 text: ApprovalTiming.remaining(until: expires, now: now),
-                color: urgent ? ExeatTheme.red : ExeatTheme.accentText,
+                color: urgent ? AnyShapeStyle(ExeatTheme.red) : ExeatTheme.accent,
                 systemImage: "timer",
                 bordered: true
             )

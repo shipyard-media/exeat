@@ -153,11 +153,15 @@ public struct TodaySummary: Equatable {
     public var pushesApproved: Int
     public var pushesDenied: Int
     public var secondsRunning: Int
-    /// Sandboxes running now. One that started before midnight is not in
-    /// `sessions` but did run today.
+    /// Wall-clock time at least one sandbox ran; overlapping runs count once.
+    public var activeSeconds: Int
+    public var plainSessions: Int
+    /// Sandboxes running now, and how many of them have no agent. One that
+    /// started before midnight is not in `sessions` but did run today.
     public var runningNow: Int
+    public var runningPlainNow: Int
 
-    public init(_ tally: Tally, runningNow: Int = 0) {
+    public init(_ tally: Tally, runningNow: Int = 0, runningPlainNow: Int = 0) {
         sessions = tally.sessions
         allowed = tally.allowed
         blocked = tally.blocked
@@ -165,27 +169,43 @@ public struct TodaySummary: Equatable {
         pushesApproved = tally.pushesApproved
         pushesDenied = tally.pushesDenied
         secondsRunning = tally.secondsRunning
+        activeSeconds = tally.activeSeconds
+        plainSessions = tally.plainSessions
         self.runningNow = runningNow
+        self.runningPlainNow = runningPlainNow
     }
 
-    /// Agents that ran today.
-    public var agents: Int { max(sessions, runningNow) }
+    /// Runs today, with and without an agent.
+    public var runs: Int { max(sessions, runningNow) }
+    public var sandboxes: Int { min(runs, max(plainSessions, runningPlainNow)) }
+    public var agents: Int { runs - sandboxes }
 
-    /// `2 agents ran for 1h 42m.` or `No agents ran today.`
+    /// The time in the headline: wall clock when the daemon reports it, the
+    /// plain sum from an older daemon.
+    public var headlineSeconds: Int {
+        activeSeconds > 0 ? activeSeconds : secondsRunning
+    }
+
+    /// `2 agents ran for 1h 42m.`, `2 agents and 1 sandbox ran for 1h 42m.`,
+    /// `1 sandbox ran for 7m.`, or `No agents ran today.` The time is wall
+    /// clock: two agents side by side for an hour "ran for 1h".
     public var headline: String {
-        guard agents > 0 else { return "No agents ran today." }
-        let who = Plural.count(agents, "agent")
-        if secondsRunning > 0 {
-            return "\(who) ran for \(RunTime.short(secondsRunning))."
+        guard runs > 0 else { return "No agents ran today." }
+        var parts: [String] = []
+        if agents > 0 { parts.append(Plural.count(agents, "agent")) }
+        if sandboxes > 0 { parts.append(Plural.count(sandboxes, "sandbox", "sandboxes")) }
+        let who = parts.joined(separator: " and ")
+        if headlineSeconds > 0 {
+            return "\(who) ran for \(RunTime.short(headlineSeconds))."
         }
-        return agents == 1 ? "1 agent ran." : "\(who) ran."
+        return "\(who) ran."
     }
 
     /// What happened at the edge, from the counts. exeat lets a request out
     /// only when the policy allows it or you approved it, so "Nothing
     /// escaped" holds whenever anything ran; with blocks, they come first.
     public var outcome: String? {
-        guard agents > 0 || allowed > 0 || blocked > 0 else { return nil }
+        guard runs > 0 || allowed > 0 || blocked > 0 else { return nil }
         if blocked > 0 {
             return "Blocked \(Plural.count(blocked, "request")). Nothing escaped."
         }
@@ -480,7 +500,11 @@ public struct AppSnapshot: Equatable {
     }
 
     public var today: TodaySummary {
-        TodaySummary(stats?.totals ?? .zero, runningNow: running.count)
+        TodaySummary(
+            stats?.totals ?? .zero,
+            runningNow: running.count,
+            runningPlainNow: running.filter { ($0.agent ?? "").isEmpty }.count
+        )
     }
 
     /// No agent ever ran today and none runs now: lead with the pitch.
