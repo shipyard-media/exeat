@@ -157,7 +157,7 @@ public struct ProtectionStripView: View {
             tile(tally.blocked, "Blocked", "nosign", AnyShapeStyle(ExeatTheme.red),
                  help: "Requests, lookups, and connections exeat refused")
             Divider()
-            tile(tally.keysKeptOut, "Keys kept out", "key.fill", .blue,
+            tile(tally.keysKeptOut, "Keys kept out", "key.fill", AnyShapeStyle(Color.blue),
                  help: "Requests where exeat added your real key on the way out. The sandbox only ever held a placeholder.")
             Divider()
             tile(tally.awaiting, "Awaiting you", "hand.raised", tally.awaiting > 0 ? ExeatTheme.accent : AnyShapeStyle(HierarchicalShapeStyle.secondary),
