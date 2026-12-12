@@ -29,6 +29,7 @@ use rustls::{ClientConnection, StreamOwned};
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PASS_HEADERS: &[&str] = &[
@@ -298,9 +299,9 @@ fn prepare(
 
 /// Force `stream_options.include_usage` on an OpenAI-compatible chat stream.
 /// A missing field, `false`, or `null` is replaced with `true`. Other
-/// `stream_options` keys are kept. A non-stream body, a non-object
-/// `stream_options` value other than null, and every other provider or path
-/// are returned unchanged.
+/// `stream_options` keys are kept. A non-object `stream_options` value,
+/// including null, is replaced with an object that has `include_usage` set.
+/// A non-stream body and every other provider or path are returned unchanged.
 fn with_stream_usage(provider: &str, path: &str, body: &[u8]) -> Vec<u8> {
     if path != "v1/chat/completions"
         || !matches!(provider, "openai" | "groq" | "openrouter" | "xai")
@@ -625,11 +626,6 @@ fn relay(upstream: &mut dyn Io, client: &mut impl Write) -> std::result::Result<
             if drained >= DRAIN_LIMIT || left_at.elapsed() >= DRAIN_DEADLINE {
                 break;
             }
-            let remaining = DRAIN_DEADLINE.saturating_sub(left_at.elapsed());
-            if remaining.is_zero() {
-                break;
-            }
-            upstream.set_read_timeout(remaining);
         }
         let n = match upstream.read(&mut buf) {
             Ok(0) => break,
@@ -646,7 +642,12 @@ fn relay(upstream: &mut dyn Io, client: &mut impl Write) -> std::result::Result<
             // The local client left. OpenAI-style streams put usage and cost
             // in the final chunk, so keep reading upstream into the tap.
             client_gone = true;
-            left_at = Some(Instant::now());
+            let now = Instant::now();
+            left_at = Some(now);
+            // The deadline is on the socket, not only on this loop. rustls
+            // may read the socket several times inside one `read`, and each
+            // of those waits only for the time still left.
+            upstream.arm_drain_deadline(now + DRAIN_DEADLINE);
         }
         if client_gone {
             drained = drained.saturating_add(n as u64);
@@ -849,20 +850,120 @@ impl BodyDecoder {
 }
 
 trait Io: Read + Write {
-    /// Cap the next read. A drain sets this to the time left on its deadline
-    /// before every read. The usual timeout, before the client leaves, is 180s.
-    fn set_read_timeout(&mut self, timeout: Duration);
+    /// Stop further socket reads at `deadline`. Every underlying read,
+    /// including those rustls makes while decoding one TLS record, waits
+    /// only until this instant.
+    fn arm_drain_deadline(&mut self, deadline: Instant);
 }
 
-impl Io for TcpStream {
-    fn set_read_timeout(&mut self, timeout: Duration) {
-        let _ = TcpStream::set_read_timeout(self, Some(timeout));
+/// A TCP socket whose reads honor an absolute drain deadline.
+struct DeadlineSock {
+    inner: TcpStream,
+    deadline: Arc<Mutex<Option<Instant>>>,
+}
+
+impl DeadlineSock {
+    fn pair(inner: TcpStream) -> (Self, Arc<Mutex<Option<Instant>>>) {
+        let deadline = Arc::new(Mutex::new(None));
+        (
+            Self {
+                inner,
+                deadline: Arc::clone(&deadline),
+            },
+            deadline,
+        )
+    }
+
+    /// Fail immediately once the deadline has passed, and otherwise cap this
+    /// socket read at the time still left. A zero duration is rejected by
+    /// `set_read_timeout`, so a sliver of time is raised to one millisecond.
+    fn apply_deadline(&mut self) -> std::io::Result<()> {
+        let deadline = *self.deadline.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(deadline) = deadline else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "egress drain deadline",
+            ));
+        }
+        let remaining = deadline
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(1));
+        self.inner.set_read_timeout(Some(remaining))
     }
 }
 
-impl Io for StreamOwned<ClientConnection, TcpStream> {
-    fn set_read_timeout(&mut self, timeout: Duration) {
-        let _ = self.sock.set_read_timeout(Some(timeout));
+impl Read for DeadlineSock {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.apply_deadline()?;
+        self.inner.read(buf)
+    }
+}
+
+impl Write for DeadlineSock {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct PlainIo {
+    sock: DeadlineSock,
+    deadline: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Read for PlainIo {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.sock.read(buf)
+    }
+}
+
+impl Write for PlainIo {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.sock.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.sock.flush()
+    }
+}
+
+impl Io for PlainIo {
+    fn arm_drain_deadline(&mut self, deadline: Instant) {
+        *self.deadline.lock().unwrap_or_else(|err| err.into_inner()) = Some(deadline);
+    }
+}
+
+struct TlsIo {
+    stream: StreamOwned<ClientConnection, DeadlineSock>,
+    deadline: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Read for TlsIo {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.read(buf)
+    }
+}
+
+impl Write for TlsIo {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+impl Io for TlsIo {
+    fn arm_drain_deadline(&mut self, deadline: Instant) {
+        *self.deadline.lock().unwrap_or_else(|err| err.into_inner()) = Some(deadline);
     }
 }
 
@@ -873,7 +974,8 @@ fn connect(host: &str, base: Option<&str>) -> Result<Box<dyn Io>> {
             .with_context(|| format!("connect {addr}"))?;
         let _ = stream.set_nodelay(true);
         stream.set_read_timeout(Some(Duration::from_secs(180)))?;
-        return Ok(Box::new(stream));
+        let (sock, deadline) = DeadlineSock::pair(stream);
+        return Ok(Box::new(PlainIo { sock, deadline }));
     }
     let addr = crate::proxy::public_addr(host, 443)?;
     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
@@ -884,7 +986,11 @@ fn connect(host: &str, base: Option<&str>) -> Result<Box<dyn Io>> {
     let name = ServerName::try_from(host.to_string()).map_err(|_| anyhow!("bad server name"))?;
     let conn = ClientConnection::new(crate::proxy::tls_client_config(), name)
         .map_err(|err| anyhow!("tls: {err}"))?;
-    Ok(Box::new(StreamOwned::new(conn, stream)))
+    let (sock, deadline) = DeadlineSock::pair(stream);
+    Ok(Box::new(TlsIo {
+        stream: StreamOwned::new(conn, sock),
+        deadline,
+    }))
 }
 
 fn loopback_base(base: &str) -> Result<std::net::SocketAddr> {
@@ -1075,6 +1181,8 @@ pub fn today_usage(dir: &Path) -> (String, Vec<(String, ClientUsage)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn chunked_sse_payload_is_decoded_without_the_framing() {
@@ -1125,6 +1233,50 @@ mod tests {
         assert_eq!(
             with_stream_usage("anthropic", "v1/messages", anthropic),
             anthropic
+        );
+    }
+
+    #[test]
+    fn each_socket_read_stops_at_the_same_drain_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut peer = listener.accept().unwrap().0;
+            ready_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            peer.write_all(&[1]).unwrap();
+            // Stay open and send nothing else. A fresh 30s timeout on the
+            // second read would not return within this test.
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let (mut sock, deadline) = DeadlineSock::pair(stream);
+        let start = Instant::now();
+        *deadline.lock().unwrap() = Some(start + Duration::from_millis(500));
+        ready_tx.send(()).unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(sock.read(&mut buf).unwrap(), 1);
+        let err = sock.read(&mut buf).unwrap_err();
+        // Linux reports a socket receive timeout as WouldBlock (EAGAIN).
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ),
+            "{err:?}"
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "second read returned before the deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "second read ran past the deadline: {elapsed:?}"
         );
     }
 }
