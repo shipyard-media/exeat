@@ -110,7 +110,7 @@ sh packaging/homebrew/fill-checksums.sh /path/to/homebrew-tap
 sh packaging/homebrew/fill-checksums.sh /path/to/homebrew-tap /path/to/SHA256SUMS
 ```
 
-The directory must contain `Formula/exeat.rb` and `Casks/exeat.rb`. The script reads the formula's `version`, checks it against `Cargo.toml` when that file is present, and replaces the `sha256` under each `# asset:` comment. It looks up all five digests before it writes anything. A missing or non-hex row leaves both files untouched. It writes temporary copies, and moves them into place only after every replacement matches. Commit the result on the tap pull request, then merge it. Do not run it before the release exists. The public `SHA256SUMS` URL 404s while the GitHub release is still a draft, so run the script after that draft is published, or pass a local `SHA256SUMS` file.
+The directory must contain `Formula/exeat.rb` and `Casks/exeat.rb`. The script reads the cask's `version` (the formula has none; Homebrew takes it from the URL), checks it against `Cargo.toml` when that file is present, and replaces the `sha256` under each `# asset:` comment. It looks up all five digests before it writes anything. A missing or non-hex row leaves both files untouched. It writes temporary copies, and moves them into place only after every replacement matches. Commit the result on the tap pull request, then merge it. Do not run it before the release exists. The public `SHA256SUMS` URL 404s while the GitHub release is still a draft, so run the script after that draft is published, or pass a local `SHA256SUMS` file.
 
 ## One-time notarization credentials
 
