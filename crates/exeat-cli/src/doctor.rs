@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-pub const CLAUDE_POLICY: &str = include_str!("../../../policies/claude.yaml");
-pub const CODEX_POLICY: &str = include_str!("../../../policies/codex.yaml");
-pub const DEFAULT_POLICY: &str = include_str!("../../../policies/default.yaml");
-pub const OLLAMA_POLICY: &str = include_str!("../../../policies/ollama.yaml");
-pub const GROK_POLICY: &str = include_str!("../../../policies/grok.yaml");
+pub const CLAUDE_POLICY: &str = include_str!("../assets/policies/claude.yaml");
+pub const CODEX_POLICY: &str = include_str!("../assets/policies/codex.yaml");
+pub const DEFAULT_POLICY: &str = include_str!("../assets/policies/default.yaml");
+pub const OLLAMA_POLICY: &str = include_str!("../assets/policies/ollama.yaml");
+pub const GROK_POLICY: &str = include_str!("../assets/policies/grok.yaml");
 
 const SECRETS_TEMPLATE: &str = "\
 # Real keys stay in this file. The sandbox only sees a placeholder.

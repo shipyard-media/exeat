@@ -1,0 +1,34 @@
+version: 1
+default: deny
+secrets:
+  - id: demo
+    env: DEMO_API_KEY
+    header: authorization
+    prefix: "Bearer "
+    placeholder: exeat-placeholder-demo
+    hosts: ["api.demo.exeat.test"]
+hosts:
+  - host: api.demo.exeat.test
+    action: allow
+    secret: demo
+    upstream: mock
+    description: Local mock API. The proxy swaps the placeholder for the host secret.
+  - host: registry.npmjs.org
+    action: allow
+    methods: ["GET", "HEAD"]
+  - host: git.demo.exeat.test
+    action: allow
+    upstream: git
+    routes:
+      - suffix: /git-receive-pack
+        action: ask
+        label: git push
+commands:
+  - argv0: git
+    args_prefix: ["push"]
+    action: ask
+    label: git push
+  - argv0: git
+    args_prefix: ["push", "--force"]
+    action: deny
+    label: git push --force
