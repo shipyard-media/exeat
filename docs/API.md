@@ -24,9 +24,9 @@ Responses are JSON unless noted. A non-2xx body is `{"error":"..."}`, except egr
 
 ## Frontier egress (`/v1/egress`)
 
-A trusted local client such as skipperd calls Anthropic, OpenAI, or xAI through the daemon without holding the real keys. These routes exist only on the daemon Unix socket `~/.exeat/exeat.sock`. The sandbox control port and every TCP listener, including `127.0.0.1`, answer `404` for `/v1/egress/*`.
+A trusted local client such as planloopd calls Anthropic, OpenAI, or xAI through the daemon without holding the real keys. These routes exist only on the daemon Unix socket `~/.exeat/exeat.sock`. The sandbox control port and every TCP listener, including `127.0.0.1`, answer `404` for `/v1/egress/*`.
 
-`x-exeat-client` names the caller (`skipperd`). A missing header is client `unknown`. The tag is advisory: the socket is mode `0600`, so only the same user can connect.
+`x-exeat-client` names the caller (`planloopd`). `skipperd` is a deprecated alias for that same policy. A missing header is client `unknown`. The tag is advisory: the socket is mode `0600`, so only the same user can connect.
 
 TODO: an optional per-client token file `~/.exeat/clients/<name>.token` would require a secret the client holds, instead of trusting the header. That file is not implemented.
 
@@ -61,7 +61,7 @@ Default deny. Clients are not in the shipped policies; copy this into the policy
 
 ```yaml
 clients:
-  skipperd:
+  planloopd:
     providers: [anthropic, openai, xai]
     models: ["claude-*", "gpt-*", "grok-*"]
     daily_token_cap: 2000000
@@ -101,7 +101,7 @@ Each request appends one line to `audit.jsonl` and to `GET /v1/events`. `kind` a
 ```sh
 curl --unix-socket ~/.exeat/exeat.sock \
   -H "authorization: Bearer exeat-egress-openai-placeholder" \
-  -H "x-exeat-client: skipperd" \
+  -H "x-exeat-client: planloopd" \
   -H "content-type: application/json" \
   -d '{"model":"gpt-4o","messages":[]}' \
   http://exeat/v1/egress/openai/v1/chat/completions
