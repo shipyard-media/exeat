@@ -159,6 +159,9 @@ jobs:
           done
       - uses: softprops/action-gh-release@v2
         with:
+          # Draft until the stapled DMG replaces a CI image and SHA256SUMS matches.
+          # docs/RELEASING.md is the publish step. Do not set this to false here.
+          draft: true
           files: |
             dist/*.tar.gz
             dist/*.dmg

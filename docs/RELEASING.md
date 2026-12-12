@@ -43,9 +43,11 @@ If the identity is not in the keychain, the script writes an unsigned DMG and sa
 
 After a notarized build, confirm the ticket is stapled:
 
+`scripts/build-dmg.sh` code-signs the DMG, then notarizes and staples it. A disk image is assessed as type `open`, on its own signature. `spctl -t install` is the wrong type for a DMG.
+
 ```sh
 xcrun stapler validate dist/Exeat-0.1.0.dmg
-spctl -a -vv -t install dist/Exeat-0.1.0.dmg
+spctl -a -t open --context context:primary-signature -v dist/Exeat-0.1.0.dmg
 ```
 
 Checksum the image you will attach. `shasum` prints the digest and the filename. The release `SHA256SUMS` file uses that same `sha256sum` layout (`digest`, two spaces, filename):
@@ -56,7 +58,7 @@ shasum -a 256 dist/Exeat-0.1.0.dmg
 
 ## CLI tarballs
 
-Pushing the tag `v0.1.0` starts `.github/workflows/release.yml`. That workflow builds `exeat` for macOS arm64, macOS x86_64, Linux x86_64, and Linux arm64. Each job uploads `exeat-v0.1.0-<target>.tar.gz`. The archive contains one directory of the same name and, inside it, the `exeat` binary. The publish job writes `SHA256SUMS` from those digests and from `dist/Exeat-*.dmg`, then attaches the tarballs, the DMG, and `SHA256SUMS` to the GitHub release.
+Pushing the tag `v0.1.0` starts `.github/workflows/release.yml`. That workflow builds `exeat` for macOS arm64, macOS x86_64, Linux x86_64, and Linux arm64. Each job uploads `exeat-v0.1.0-<target>.tar.gz`. The archive contains one directory of the same name and, inside it, the `exeat` binary. The publish job writes `SHA256SUMS` from those digests and from `dist/Exeat-*.dmg`, then attaches the tarballs, the DMG, and `SHA256SUMS` to a **draft** GitHub release (`draft: true` on the release action). The draft is not the public download. Publish it only after the stapled DMG and `SHA256SUMS` match, as in the steps below.
 
 Codesign and notarization in that workflow are optional. They run only when these repository secrets are set, and they are skipped when any required one is empty:
 
@@ -103,7 +105,7 @@ Every `sha256` is 64 zeros. That is a placeholder, not the release digest. `brew
 sh packaging/homebrew/fill-checksums.sh
 ```
 
-A local file works too: `sh packaging/homebrew/fill-checksums.sh /path/to/SHA256SUMS`. The script reads the formula's `version`, checks it against `Cargo.toml` when that file is present, and replaces the `sha256` under each `# asset:` comment. It exits non-zero if a digest is missing or is not 64 hex characters. Commit the result, then copy the files into the tap (see below). Do not run it before the release exists.
+A local file works too: `sh packaging/homebrew/fill-checksums.sh /path/to/SHA256SUMS`. The script reads the formula's `version`, checks it against `Cargo.toml` when that file is present, and replaces the `sha256` under each `# asset:` comment. It looks up all five digests before it writes anything. A missing or non-hex row leaves both files untouched. It writes temporary copies, and moves them into place only after every replacement matches. Commit the result, then copy the files into the tap (see below). Do not run it before the release exists. The public `SHA256SUMS` URL 404s while the GitHub release is still a draft, so run the script after that draft is published, or pass a local `SHA256SUMS` file.
 
 ## One-time notarization credentials
 
@@ -121,17 +123,40 @@ These are not done by a pull request. Each one needs Todd's account, keychain, o
 
 1. **Developer ID certificate in his keychain.** `Developer ID Application: Todd Williams (5JJZ666ZG4)`, team `5JJZ666ZG4`. Without it, `scripts/build-dmg.sh` writes an unsigned DMG. There is no Developer ID Installer certificate and no `.pkg`.
 2. **`notarytool` keychain profile `exeat-notary`.** Created with the command above, on his Mac. `EXEAT_NOTARY_PROFILE` selects it. A missing profile leaves the DMG signed and not notarized.
-3. **Run signing and notarization on his Mac.** Export `EXEAT_SIGN_IDENTITY` and `EXEAT_NOTARY_PROFILE`, run `sh scripts/build-dmg.sh`, and staple. Check with `xcrun stapler validate` and `spctl -a -vv -t install` on `dist/Exeat-0.1.0.dmg`. Record the checksum with `shasum -a 256`.
-4. **Set the changelog date, then create and push the `v0.1.0` tag.** `CHANGELOG.md` says "Date TBD" until he replaces it. In the same commit, delete the README sentence that says the GitHub release and the Homebrew tap are not published yet, so the tagged tree matches the live downloads. Do not tag until that date is set and the notarized DMG from step 3 exists.
+3. **Run signing and notarization on his Mac.** Export `EXEAT_SIGN_IDENTITY` and `EXEAT_NOTARY_PROFILE`, run `sh scripts/build-dmg.sh`, and staple. On `dist/Exeat-0.1.0.dmg` run `xcrun stapler validate` and `spctl -a -t open --context context:primary-signature -v`. Record the checksum with `shasum -a 256`. The CLI in the image is universal. Swift is asked for arm64 and x86_64. If the script says the app is Apple silicon only, set the cask to `depends_on arch: :arm64` before it is copied to the tap. The cask in this repo allows arm64 and Intel because that is the universal build.
+4. **Set the changelog date, then create and push the `v0.1.0` tag.** `CHANGELOG.md` says "Date TBD" until he replaces it. In the same commit, delete the README sentence and the `site/index.html` sentence that say the GitHub release and the Homebrew tap are not published yet, so the tagged tree matches the live downloads. Do not tag until that date is set and the notarized DMG from step 3 exists.
 
    ```sh
    git tag v0.1.0
    git push origin v0.1.0
    ```
 
-5. **Publish the GitHub release.** The tag starts `.github/workflows/release.yml`, which opens the release and attaches the four CLI tarballs, a DMG, and `SHA256SUMS`. Confirm the asset names. If the workflow's DMG is unsigned, replace it with the stapled `dist/Exeat-0.1.0.dmg` and upload a `SHA256SUMS` whose DMG line is the stapled file's digest.
+5. **Publish the GitHub release.** The tag starts `.github/workflows/release.yml`, which opens a **draft** release and attaches the four CLI tarballs, a DMG, and `SHA256SUMS`. The draft is not public. If the workflow's DMG is unsigned, replace it on the draft with the stapled `dist/Exeat-0.1.0.dmg` and upload a `SHA256SUMS` whose DMG line is the stapled file's digest. Publish the draft in the GitHub UI only after those files match. `install.sh` and `fill-checksums.sh` download from the public release URL, which stays empty until that publish.
 6. **Create and publish the Homebrew tap** `github.com/shipyard-media/homebrew-exeat`. It does not exist. Do not publish until `sh packaging/homebrew/fill-checksums.sh` has replaced the 64-zero placeholders. Copy `packaging/homebrew/Formula/exeat.rb` to `Formula/exeat.rb` and `packaging/homebrew/Casks/exeat.rb` to `Casks/exeat.rb` in that tap. Install is `brew install shipyard-media/exeat/exeat` for the CLI and `brew install --cask shipyard-media/exeat/exeat` for the app. `brew tap shipyard-media/exeat` is the same tap.
 7. **Deploy `site/` to exeat.dev.** `site/wrangler.jsonc` is a Workers static-assets site (`assets.directory` is `.`). Deploy only after the release assets exist, because the install section links to the v0.1.0 DMG and the Homebrew tap. This tree does not deploy itself.
-8. **Reserve or publish the crate on crates.io.** The workspace sets `publish = false` on purpose. Reserving the name, or flipping `publish` and running `cargo publish`, is a separate decision. Do not publish from this tree as it stands.
+8. **Reserve or publish on crates.io.** This stays Todd's decision at the tag. The workspace `[workspace.package] publish = false` stays, so a crate that still inherits it cannot be published. Each crate sets `publish.workspace = true`, which means all four are unpublished today. `cargo publish` with no `-p` still refuses.
+
+   `cargo install exeat-cli` needs three crates, in this order, because the CLI and the daemon depend on the earlier ones by path. `cargo publish` turns those path dependencies into the crates.io version. Leave `crates/exeat-ffi` inheriting `publish = false`. It is the static library the Mac app links, and the CLI does not need it.
+
+   For each crate below, replace `publish.workspace = true` with `publish = true` in that crate's `Cargo.toml` only. The metadata to keep is already set: `version` 0.1.0 from the workspace, `license` Apache-2.0, `authors`, `repository` `https://github.com/shipyard-media/exeat`, `homepage` `https://exeat.dev`, and the crate `description`.
+
+   | Order | Crate | `Cargo.toml` | Description already set |
+   | --- | --- | --- | --- |
+   | 1 | `exeat-core` | `crates/exeat-core/Cargo.toml` | Policy engine, decisions, and audit types for the exeat sandbox |
+   | 2 | `exeat-daemon` | `crates/exeat-daemon/Cargo.toml` | Proxy, approval broker, audit log, and container lifecycle |
+   | 3 | `exeat-cli` | `crates/exeat-cli/Cargo.toml` | Command line for the exeat sandbox. The binary name is `exeat`. |
+
+   Before each real publish, dry-run that crate. Publish it only if the dry-run succeeds, then the next crate:
+
+   ```sh
+   cargo publish --dry-run -p exeat-core
+   cargo publish -p exeat-core
+   cargo publish --dry-run -p exeat-daemon
+   cargo publish -p exeat-daemon
+   cargo publish --dry-run -p exeat-cli
+   cargo publish -p exeat-cli
+   ```
+
+   Publishing `exeat-cli` 0.1.0 is what reserves that name. Do not run these commands from this tree while `publish` is still false.
 
 `shipyard-media/homebrew-tap` is a different repository (the Hashmark cask). exeat does not go there.

@@ -120,11 +120,11 @@ brew install shipyard-media/exeat/exeat
 brew install --cask shipyard-media/exeat/exeat
 ```
 
-The same CLI binaries are what `install.sh` installs. It checks `SHA256SUMS` before it copies the file. `curl -fsSL https://exeat.dev/install.sh | sh` is that script.
+The same CLI binaries are what `install.sh` installs, once the GitHub release exists. It checks `SHA256SUMS` before it copies the file. `curl -fsSL https://exeat.dev/install.sh | sh` is that script, and it does not resolve until the release is published.
 
 ### Mac app
 
-Download [Exeat-0.1.0.dmg](https://github.com/shipyard-media/exeat/releases/download/v0.1.0/Exeat-0.1.0.dmg), check it against [SHA256SUMS](https://github.com/shipyard-media/exeat/releases/download/v0.1.0/SHA256SUMS) on that release, open the image, and drag Exeat to Applications. macOS 14 or later. The image is signed with Developer ID and notarized. There is no installer package. `docs/RELEASING.md` is that build.
+Download [Exeat-0.1.0.dmg](https://github.com/shipyard-media/exeat/releases/download/v0.1.0/Exeat-0.1.0.dmg), check it against [SHA256SUMS](https://github.com/shipyard-media/exeat/releases/download/v0.1.0/SHA256SUMS) on that release, open the image, and drag Exeat to Applications. macOS 14 or later. The image will be signed with Developer ID and notarized once that build is done on a Mac that has the Developer ID certificate. Until the release is published, the download does not resolve. There is no installer package. `docs/RELEASING.md` is that build.
 
 ### Build from source
 
