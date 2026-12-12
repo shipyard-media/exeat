@@ -1,6 +1,6 @@
 //! Frontier-model egress on the daemon Unix socket.
 //!
-//! A trusted local client (`planloopd`, or `skipperd` until it repins) calls Anthropic, OpenAI, or xAI without
+//! A trusted local client (`planloopd`, or `skipperd` until it repins) calls Anthropic, Groq, OpenAI, or xAI without
 //! holding the real keys. The upstream host comes from a fixed table. The
 //! placeholder the client sends is checked, stripped, and replaced with the
 //! real credential through the same secret store and [`rewrite_headers`] path
@@ -20,8 +20,8 @@ use crate::state::Shared;
 use anyhow::{anyhow, Context, Result};
 use exeat_core::egress::{
     self, check_caps, client_name, cost_micros_for, model_from_body, parse_route,
-    placeholder_header, upstream_host, usage_from_json, CapExceeded, ClientUsage, EgressCode,
-    EgressDecisionInput, SseUsageTap, TokenUse, UsageFile,
+    placeholder_header, upstream_host, upstream_request_target, usage_from_json, CapExceeded,
+    ClientUsage, EgressCode, EgressDecisionInput, SseUsageTap, TokenUse, UsageFile,
 };
 use exeat_core::{rewrite_headers, AuditEvent, PlannedInjection, SecretRule, NAME};
 use rustls::pki_types::ServerName;
@@ -261,11 +261,7 @@ fn prepare(
         }
     };
     let host = upstream_host(provider).expect("known provider").to_string();
-    let path_and_query = if route.query.is_empty() {
-        format!("/{}", route.path)
-    } else {
-        format!("/{}?{}", route.path, route.query)
-    };
+    let path_and_query = upstream_request_target(provider, &route.path, &route.query);
     let payload = encode_request(&request.method, &path_and_query, &headers, &request.body);
     Ok(Ready {
         client: caller.to_string(),
@@ -889,8 +885,10 @@ fn line_has_secret(ctx: &Shared, line: &str) -> bool {
 fn secret_needles(ctx: &Shared) -> Vec<String> {
     let mut needles = ctx.secrets.needles();
     needles.push(egress::ANTHROPIC_PLACEHOLDER.into());
+    needles.push(egress::GROQ_PLACEHOLDER.into());
     needles.push(egress::OPENAI_PLACEHOLDER.into());
     needles.push(egress::XAI_PLACEHOLDER.into());
+    needles.push("Bearer exeat-egress-groq-placeholder".into());
     needles.push("Bearer exeat-egress-openai-placeholder".into());
     needles.push("Bearer exeat-egress-xai-placeholder".into());
     needles

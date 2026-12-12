@@ -20,11 +20,11 @@ Responses are JSON unless noted. A non-2xx body is `{"error":"..."}`, except egr
 }
 ```
 
-`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`. `egress.providers` lists the frontier providers that have a real credential configured (`anthropic`, `openai`, `xai`), and is empty when none do. Existing fields are unchanged.
+`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`. `egress.providers` lists the frontier providers that have a real credential configured (`anthropic`, `groq`, `openai`, `xai`), and is empty when none do. Existing fields are unchanged.
 
 ## Frontier egress (`/v1/egress`)
 
-A trusted local client such as planloopd calls Anthropic, OpenAI, or xAI through the daemon without holding the real keys. These routes exist only on the daemon Unix socket `~/.exeat/exeat.sock`. The sandbox control port and every TCP listener, including `127.0.0.1`, answer `404` for `/v1/egress/*`.
+A trusted local client such as planloopd calls Anthropic, Groq, OpenAI, or xAI through the daemon without holding the real keys. These routes exist only on the daemon Unix socket `~/.exeat/exeat.sock`. The sandbox control port and every TCP listener, including `127.0.0.1`, answer `404` for `/v1/egress/*`. `api.groq.com` is not on any sandbox host list; only this egress path dials it.
 
 `x-exeat-client` names the caller (`planloopd`). `skipperd` is a deprecated alias for that same policy. A missing header is client `unknown`. The tag is advisory: the socket is mode `0600`, so only the same user can connect.
 
@@ -38,8 +38,11 @@ TODO: an optional per-client token file `~/.exeat/clients/<name>.token` would re
 | provider | upstream origin | allowed paths |
 | --- | --- | --- |
 | `anthropic` | `https://api.anthropic.com` | `v1/messages`, `v1/messages/count_tokens`, `v1/models` |
+| `groq` | `https://api.groq.com/openai/v1` | `v1/chat/completions`, `v1/models` |
 | `openai` | `https://api.openai.com` | `v1/chat/completions`, `v1/responses`, `v1/models` |
 | `xai` | `https://api.x.ai` | `v1/chat/completions`, `v1/responses`, `v1/messages`, `v1/models` |
+
+Groq uses the same chat-completions request, response, and usage fields as OpenAI. The client path is `/v1/egress/groq/v1/chat/completions`. The daemon sends that as `POST /openai/v1/chat/completions` with `Host: api.groq.com`, which is `https://api.groq.com/openai/v1/chat/completions`. A client's OpenAI-compatible base URL on this socket is `http://exeat/v1/egress/groq/v1`.
 
 `POST` is allowed on every path in that list. `GET` is allowed only for `v1/models`. The upstream host comes only from this table. The client's `Host` header is ignored. An absolute URL, a `..` segment, or percent-encoded traversal (`%2e`, `%2f`, `%5c`, `%00`) is `403 path_not_allowed`. Any other path is `403 path_not_allowed`.
 
@@ -50,8 +53,25 @@ The placeholder must match exactly. The daemon strips it and injects the real cr
 | provider | header the client sends |
 | --- | --- |
 | `anthropic` | `x-api-key: exeat-egress-anthropic-placeholder` |
+| `groq` | `Authorization: Bearer exeat-egress-groq-placeholder` |
 | `openai` | `Authorization: Bearer exeat-egress-openai-placeholder` |
 | `xai` | `Authorization: Bearer exeat-egress-xai-placeholder` |
+
+The real Groq key is `GROQ_API_KEY` in `~/.exeat/secrets.env` (mode `0600`), one `KEY=value` line, the same file as `OPENAI_API_KEY`. The daemon policy also needs a secret that binds that variable to `api.groq.com`. Without it the call is `403 no_upstream_key`. `exeat init` writes a commented `GROQ_API_KEY=` line; it does not fill the value, and `exeat login grok` is the xAI key, not this one.
+
+```yaml
+secrets:
+  - id: groq
+    env: GROQ_API_KEY
+    header: authorization
+    prefix: "Bearer "
+    hosts: [api.groq.com]
+    optional: true
+```
+
+```
+GROQ_API_KEY=gsk_...
+```
 
 Anything else is `403 bad_credential`. `x-exeat-client` is stripped before the upstream request. These headers are forwarded: `anthropic-version`, `anthropic-beta`, `content-type`, `accept`, `openai-beta`.
 
@@ -62,8 +82,8 @@ Default deny. Clients are not in the shipped policies; copy this into the policy
 ```yaml
 clients:
   planloopd:
-    providers: [anthropic, openai, xai]
-    models: ["claude-*", "gpt-*", "grok-*"]
+    providers: [anthropic, groq, openai, xai]
+    models: ["claude-*", "gpt-*", "grok-*", "qwen/*"]
     daily_token_cap: 2000000
     daily_cost_cap_usd: 20
 ```
@@ -86,7 +106,7 @@ Caps are per client, per UTC day, and are stored under the state directory in `e
 
 `code` is `daily_tokens` or `daily_cost`. Tokens are input plus output. Anthropic cache-creation and cache-read tokens are counted with input. Cost is USD from a built-in price table (`crates/exeat-core/src/pricing.rs`, USD per 1M input and output tokens). An unknown model uses a conservative Opus-class default ($15 / $75 per 1M) so it cannot hide under a cost cap. A token cap that is already spent is reported before a cost cap.
 
-Usage is taken from a non-streaming JSON `usage` object, and from SSE as it streams: Anthropic `message_start` / `message_delta`, the final OpenAI or xAI chunk, and a Responses `response.completed` event. An SSE response is written onward as the bytes arrive, flushed per chunk. The usage parse does not change those bytes.
+Usage is taken from a non-streaming JSON `usage` object, and from SSE as it streams: Anthropic `message_start` / `message_delta`, the final OpenAI, Groq, or xAI chunk (`prompt_tokens` and `completion_tokens`), and a Responses `response.completed` event. An SSE response is written onward as the bytes arrive, flushed per chunk. The usage parse does not change those bytes.
 
 An upstream HTTP error is forwarded with its status and body unchanged. If the daemon cannot connect, the response is `502`:
 
@@ -105,6 +125,17 @@ curl --unix-socket ~/.exeat/exeat.sock \
   -H "content-type: application/json" \
   -d '{"model":"gpt-4o","messages":[]}' \
   http://exeat/v1/egress/openai/v1/chat/completions
+```
+
+Groq, on the same socket, with the placeholder above and `GROQ_API_KEY` in `~/.exeat/secrets.env`:
+
+```sh
+curl --unix-socket ~/.exeat/exeat.sock \
+  -H "authorization: Bearer exeat-egress-groq-placeholder" \
+  -H "x-exeat-client: planloopd" \
+  -H "content-type: application/json" \
+  -d '{"model":"qwen/qwen-2.5-7b-instruct","messages":[]}' \
+  http://exeat/v1/egress/groq/v1/chat/completions
 ```
 
 ### Local rig

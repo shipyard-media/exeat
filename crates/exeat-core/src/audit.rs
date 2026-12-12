@@ -39,7 +39,7 @@ pub struct AuditEvent {
     /// Local caller from `x-exeat-client` (`unknown` when the header is missing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
-    /// `anthropic`, `openai`, or `xai`.
+    /// `anthropic`, `groq`, `openai`, or `xai`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
