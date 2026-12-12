@@ -13,7 +13,7 @@ cask "exeat" do
   url "https://github.com/shipyard-media/exeat/releases/download/v#{version}/Exeat-#{version}.dmg"
   name "Exeat"
   desc "Sandbox for running coding agents on open models"
-  homepage "https://exeat.dev"
+  homepage "https://exeat.dev/"
 
   depends_on macos: :sonoma
 

@@ -10,8 +10,7 @@
 #   shasum -a 256 that file after the tag exists. It is not in SHA256SUMS.
 class Exeat < Formula
   desc "Sandbox for running coding agents on open models"
-  homepage "https://exeat.dev"
-  version "0.1.0"
+  homepage "https://exeat.dev/"
   license "Apache-2.0"
 
   on_macos do

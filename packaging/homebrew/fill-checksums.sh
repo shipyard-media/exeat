@@ -13,8 +13,10 @@
 #
 # With no checksum file the script downloads
 # https://github.com/shipyard-media/exeat/releases/download/v<version>/SHA256SUMS
-# The version is the formula's `version "..."` line. When ../../Cargo.toml
-# exists (this exeat repo), it must carry the same version.
+# The version is the cask's `version "..."` line. The formula has no version
+# line; Homebrew reads it from the URL. If the formula still has one, it must
+# match the cask. When ../../Cargo.toml exists (this exeat repo), it must
+# carry the same version.
 #
 # Each ruby file marks a digest with a comment on its own line:
 #   # asset: <filename>
@@ -42,12 +44,17 @@ if [ ! -f "$FORMULA" ] || [ ! -f "$CASK" ]; then
   exit 1
 fi
 
-version=$(sed -n 's/^  version "\([^"]*\)"/\1/p' "$FORMULA" | head -n 1)
 cask_version=$(sed -n 's/^  version "\([^"]*\)"/\1/p' "$CASK" | head -n 1)
-if [ -z "$version" ] || [ "$version" != "$cask_version" ]; then
-  echo "exeat: formula version '$version' and cask version '$cask_version' disagree" >&2
+formula_version=$(sed -n 's/^  version "\([^"]*\)"/\1/p' "$FORMULA" | head -n 1)
+if [ -z "$cask_version" ]; then
+  echo "exeat: $CASK has no version line" >&2
   exit 1
 fi
+if [ -n "$formula_version" ] && [ "$formula_version" != "$cask_version" ]; then
+  echo "exeat: formula version '$formula_version' and cask version '$cask_version' disagree" >&2
+  exit 1
+fi
+version=$cask_version
 if [ -f "$ROOT/Cargo.toml" ]; then
   cargo_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)
   if [ "$cargo_version" != "$version" ]; then
