@@ -157,5 +157,7 @@ fi
 # never rewrites one file and leaves the other.
 mv "$formula_tmp" "$FORMULA"
 mv "$cask_tmp" "$CASK"
+# mktemp is mode 0600. The formula and cask are ordinary source files.
+chmod 644 "$FORMULA" "$CASK"
 
 echo "exeat: wrote digests for v${version}"
