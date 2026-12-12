@@ -32,14 +32,18 @@
 
     <section id="install" class="block">
       <h2>Install</h2>
-      <p>Two minutes. On a Mac, Apple container is the default when it is installed and <code>container system status</code> succeeds. Linux uses Docker, and so does a Mac that cannot run Apple container. The script checks the release checksum before it copies the binary. Pull a model yourself. exeat will not.</p>
-      <pre class="cmd"><code>curl -fsSL https://exeat.dev/install.sh | sh
-exeat init
+      <p>Ollama is the way in. exeat does not install it, and it will not pull a model. On a Mac, Apple container is the default when it is installed and <code>container system status</code> succeeds. Linux uses Docker, and so does a Mac that cannot run Apple container.</p>
+      <p><strong>Homebrew.</strong> The CLI is the formula. The menu bar app is the cask.</p>
+      <pre class="cmd"><code>brew install shipyard-media/exeat/exeat
+brew install --cask shipyard-media/exeat/exeat</code></pre>
+      <p><strong>Disk image.</strong> <a href="https://github.com/shipyard-media/exeat/releases/download/v0.1.0/Exeat-0.1.0.dmg">Exeat-0.1.0.dmg</a> for macOS 14 or later. Check <a href="https://github.com/shipyard-media/exeat/releases/download/v0.1.0/SHA256SUMS">SHA256SUMS</a>, open the image, and drag Exeat to Applications. It is signed and notarized. There is no installer package.</p>
+      <p><strong>From source.</strong> Rust 1.85 or newer. <a href="https://github.com/shipyard-media/exeat#install">The build</a> is <code>cargo build --release</code>, then install <code>target/release/exeat</code>.</p>
+      <pre class="cmd"><code>exeat init
 ollama pull llama3.2
 exeat daemon</code></pre>
       <p>Then, from the project the agent may edit, with a harness image built:</p>
       <pre class="cmd"><code>exeat run --project . --ollama llama3.2 claude</code></pre>
-      <p>No API key. The sandbox reaches Ollama at <code>127.0.0.1:11434</code> and nothing else on this machine. Small models are weaker at agent work. Verified so far: llama3.2 and qwen3:14b with Claude Code and Grok Build. A sign-in, if you want a hosted model, is <code>exeat login claude</code>. <code>exeat inbox</code> approves a push.</p>
+      <p>No API key. The sandbox reaches Ollama at <code>127.0.0.1:11434</code> and nothing else on this machine. Small models are weaker at agent work. Verified so far: llama3.2 and qwen3:14b with Claude Code and Grok Build. A sign-in, if you want a hosted model, is <code>exeat login claude</code>. <code>exeat inbox</code> approves a push. <code>install.sh</code> is the same CLI as Homebrew: it checks the release checksum before it copies the binary.</p>
     </section>
 
     <section id="how" class="block">

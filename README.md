@@ -102,13 +102,40 @@ The harness images are separate from the `exeat` binary. Build `images/Dockerfil
 
 ## Install
 
-Build from a git checkout. Version 0.1.0 is not tagged, so there is no published binary.
+Version 0.1.0. The git tag, the GitHub release, and the Homebrew tap are not published yet. Until they are, the Homebrew and disk-image commands below do not resolve. Build from source.
 
-You need Rust 1.85 or newer. Cargo 1.83 stops because current dependencies use edition 2024. To start a sandbox you also need Docker, or, on Apple silicon with macOS 26 or later, Apple's `container` CLI and an active pf anchor. Linux uses Docker. The menu-bar app needs macOS 14 or later and Swift. Ollama, MLX, and LM Studio are installed on their own. exeat will not pull a model for you.
+You need Rust 1.85 or newer. Cargo 1.83 stops because current dependencies use edition 2024. To start a sandbox you also need Docker, or, on Apple silicon with macOS 26 or later, Apple's `container` CLI and an active pf anchor. Linux uses Docker. The menu-bar app needs macOS 14 or later. Ollama, MLX, and LM Studio are installed on their own. exeat will not pull a model for you.
+
+### Homebrew
+
+The CLI formula and the app cask are written for the tap `shipyard-media/homebrew-exeat`. That repository does not exist until it is published.
 
 ```sh
-cargo build --release -p exeat-cli
-./target/release/exeat --version
+brew install shipyard-media/exeat/exeat
+```
+
+`brew tap shipyard-media/exeat` is the same tap. The menu-bar app is the cask, from `Exeat-0.1.0.dmg`:
+
+```sh
+brew install --cask shipyard-media/exeat/exeat
+```
+
+The same CLI binaries are what `install.sh` installs. It checks `SHA256SUMS` before it copies the file. `curl -fsSL https://exeat.dev/install.sh | sh` is that script.
+
+### Mac app
+
+Download [Exeat-0.1.0.dmg](https://github.com/shipyard-media/exeat/releases/download/v0.1.0/Exeat-0.1.0.dmg), check it against [SHA256SUMS](https://github.com/shipyard-media/exeat/releases/download/v0.1.0/SHA256SUMS) on that release, open the image, and drag Exeat to Applications. macOS 14 or later. The image is signed with Developer ID and notarized. There is no installer package. `docs/RELEASING.md` is that build.
+
+### Build from source
+
+```sh
+git clone https://github.com/shipyard-media/exeat.git
+cd exeat
+cargo build --release
+mkdir -p "${HOME}/.local/bin"
+install -m 755 target/release/exeat "${HOME}/.local/bin/exeat"
+export PATH="${HOME}/.local/bin:${PATH}"
+exeat --version
 ```
 
 `exeat --version` prints:
@@ -117,14 +144,18 @@ cargo build --release -p exeat-cli
 exeat 0.1.0
 ```
 
-Put `target/release` on your `PATH`, then:
-
 ```sh
 exeat init
+exeat doctor
+```
+
+`exeat init` creates `~/.exeat` (mode 0700) and writes `policies/claude.yaml`, `policies/codex.yaml`, `policies/default.yaml`, `policies/ollama.yaml`, `policies/grok.yaml`, and `secrets.env` (mode 0600). A local Ollama run can leave that file with no keys set. `exeat doctor` checks the engine, the state directory, and the daemon. On Linux with no Docker it exits 1. The engine line says no container engine is usable. That is the check, not a broken binary.
+
+```sh
 exeat daemon
 ```
 
-`exeat init` creates `~/.exeat` (mode 0700) and writes `policies/claude.yaml`, `policies/codex.yaml`, `policies/default.yaml`, `policies/ollama.yaml`, `policies/grok.yaml`, and `secrets.env` (mode 0600). A local Ollama run can leave that file with no keys set. From the project the agent may edit, with Ollama running and the harness image built:
+From the project the agent may edit, with Ollama running and the harness image built:
 
 ```sh
 ollama pull llama3.2
@@ -133,9 +164,7 @@ exeat run --project . --ollama llama3.2 claude
 
 `exeat inbox` approves or denies a `git push`.
 
-### Mac app
-
-On a Mac, build the static library the app links, then the Swift package:
+On a Mac, the menu-bar app links a static library, then the Swift package:
 
 ```sh
 ./scripts/build-xcframework.sh
@@ -143,7 +172,7 @@ cd apps/mac && swift build
 swift run ExeatApp
 ```
 
-`scripts/build-xcframework.sh` writes `dist/libexeat_ffi.a`. It exits 2 on Linux. `Package.swift` targets macOS 14. The app talks to the daemon on `~/.exeat/exeat.sock`. `docs/MAC_APP.md` is the window and the build. `docs/RELEASING.md` is the disk image, for when a tag exists. `scripts/app-screenshots.sh` renders the window on a Mac. Those PNGs are not checked into this repository.
+`scripts/build-xcframework.sh` writes `dist/libexeat_ffi.a`. It exits 2 on Linux. `Package.swift` targets macOS 14. The app talks to the daemon on `~/.exeat/exeat.sock`. `docs/MAC_APP.md` is the window and the build. `scripts/app-screenshots.sh` renders the window on a Mac. Those PNGs are not checked into this repository.
 
 ## Part of a stack
 
