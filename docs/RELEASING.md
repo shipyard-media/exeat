@@ -164,7 +164,13 @@ These are the remaining steps. This pull request's tree is the one to tag: it ha
    | 2 | `exeat-daemon` | `crates/exeat-daemon/Cargo.toml` | Proxy, approval broker, audit log, and container lifecycle |
    | 3 | `exeat-cli` | `crates/exeat-cli/Cargo.toml` | Command line for the exeat sandbox |
 
-   Publish in this order. A dry-run of `exeat-core` can succeed before anything is on crates.io. A dry-run of `exeat-daemon` or `exeat-cli` asks crates.io for `exeat-core` 0.1.0 (and the CLI also asks for `exeat-daemon` 0.1.0). Until the previous `cargo publish` has finished, that dry-run stops with `no matching package named exeat-core` (or `exeat-daemon`). That is the registry lookup, not a missing `version` field. A dry-run does not put the crate on the index.
+   From a published tag, the manual workflow publishes in this order. It checks out `ref`, checks that the workspace version is that tag without the leading `v`, and skips a crate whose version is already on crates.io. The token is the `CARGO_REGISTRY_TOKEN` repository secret. It is not printed.
+
+   ```sh
+   gh workflow run publish-crates.yml -f ref=v0.1.0
+   ```
+
+   A dry-run of `exeat-core` can succeed before anything is on crates.io. A dry-run of `exeat-daemon` or `exeat-cli` asks crates.io for `exeat-core` 0.1.0 (and the CLI also asks for `exeat-daemon` 0.1.0). Until the previous `cargo publish` has finished, that dry-run stops with `no matching package named exeat-core` (or `exeat-daemon`). That is the registry lookup, not a missing `version` field. A dry-run does not put the crate on the index.
 
    ```sh
    cargo publish --dry-run -p exeat-core
