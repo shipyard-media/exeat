@@ -196,6 +196,9 @@ pub fn assemble(
     state: PathBuf,
     timeout: Duration,
 ) -> Result<Arc<Shared>> {
+    for line in exeat_core::policy::cost_cap_warnings(&policy) {
+        eprintln!("{}: {line}", exeat_core::NAME);
+    }
     let session = Session::materialize(&policy, format!("ses_{}", std::process::id()))?;
     secrets.ensure_session_placeholders(&policy, &session)?;
     let audit = Arc::new(AuditLog::open(

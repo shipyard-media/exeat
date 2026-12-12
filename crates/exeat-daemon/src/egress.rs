@@ -19,7 +19,7 @@ use crate::httpx::{
 use crate::state::Shared;
 use anyhow::{anyhow, Context, Result};
 use exeat_core::egress::{
-    self, check_caps, client_name, cost_micros_for, model_from_body, parse_route,
+    self, charged_cost_micros, check_caps, client_name, model_from_body, parse_route,
     placeholder_header, upstream_host, upstream_request_target, usage_from_json, CapExceeded,
     ClientUsage, EgressCode, EgressDecisionInput, SseUsageTap, TokenUse, UsageFile,
 };
@@ -262,6 +262,11 @@ fn prepare(
     };
     let host = upstream_host(provider).expect("known provider").to_string();
     let path_and_query = upstream_request_target(provider, &route.path, &route.query);
+    // The body is forwarded unchanged. OpenRouter returns `usage.cost` on
+    // every chat completion, including the final SSE chunk, with no request
+    // flag. `usage: {"include": true}` is deprecated and ignored
+    // (https://openrouter.ai/docs/cookbook/administration/usage-accounting,
+    // checked 2026-12-12), so injecting it would only rewrite the client body.
     let payload = encode_request(&request.method, &path_and_query, &headers, &request.body);
     Ok(Ready {
         client: caller.to_string(),
@@ -474,12 +479,12 @@ fn forward(
     }
     match relay(&mut *upstream, client) {
         Ok(outcome) => {
-            let cost = cost_micros_for(ready.model.as_deref(), outcome.usage);
+            let cost = charged_cost_micros(outcome.usage);
             remember(
                 ctx,
                 exeat_core::policy::policy_client_name(&ready.client),
                 outcome.usage,
-                cost,
+                cost.unwrap_or(0),
             );
             audit(
                 ctx,
@@ -822,7 +827,6 @@ struct AuditFields<'a> {
 }
 
 fn audit(ctx: &Shared, fields: AuditFields<'_>) {
-    let cost = cost_micros_for(fields.model, fields.usage);
     let mut event = AuditEvent::new(&ctx.session.id, fields.decision, fields.reason, "egress");
     event.kind = Some("egress".into());
     event.client = Some(fields.client.to_string());
@@ -832,7 +836,7 @@ fn audit(ctx: &Shared, fields: AuditFields<'_>) {
     event.status = Some(fields.status);
     event.input_tokens = Some(fields.usage.input_tokens);
     event.output_tokens = Some(fields.usage.output_tokens);
-    event.cost_usd_micros = Some(cost);
+    event.cost_usd_micros = charged_cost_micros(fields.usage);
     event.code = fields.code.map(str::to_string);
     publish_safe(ctx, &event);
     let provider = fields.provider.unwrap_or("-");

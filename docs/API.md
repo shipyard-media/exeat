@@ -113,9 +113,11 @@ Caps are per client, per UTC day, and are stored under the state directory in `e
 {"error":{"type":"egress_cap_exceeded","code":"daily_tokens","limit":2000000,"used":2000000,"resets_at":"2026-12-12T00:00:00Z"}}
 ```
 
-`code` is `daily_tokens` or `daily_cost`. Tokens are input plus output. Anthropic cache-creation and cache-read tokens are counted with input. Cost is USD from a built-in price table (`crates/exeat-core/src/pricing.rs`, USD per 1M input and output tokens). An unknown model uses a conservative Opus-class default ($15 / $75 per 1M) so it cannot hide under a cost cap. A token cap that is already spent is reported before a cost cap.
+`code` is `daily_tokens` or `daily_cost`. `daily_token_cap` is the limit that always applies. Tokens are input plus output. Anthropic cache-creation and cache-read tokens are counted with input. A token cap that is already spent is reported before a cost cap.
 
-Usage is taken from a non-streaming JSON `usage` object, and from SSE as it streams: Anthropic `message_start` / `message_delta`, the final OpenAI, Groq, OpenRouter, or xAI chunk (`prompt_tokens` and `completion_tokens`), and a Responses `response.completed` event. An SSE response is written onward as the bytes arrive, flushed per chunk. The usage parse does not change those bytes.
+`daily_cost_cap_usd` counts only a dollar cost the upstream reports itself. OpenRouter sends that as `usage.cost` (USD) on the JSON body and on the final SSE chunk. The usage-accounting docs say this needs no request flag, and `usage: {include: true}` is deprecated and ignored, so exeat does not rewrite the body to add it. Anthropic, Groq, OpenAI, and xAI do not report a dollar cost. A call with no `usage.cost` does not move the dollar cap. If a client has `daily_cost_cap_usd` and none of its providers report a cost, the policy still loads and the daemon warns, at startup, that only the token cap is enforced. A client that lists OpenRouter alongside another provider gets no warning; calls to the other provider still do not add dollars.
+
+Usage is taken from a non-streaming JSON `usage` object, and from SSE as it streams: Anthropic `message_start` / `message_delta`, the final OpenAI, Groq, OpenRouter, or xAI chunk (`prompt_tokens` and `completion_tokens`, and `cost` when present), and a Responses `response.completed` event. An SSE response is written onward as the bytes arrive, flushed per chunk. The usage parse does not change those bytes.
 
 An upstream HTTP error is forwarded with its status and body unchanged. If the daemon cannot connect, the response is `502`:
 
@@ -125,7 +127,7 @@ An upstream HTTP error is forwarded with its status and body unchanged. If the d
 
 ### Audit
 
-Each request appends one line to `audit.jsonl` and to `GET /v1/events`. `kind` and `channel` are `egress`. The line has `ts`, `client`, `provider`, `path`, `model`, `status`, `input_tokens`, `output_tokens`, `cost_usd`, `decision` (`allow`, `deny`, or `cap`), and `code` when the call was denied or capped. A connect failure is `decision` `deny` and `code` `connect_failed` with `status` 502. Bodies, headers, and keys are never written. `exeat egress status` prints today's totals from the usage file.
+Each request appends one line to `audit.jsonl` and to `GET /v1/events`. `kind` and `channel` are `egress`. The line has `ts`, `client`, `provider`, `path`, `model`, `status`, `input_tokens`, `output_tokens`, `decision` (`allow`, `deny`, or `cap`), and `code` when the call was denied or capped. `cost_usd` is present only when the upstream reported `usage.cost`. It is stored as micro-dollars and written as a JSON number (`0.0000077` rounds to `0.000008`). When the provider did not report a cost, the field is omitted. A connect failure is `decision` `deny` and `code` `connect_failed` with `status` 502. Bodies, headers, and keys are never written. `exeat egress status` prints today's token totals and the sum of reported upstream cost. A reported cost of zero prints as `$0`, which is also what a day of unreported calls looks like.
 
 ```sh
 curl --unix-socket ~/.exeat/exeat.sock \

@@ -103,7 +103,7 @@ fn print_usage() {
   {NAME} mlx status
   {NAME} mlx start mlx-community/Llama-3.2-3B-Instruct-4bit   (stays up until mlx stop)
   {NAME} mlx stop
-  {NAME} egress status                            (today's frontier-model usage)
+  {NAME} egress status                            (today's tokens and reported upstream cost)
   {NAME} run --auth anthropic claude -p 'task'    (use the API key, not your sign-in)
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
   {NAME} login claude [--stdin]
@@ -161,10 +161,10 @@ fn cmd_egress(state: &std::path::Path, args: &[String]) -> Result<()> {
             for (name, usage) in clients {
                 let tokens = usage.input_tokens.saturating_add(usage.output_tokens);
                 outln!(
-                    "{name}  tokens {tokens} (in {}, out {})  cost ${}",
+                    "{name}  tokens {tokens} (in {}, out {})  reported cost ${}",
                     usage.input_tokens,
                     usage.output_tokens,
-                    exeat_core::pricing::format_usd(usage.cost_micros)
+                    exeat_core::audit::format_usd(usage.cost_micros)
                 );
             }
             Ok(())

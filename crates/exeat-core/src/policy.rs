@@ -470,6 +470,34 @@ impl Policy {
     }
 }
 
+/// Load-time notes for a dollar cap that cannot move. The policy still
+/// loads. Only OpenRouter reports `usage.cost`; a client whose providers
+/// are all outside that set enforces `daily_token_cap` alone.
+pub fn cost_cap_warnings(policy: &Policy) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (name, client) in &policy.clients {
+        if client.daily_cost_cap_usd.is_none() {
+            continue;
+        }
+        if client
+            .providers
+            .iter()
+            .any(|provider| crate::egress::provider_reports_cost(provider))
+        {
+            continue;
+        }
+        let listed = if client.providers.is_empty() {
+            "none".to_string()
+        } else {
+            client.providers.join(", ")
+        };
+        warnings.push(format!(
+            "client '{name}' has daily_cost_cap_usd but none of its providers report a cost ({listed}). Only OpenRouter reports usage.cost. The dollar cap is not enforced; daily_token_cap is"
+        ));
+    }
+    warnings
+}
+
 /// `planloopd` is the local egress client. `skipperd` is its previous name.
 /// Remove the alias after planloop repins.
 pub const PLANLOOPD_CLIENT: &str = "planloopd";
@@ -680,5 +708,31 @@ mod tests {
             client_rule(&legacy, "skipperd").unwrap(),
             client_rule(&legacy, "planloopd").unwrap()
         ));
+        // An older file with a dollar cap still loads. OpenAI does not
+        // report a cost, so the load warns instead of rejecting the file.
+        assert_eq!(cost_cap_warnings(&policy).len(), 1);
+        assert!(cost_cap_warnings(&legacy).is_empty());
+    }
+
+    #[test]
+    fn dollar_cap_warns_only_when_no_provider_reports_cost() {
+        let openai = load_policy_str(
+            "version: 1\nclients:\n  bench:\n    providers: [anthropic, groq, openai, xai]\n    models: [\"*\"]\n    daily_token_cap: 10\n    daily_cost_cap_usd: 20\n",
+        )
+        .unwrap();
+        let warnings = cost_cap_warnings(&openai);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("bench"));
+        assert!(warnings[0].contains("daily_token_cap"));
+        let mixed = load_policy_str(
+            "version: 1\nclients:\n  bench:\n    providers: [openai, openrouter]\n    daily_cost_cap_usd: 1\n",
+        )
+        .unwrap();
+        assert!(cost_cap_warnings(&mixed).is_empty());
+        let tokens = load_policy_str(
+            "version: 1\nclients:\n  bench:\n    providers: [openai]\n    daily_token_cap: 10\n",
+        )
+        .unwrap();
+        assert!(cost_cap_warnings(&tokens).is_empty());
     }
 }

@@ -40,6 +40,18 @@ clients:
     providers: [openrouter]
     models: ["qwen/*"]
     daily_token_cap: 5
+  or-reported:
+    providers: [openrouter]
+    models: ["qwen/*"]
+    daily_cost_cap_usd: 0.00001
+  or-missing:
+    providers: [openrouter]
+    models: ["qwen/*"]
+    daily_cost_cap_usd: 0.00001
+  or-stream:
+    providers: [openrouter]
+    models: ["qwen/*"]
+    daily_cost_cap_usd: 1
   tiny:
     providers: [openai]
     models: ["gpt-*"]
@@ -571,6 +583,8 @@ fn caps_return_retry_after_and_survive_restart() {
         .unwrap()
         .ends_with("T00:00:00Z"));
 
+    // OpenAI does not report a dollar cost. 100k tokens used to be priced at
+    // $3 and trip the $1 cap. They no longer do. The token cap above still does.
     let costly = spawn_mock(json_ok(r#"{"prompt_tokens":100000,"completion_tokens":0}"#));
     let harness = start(policy(), &secrets(false, false)).unwrap();
     arm(&harness, &costly);
@@ -583,12 +597,24 @@ fn caps_return_retry_after_and_survive_restart() {
     let first = unix(&harness.socket, &request);
     assert_eq!(status_of(&first), 200, "{first}");
     let second = unix(&harness.socket, &request);
-    assert_eq!(status_of(&second), 429, "{second}");
-    assert_eq!(error_code(&second), "daily_cost");
-    assert!(header(&second, "retry-after").is_some());
-    let value: serde_json::Value = serde_json::from_str(body_of(&second)).unwrap();
-    assert_eq!(value["error"]["limit"], serde_json::json!(1));
-    assert!(value["error"]["used"].as_f64().unwrap() >= 1.0);
+    assert_eq!(status_of(&second), 200, "{second}");
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    for line in audit
+        .lines()
+        .filter(|line| line.contains("\"client\":\"costly\""))
+    {
+        assert!(!line.contains("cost_usd"), "{line}");
+        assert!(line.contains("\"input_tokens\":100000"), "{line}");
+    }
+    let stored = std::fs::read_to_string(harness.state.join("egress-usage.json")).unwrap();
+    let file: exeat_core::egress::UsageFile = serde_json::from_str(&stored).unwrap();
+    let costly_usage = file
+        .days
+        .values()
+        .find_map(|clients| clients.get("costly"))
+        .unwrap();
+    assert_eq!(costly_usage.input_tokens, 200_000);
+    assert_eq!(costly_usage.cost_micros, 0);
 }
 
 #[test]
@@ -954,4 +980,110 @@ fn openrouter_injects_the_key_on_the_openai_chat_path() {
     assert_eq!(status_of(&limited), 429, "{limited}");
     assert_eq!(error_code(&limited), "daily_tokens");
     no_secret(&limited);
+}
+
+fn cost_usd_of(line: &str) -> Option<f64> {
+    let value: serde_json::Value = serde_json::from_str(line).unwrap();
+    value.get("cost_usd").and_then(|cost| cost.as_f64())
+}
+
+#[test]
+fn reported_cost_counts_and_a_missing_cost_does_not() {
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    let auth = format!("Authorization: Bearer {OPENROUTER_PLACEHOLDER}");
+    let body = r#"{"model":"qwen/qwen3.5-9b","messages":[]}"#;
+
+    // $0.0000077 rounds to 8 micro-dollars. The cap is $0.00001 (10 micros),
+    // so the third call is denied. The same tokens with no reported cost
+    // used to be audited at $0.00174 and would have denied the second call.
+    let reported = spawn_mock(json_ok(
+        r#"{"prompt_tokens":16,"completion_tokens":20,"cost":0.0000077}"#,
+    ));
+    arm(&harness, &reported);
+    let request = post(
+        "/v1/egress/openrouter/v1/chat/completions",
+        Some("or-reported"),
+        &auth,
+        body,
+    );
+    assert_eq!(status_of(&unix(&harness.socket, &request)), 200);
+    assert_eq!(status_of(&unix(&harness.socket, &request)), 200);
+    let capped = unix(&harness.socket, &request);
+    assert_eq!(status_of(&capped), 429, "{capped}");
+    assert_eq!(error_code(&capped), "daily_cost");
+    let hits = reported.hits.lock().unwrap().clone();
+    assert_eq!(hits.len(), 2, "the capped call must not be forwarded");
+    for hit in &hits {
+        assert!(hit.contains(body), "{hit}");
+        assert!(!hit.contains("include"), "{hit}");
+    }
+
+    // Same cap, no usage.cost. Both calls are allowed and cost_usd is absent.
+    let missing = spawn_mock(json_ok(r#"{"prompt_tokens":16,"completion_tokens":20}"#));
+    arm(&harness, &missing);
+    let request = post(
+        "/v1/egress/openrouter/v1/chat/completions",
+        Some("or-missing"),
+        &auth,
+        body,
+    );
+    assert_eq!(status_of(&unix(&harness.socket, &request)), 200);
+    assert_eq!(status_of(&unix(&harness.socket, &request)), 200);
+
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":20,\"cost\":0.0000077}}\n\ndata: [DONE]\n\n";
+    let raw = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+        sse.len()
+    );
+    let stream = spawn_mock(raw.into_bytes());
+    arm(&harness, &stream);
+    let streamed = unix(
+        &harness.socket,
+        &post(
+            "/v1/egress/openrouter/v1/chat/completions",
+            Some("or-stream"),
+            &auth,
+            r#"{"model":"qwen/qwen3.5-9b","stream":true}"#,
+        ),
+    );
+    assert_eq!(status_of(&streamed), 200, "{streamed}");
+    assert!(body_of(&streamed).contains("0.0000077"), "{streamed}");
+    let hit = stream.hits.lock().unwrap().pop().unwrap();
+    assert!(!hit.contains("include"), "{hit}");
+
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    no_secret(&audit);
+    let mut reported_costs = Vec::new();
+    let mut missing_costs = Vec::new();
+    let mut stream_costs = Vec::new();
+    for line in audit.lines() {
+        if line.contains("\"client\":\"or-reported\"") && line.contains("\"decision\":\"allow\"") {
+            reported_costs.push(cost_usd_of(line));
+        }
+        if line.contains("\"client\":\"or-missing\"") {
+            assert!(
+                !line.contains("cost_usd"),
+                "unreported cost must be absent: {line}"
+            );
+            missing_costs.push(line);
+        }
+        if line.contains("\"client\":\"or-stream\"") && line.contains("\"decision\":\"allow\"") {
+            stream_costs.push(cost_usd_of(line));
+        }
+    }
+    assert_eq!(reported_costs.len(), 2, "{audit}");
+    for cost in &reported_costs {
+        let cost = cost.expect("reported cost");
+        assert!((cost - 0.000008).abs() < 1e-12, "{cost}");
+    }
+    assert_eq!(missing_costs.len(), 2, "{audit}");
+    assert_eq!(stream_costs, vec![Some(0.000008)]);
+
+    let stored = std::fs::read_to_string(harness.state.join("egress-usage.json")).unwrap();
+    let file: exeat_core::egress::UsageFile = serde_json::from_str(&stored).unwrap();
+    let day = file.days.values().next().unwrap();
+    assert_eq!(day.get("or-reported").unwrap().cost_micros, 16);
+    assert_eq!(day.get("or-missing").unwrap().cost_micros, 0);
+    assert_eq!(day.get("or-missing").unwrap().input_tokens, 32);
+    assert_eq!(day.get("or-stream").unwrap().cost_micros, 8);
 }

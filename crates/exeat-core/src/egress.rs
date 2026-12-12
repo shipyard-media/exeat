@@ -8,13 +8,22 @@
 //! A token would require a secret the client holds, instead of trusting the
 //! header. Not implemented.
 
+use crate::audit::format_usd;
 use crate::policy::{ClientRule, Policy};
-use crate::pricing::{self, format_usd};
 use chrono::{DateTime, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const KNOWN_PROVIDERS: &[&str] = &["anthropic", "groq", "openai", "openrouter", "xai"];
+
+/// OpenRouter includes `usage.cost` (USD) on every chat completion, in the
+/// JSON body and in the final SSE chunk. The usage-accounting docs, checked
+/// 2026-12-12, say that needs no request flag: `usage: {include: true}` is
+/// deprecated and ignored. Anthropic, Groq, OpenAI, and xAI do not report a
+/// dollar cost, so a dollar cap does not move for them.
+pub fn provider_reports_cost(provider: &str) -> bool {
+    provider == "openrouter"
+}
 
 pub const ANTHROPIC_PLACEHOLDER: &str = "exeat-egress-anthropic-placeholder";
 pub const GROQ_PLACEHOLDER: &str = "exeat-egress-groq-placeholder";
@@ -336,6 +345,11 @@ pub fn client_name(header: Option<&str>) -> String {
 pub struct TokenUse {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Upstream `usage.cost` in micro-dollars, when the response included it.
+    /// `None` means the field was absent: the audit omits `cost_usd` and the
+    /// dollar cap does not move. `Some(0)` is a reported zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_cost_micros: Option<i64>,
 }
 
 impl TokenUse {
@@ -390,10 +404,25 @@ fn apply_usage(usage: &serde_json::Value, use_: &mut TokenUse) {
     } else if let Some(output) = json_u64(object.get("completion_tokens")) {
         use_.output_tokens = output;
     }
+    // Billed USD, when the provider sent it. A later usage object (the final
+    // SSE chunk, or `response.usage`) replaces an earlier one. Absence does
+    // not clear a cost already seen. A negative or non-finite value is ignored.
+    if let Some(usd) = json_nonneg_f64(object.get("cost")) {
+        use_.reported_cost_micros = Some(usd_to_micros(usd));
+    }
 }
 
 fn json_u64(value: Option<&serde_json::Value>) -> Option<u64> {
     value.and_then(|v| v.as_u64())
+}
+
+fn json_nonneg_f64(value: Option<&serde_json::Value>) -> Option<f64> {
+    let usd = value?.as_f64()?;
+    if usd.is_finite() && usd >= 0.0 {
+        Some(usd)
+    } else {
+        None
+    }
 }
 
 /// Side tap over an SSE body. Bytes are not modified; the caller forwards
@@ -536,8 +565,11 @@ pub fn micros_to_usd(micros: i64) -> f64 {
     format_usd(micros).parse().unwrap_or(0.0)
 }
 
-pub fn cost_micros_for(model: Option<&str>, usage: TokenUse) -> i64 {
-    pricing::cost_micros(model.unwrap_or(""), usage.input_tokens, usage.output_tokens)
+/// Micro-dollars to record and to add to the dollar cap.
+/// `None` means the upstream sent no `usage.cost`. That call does not move
+/// `daily_cost_cap_usd`. There is no price table and no default rate.
+pub fn charged_cost_micros(usage: TokenUse) -> Option<i64> {
+    usage.reported_cost_micros
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -861,7 +893,8 @@ clients:
             usage_from_json(body),
             TokenUse {
                 input_tokens: 3,
-                output_tokens: 4
+                output_tokens: 4,
+                ..TokenUse::default()
             }
         );
         let anthropic =
@@ -901,6 +934,57 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\
         responses.finish();
         assert_eq!(responses.usage.input_tokens, 8);
         assert_eq!(responses.usage.output_tokens, 1);
+    }
+
+    #[test]
+    fn reported_cost_is_usage_cost_and_nothing_else() {
+        // $0.0000077 is 7.7 micro-dollars, which rounds to 8.
+        let body = r#"{"usage":{"prompt_tokens":16,"completion_tokens":20,"cost":0.0000077}}"#;
+        let usage = usage_from_json(body);
+        assert_eq!(usage.input_tokens, 16);
+        assert_eq!(usage.output_tokens, 20);
+        assert_eq!(charged_cost_micros(usage), Some(8));
+        assert!(provider_reports_cost("openrouter"));
+        assert!(!provider_reports_cost("openai"));
+        assert!(!provider_reports_cost("groq"));
+
+        // Tokens alone invent no price. 16 in / 20 out used to be $0.00174.
+        let missing = usage_from_json(r#"{"usage":{"prompt_tokens":16,"completion_tokens":20}}"#);
+        assert_eq!(charged_cost_micros(missing), None);
+        let negative =
+            usage_from_json(r#"{"usage":{"prompt_tokens":16,"completion_tokens":20,"cost":-1}}"#);
+        assert_eq!(charged_cost_micros(negative), None);
+        let zero =
+            usage_from_json(r#"{"usage":{"prompt_tokens":16,"completion_tokens":20,"cost":0}}"#);
+        assert_eq!(charged_cost_micros(zero), Some(0));
+
+        let mut tap = SseUsageTap::default();
+        tap.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n");
+        tap.push(b"data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"cost\":1}}\n\n");
+        // The final chunk is the bill. An earlier cost must not be added.
+        tap.push(
+            b"data: {\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":20,\"cost\":0.0000077}}\n\ndata: [DONE]\n\n",
+        );
+        tap.finish();
+        assert_eq!(tap.usage.input_tokens, 16);
+        assert_eq!(tap.usage.output_tokens, 20);
+        assert_eq!(charged_cost_micros(tap.usage), Some(8));
+
+        // A later usage object without `cost` keeps the cost already seen.
+        let mut kept = SseUsageTap::default();
+        kept.push(
+            b"data: {\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":20,\"cost\":0.0000077}}\n\n",
+        );
+        kept.push(b"data: {\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":20}}\n\n");
+        kept.finish();
+        assert_eq!(charged_cost_micros(kept.usage), Some(8));
+
+        let responses = usage_from_json(
+            r#"{"response":{"usage":{"input_tokens":16,"output_tokens":20,"cost":0.0000077}}}"#,
+        );
+        assert_eq!(charged_cost_micros(responses), Some(8));
+        assert_eq!(responses.input_tokens, 16);
+        assert_eq!(responses.output_tokens, 20);
     }
 
     #[test]
