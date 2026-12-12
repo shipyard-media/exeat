@@ -29,8 +29,10 @@ jobs:
         with:
           ref: refs/tags/${{ inputs.ref }}
           persist-credentials: false
-      # dtolnay/rust-toolchain master (installs the stable toolchain)
+      # dtolnay/rust-toolchain master (v1). toolchain is required and has no default.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
       - name: Check the ref is a v* tag and matches the workspace version
         env:
           PUBLISH_REF: ${{ inputs.ref }}
