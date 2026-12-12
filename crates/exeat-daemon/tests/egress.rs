@@ -1293,3 +1293,111 @@ fn a_client_that_leaves_mid_stream_still_counts_the_final_usage_chunk() {
     assert!(audit.contains("\"client\":\"or-stream\""), "{audit}");
     assert!(!audit.contains("usage_missing"), "{audit}");
 }
+
+#[test]
+fn an_explicit_include_usage_false_is_forced_on() {
+    let sse = "data: [DONE]\n\n";
+    let raw = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+        sse.len()
+    );
+    let mock = spawn_mock(raw.into_bytes());
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    arm(&harness, &mock);
+    let response = unix(
+        &harness.socket,
+        &post(
+            "/v1/egress/openai/v1/chat/completions",
+            Some("tiny"),
+            &openai_auth(),
+            r#"{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":false}}"#,
+        ),
+    );
+    assert_eq!(status_of(&response), 200, "{response}");
+    let hit = mock.hits.lock().unwrap().pop().unwrap();
+    let sent: serde_json::Value =
+        serde_json::from_str(hit.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(sent["stream_options"]["include_usage"], true, "{hit}");
+}
+
+#[test]
+fn a_keepalive_upstream_stops_draining_at_the_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (partial_tx, partial_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut sock = listener.accept().unwrap().0;
+        let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = read_upstream_request(&mut sock);
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        sock.write_all(head.as_bytes()).unwrap();
+        sock.write_all(b"data: EARLY\n\n").unwrap();
+        sock.flush().unwrap();
+        let _ = partial_tx.send(());
+        // A byte every few seconds, and no end. A per-read timeout would
+        // reset on each of these and keep the drain open.
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(90) {
+            std::thread::sleep(Duration::from_secs(2));
+            if sock.write_all(b": ka\n\n").is_err() || sock.flush().is_err() {
+                break;
+            }
+        }
+    });
+
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    set_upstream_for_tests(&harness.ctx, &format!("http://{addr}")).unwrap();
+    let mut client = std::os::unix::net::UnixStream::connect(&harness.socket).unwrap();
+    let request = post(
+        "/v1/egress/openai/v1/chat/completions",
+        Some("tiny"),
+        &openai_auth(),
+        r#"{"model":"gpt-4o","stream":true}"#,
+    );
+    client.write_all(request.as_bytes()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    partial_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let mut got = Vec::new();
+    let mut tmp = [0u8; 2048];
+    let saw = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < saw && !got.windows(5).any(|w| w == b"EARLY") {
+        match client.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => got.extend_from_slice(&tmp[..n]),
+            Err(_) => break,
+        }
+    }
+    assert!(
+        got.windows(5).any(|w| w == b"EARLY"),
+        "first chunk was not delivered: {}",
+        String::from_utf8_lossy(&got)
+    );
+    drop(client);
+    let dropped = Instant::now();
+    let give_up = dropped + Duration::from_secs(45);
+    let audit = loop {
+        let text = std::fs::read_to_string(&harness.audit_path).unwrap_or_default();
+        if text.contains("\"client\":\"tiny\"") && text.contains("usage_missing") {
+            break text;
+        }
+        if Instant::now() > give_up {
+            panic!(
+                "drain did not stop near 30s (elapsed {:?}): {text}",
+                dropped.elapsed()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let elapsed = dropped.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(25),
+        "drain stopped too early: {elapsed:?}\n{audit}"
+    );
+    assert!(
+        elapsed <= Duration::from_secs(40),
+        "drain ran past the 30s deadline: {elapsed:?}\n{audit}"
+    );
+}
