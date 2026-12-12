@@ -29,7 +29,7 @@ use rustls::{ClientConnection, StreamOwned};
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PASS_HEADERS: &[&str] = &[
     "anthropic-version",
@@ -280,9 +280,10 @@ fn prepare(
     let host = upstream_host(provider).expect("known provider").to_string();
     let path_and_query = upstream_request_target(provider, &route.path, &route.query);
     // OpenRouter's `usage: {"include": true}` is deprecated and ignored, so
-    // that flag is not added. OpenAI-compatible chat streams omit usage unless
-    // `stream_options.include_usage` is set, so that one field is added when
-    // the client left it out.
+    // that flag is not added. OpenAI-compatible chat streams omit the final
+    // usage chunk unless `stream_options.include_usage` is true, so that
+    // field is forced on. A client-supplied false or null would otherwise
+    // leave `daily_token_cap` unmoved.
     let body = with_stream_usage(provider, &route.path, &request.body);
     let payload = encode_request(&request.method, &path_and_query, &headers, &body);
     Ok(Ready {
@@ -295,9 +296,11 @@ fn prepare(
     })
 }
 
-/// Ask an OpenAI-compatible chat stream for a final usage chunk when the
-/// client did not set `stream_options.include_usage`. Any other body,
-/// including an explicit true or false, is returned unchanged.
+/// Force `stream_options.include_usage` on an OpenAI-compatible chat stream.
+/// A missing field, `false`, or `null` is replaced with `true`. Other
+/// `stream_options` keys are kept. A non-stream body, a non-object
+/// `stream_options` value other than null, and every other provider or path
+/// are returned unchanged.
 fn with_stream_usage(provider: &str, path: &str, body: &[u8]) -> Vec<u8> {
     if path != "v1/chat/completions"
         || !matches!(provider, "openai" | "groq" | "openrouter" | "xai")
@@ -316,16 +319,12 @@ fn with_stream_usage(provider: &str, path: &str, body: &[u8]) -> Vec<u8> {
     let options = object
         .entry("stream_options")
         .or_insert_with(|| serde_json::json!({}));
-    if options.is_null() {
+    if !options.is_object() {
         *options = serde_json::json!({});
     }
-    let Some(options) = options.as_object_mut() else {
-        return body.to_vec();
-    };
-    if options.get("include_usage").is_some() {
-        return body.to_vec();
+    if let Some(options) = options.as_object_mut() {
+        options.insert("include_usage".into(), serde_json::json!(true));
     }
-    options.insert("include_usage".into(), serde_json::json!(true));
     serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec())
 }
 
@@ -601,10 +600,12 @@ struct RelayOk {
     usage: TokenUse,
 }
 
-/// After the local client leaves, keep reading this much of the upstream
-/// body so a final SSE usage chunk can still count. A stall is bounded by
-/// [`Io::shorten_read_timeout`].
+/// After the local client leaves, keep reading at most this much of the
+/// upstream body so a final SSE usage chunk can still count.
 const DRAIN_LIMIT: u64 = 2 * 1024 * 1024;
+/// Total time to keep reading after the client leaves. Each read is capped
+/// at the time still left, so a keepalive cannot reset the clock.
+const DRAIN_DEADLINE: Duration = Duration::from_secs(30);
 
 fn relay(upstream: &mut dyn Io, client: &mut impl Write) -> std::result::Result<RelayOk, RelayErr> {
     let mut buf = [0u8; 8192];
@@ -617,10 +618,18 @@ fn relay(upstream: &mut dyn Io, client: &mut impl Write) -> std::result::Result<
     let mut sse = false;
     let mut client_gone = false;
     let mut drained = 0u64;
+    let mut left_at: Option<Instant> = None;
 
     loop {
-        if client_gone && drained >= DRAIN_LIMIT {
-            break;
+        if let Some(left_at) = left_at {
+            if drained >= DRAIN_LIMIT || left_at.elapsed() >= DRAIN_DEADLINE {
+                break;
+            }
+            let remaining = DRAIN_DEADLINE.saturating_sub(left_at.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            upstream.set_read_timeout(remaining);
         }
         let n = match upstream.read(&mut buf) {
             Ok(0) => break,
@@ -637,7 +646,7 @@ fn relay(upstream: &mut dyn Io, client: &mut impl Write) -> std::result::Result<
             // The local client left. OpenAI-style streams put usage and cost
             // in the final chunk, so keep reading upstream into the tap.
             client_gone = true;
-            upstream.shorten_read_timeout();
+            left_at = Some(Instant::now());
         }
         if client_gone {
             drained = drained.saturating_add(n as u64);
@@ -840,20 +849,20 @@ impl BodyDecoder {
 }
 
 trait Io: Read + Write {
-    /// Bound a drain after the local client has gone. The normal read
-    /// timeout is 180s, which is too long to sit on a disconnected caller.
-    fn shorten_read_timeout(&mut self);
+    /// Cap the next read. A drain sets this to the time left on its deadline
+    /// before every read. The usual timeout, before the client leaves, is 180s.
+    fn set_read_timeout(&mut self, timeout: Duration);
 }
 
 impl Io for TcpStream {
-    fn shorten_read_timeout(&mut self) {
-        let _ = self.set_read_timeout(Some(Duration::from_secs(30)));
+    fn set_read_timeout(&mut self, timeout: Duration) {
+        let _ = TcpStream::set_read_timeout(self, Some(timeout));
     }
 }
 
 impl Io for StreamOwned<ClientConnection, TcpStream> {
-    fn shorten_read_timeout(&mut self) {
-        let _ = self.sock.set_read_timeout(Some(Duration::from_secs(30)));
+    fn set_read_timeout(&mut self, timeout: Duration) {
+        let _ = self.sock.set_read_timeout(Some(timeout));
     }
 }
 
@@ -1090,12 +1099,23 @@ mod tests {
         assert_eq!(value["stream_options"]["include_usage"], true);
         assert_eq!(value["model"], "gpt-4o");
 
-        let explicit =
-            br#"{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":false}}"#;
-        assert_eq!(
-            with_stream_usage("groq", "v1/chat/completions", explicit),
-            explicit
+        for body in [
+            br#"{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":false}}"#.as_slice(),
+            br#"{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":null,"other":1}}"#.as_slice(),
+            br#"{"model":"gpt-4o","stream":true,"stream_options":null}"#.as_slice(),
+        ] {
+            let forced = with_stream_usage("groq", "v1/chat/completions", body);
+            let value: serde_json::Value = serde_json::from_slice(&forced).unwrap();
+            assert_eq!(value["stream_options"]["include_usage"], true, "{body:?}");
+        }
+        let kept = with_stream_usage(
+            "xai",
+            "v1/chat/completions",
+            br#"{"model":"grok-3","stream":true,"stream_options":{"include_usage":false,"other":1}}"#,
         );
+        let kept: serde_json::Value = serde_json::from_slice(&kept).unwrap();
+        assert_eq!(kept["stream_options"]["include_usage"], true);
+        assert_eq!(kept["stream_options"]["other"], 1);
         let quiet = br#"{"model":"gpt-4o"}"#;
         assert_eq!(
             with_stream_usage("openrouter", "v1/chat/completions", quiet),
