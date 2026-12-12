@@ -164,7 +164,7 @@ These are the remaining steps. This pull request's tree is the one to tag: it ha
    | 2 | `exeat-daemon` | `crates/exeat-daemon/Cargo.toml` | Proxy, approval broker, audit log, and container lifecycle |
    | 3 | `exeat-cli` | `crates/exeat-cli/Cargo.toml` | Command line for the exeat sandbox |
 
-   From a published tag, the manual workflow publishes in this order. It checks out `ref`, checks that the workspace version is that tag without the leading `v`, and skips a crate whose version is already on crates.io. The token is the `CARGO_REGISTRY_TOKEN` repository secret. It is not printed.
+   From a published tag, the manual workflow publishes in this order. `ref` has to be an existing tag named `v*`. It checks out `refs/tags/<ref>`, checks that the workspace version is that tag without the leading `v`, and skips a crate whose version is already on crates.io. The token is the `CARGO_REGISTRY_TOKEN` repository secret. The job refuses to start when that secret is empty. It is not printed.
 
    ```sh
    gh workflow run publish-crates.yml -f ref=v0.1.0
