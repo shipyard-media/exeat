@@ -43,7 +43,7 @@ Packaging items below are **done** in this tree. They stay inert until the owner
 | Apache-2.0 core, MIT Mac app, copyright "a software engineer" | done | No employer in the license headers |
 | `install.sh` verifies a published checksum before it copies the binary | done | Default repo is `shipyard-media/exeat`. `EXEAT_REPO` still overrides it |
 | Tag-triggered release workflow, four targets, `SHA256SUMS`, optional Apple signing | done | macOS arm64 and x86_64, Linux x86_64 and arm64, plus a DMG. Signing secrets are skipped when unset. `docs/RELEASING.md` |
-| Homebrew formula and cask | done in tree | Tap `shipyard-media/homebrew-exeat` does not exist yet. Formula and cask are `packaging/homebrew/`. sha256 values are 64 zeros until `sh packaging/homebrew/fill-checksums.sh` |
+| Homebrew formula and cask | in the shared tap PR | `shipyard-media/homebrew-tap`, install `brew install shipyard-media/tap/exeat` and `brew install --cask shipyard-media/tap/exeat`. sha256 values are 64 zeros until `sh packaging/homebrew/fill-checksums.sh <tap-checkout>` |
 | Registries | done | GitHub Releases and the Homebrew tap. crates.io stays `publish = false` |
 | Publishing the v0.1.0 tag, the GitHub release, the Homebrew tap, exeat.dev, and crates.io | needs owner | The repository and workflows are already on GitHub. `docs/RELEASING.md` lists the steps only the owner can do. The tag is not created |
 

@@ -1,11 +1,10 @@
-# Formula for the exeat CLI.
-# Tap (not created yet): https://github.com/shipyard-media/homebrew-exeat
-#   Formula/exeat.rb  ->  this file
-# Install: brew install shipyard-media/exeat/exeat
+# CLI for exeat.
+# Install: brew install shipyard-media/tap/exeat
 #
 # URLs are the planned v0.1.0 GitHub release assets. A sha256 of 64 zeros
-# is a placeholder, not the release digest. After the release exists:
-#   sh packaging/homebrew/fill-checksums.sh
+# is a placeholder, not the release digest. After the release is published,
+# from a checkout of shipyard-media/exeat:
+#   sh packaging/homebrew/fill-checksums.sh /path/to/this/tap
 # Source tarball (this formula does not install it):
 #   https://github.com/shipyard-media/exeat/archive/refs/tags/v0.1.0.tar.gz
 #   shasum -a 256 that file after the tag exists. It is not in SHA256SUMS.

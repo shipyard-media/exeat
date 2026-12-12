@@ -94,18 +94,23 @@ shasum -a 256 exeat-0.1.0.tar.gz
 
 ## Homebrew checksums
 
-`github.com/shipyard-media/homebrew-exeat` does not exist yet. The formula and cask live in this repo:
+Install is `brew install shipyard-media/tap/exeat` and `brew install --cask shipyard-media/tap/exeat` from [shipyard-media/homebrew-tap](https://github.com/shipyard-media/homebrew-tap).
 
-- `packaging/homebrew/Formula/exeat.rb` installs the CLI from the four release tarballs.
-- `packaging/homebrew/Casks/exeat.rb` installs `Exeat.app` from `Exeat-0.1.0.dmg`.
+The formula and cask in this repo are the only copy:
 
-Every `sha256` is 64 zeros. That is a placeholder, not the release digest. `brew` will reject the install until the real digests are filled in. After the GitHub release exists and `SHA256SUMS` matches the attached files, one command rewrites both files from that list:
+- `packaging/homebrew/Formula/exeat.rb`
+- `packaging/homebrew/Casks/exeat.rb`
+
+A push of those files to `shipyard-media/homebrew-tap` was denied for `cursor[bot]` (HTTP 403), so no tap pull request was opened. Todd copies them to `Formula/exeat.rb` and `Casks/exeat.rb` on a branch of that tap and opens the pull request. After that, the tap branch is the copy `fill-checksums.sh` updates. Do not edit both.
+
+Every `sha256` starts as 64 zeros. That is a placeholder, not the release digest. After the GitHub release exists and `SHA256SUMS` matches the attached files, run the script against the tap checkout:
 
 ```sh
-sh packaging/homebrew/fill-checksums.sh
+sh packaging/homebrew/fill-checksums.sh /path/to/homebrew-tap
+sh packaging/homebrew/fill-checksums.sh /path/to/homebrew-tap /path/to/SHA256SUMS
 ```
 
-A local file works too: `sh packaging/homebrew/fill-checksums.sh /path/to/SHA256SUMS`. The script reads the formula's `version`, checks it against `Cargo.toml` when that file is present, and replaces the `sha256` under each `# asset:` comment. It looks up all five digests before it writes anything. A missing or non-hex row leaves both files untouched. It writes temporary copies, and moves them into place only after every replacement matches. Commit the result, then copy the files into the tap (see below). Do not run it before the release exists. The public `SHA256SUMS` URL 404s while the GitHub release is still a draft, so run the script after that draft is published, or pass a local `SHA256SUMS` file.
+The directory must contain `Formula/exeat.rb` and `Casks/exeat.rb`. The script reads the formula's `version`, checks it against `Cargo.toml` when that file is present, and replaces the `sha256` under each `# asset:` comment. It looks up all five digests before it writes anything. A missing or non-hex row leaves both files untouched. It writes temporary copies, and moves them into place only after every replacement matches. Commit the result on the tap pull request, then merge it. Do not run it before the release exists. The public `SHA256SUMS` URL 404s while the GitHub release is still a draft, so run the script after that draft is published, or pass a local `SHA256SUMS` file.
 
 ## One-time notarization credentials
 
@@ -141,15 +146,14 @@ These are not done by a pull request. Each one needs Todd's account, keychain, o
 
    `README.md`:
 
-   - "The git tag, the GitHub release, and the Homebrew tap are not published yet. Until they are, the Homebrew and disk-image commands below do not resolve."
-   - "That repository does not exist until it is published."
+   - "The git tag and the GitHub release are not published yet. Until they are, the Homebrew and disk-image commands below do not resolve."
    - "once the GitHub release exists" and "it does not resolve until the release is published."
    - "The image will be signed with Developer ID and notarized once that build is done" and "Until the release is published, the download does not resolve."
 
    `site/index.html`:
 
-   - "Version 0.1.0 is not published yet. The git tag, the GitHub release, and the Homebrew tap do not exist yet, so the Homebrew commands and the disk image below do not resolve."
-   - "Once the tap exists"
+   - "Version 0.1.0 is not published yet. The git tag and the GitHub release do not exist yet, so the Homebrew commands and the disk image below do not resolve."
+   - "Once the v0.1.0 release is published"
    - "Once the release exists"
    - "That image will be signed with Developer ID and notarized when the release is cut."
    - "once the GitHub release exists" and "the download does not resolve until then."
@@ -160,7 +164,7 @@ These are not done by a pull request. Each one needs Todd's account, keychain, o
    ```
 
 5. **Publish the GitHub release.** The tag starts `.github/workflows/release.yml`, which opens a **draft** release and attaches the four CLI tarballs, a DMG, and `SHA256SUMS`. The draft is not public. If the workflow's DMG is unsigned, replace it on the draft with the stapled `dist/Exeat-0.1.0.dmg` and upload a `SHA256SUMS` whose DMG line is the stapled file's digest. Publish the draft in the GitHub UI only after those files match. `install.sh` and `fill-checksums.sh` download from the public release URL, which stays empty until that publish.
-6. **Create and publish the Homebrew tap** `github.com/shipyard-media/homebrew-exeat`. It does not exist. Do not publish until `sh packaging/homebrew/fill-checksums.sh` has replaced the 64-zero placeholders. Copy `packaging/homebrew/Formula/exeat.rb` to `Formula/exeat.rb` and `packaging/homebrew/Casks/exeat.rb` to `Casks/exeat.rb` in that tap. Install is `brew install shipyard-media/exeat/exeat` for the CLI and `brew install --cask shipyard-media/exeat/exeat` for the app. `brew tap shipyard-media/exeat` is the same tap.
+6. **Open, fill, and merge the Homebrew pull request** on [shipyard-media/homebrew-tap](https://github.com/shipyard-media/homebrew-tap). Copy `packaging/homebrew/Formula/exeat.rb` to `Formula/exeat.rb` and `packaging/homebrew/Casks/exeat.rb` to `Casks/exeat.rb` on a branch, and open the pull request. Do not merge it while the checksums are 64 zeros. After the GitHub release is published, check out that branch and run `sh packaging/homebrew/fill-checksums.sh /path/to/homebrew-tap` from this repo, commit the digests, and merge. Install is `brew install shipyard-media/tap/exeat` for the CLI and `brew install --cask shipyard-media/tap/exeat` for the app.
 7. **Deploy `site/` to exeat.dev.** `site/wrangler.jsonc` is a Workers static-assets site (`assets.directory` is `.`). Deploy only after the release assets exist, because the install section links to the v0.1.0 DMG and the Homebrew tap. This tree does not deploy itself.
 8. **Reserve or publish on crates.io.** This stays Todd's decision at the tag. The workspace `[workspace.package] publish = false` stays, so a crate that still inherits it cannot be published. Each crate sets `publish.workspace = true`, which means all four are unpublished today. `cargo publish` with no `-p` still refuses.
 
@@ -186,5 +190,3 @@ These are not done by a pull request. Each one needs Todd's account, keychain, o
    ```
 
    Publishing `exeat-cli` 0.1.0 is what reserves that name. Do not run these commands from this tree while `publish` is still false.
-
-`shipyard-media/homebrew-tap` is a different repository (the Hashmark cask). exeat does not go there.
