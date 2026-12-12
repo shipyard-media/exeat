@@ -72,6 +72,7 @@ fn run() -> Result<()> {
         Some("mlx") => cmd_mlx(&state, &args[1..]),
         Some("local-server") => cmd_local_server(&state, &args[1..]),
         Some("egress") => cmd_egress(&state, &args[1..]),
+        Some("policy") => cmd_policy(&state, &args[1..]),
         Some("setup-firewall") => cmd_firewall(true, &args[1..]),
         Some("prepare-network") => cmd_prepare_network(),
         Some("remove-firewall") | Some("uninstall-firewall") => cmd_firewall(false, &[]),
@@ -103,7 +104,8 @@ fn print_usage() {
   {NAME} mlx status
   {NAME} mlx start mlx-community/Llama-3.2-3B-Instruct-4bit   (stays up until mlx stop)
   {NAME} mlx stop
-  {NAME} egress status                            (today's frontier-model usage)
+  {NAME} egress status                            (today's tokens and reported upstream cost)
+  {NAME} policy check [--policy FILE]             (print dollar-cap warnings)
   {NAME} run --auth anthropic claude -p 'task'    (use the API key, not your sign-in)
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
   {NAME} login claude [--stdin]
@@ -149,6 +151,45 @@ fn take_state(args: &mut Vec<String>) -> PathBuf {
     state
 }
 
+fn cmd_policy(state: &std::path::Path, args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        Some("check") => {
+            let mut policy_path = None;
+            let mut index = 1;
+            while index < args.len() {
+                if args[index] == "--policy" {
+                    let value = args
+                        .get(index + 1)
+                        .ok_or_else(|| anyhow!("usage: {NAME} policy check [--policy FILE]"))?;
+                    policy_path = Some(PathBuf::from(value));
+                    index += 2;
+                    continue;
+                }
+                return Err(anyhow!("usage: {NAME} policy check [--policy FILE]"));
+            }
+            let path = resolve_policy(policy_path.as_deref(), state).map_err(|err| anyhow!(err))?;
+            let warnings = policy_check_warnings(&path)?;
+            if warnings.is_empty() {
+                outln!("ok  {}", path.display());
+            } else {
+                for warning in &warnings {
+                    eprintln!("{NAME}: {warning}");
+                    outln!("warn  {warning}");
+                }
+            }
+            Ok(())
+        }
+        _ => Err(anyhow!("usage: {NAME} policy check [--policy FILE]")),
+    }
+}
+
+/// Warnings from a policy file that loaded. An unreadable or invalid file
+/// is an error. A dollar cap that cannot move is a warning, not a refusal.
+fn policy_check_warnings(path: &std::path::Path) -> Result<Vec<String>> {
+    let policy = exeat_core::load_policy_file(path)?;
+    Ok(exeat_core::policy::cost_cap_warnings(&policy))
+}
+
 fn cmd_egress(state: &std::path::Path, args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("status") => {
@@ -161,10 +202,10 @@ fn cmd_egress(state: &std::path::Path, args: &[String]) -> Result<()> {
             for (name, usage) in clients {
                 let tokens = usage.input_tokens.saturating_add(usage.output_tokens);
                 outln!(
-                    "{name}  tokens {tokens} (in {}, out {})  cost ${}",
+                    "{name}  tokens {tokens} (in {}, out {})  reported cost ${}",
                     usage.input_tokens,
                     usage.output_tokens,
-                    exeat_core::pricing::format_usd(usage.cost_micros)
+                    exeat_core::audit::format_usd(usage.cost_micros)
                 );
             }
             Ok(())
@@ -1035,6 +1076,35 @@ fn api(state: &std::path::Path, method: &str, path: &str, body: Option<&str>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_check_warns_that_a_dollar_only_cap_is_not_enforced() {
+        let dir = std::env::temp_dir().join(format!("exeat-policy-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("costly.yaml");
+        fs::write(
+            &path,
+            "version: 1\ndefault: deny\nclients:\n  costly:\n    providers: [openai]\n    daily_cost_cap_usd: 1\n",
+        )
+        .unwrap();
+        let warnings = policy_check_warnings(&path).unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|line| line.contains("costly") && line.contains("No dollar limit is enforced")),
+            "{warnings:?}"
+        );
+        let priced = dir.join("openrouter.yaml");
+        fs::write(
+            &priced,
+            "version: 1\ndefault: deny\nclients:\n  bench:\n    providers: [openrouter]\n    daily_cost_cap_usd: 1\n",
+        )
+        .unwrap();
+        assert!(policy_check_warnings(&priced).unwrap().is_empty());
+        assert!(policy_check_warnings(&dir.join("missing.yaml")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn exit_codes_pass_through_and_unknown_is_a_failure() {

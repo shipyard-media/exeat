@@ -59,16 +59,34 @@ pub struct AuditEvent {
         deserialize_with = "de_cost"
     )]
     pub cost_usd_micros: Option<i64>,
-    /// Deny or cap code. Absent when the call was allowed.
+    /// Deny or cap code. Also `usage_missing` on an allow whose body had
+    /// no `usage` object, so the token cap did not move. Absent on an allow
+    /// that reported usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+}
+
+/// `1234567` micros is `$1.234567`. Trailing zeros in the fraction are kept
+/// off so `20000000` is `20` and `15000` is `0.015`.
+pub fn format_usd(micros: i64) -> String {
+    let sign = if micros < 0 { "-" } else { "" };
+    let micros = micros.unsigned_abs();
+    let whole = micros / 1_000_000;
+    let frac = micros % 1_000_000;
+    if frac == 0 {
+        format!("{sign}{whole}")
+    } else {
+        let frac = format!("{frac:06}");
+        let frac = frac.trim_end_matches('0');
+        format!("{sign}{whole}.{frac}")
+    }
 }
 
 fn ser_cost<S: Serializer>(value: &Option<i64>, serializer: S) -> Result<S::Ok, S::Error> {
     match value {
         None => serializer.serialize_none(),
         Some(micros) => {
-            let text = crate::pricing::format_usd(*micros);
+            let text = format_usd(*micros);
             let number: serde_json::Number = text
                 .parse()
                 .map_err(|_| serde::ser::Error::custom("cost"))?;
@@ -149,6 +167,9 @@ mod tests {
         let json = serde_json::to_string(&event).unwrap();
         assert!(json.contains("\"cost_usd\":0.15"), "{json}");
         assert!(!json.contains("micros"));
+        assert_eq!(format_usd(20_000_000), "20");
+        assert_eq!(format_usd(0), "0");
+        assert_eq!(format_usd(8), "0.000008");
         let back: AuditEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(back.cost_usd_micros, Some(150_000));
         assert_eq!(back.kind.as_deref(), Some("egress"));

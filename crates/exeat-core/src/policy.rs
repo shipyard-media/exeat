@@ -470,6 +470,46 @@ impl Policy {
     }
 }
 
+/// Load-time notes for a dollar cap that does not cover every call. The
+/// policy still loads. Only OpenRouter reports `usage.cost`.
+pub fn cost_cap_warnings(policy: &Policy) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (name, client) in &policy.clients {
+        if client.daily_cost_cap_usd.is_none() {
+            continue;
+        }
+        let silent: Vec<&str> = client
+            .providers
+            .iter()
+            .filter(|provider| !crate::egress::provider_reports_cost(provider))
+            .map(String::as_str)
+            .collect();
+        let reports = client.providers.len() - silent.len();
+        if reports == 0 {
+            let listed = if silent.is_empty() {
+                "none".to_string()
+            } else {
+                silent.join(", ")
+            };
+            if client.daily_token_cap.is_none() {
+                warnings.push(format!(
+                    "client '{name}' has daily_cost_cap_usd but none of its providers report a cost ({listed}) and it has no daily_token_cap. No dollar limit is enforced for this client"
+                ));
+            } else {
+                warnings.push(format!(
+                    "client '{name}' has daily_cost_cap_usd but none of its providers report a cost ({listed}). The dollar cap is not enforced; only daily_token_cap is"
+                ));
+            }
+        } else if !silent.is_empty() {
+            warnings.push(format!(
+                "client '{name}' has daily_cost_cap_usd, but these providers do not report a cost and their calls do not add to it: {}. OpenRouter calls still do",
+                silent.join(", ")
+            ));
+        }
+    }
+    warnings
+}
+
 /// `planloopd` is the local egress client. `skipperd` is its previous name.
 /// Remove the alias after planloop repins.
 pub const PLANLOOPD_CLIENT: &str = "planloopd";
@@ -680,5 +720,48 @@ mod tests {
             client_rule(&legacy, "skipperd").unwrap(),
             client_rule(&legacy, "planloopd").unwrap()
         ));
+        // An older file with a dollar cap still loads. OpenAI does not
+        // report a cost, so the load warns instead of rejecting the file.
+        assert_eq!(cost_cap_warnings(&policy).len(), 1);
+        assert!(cost_cap_warnings(&legacy).is_empty());
+    }
+
+    #[test]
+    fn dollar_cap_warns_only_when_no_provider_reports_cost() {
+        let openai = load_policy_str(
+            "version: 1\nclients:\n  bench:\n    providers: [anthropic, groq, openai, xai]\n    models: [\"*\"]\n    daily_token_cap: 10\n    daily_cost_cap_usd: 20\n",
+        )
+        .unwrap();
+        let warnings = cost_cap_warnings(&openai);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("bench"));
+        assert!(warnings[0].contains("only daily_token_cap is"));
+        assert!(!warnings[0].contains("No dollar limit is enforced"));
+        let mixed = load_policy_str(
+            "version: 1\nclients:\n  bench:\n    providers: [openai, openrouter]\n    daily_cost_cap_usd: 1\n",
+        )
+        .unwrap();
+        let mixed_warnings = cost_cap_warnings(&mixed);
+        assert_eq!(mixed_warnings.len(), 1, "{mixed_warnings:?}");
+        assert!(mixed_warnings[0].contains("openai"));
+        assert!(mixed_warnings[0].contains("do not add"));
+        let unlimited = load_policy_str(
+            "version: 1\nclients:\n  costly:\n    providers: [openai]\n    daily_cost_cap_usd: 1\n",
+        )
+        .unwrap();
+        let unlimited_warnings = cost_cap_warnings(&unlimited);
+        assert_eq!(unlimited_warnings.len(), 1, "{unlimited_warnings:?}");
+        assert!(unlimited_warnings[0].contains("No dollar limit is enforced"));
+        assert!(unlimited_warnings[0].contains("costly"));
+        let tokens = load_policy_str(
+            "version: 1\nclients:\n  bench:\n    providers: [openai]\n    daily_token_cap: 10\n",
+        )
+        .unwrap();
+        assert!(cost_cap_warnings(&tokens).is_empty());
+        let priced = load_policy_str(
+            "version: 1\nclients:\n  bench:\n    providers: [openrouter]\n    daily_cost_cap_usd: 1\n",
+        )
+        .unwrap();
+        assert!(cost_cap_warnings(&priced).is_empty());
     }
 }
