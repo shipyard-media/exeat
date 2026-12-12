@@ -29,6 +29,8 @@ secrets:
     env: CLAUDE_CODE_OAUTH_TOKEN
     # Claude Code sends the token as `Authorization: Bearer <token>`, with
     # `anthropic-beta: oauth-2025-04-20`, which passes through unchanged.
+    # Frontier egress does not use this secret. Anthropic rejects it on raw
+    # /v1/messages. Egress uses the API key below.
     header: authorization
     prefix: "Bearer "
     hosts: ["api.anthropic.com"]

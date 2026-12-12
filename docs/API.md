@@ -20,7 +20,7 @@ Responses are JSON unless noted. A non-2xx body is `{"error":"..."}`, except egr
 }
 ```
 
-`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`. `egress.providers` lists the frontier providers that have a real credential configured (`anthropic`, `groq`, `openai`, `openrouter`, `xai`), and is empty when none do. Existing fields are unchanged.
+`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`. `egress.providers` lists the frontier providers that have a credential egress can send (`anthropic`, `groq`, `openai`, `openrouter`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
 
 ## Frontier egress (`/v1/egress`)
 
@@ -49,7 +49,9 @@ Groq and OpenRouter use the same chat-completions request, response, and usage f
 
 ### Credential the client sends
 
-The placeholder must match exactly. The daemon strips it and injects the real credential from the same secrets file and the same header rewrite the sandbox proxy uses. For Anthropic, a configured Claude subscription token (`CLAUDE_CODE_OAUTH_TOKEN`, `Authorization: Bearer`) wins over `ANTHROPIC_API_KEY` (`x-api-key`), which is the same preference as a Claude run.
+The placeholder must match exactly. The daemon strips it and injects the real API credential from the same secrets file and the same header rewrite the sandbox proxy uses. For Anthropic, egress sends `ANTHROPIC_API_KEY` as `x-api-key`.
+
+A Claude subscription token is not sent. `exeat login claude` stores the value `claude setup-token` prints (`sk-ant-oat…`) as `CLAUDE_CODE_OAUTH_TOKEN`. That string is a one-year bearer token with no refresh token; exeat trims it on the way in and does not refresh it. The sandbox proxy still injects it as `Authorization: Bearer` into Claude Code's own requests to `api.anthropic.com`. Anthropic does not accept it on raw `/v1/messages`. The API returns HTTP 401 `OAuth access token is invalid`, including when the client adds `anthropic-beta: oauth-2025-04-20`. Egress does not add Claude Code headers or a Claude Code system prompt to get around that. With only the subscription token stored, the call is `403 subscription_token` and the daemon does not connect. Store an API key with `exeat login claude --api-key`. When both are stored, egress uses the API key.
 
 | provider | header the client sends |
 | --- | --- |
@@ -105,7 +107,11 @@ clients:
 {"error":{"type":"egress_denied","code":"bad_credential","message":"egress credential did not match"}}
 ```
 
-`code` is one of `bad_credential`, `unknown_provider`, `client_not_allowed`, `provider_not_allowed`, `model_not_allowed`, `path_not_allowed`, `no_upstream_key`. `message` is human text and never contains a key.
+`code` is one of `bad_credential`, `unknown_provider`, `client_not_allowed`, `provider_not_allowed`, `model_not_allowed`, `path_not_allowed`, `no_upstream_key`, `subscription_token`. `message` is human text and never contains a key. `subscription_token` means Anthropic egress has a Claude subscription token and no API key:
+
+```json
+{"error":{"type":"egress_denied","code":"subscription_token","message":"Anthropic does not accept a Claude subscription token on raw /v1/messages (HTTP 401, OAuth access token is invalid, including with anthropic-beta: oauth-2025-04-20). Use an API key: `exeat login claude --api-key`."}}
+```
 
 Caps are per client, per UTC day, and are stored under the state directory in `egress-usage.json` (mode `0600`) so they survive a daemon restart. The check happens before the request is forwarded. When `used >= limit`, the response is `429` with `Retry-After` set to the seconds until the next UTC midnight:
 
