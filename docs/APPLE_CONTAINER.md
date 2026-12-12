@@ -57,9 +57,13 @@ The agent is `--user 65534:65534 --cap-drop ALL --read-only`. The forwarder is `
 2. **Public TCP when the Mac NATs the subnet.** [apple/container issue 2062](https://github.com/apple/container/issues/2062) is open and the fix is not in 1.7.1. If `net.inet.ip.forwarding` is 1 and a broad pf NAT rule covers the subnet, a literal public IP can leave. DNS still points at the forwarder, which does not recurse.
 3. **IPv6.** The runtime gives the network an IPv6 prefix even when none was requested, and link-local `fe80::` is always there. The prefix is not stable: a network created without exeat's prefix got `fdb9:e44c:4855:63cc::/64` on a real Mac. exeat asks for `fd00:ea71::/64` (`--subnet-v6`) and the anchor drops that prefix too, but those two rules are belt and braces. The per-interface `inet6 all` rules are the IPv6 protection, and nothing counts the prefix rules as protection on their own.
 
-`sudo exeat setup-firewall` looks up the interface that holds `192.168.220.1` and writes `/etc/pf.anchors/exeat`:
+`sudo exeat setup-firewall` looks up the interface that holds `192.168.220.1` and writes `/etc/pf.anchors/exeat`. `exeat setup-firewall --print --iface bridge100` prints that file without root. This is the current output:
 
 ```
+# exeat Apple container lockdown. Loaded by `sudo exeat setup-firewall`.
+# The pass is first and quick, so the token channel is the only host port.
+# The fd00:ea71::/64 lines are belt and braces: Apple container can give a
+# network another ULA prefix. The per-interface inet6 lines are the IPv6 barrier.
 pass in quick inet proto tcp from 192.168.220.0/24 to 192.168.220.1 port 17332 flags S/SA keep state
 block drop log quick inet from 192.168.220.0/24 to 192.168.220.1
 block drop log quick inet from 192.168.220.0/24 to ! 192.168.220.0/24
@@ -67,9 +71,10 @@ block drop log quick inet6 from fd00:ea71::/64 to any
 block drop log quick inet6 from any to fd00:ea71::/64
 block drop in log quick on bridge100 inet6 all
 block drop out log quick on bridge100 inet6 all
+# exeat-inet6-interface: bridge100
 ```
 
-The last two lines cover link-local `fe80::` and any ULA on that bridge, whatever prefix vmnet picked. With them loaded, a sandbox on bridge100 could not reach Mac services over `fe80::`, a ULA, or a test port 5000 on a real Mac. pf.conf(5) wants action, direction, then `log`; the first build put `log` first and pf rejected the file. Before anything is written, the anchor and the merged `/etc/pf.conf` are parsed with `pfctl -nf`. A parse error stops the command with pfctl's message and leaves `/etc/pf.conf` alone. `exeat setup-firewall --print [--iface bridge101]` and `--print-conf` print both files without root.
+The two `on bridge100 inet6 all` lines cover link-local `fe80::` and any ULA on that bridge, whatever prefix vmnet picked. With them loaded, a sandbox on bridge100 could not reach Mac services over `fe80::`, a ULA, or a test port 5000 on a real Mac. pf.conf(5) wants action, direction, then `log`; the first build put `log` first and pf rejected the file. Before anything is written, the anchor and the merged `/etc/pf.conf` are parsed with `pfctl -nf`. A parse error stops the command with pfctl's message and leaves `/etc/pf.conf` alone. `exeat setup-firewall --print [--iface bridge101]` and `--print-conf` print both files without root.
 
 `anchor "exeat"` is inserted in `/etc/pf.conf` just above Apple's `anchor "com.apple/*"`, after the `nat-anchor` and `rdr-anchor` lines, so every exeat `quick` rule is evaluated before any `pass quick` in Apple's anchors or the main ruleset. The `load anchor` line goes at the end. Then the command reloads pf.conf, loads the anchor, enables pf with a reference (`pfctl -E`), and records the boot time and the rules pfctl shows in `/Library/Application Support/exeat/pf.status`.
 

@@ -1,91 +1,163 @@
 # exeat
 
+[![CI](https://img.shields.io/github/actions/workflow/status/shipyard-media/exeat/ci.yml?branch=main)](https://github.com/shipyard-media/exeat/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
+[![macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](https://github.com/shipyard-media/exeat)
+
 Run any open model as a coding agent, sandboxed, with nothing to sign up for.
 
-Ollama is the way in. MLX and LM Studio are supported local runtimes. Claude Code, Codex, and Grok Build also work with. exeat is the safe layer for whichever runtime you already use. It is not an Ollama replacement, and it never stores or manages model files. Those stay where the runtime put them: Ollama's own store, or the Hugging Face cache for MLX.
+Pronounced EK-see-at. Latin for the permission slip that lets a student leave the school grounds. The Rust core is Apache-2.0. The Mac app under `apps/mac` is MIT. Built by a software engineer. [Contributing](CONTRIBUTING.md).
 
-The only way out of the container is an allow-list proxy. A local run needs no account and no API key. For a hosted agent, the real key or sign-in is added on the way out and never enters the sandbox. `git push` waits for your approval. Every decision is a line in a JSONL audit log.
+## Safety
 
-Pronounced EK-see-at. Latin for the permission slip that lets a student leave the school grounds. Built by a software engineer.
+Default deny. A destination that is not in the policy is refused at the proxy and written to `~/.exeat/audit.jsonl`. The sandbox has no useful route except that proxy.
 
-Small models are weaker at agent work. Verified so far: `llama3.2` and `qwen3:14b` with Claude Code and Grok Build. A model that cannot call tools (mistral, codellama, and others like them) cannot work as an agent. exeat warns when it can tell.
+Real keys stay in `~/.exeat/secrets.env` (mode 0600, inside a 0700 directory). Inside the sandbox a hosted credential is a placeholder. The proxy inserts the real value only when the request host is one bound to that secret and the header is exactly the placeholder. The same placeholder on any other host or header is a deny. Response redaction is a literal string match. `SECURITY.md` is the threat model, including the gaps that are still real: literal redaction, clients that pin their own CA, and the Apple container bridge until the pf anchor is loaded.
 
-## 60 seconds
+On Linux, iptables drops forwarded traffic from the sandbox subnet except the proxy, the control port, and DNS. On Docker Desktop the agent joins only an internal network, and a forwarder copies bytes to the daemon on the host. On Apple container the agent and the forwarder share one host-only network. That path is the default only after `sudo exeat setup-firewall` loads a pf anchor that blocks every other host port, forwarding off the subnet, and the IPv6 prefix. Without the anchor, a Mac uses Docker. `docs/APPLE_CONTAINER.md` and `docs/DOCKER_DESKTOP.md` are the two designs.
 
-On a Mac, Apple container is the default when `container system status` succeeds (Apple silicon, macOS 26 or later). Linux, and a Mac that cannot run it, use Docker. The binary install does not need a compiler. Install hints are in `docs/APPLE_CONTAINER.md`.
+A local-model run gets no placeholder and no key. The proxy dials exactly one port on `127.0.0.1` and denies every other port on the host. The default is Ollama at 11434. `exeat local-server set` or `exeat run --server` moves that single allowance. The allow and the deny are audited. Model traffic stays on this machine.
 
-```sh
-curl -fsSL https://exeat.dev/install.sh | sh
-exeat init
-ollama pull llama3.2          # about 2 GB; exeat will not pull a model for you
-exeat daemon
-```
+`git push` over HTTPS waits for you (`exeat inbox`, or the Mac app). The Claude, Codex, and Grok policies deny `git push --force`. The default and Ollama policies ask on `git push` and have no separate force rule. The project folder is mounted writable at `/work`. `.git/hooks` is an empty read-only mount and `.git/config` is read-only, so a commit still works. A host-side guard puts back a hook or config key that still changes. What it removes goes to `~/.exeat/quarantine/`.
 
-In another terminal, from the project the agent may edit, after the harness image is built (`images/Dockerfile.claude` as `exeat-claude:local`, or the Codex or Grok image):
+### Policy files
+
+Policies are YAML with `default: deny`. `exeat init` writes these under `~/.exeat/policies/`:
+
+| File | What a sandbox may reach |
+| --- | --- |
+| `default.yaml` | No hosts. `git push` asks. |
+| `ollama.yaml` | `127.0.0.1` through the proxy, one port, for a local model. |
+| `claude.yaml` | That local port, `api.anthropic.com`, package registries, and GitHub. A push to GitHub asks. |
+| `codex.yaml` | The same shape, with `api.openai.com`. |
+| `grok.yaml` | The same shape, with `api.x.ai`. |
+
+`policies/demo.yaml` is for `./demo/demo.sh`. Init does not copy it. `exeat daemon` loads the copy under `~/.exeat/policies/`. A later `exeat init` leaves a file that is already there.
+
+### Egress
+
+Frontier egress is a second door, only on the Unix socket `~/.exeat/exeat.sock`. The sandbox control port and every TCP listener, including `127.0.0.1`, answer 404 for `/v1/egress`. A local client sends a fixed placeholder. The daemon strips it and adds the real key from `secrets.env`, for the upstream host in this table only. The client's `Host` header is ignored.
+
+| Provider | Placeholder the client sends | Upstream |
+| --- | --- | --- |
+| Anthropic | `x-api-key: exeat-egress-anthropic-placeholder` | `https://api.anthropic.com` |
+| Groq | `Authorization: Bearer exeat-egress-groq-placeholder` | `https://api.groq.com/openai/v1` |
+| OpenAI | `Authorization: Bearer exeat-egress-openai-placeholder` | `https://api.openai.com` |
+| OpenRouter | `Authorization: Bearer exeat-egress-openrouter-placeholder` | `https://openrouter.ai/api/v1` |
+| xAI | `Authorization: Bearer exeat-egress-xai-placeholder` | `https://api.x.ai` |
+
+Groq and OpenRouter use the OpenAI chat-completions paths. The client calls `/v1/egress/groq/v1/chat/completions` or `/v1/egress/openrouter/v1/chat/completions`. The daemon sends `/openai/v1/...` to `api.groq.com`, or `/api/v1/...` to `openrouter.ai`. Those two hosts are egress-only. The shipped sandbox policies allow Anthropic, OpenAI, and xAI as hosted APIs, for Claude Code, Codex, and Grok Build.
+
+Egress stays denied until the policy you pass to `exeat daemon` has a `clients` entry. Caps, allowed paths, and the audit line are in `docs/API.md`. `exeat egress status` prints today's totals. With none recorded it prints the UTC date and `no egress usage recorded`.
+
+`exeat init` writes commented `GROQ_API_KEY=` and `OPENROUTER_API_KEY=` lines in `secrets.env` and leaves the values empty. `exeat login grok` stores the xAI key.
+
+## Open models
+
+Ollama is the way in. exeat does not install it, pull a model, or store weights. Those stay in Ollama's own store. The default server is `127.0.0.1:11434`.
 
 ```sh
 exeat run --project . --ollama llama3.2 claude
 ```
 
-`--project` mounts that folder writable at `/work`, the agent's working directory. Without it the agent works in an empty scratch folder. The Mac app's Start button does the same. Codex and Grok Build take the same flag: `exeat run --project . --ollama llama3.2 codex` (Codex is `codex --oss --local-provider ollama`) or `grok`. A local run puts no key and no placeholder in the sandbox. `secrets.env` can be empty. `exeat inbox` approves or denies a `git push`.
+`--project` mounts that folder writable at `/work`. Without it the agent works in an empty scratch folder. On that one port the sandbox can call the read and inference routes. `/api/pull` and the other routes that download or change a model are denied.
 
-Another runtime on this machine, OpenAI-compatible, one port only:
+Before the container starts, exeat probes the server from the host. Claude Code needs `POST /v1/messages`, Codex needs `POST /v1/responses`, and Grok Build needs `POST /v1/chat/completions`. A missing route is refused, and the error names it. Nothing is translated between APIs. Ollama can serve the routes those three need.
 
-```sh
-exeat run --server http://127.0.0.1:8080 --ollama mlx-community/Llama-3.2-3B-Instruct-4bit codex
-exeat mlx start mlx-community/Llama-3.2-3B-Instruct-4bit   # if mlx_lm.server is installed; exeat does not install it
-```
+Small models are weaker at agent work. Verified so far: `llama3.2` and `qwen3:14b` with Claude Code and Grok Build. If Ollama's `/api/show` lists capabilities without `tools`, or the name is a known model without tool calling (mistral, codellama, and a short list of others), the session warns. The run still starts.
 
-The default server is Ollama at `127.0.0.1:11434`. LM Studio is `127.0.0.1:1234`. `mlx_lm.server` is usually `127.0.0.1:8080`. A local run's policy allows that one port and no other host. The sandbox can call the read and inference paths, not `/api/pull` or the other routes that download or change a model. Before a container starts, exeat asks the server which routes it has. Claude Code needs `POST /v1/messages`, Codex needs `POST /v1/responses`, and Grok Build needs `POST /v1/chat/completions`. A missing route is refused, and the error names it. `mlx_lm.server` has chat completions only, so it runs Grok Build; LM Studio and Ollama serve the others. Nothing is translated between APIs. `exeat mlx status` says ready once `GET /v1/models` answers. `exeat mlx start` stays up until `exeat mlx stop` or the daemon exits, so a second run finds the same server. It runs on the host, never inside the sandbox, and the weights stay in the Hugging Face cache.
-
-## Also works with a sign-in
-
-`exeat login claude` runs `claude setup-token` (install Claude Code on the Mac first: `npm install -g @anthropic-ai/claude-code`), which signs you in to Claude in the browser and prints a one-year token. Paste it when asked; it is not shown while you type. exeat keeps it in `~/.exeat/secrets.env` (mode 0600) as `CLAUDE_CODE_OAUTH_TOKEN`, and the agent in the sandbox only ever sees a placeholder: the proxy adds the real token on requests to `api.anthropic.com` and nowhere else. `exeat logout claude` removes it. Restart a running daemon after either.
-
-Using an API key instead: put `ANTHROPIC_API_KEY=sk-ant-...` in `~/.exeat/secrets.env`. With both, Claude uses your sign-in; `exeat run --auth anthropic claude` uses the key for one run. Claude Code's `--bare` mode does not read the sign-in, so do not pass `--bare` to an agent that should use it. Then `exeat run --project . claude` with no `--ollama`.
-
-Codex and Grok Build sign in with an API key (`exeat login codex`, `exeat login grok`; `SECURITY.md` says why Codex is not a ChatGPT login). The daemon starts without those keys. A hosted run without the key is refused, and names the variable. A local run does not ask.
-
-Inside the sandbox a hosted key is only ever a placeholder. A policy secret names the host variable that holds the real key (`env: OPENAI_API_KEY`) and can hand the same placeholder to the agent under more names with `also_env`; `codex.yaml` uses `also_env: [CODEX_API_KEY]` because `codex exec` reads `CODEX_API_KEY`. The proxy swaps the placeholder for the real key only on requests to the hosts the secret lists. An `exeat init` from before this keeps your old `~/.exeat/policies/codex.yaml`; copy `policies/codex.yaml` over it, or add `optional: true` on the OpenAI secret, so a local model can run with an empty secrets file.
-
-Groq (`api.groq.com`) and OpenRouter (`openrouter.ai`) are frontier egress providers, not sandbox hosts. Put the real keys in `~/.exeat/secrets.env` as `GROQ_API_KEY=...` and `OPENROUTER_API_KEY=...`, and add policy secrets with those env names and `hosts: [api.groq.com]` or `hosts: [openrouter.ai]` (`optional: true`). The daemon adds each key only on its egress path. `docs/API.md` has the placeholders and the socket URLs.
-
-Building the agent image downloads the CLI and is separate from the two-minute binary install. From a git checkout, `./demo/demo.sh` runs the same story against a mock API and a local git repo, with no real key.
-
-## How it works
-
-```mermaid
-flowchart LR
-  agent[Agent container]
-  fwd[Forwarder]
-  daemon[exeat daemon on the host]
-  net[Allow-listed hosts]
-  you[You]
-
-  agent -->|"HTTP proxy and DNS only"| fwd
-  fwd -->|token channel or Unix socket| daemon
-  daemon -->|allow| net
-  daemon -->|ask| you
-  daemon -->|JSONL| audit[Audit log]
-```
-
-The sandbox has no useful route except the proxy. On Linux the proxy listens on the Docker bridge and iptables drops everything else. On Docker Desktop the agent sits on an internal network and a forwarder copies bytes to the daemon. On Apple container the agent and the forwarder share one host-only network, and the forwarder dials the bridge with a session token. That path is the default only after `sudo exeat setup-firewall` loads a pf anchor that blocks every other host port, forwarding off the subnet, and the IPv6 prefix. Without the anchor, the Mac stays on Docker. `docs/APPLE_CONTAINER.md` is the detail. The daemon holds the policy, the real keys, and the log. A placeholder such as `exeat-placeholder-…` is swapped for the real key only when the request host is the one bound to that secret.
-
-The local-model route allows exactly one port on `127.0.0.1` through the proxy, writes that call to the audit log, and denies every other port on the host. The default is Ollama at `11434`. `exeat local-server set http://127.0.0.1:8080` (or `--server` on a run) moves that single allowance to another loopback port. It works with Docker and with Apple container. No model traffic leaves the machine. Responses stream through as the server generates them, and a slow model load can take up to ten minutes of silence before the proxy gives up.
-
-The agent can commit in the project folder but cannot plant git hooks or config that would run on your Mac: `.git/hooks` and `.git/config` are mounted read-only, and a host-side guard puts back anything changed under `.git` (Apple container lets the sandbox rename `.git`, so the guard also finds and restores the real one). What it removes goes to `~/.exeat/quarantine/`. Other files the agent writes, such as package scripts, a `Makefile`, or `.envrc`, can still run when you use them; review before you run.
-
-`SECURITY.md` is the threat model: what is enforced, and the gaps that are still real (literal redaction, clients that pin a public CA, the Apple container bridge and NAT gaps, and what the git guard does not cover).
-
-## Mac app
-
-`apps/mac` is a SwiftUI menu-bar client under the MIT license. It talks to the daemon on `~/.exeat/exeat.sock`. Start an agent on a project folder without Terminal, watch what it reaches and what exeat blocks in plain English, see how many times your keys were added without entering the sandbox, and approve or deny a `git push` with its commits and files in front of you. `scripts/app-screenshots.sh` renders every screen on a Mac. The core stays Apache-2.0. `docs/MAC_APP.md` is how to build it. `scripts/build-dmg.sh` builds the disk image. On a Mac whose keychain has `Developer ID Application: Todd Williams (5JJZ666ZG4)`, it signs the app and the `exeat` binary inside it, then notarizes with the `exeat-notary` keychain profile. `docs/RELEASING.md` is the release procedure. Source: [github.com/shipyard-media/exeat](https://github.com/shipyard-media/exeat).
-
-## Develop
+MLX runs on the host, never inside the sandbox. exeat does not install `mlx-lm`. When `mlx_lm.server` (or `python3 -m mlx_lm`) is already installed:
 
 ```sh
+exeat mlx start mlx-community/Llama-3.2-3B-Instruct-4bit
+```
+
+That starts the server on `127.0.0.1` and points the one allowed port at it. Weights stay in the Hugging Face cache. `mlx_lm.server` has chat completions only, so the harness that matches is Grok Build. `exeat mlx status` is ready once `GET /v1/models` answers. An explicit start stays up until `exeat mlx stop` or the daemon exits. When the tool is missing, the hint names `pip install mlx-lm` and `uv tool install mlx-lm`.
+
+LM Studio is the other local server that same knob accepts, usually `127.0.0.1:1234`:
+
+```sh
+exeat local-server set http://127.0.0.1:1234 --kind lmstudio
+```
+
+The URL has to be `http://127.0.0.1:<port>` or `http://localhost:<port>`. LM Studio can serve the same routes Ollama can. Any other loopback port stays denied.
+
+## Also works with
+
+Claude Code, Codex, and Grok Build run in the same sandbox, against Ollama or against a hosted API.
+
+```sh
+exeat run --project . --ollama llama3.2 codex
+exeat run --project . --ollama llama3.2 grok
+exeat run --project . claude
+```
+
+Codex on Ollama is `codex --oss --local-provider ollama`. A hosted Claude run uses a sign-in or an API key, and gets the placeholder for exactly one of them. `exeat login claude` runs `claude setup-token` and stores `CLAUDE_CODE_OAUTH_TOKEN`. The proxy adds that token only on `api.anthropic.com`. An API key is `ANTHROPIC_API_KEY` in the same file. When both are set, the sign-in wins. `exeat run --auth anthropic claude` uses the key for one run.
+
+That sign-in is for Claude Code in the sandbox. Frontier egress to Anthropic needs an API key: `exeat login claude --api-key`. Egress with only the sign-in returns 403 `subscription_token`.
+
+Codex and Grok Build take an API key (`exeat login codex`, `exeat login grok`). Codex reads `CODEX_API_KEY`. `policies/codex.yaml` puts the same placeholder in `OPENAI_API_KEY` and `CODEX_API_KEY` (`also_env`). The proxy swaps it only on `api.openai.com`. Grok Build's key is injected only on `api.x.ai`. A hosted run without its key is refused, and the error names the variable. A local run needs no key. `SECURITY.md` covers why Codex uses an API key in this version, and why `grok login` is not offered yet.
+
+The harness images are separate from the `exeat` binary. Build `images/Dockerfile.claude` as `exeat-claude:local`, and the Codex and Grok Dockerfiles the same way (`exeat-codex:local`, `exeat-grok:local`). `./demo/demo.sh` runs the story against a mock API and a local git repo, with no real key.
+
+## Install
+
+Build from a git checkout. Version 0.1.0 is not tagged, so there is no published binary.
+
+You need Rust 1.85 or newer. Cargo 1.83 stops because current dependencies use edition 2024. To start a sandbox you also need Docker, or, on Apple silicon with macOS 26 or later, Apple's `container` CLI and an active pf anchor. Linux uses Docker. The menu-bar app needs macOS 14 or later and Swift. Ollama, MLX, and LM Studio are installed on their own. exeat will not pull a model for you.
+
+```sh
+cargo build --release -p exeat-cli
+./target/release/exeat --version
+```
+
+`exeat --version` prints:
+
+```text
+exeat 0.1.0
+```
+
+Put `target/release` on your `PATH`, then:
+
+```sh
+exeat init
+exeat daemon
+```
+
+`exeat init` creates `~/.exeat` (mode 0700) and writes `policies/claude.yaml`, `policies/codex.yaml`, `policies/default.yaml`, `policies/ollama.yaml`, `policies/grok.yaml`, and `secrets.env` (mode 0600). A local Ollama run can leave that file with no keys set. From the project the agent may edit, with Ollama running and the harness image built:
+
+```sh
+ollama pull llama3.2
+exeat run --project . --ollama llama3.2 claude
+```
+
+`exeat inbox` approves or denies a `git push`.
+
+### Mac app
+
+On a Mac, build the static library the app links, then the Swift package:
+
+```sh
+./scripts/build-xcframework.sh
+cd apps/mac && swift build
+swift run ExeatApp
+```
+
+`scripts/build-xcframework.sh` writes `dist/libexeat_ffi.a`. It exits 2 on Linux. `Package.swift` targets macOS 14. The app talks to the daemon on `~/.exeat/exeat.sock`. `docs/MAC_APP.md` is the window and the build. `docs/RELEASING.md` is the disk image, for when a tag exists. `scripts/app-screenshots.sh` renders the window on a Mac. Those PNGs are not checked into this repository.
+
+## Part of a stack
+
+- [Musterbook](https://github.com/shipyard-media/musterbook)
+- [Hashmark](https://github.com/shipyard-media/hashmark)
+- [planloop](https://github.com/shipyard-media/planloop) is a thin agent loop. Its local daemon, planloopd, is the egress client exeat knows by name. planloopd calls Anthropic, Groq, OpenAI, OpenRouter, and xAI through the daemon Unix socket and sends a placeholder (`exeat-egress-groq-placeholder`, and the same form for the other four). The daemon adds the real key on the upstream request, so planloopd never holds it. Shipped policies have no `clients` entry, so that call is denied until you add one. The `planloopd` example in `docs/API.md` lists providers, model globs, and optional daily token and cost caps.
+
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md). Report a bypass through GitHub private vulnerability reporting, not a public issue. `SECURITY.md` is the threat model.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cd apps/mac && swift test
 ```
-
-`docs/V1_CHECKLIST.md` is what is done, what is left, and what only the maintainer can decide. `CONTRIBUTING.md` is how to send a change.

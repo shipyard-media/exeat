@@ -3,9 +3,9 @@
 //! A trusted local client (`planloopd`, or `skipperd` until it repins) calls Anthropic, Groq, OpenAI, OpenRouter, or xAI without
 //! holding the real keys. The upstream host comes from a fixed table. The
 //! placeholder the client sends is checked, stripped, and replaced with the
-//! real credential through the same secret store and [`rewrite_headers`] path
-//! the sandbox proxy uses, including a Claude OAuth token when that is the
-//! credential configured for `api.anthropic.com`.
+//! real API credential through the same secret store and [`rewrite_headers`]
+//! path the sandbox proxy uses. A Claude subscription token is not one of
+//! those credentials: Anthropic rejects it on raw `/v1/messages`.
 //!
 //! The `x-exeat-client` header is advisory: the socket is mode 0600, so only
 //! the same user can connect.
@@ -202,6 +202,7 @@ fn prepare(
     };
     let credential_ok = credential_matches(provider, &request.headers);
     let secret = upstream_secret(&ctx.policy, &ctx.secrets, provider);
+    let subscription_only = anthropic_subscription_only(&ctx.policy, &ctx.secrets, provider);
     let decision = egress::decide(
         &ctx.policy,
         &EgressDecisionInput {
@@ -211,7 +212,9 @@ fn prepare(
             client: caller,
             model: model.as_deref(),
             credential_ok,
-            has_upstream_key: secret.is_some(),
+            // A subscription token is not a usable key, but it is configured.
+            // `decide` should not report `no_upstream_key` for that case.
+            has_upstream_key: secret.is_some() || subscription_only,
         },
     );
     if let Err(code) = decision {
@@ -246,7 +249,21 @@ fn prepare(
             cap,
         )));
     }
-    let secret = secret.expect("decide required a key");
+    let Some(secret) = secret else {
+        let code = if subscription_only {
+            EgressCode::SubscriptionToken
+        } else {
+            EgressCode::NoUpstreamKey
+        };
+        return Err(Box::new(reject(
+            code,
+            caller,
+            Some(provider),
+            Some(&route.path),
+            model.as_deref(),
+            code.message(caller, provider),
+        )));
+    };
     let headers = match injected_headers(request, secret, ctx, provider) {
         Ok(headers) => headers,
         Err(()) => {
@@ -322,16 +339,39 @@ fn injected_headers(
     rewrite_headers(&headers, &[plan], &lookup).map_err(|_| ())
 }
 
-/// The credential the sandbox proxy would inject for this provider's host.
-/// A Claude subscription token wins over an Anthropic API key when both exist,
-/// matching `select_auth` for Claude.
+/// The API credential egress will attach.
+///
+/// For Anthropic this is an API key (`x-api-key`), never a Claude
+/// subscription token. `login claude` stores the one-year
+/// `claude setup-token` value (`sk-ant-oat…`, no refresh token) as
+/// `CLAUDE_CODE_OAUTH_TOKEN`. The sandbox proxy injects it as
+/// `Authorization: Bearer` into Claude Code's own requests. Anthropic
+/// rejects that same token on raw `/v1/messages` (HTTP 401, "OAuth access
+/// token is invalid"), including when `anthropic-beta: oauth-2025-04-20`
+/// is present. Egress does not imitate Claude Code to get around that.
 pub fn upstream_secret<'a>(
     policy: &'a exeat_core::Policy,
     secrets: &crate::secrets::SecretStore,
     provider: &str,
 ) -> Option<&'a SecretRule> {
-    let host = upstream_host(provider)?;
-    let matched: Vec<&SecretRule> = policy
+    let matched = secrets_for_host(policy, secrets, provider);
+    if provider == "anthropic" {
+        return matched
+            .into_iter()
+            .find(|secret| secret.credential_kind() != "claude-subscription");
+    }
+    matched.into_iter().next()
+}
+
+fn secrets_for_host<'a>(
+    policy: &'a exeat_core::Policy,
+    secrets: &crate::secrets::SecretStore,
+    provider: &str,
+) -> Vec<&'a SecretRule> {
+    let Some(host) = upstream_host(provider) else {
+        return Vec::new();
+    };
+    policy
         .secrets
         .iter()
         .filter(|secret| {
@@ -341,17 +381,23 @@ pub fn upstream_secret<'a>(
                 .any(|pattern| exeat_core::policy::host_matches(pattern, host))
                 && secrets.has(&secret.id)
         })
-        .collect();
-    if provider == "anthropic" {
-        if let Some(oauth) = matched
-            .iter()
-            .copied()
-            .find(|secret| secret.credential_kind() == "claude-subscription")
-        {
-            return Some(oauth);
-        }
+        .collect()
+}
+
+/// Anthropic egress has a subscription token and no API key.
+fn anthropic_subscription_only(
+    policy: &exeat_core::Policy,
+    secrets: &crate::secrets::SecretStore,
+    provider: &str,
+) -> bool {
+    if provider != "anthropic" {
+        return false;
     }
-    matched.into_iter().next()
+    let matched = secrets_for_host(policy, secrets, provider);
+    !matched.is_empty()
+        && matched
+            .iter()
+            .all(|secret| secret.credential_kind() == "claude-subscription")
 }
 
 fn reject(

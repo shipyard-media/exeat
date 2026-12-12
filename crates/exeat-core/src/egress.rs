@@ -115,6 +115,9 @@ pub enum EgressCode {
     ModelNotAllowed,
     PathNotAllowed,
     NoUpstreamKey,
+    /// A Claude subscription or setup token is configured, and no API key is.
+    /// Anthropic does not accept that token on raw `/v1/messages`.
+    SubscriptionToken,
 }
 
 impl EgressCode {
@@ -127,6 +130,7 @@ impl EgressCode {
             EgressCode::ModelNotAllowed => "model_not_allowed",
             EgressCode::PathNotAllowed => "path_not_allowed",
             EgressCode::NoUpstreamKey => "no_upstream_key",
+            EgressCode::SubscriptionToken => "subscription_token",
         }
     }
 
@@ -148,6 +152,12 @@ impl EgressCode {
             EgressCode::PathNotAllowed => "path is not allowed for this provider".into(),
             EgressCode::NoUpstreamKey => {
                 format!("no upstream credential is configured for {provider}")
+            }
+            EgressCode::SubscriptionToken => {
+                let name = crate::NAME;
+                format!(
+                    "Anthropic does not accept a Claude subscription token on raw /v1/messages (HTTP 401, OAuth access token is invalid, including with anthropic-beta: oauth-2025-04-20). Use an API key: `{name} login claude --api-key`"
+                )
             }
         }
     }
@@ -1148,5 +1158,14 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\
         assert!(!text.contains("claude-secret-model"));
         let text = EgressCode::BadCredential.message("skipperd", "openai");
         assert!(!text.contains(OPENAI_PLACEHOLDER));
+        let text = EgressCode::SubscriptionToken.message("planloopd", "anthropic");
+        assert_eq!(EgressCode::SubscriptionToken.as_str(), "subscription_token");
+        assert!(
+            text.contains(&format!("`{} login claude --api-key`", crate::NAME)),
+            "{text}"
+        );
+        assert!(text.contains("OAuth access token is invalid"), "{text}");
+        assert!(!text.contains("sk-ant"));
+        assert!(!text.contains("Bearer"));
     }
 }
