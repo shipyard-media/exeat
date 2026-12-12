@@ -76,6 +76,10 @@ pub fn configured_providers(ctx: &Shared) -> Vec<&'static str> {
 /// Test-only. Egress dials this loopback HTTP base instead of the provider.
 /// The request cannot set it, and the Host header sent upstream stays the
 /// provider host from the fixed table.
+///
+/// Not compiled into a normal or release build. The `test-harness` feature
+/// is the only way a crate outside this one can call it.
+#[cfg(feature = "test-harness")]
 pub fn set_upstream_for_tests(ctx: &Shared, base: &str) -> std::result::Result<(), String> {
     let base = base.trim().trim_end_matches('/');
     let rest = base
