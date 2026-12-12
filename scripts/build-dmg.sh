@@ -55,8 +55,15 @@ cp "$ROOT/dist/exeat" "$APP/Contents/MacOS/exeat"
 # The menu bar falls back to this PNG when the SF Symbol is unavailable.
 cp "$ROOT/apps/mac/Sources/ExeatApp/Resources/MenuBarIcon.png" "$APP/Contents/Resources/MenuBarIcon.png"
 ln -s /Applications "$STAGE/Applications"
+# The checked-in AppIcon.icns is built by apps/mac/Icon/render-icons.sh and
+# carries the simplified 16 and 32 px drawings. Only fall back to scaling
+# AppIcon.png when it is missing.
+ICON_ICNS="$ROOT/apps/mac/Sources/ExeatApp/Resources/AppIcon.icns"
 ICON_SRC="$ROOT/apps/mac/Sources/ExeatApp/Resources/AppIcon.png"
-if [ -f "$ICON_SRC" ] && command -v sips >/dev/null && command -v iconutil >/dev/null; then
+if [ -f "$ICON_ICNS" ]; then
+  cp "$ICON_ICNS" "$APP/Contents/Resources/AppIcon.icns"
+  echo "exeat: copied AppIcon.icns"
+elif [ -f "$ICON_SRC" ] && command -v sips >/dev/null && command -v iconutil >/dev/null; then
   ICONSET="$ROOT/dist/AppIcon.iconset"
   rm -rf "$ICONSET"
   mkdir -p "$ICONSET"
