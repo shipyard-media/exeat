@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Git ref to publish
+        description: Tag to publish, for example v0.1.0
         required: true
         default: v0.1.0
         type: string
@@ -24,16 +24,33 @@ jobs:
     name: publish
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ inputs.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Check the workspace version
+          ref: refs/tags/${{ inputs.ref }}
+          persist-credentials: false
+      # dtolnay/rust-toolchain master (installs the stable toolchain)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+      - name: Check the ref is a v* tag and matches the workspace version
         env:
           PUBLISH_REF: ${{ inputs.ref }}
         run: |
           set -eu
           ref="$PUBLISH_REF"
+          case "$ref" in
+            v*) ;;
+            *)
+              echo "exeat: ${ref} is not a tag named v*"
+              exit 1
+              ;;
+          esac
+          case "$ref" in
+            */*)
+              echo "exeat: ${ref} is not a tag name"
+              exit 1
+              ;;
+          esac
+          git rev-parse --verify --quiet "refs/tags/${ref}^{commit}" >/dev/null
           want=${ref#v}
           got=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
           if [ -z "$got" ] || [ "$got" != "$want" ]; then
@@ -46,16 +63,23 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           set -eu
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "exeat: CARGO_REGISTRY_TOKEN is not set"
+            exit 1
+          fi
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
           # Current stable cargo waits for the index after each publish.
           for crate in exeat-core exeat-daemon exeat-cli; do
-            code=$(curl -sS -o /dev/null -w '%{http_code}' "https://crates.io/api/v1/crates/${crate}/${version}")
-            if [ "$code" = "200" ]; then
+            set +e
+            sh scripts/crate-published.sh "$crate" "$version"
+            rc=$?
+            set -e
+            if [ "$rc" -eq 0 ]; then
               echo "exeat: ${crate} ${version} is already on crates.io. Skipping."
               continue
             fi
-            if [ "$code" != "404" ]; then
-              echo "exeat: crates.io lookup for ${crate} ${version} returned HTTP ${code}"
+            if [ "$rc" -ne 2 ]; then
+              echo "exeat: lookup for ${crate} ${version} failed"
               exit 1
             fi
             echo "exeat: publishing ${crate} ${version}"
