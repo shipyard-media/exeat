@@ -19,7 +19,7 @@ use crate::httpx::{
 use crate::state::Shared;
 use anyhow::{anyhow, Context, Result};
 use exeat_core::egress::{
-    self, check_caps, client_name, cost_micros_for, model_from_body, parse_route,
+    self, charged_cost_micros, check_caps, client_name, model_from_body, parse_route,
     placeholder_header, upstream_host, upstream_request_target, usage_from_json, CapExceeded,
     ClientUsage, EgressCode, EgressDecisionInput, SseUsageTap, TokenUse, UsageFile,
 };
@@ -279,7 +279,12 @@ fn prepare(
     };
     let host = upstream_host(provider).expect("known provider").to_string();
     let path_and_query = upstream_request_target(provider, &route.path, &route.query);
-    let payload = encode_request(&request.method, &path_and_query, &headers, &request.body);
+    // OpenRouter's `usage: {"include": true}` is deprecated and ignored, so
+    // that flag is not added. OpenAI-compatible chat streams omit usage unless
+    // `stream_options.include_usage` is set, so that one field is added when
+    // the client left it out.
+    let body = with_stream_usage(provider, &route.path, &request.body);
+    let payload = encode_request(&request.method, &path_and_query, &headers, &body);
     Ok(Ready {
         client: caller.to_string(),
         provider: provider.to_string(),
@@ -288,6 +293,40 @@ fn prepare(
         host,
         payload,
     })
+}
+
+/// Ask an OpenAI-compatible chat stream for a final usage chunk when the
+/// client did not set `stream_options.include_usage`. Any other body,
+/// including an explicit true or false, is returned unchanged.
+fn with_stream_usage(provider: &str, path: &str, body: &[u8]) -> Vec<u8> {
+    if path != "v1/chat/completions"
+        || !matches!(provider, "openai" | "groq" | "openrouter" | "xai")
+    {
+        return body.to_vec();
+    }
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return body.to_vec();
+    };
+    let Some(object) = value.as_object_mut() else {
+        return body.to_vec();
+    };
+    if object.get("stream").and_then(|item| item.as_bool()) != Some(true) {
+        return body.to_vec();
+    }
+    let options = object
+        .entry("stream_options")
+        .or_insert_with(|| serde_json::json!({}));
+    if options.is_null() {
+        *options = serde_json::json!({});
+    }
+    let Some(options) = options.as_object_mut() else {
+        return body.to_vec();
+    };
+    if options.get("include_usage").is_some() {
+        return body.to_vec();
+    }
+    options.insert("include_usage".into(), serde_json::json!(true));
+    serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec())
 }
 
 fn credential_matches(provider: &str, headers: &[(String, String)]) -> bool {
@@ -520,12 +559,12 @@ fn forward(
     }
     match relay(&mut *upstream, client) {
         Ok(outcome) => {
-            let cost = cost_micros_for(ready.model.as_deref(), outcome.usage);
+            let cost = charged_cost_micros(outcome.usage);
             remember(
                 ctx,
                 exeat_core::policy::policy_client_name(&ready.client),
                 outcome.usage,
-                cost,
+                cost.unwrap_or(0),
             );
             audit(
                 ctx,
@@ -562,6 +601,11 @@ struct RelayOk {
     usage: TokenUse,
 }
 
+/// After the local client leaves, keep reading this much of the upstream
+/// body so a final SSE usage chunk can still count. A stall is bounded by
+/// [`Io::shorten_read_timeout`].
+const DRAIN_LIMIT: u64 = 2 * 1024 * 1024;
+
 fn relay(upstream: &mut dyn Io, client: &mut impl Write) -> std::result::Result<RelayOk, RelayErr> {
     let mut buf = [0u8; 8192];
     let mut pending = Vec::new();
@@ -571,8 +615,13 @@ fn relay(upstream: &mut dyn Io, client: &mut impl Write) -> std::result::Result<
     let mut tap = SseUsageTap::default();
     let mut json_body = Vec::new();
     let mut sse = false;
+    let mut client_gone = false;
+    let mut drained = 0u64;
 
     loop {
+        if client_gone && drained >= DRAIN_LIMIT {
+            break;
+        }
         let n = match upstream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
@@ -584,9 +633,14 @@ fn relay(upstream: &mut dyn Io, client: &mut impl Write) -> std::result::Result<
                 });
             }
         };
-        if client.write_all(&buf[..n]).is_err() || client.flush().is_err() {
-            // The local client left. Still count usage we have already seen.
-            break;
+        if !client_gone && (client.write_all(&buf[..n]).is_err() || client.flush().is_err()) {
+            // The local client left. OpenAI-style streams put usage and cost
+            // in the final chunk, so keep reading upstream into the tap.
+            client_gone = true;
+            upstream.shorten_read_timeout();
+        }
+        if client_gone {
+            drained = drained.saturating_add(n as u64);
         }
         started = true;
         if head.is_none() {
@@ -785,8 +839,23 @@ impl BodyDecoder {
     }
 }
 
-trait Io: Read + Write {}
-impl<T: Read + Write> Io for T {}
+trait Io: Read + Write {
+    /// Bound a drain after the local client has gone. The normal read
+    /// timeout is 180s, which is too long to sit on a disconnected caller.
+    fn shorten_read_timeout(&mut self);
+}
+
+impl Io for TcpStream {
+    fn shorten_read_timeout(&mut self) {
+        let _ = self.set_read_timeout(Some(Duration::from_secs(30)));
+    }
+}
+
+impl Io for StreamOwned<ClientConnection, TcpStream> {
+    fn shorten_read_timeout(&mut self) {
+        let _ = self.sock.set_read_timeout(Some(Duration::from_secs(30)));
+    }
+}
 
 fn connect(host: &str, base: Option<&str>) -> Result<Box<dyn Io>> {
     if let Some(base) = base {
@@ -868,8 +937,22 @@ struct AuditFields<'a> {
 }
 
 fn audit(ctx: &Shared, fields: AuditFields<'_>) {
-    let cost = cost_micros_for(fields.model, fields.usage);
-    let mut event = AuditEvent::new(&ctx.session.id, fields.decision, fields.reason, "egress");
+    let usage_missing =
+        fields.decision == "allow" && fields.path != Some("v1/models") && !fields.usage.usage_seen;
+    let reason = if usage_missing {
+        format!(
+            "{}; usage_missing: upstream did not report usage, so the token cap did not move",
+            fields.reason
+        )
+    } else {
+        fields.reason.to_string()
+    };
+    let code = if usage_missing {
+        Some("usage_missing".to_string())
+    } else {
+        fields.code.map(str::to_string)
+    };
+    let mut event = AuditEvent::new(&ctx.session.id, fields.decision, reason, "egress");
     event.kind = Some("egress".into());
     event.client = Some(fields.client.to_string());
     event.provider = fields.provider.map(str::to_string);
@@ -878,20 +961,21 @@ fn audit(ctx: &Shared, fields: AuditFields<'_>) {
     event.status = Some(fields.status);
     event.input_tokens = Some(fields.usage.input_tokens);
     event.output_tokens = Some(fields.usage.output_tokens);
-    event.cost_usd_micros = Some(cost);
-    event.code = fields.code.map(str::to_string);
+    event.cost_usd_micros = charged_cost_micros(fields.usage);
+    event.code = code;
     publish_safe(ctx, &event);
     let provider = fields.provider.unwrap_or("-");
     let path = fields.path.unwrap_or("-");
     let line = format!(
-        "egress decision={} client={} provider={} path={} status={} in={} out={}",
+        "egress decision={} client={} provider={} path={} status={} in={} out={} usage_seen={}",
         fields.decision,
         fields.client,
         provider,
         path,
         fields.status,
         fields.usage.input_tokens,
-        fields.usage.output_tokens
+        fields.usage.output_tokens,
+        fields.usage.usage_seen
     );
     note(ctx, &line);
 }
@@ -996,5 +1080,31 @@ mod tests {
         let mut decoder = BodyDecoder::new(Framing::Length(5));
         assert_eq!(decoder.push(b"helloEXTRA"), b"hello");
         assert!(decoder.push(b"more").is_empty());
+    }
+
+    #[test]
+    fn a_chat_stream_asks_for_usage_when_the_client_did_not() {
+        let plain = br#"{"model":"gpt-4o","stream":true}"#;
+        let asked = with_stream_usage("openai", "v1/chat/completions", plain);
+        let value: serde_json::Value = serde_json::from_slice(&asked).unwrap();
+        assert_eq!(value["stream_options"]["include_usage"], true);
+        assert_eq!(value["model"], "gpt-4o");
+
+        let explicit =
+            br#"{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":false}}"#;
+        assert_eq!(
+            with_stream_usage("groq", "v1/chat/completions", explicit),
+            explicit
+        );
+        let quiet = br#"{"model":"gpt-4o"}"#;
+        assert_eq!(
+            with_stream_usage("openrouter", "v1/chat/completions", quiet),
+            quiet
+        );
+        let anthropic = br#"{"model":"claude-sonnet-4-5","stream":true}"#;
+        assert_eq!(
+            with_stream_usage("anthropic", "v1/messages", anthropic),
+            anthropic
+        );
     }
 }

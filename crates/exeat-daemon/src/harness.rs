@@ -196,6 +196,7 @@ pub fn assemble(
     state: PathBuf,
     timeout: Duration,
 ) -> Result<Arc<Shared>> {
+    let cost_warnings = exeat_core::policy::cost_cap_warnings(&policy);
     let session = Session::materialize(&policy, format!("ses_{}", std::process::id()))?;
     secrets.ensure_session_placeholders(&policy, &session)?;
     let audit = Arc::new(AuditLog::open(
@@ -237,7 +238,7 @@ pub fn assemble(
         }
     }
     let egress = Mutex::new(crate::egress::Runtime::open(&state));
-    Ok(Arc::new(Shared {
+    let shared = Arc::new(Shared {
         policy,
         session,
         secrets,
@@ -270,7 +271,11 @@ pub fn assemble(
             handle
         },
         egress,
-    }))
+    });
+    for line in cost_warnings {
+        shared.warn(line);
+    }
+    Ok(shared)
 }
 
 fn parse_loopback(hint: &str) -> Option<SocketAddr> {
