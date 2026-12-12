@@ -123,8 +123,36 @@ These are not done by a pull request. Each one needs Todd's account, keychain, o
 
 1. **Developer ID certificate in his keychain.** `Developer ID Application: Todd Williams (5JJZ666ZG4)`, team `5JJZ666ZG4`. Without it, `scripts/build-dmg.sh` writes an unsigned DMG. There is no Developer ID Installer certificate and no `.pkg`.
 2. **`notarytool` keychain profile `exeat-notary`.** Created with the command above, on his Mac. `EXEAT_NOTARY_PROFILE` selects it. A missing profile leaves the DMG signed and not notarized.
-3. **Run signing and notarization on his Mac.** Export `EXEAT_SIGN_IDENTITY` and `EXEAT_NOTARY_PROFILE`, run `sh scripts/build-dmg.sh`, and staple. On `dist/Exeat-0.1.0.dmg` run `xcrun stapler validate` and `spctl -a -t open --context context:primary-signature -v`. Record the checksum with `shasum -a 256`. The CLI in the image is universal. Swift is asked for arm64 and x86_64. If the script says the app is Apple silicon only, set the cask to `depends_on arch: :arm64` before it is copied to the tap. The cask in this repo allows arm64 and Intel because that is the universal build.
-4. **Set the changelog date, then create and push the `v0.1.0` tag.** `CHANGELOG.md` says "Date TBD" until he replaces it. In the same commit, delete the README sentence and the `site/index.html` sentence that say the GitHub release and the Homebrew tap are not published yet, so the tagged tree matches the live downloads. Do not tag until that date is set and the notarized DMG from step 3 exists.
+3. **Run signing and notarization on his Mac.** Export `EXEAT_SIGN_IDENTITY` and `EXEAT_NOTARY_PROFILE`, run `sh scripts/build-dmg.sh`, and staple. On `dist/Exeat-0.1.0.dmg` run `xcrun stapler validate` and `spctl -a -t open --context context:primary-signature -v`. Record the checksum with `shasum -a 256`. Before the image is packed, the staged binaries should both be universal:
+
+   ```sh
+   lipo -archs dist/exeat
+   lipo -archs dist/dmg-root/Exeat.app/Contents/MacOS/ExeatApp
+   ```
+
+   Each line should include `arm64` and `x86_64`. The cask does not declare `depends_on arch`, because the disk image is universal and a list of both architectures would match every Mac. If `ExeatApp` lists only `arm64`, Swift did not link x86_64. Rebuild so both architectures link before that image is the release DMG. The CLI `lipo` is separate: `scripts/build-dmg.sh` always builds both Rust targets for `dist/exeat`.
+4. **Set the changelog date, then create and push the `v0.1.0` tag.** `CHANGELOG.md` says "Date TBD" until he replaces it. In the same commit, reword every phrase below so the tagged tree describes downloads that exist. This command lists them:
+
+   ```sh
+   grep -nEi 'not published|do not resolve|does not resolve|does not exist until|once the|Once the|will be signed|until the release is published|until then' README.md site/index.html
+   ```
+
+   A broader `once` also matches README's "ready once `GET /v1/models` answers". That sentence stays. Do not tag until the date is set and the notarized DMG from step 3 exists. The lines the command above should show:
+
+   `README.md`:
+
+   - "The git tag, the GitHub release, and the Homebrew tap are not published yet. Until they are, the Homebrew and disk-image commands below do not resolve."
+   - "That repository does not exist until it is published."
+   - "once the GitHub release exists" and "it does not resolve until the release is published."
+   - "The image will be signed with Developer ID and notarized once that build is done" and "Until the release is published, the download does not resolve."
+
+   `site/index.html`:
+
+   - "Version 0.1.0 is not published yet. The git tag, the GitHub release, and the Homebrew tap do not exist yet, so the Homebrew commands and the disk image below do not resolve."
+   - "Once the tap exists"
+   - "Once the release exists"
+   - "That image will be signed with Developer ID and notarized when the release is cut."
+   - "once the GitHub release exists" and "the download does not resolve until then."
 
    ```sh
    git tag v0.1.0
@@ -136,17 +164,17 @@ These are not done by a pull request. Each one needs Todd's account, keychain, o
 7. **Deploy `site/` to exeat.dev.** `site/wrangler.jsonc` is a Workers static-assets site (`assets.directory` is `.`). Deploy only after the release assets exist, because the install section links to the v0.1.0 DMG and the Homebrew tap. This tree does not deploy itself.
 8. **Reserve or publish on crates.io.** This stays Todd's decision at the tag. The workspace `[workspace.package] publish = false` stays, so a crate that still inherits it cannot be published. Each crate sets `publish.workspace = true`, which means all four are unpublished today. `cargo publish` with no `-p` still refuses.
 
-   `cargo install exeat-cli` needs three crates, in this order, because the CLI and the daemon depend on the earlier ones by path. `cargo publish` turns those path dependencies into the crates.io version. Leave `crates/exeat-ffi` inheriting `publish = false`. It is the static library the Mac app links, and the CLI does not need it.
+   `cargo install exeat-cli` needs three crates, in this order. A path dependency is not enough to publish: cargo rejects it unless the dependency also has `version`. Those versions are already in the manifests (`version = "0.1.0"` next to `path`). Cargo does not invent a version from a path-only dependency. Leave `crates/exeat-ffi` inheriting `publish = false`. It is the static library the Mac app links, and the CLI does not need it. Its `exeat-core` dependency has the same `version = "0.1.0"` so a later publish of that crate does not hit the same error.
 
-   For each crate below, replace `publish.workspace = true` with `publish = true` in that crate's `Cargo.toml` only. The metadata to keep is already set: `version` 0.1.0 from the workspace, `license` Apache-2.0, `authors`, `repository` `https://github.com/shipyard-media/exeat`, `homepage` `https://exeat.dev`, and the crate `description`.
+   For each crate below, replace `publish.workspace = true` with `publish = true` in that crate's `Cargo.toml` only. The metadata to keep is already set: `version` 0.1.0 from the workspace, `license` Apache-2.0, `authors`, `repository` `https://github.com/shipyard-media/exeat`, `homepage` `https://exeat.dev`, and the crate `description` exactly as written in that manifest.
 
-   | Order | Crate | `Cargo.toml` | Description already set |
+   | Order | Crate | `Cargo.toml` | `description` in the manifest |
    | --- | --- | --- | --- |
    | 1 | `exeat-core` | `crates/exeat-core/Cargo.toml` | Policy engine, decisions, and audit types for the exeat sandbox |
    | 2 | `exeat-daemon` | `crates/exeat-daemon/Cargo.toml` | Proxy, approval broker, audit log, and container lifecycle |
-   | 3 | `exeat-cli` | `crates/exeat-cli/Cargo.toml` | Command line for the exeat sandbox. The binary name is `exeat`. |
+   | 3 | `exeat-cli` | `crates/exeat-cli/Cargo.toml` | Command line for the exeat sandbox |
 
-   Before each real publish, dry-run that crate. Publish it only if the dry-run succeeds, then the next crate:
+   Publish in this order. A dry-run of `exeat-core` can succeed before anything is on crates.io. A dry-run of `exeat-daemon` or `exeat-cli` asks crates.io for `exeat-core` 0.1.0 (and the CLI also asks for `exeat-daemon` 0.1.0). Until the previous `cargo publish` has finished, that dry-run stops with `no matching package named exeat-core` (or `exeat-daemon`). That is the registry lookup, not a missing `version` field. A dry-run does not put the crate on the index.
 
    ```sh
    cargo publish --dry-run -p exeat-core

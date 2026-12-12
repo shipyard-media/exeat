@@ -17,11 +17,6 @@ cask "exeat" do
   homepage "https://exeat.dev"
 
   depends_on macos: ">= :sonoma"
-  # Universal image: the CLI is lipo'd for arm64 and x86_64, and Swift is
-  # asked for both. Homebrew treats this list as "any one of these".
-  # If scripts/build-dmg.sh falls back to an Apple-silicon-only app, change
-  # this to `arch: :arm64` before the cask is copied to the tap.
-  depends_on arch: [:arm64, :intel]
 
   app "Exeat.app"
 end

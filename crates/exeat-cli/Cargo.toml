@@ -15,6 +15,6 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-exeat-core = { path = "../exeat-core" }
-exeat-daemon = { path = "../exeat-daemon" }
+exeat-core = { path = "../exeat-core", version = "0.1.0" }
+exeat-daemon = { path = "../exeat-daemon", version = "0.1.0" }
 serde_json = "1"

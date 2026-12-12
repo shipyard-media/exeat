@@ -19,7 +19,7 @@ test-harness = []
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 ctrlc = { version = "3", features = ["termination"] }
-exeat-core = { path = "../exeat-core" }
+exeat-core = { path = "../exeat-core", version = "0.1.0" }
 httparse = "1"
 rcgen = "0.13"
 # SHA-256 for the git guard. Already in the tree through rustls.
