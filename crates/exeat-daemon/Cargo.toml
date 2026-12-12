@@ -8,6 +8,12 @@ authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Proxy, approval broker, audit log, and container lifecycle"
+autotests = true
+
+[features]
+# In-process daemon and the egress upstream override. Off for the shipped
+# binary: that override would send provider traffic somewhere else.
+test-harness = []
 
 [dependencies]
 anyhow = "1"
@@ -23,3 +29,27 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 webpki-roots = "0.26"
 zeroize = { version = "1", features = ["alloc"] }
+
+[[example]]
+name = "planloop_e2e"
+required-features = ["test-harness"]
+
+[[test]]
+name = "api"
+required-features = ["test-harness"]
+
+[[test]]
+name = "approvals"
+required-features = ["test-harness"]
+
+[[test]]
+name = "egress"
+required-features = ["test-harness"]
+
+[[test]]
+name = "proxy"
+required-features = ["test-harness"]
+
+[[test]]
+name = "planloop_e2e"
+required-features = ["test-harness"]

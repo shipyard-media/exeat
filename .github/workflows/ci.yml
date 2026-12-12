@@ -23,6 +23,11 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: test
         run: cargo test --workspace
+      - name: test harness
+        run: |
+          cargo clippy --workspace --all-targets --features test-harness -- -D warnings
+          cargo test --workspace --features test-harness
+          cargo build -p exeat-daemon --example planloop_e2e --features test-harness
       - name: install script parses
         run: sh -n install.sh && cmp install.sh site/install.sh
 

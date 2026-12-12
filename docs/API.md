@@ -107,6 +107,17 @@ curl --unix-socket ~/.exeat/exeat.sock \
   http://exeat/v1/egress/openai/v1/chat/completions
 ```
 
+### Local rig
+
+`planloop_e2e` runs this daemon's API router and egress handler in-process and answers providers with a mock, so another project's CI can open the Unix socket without a container engine. The upstream override would redirect provider traffic, so the rig is not in a normal or release build. Build it with the `test-harness` feature:
+
+```sh
+cargo build -p exeat-daemon --example planloop_e2e --features test-harness
+./target/debug/examples/planloop_e2e "$STATE_DIR" policy.yaml secrets.env
+```
+
+It prints `READY <socket path>`. A request to `/v1/egress` on that socket is recorded in `$STATE_DIR/upstream.jsonl` as `injected_credential_ok`, with header names only. The credential value is not written.
+
 ## `GET /v1/sessions`
 
 Running and recently exited sandboxes started by this daemon.

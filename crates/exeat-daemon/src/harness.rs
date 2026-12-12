@@ -1,22 +1,37 @@
-use crate::api::{api_tcp_loop, api_unix_loop, Surface};
 use crate::auditlog::AuditLog;
-use crate::backend::Backend;
 use crate::broker::Broker;
 use crate::ca::CertificateAuthority;
 use crate::httpx::split_host_port;
-use crate::proxy::proxy_loop;
 use crate::secrets::SecretStore;
 use crate::state::{Events, Shared, Upstream};
 use anyhow::{anyhow, Context, Result};
-use exeat_core::{outgoing_credential, Policy, Session, NAME};
+use exeat_core::{outgoing_credential, Policy, Session};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{SocketAddr, TcpListener};
-use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(feature = "test-harness")]
+use crate::api::{api_tcp_loop, api_unix_loop, Surface};
+#[cfg(feature = "test-harness")]
+use crate::backend::Backend;
+#[cfg(feature = "test-harness")]
+use crate::proxy::proxy_loop;
+#[cfg(feature = "test-harness")]
+use exeat_core::NAME;
+#[cfg(feature = "test-harness")]
+use std::net::TcpListener;
+#[cfg(feature = "test-harness")]
+use std::os::unix::net::UnixListener;
+#[cfg(feature = "test-harness")]
+use std::path::Path;
+#[cfg(feature = "test-harness")]
+use std::sync::atomic::AtomicBool;
+
+/// In-process daemon. Not compiled into a normal or release build: it listens
+/// without a container engine. Enable the `test-harness` feature.
+#[cfg(feature = "test-harness")]
 pub struct Harness {
     pub proxy: SocketAddr,
     pub api: SocketAddr,
@@ -32,6 +47,7 @@ pub struct Harness {
     pub ctx: Arc<Shared>,
 }
 
+#[cfg(feature = "test-harness")]
 impl Drop for Harness {
     fn drop(&mut self) {
         self.shutdown
@@ -39,10 +55,12 @@ impl Drop for Harness {
     }
 }
 
+#[cfg(feature = "test-harness")]
 pub fn start(policy_yaml: &str, secrets_env: &str) -> Result<Harness> {
     start_with_timeout(policy_yaml, secrets_env, Duration::from_secs(20))
 }
 
+#[cfg(feature = "test-harness")]
 pub fn start_with_timeout(
     policy_yaml: &str,
     secrets_env: &str,
@@ -53,6 +71,7 @@ pub fn start_with_timeout(
 
 /// A harness whose host API can start sandboxes on `backend`. The network
 /// is a stand-in; nothing is dialed through it.
+#[cfg(feature = "test-harness")]
 pub fn start_with_backend(
     policy_yaml: &str,
     secrets_env: &str,
@@ -69,6 +88,7 @@ pub fn start_with_backend(
 
 /// Start in an existing state directory so egress counters on disk survive
 /// a daemon restart. The directory is created if it is missing.
+#[cfg(feature = "test-harness")]
 pub fn start_in(dir: &Path, policy_yaml: &str, secrets_env: &str) -> Result<Harness> {
     std::fs::create_dir_all(dir)?;
     start_full(
@@ -80,6 +100,7 @@ pub fn start_in(dir: &Path, policy_yaml: &str, secrets_env: &str) -> Result<Harn
     )
 }
 
+#[cfg(feature = "test-harness")]
 fn start_full(
     policy_yaml: &str,
     secrets_env: &str,
