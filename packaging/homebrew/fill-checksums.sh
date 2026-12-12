@@ -16,6 +16,10 @@
 # Each ruby file marks a digest with a comment on its own line:
 #   # asset: <filename>
 # The next sha256 "..." line is rewritten from the matching SHA256SUMS row.
+# All five digests are checked before either file is changed. The new files
+# are written to a temp directory and moved into place only after every
+# replacement matches. A missing digest leaves the formula and the cask as
+# they were.
 set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
@@ -46,8 +50,17 @@ cleanup() {
   if [ -n "${tmp_sums:-}" ]; then
     rm -f "$tmp_sums"
   fi
+  if [ -n "${pairs:-}" ]; then
+    rm -f "$pairs"
+  fi
+  if [ -n "${work:-}" ]; then
+    rm -rf "$work"
+  fi
 }
 tmp_sums=""
+pairs=""
+work=""
+trap cleanup EXIT INT TERM
 if [ -n "${1:-}" ]; then
   sums=$1
   if [ ! -f "$sums" ]; then
@@ -56,7 +69,6 @@ if [ -n "${1:-}" ]; then
   fi
 else
   tmp_sums=$(mktemp)
-  trap cleanup EXIT INT TERM
   sums=$tmp_sums
   url="https://github.com/shipyard-media/exeat/releases/download/v${version}/SHA256SUMS"
   echo "exeat: downloading $url"
@@ -95,9 +107,10 @@ rewrite() {
     BEGIN { pending = 0; replaced = 0 }
     {
       if (pending && $0 ~ /^[[:space:]]*sha256[[:space:]]+"/) {
-        sub(/"[0-9a-fA-F]{64}"/, "\"" hash "\"")
+        # sub() returns how many times it replaced. A sha256 line that is
+        # not a 64-hex digest must not count as done.
+        if (sub(/"[0-9a-fA-F]{64}"/, "\"" hash "\"")) replaced = 1
         pending = 0
-        replaced = 1
       }
       print
       name = $0
@@ -107,24 +120,42 @@ rewrite() {
     END { exit replaced ? 0 : 2 }
   ' "$rubyfile" > "$tmp"; then
     rm -f "$tmp"
-    echo "exeat: $rubyfile has no '# asset: $file' line followed by sha256" >&2
+    echo "exeat: $rubyfile has no '# asset: $file' line followed by a 64-hex sha256" >&2
     exit 1
   fi
   mv "$tmp" "$rubyfile"
 }
 
+# Resolve every digest before either Ruby file is copied for rewrite.
+pairs=$(mktemp)
 for file in $assets; do
   hash=$(digest_for "$file")
-  case "$file" in
-    *.dmg) rewrite "$CASK" "$file" "$hash" ;;
-    *) rewrite "$FORMULA" "$file" "$hash" ;;
-  esac
-  echo "exeat: $file"
+  printf '%s %s\n' "$hash" "$file" >> "$pairs"
+  echo "exeat: found $file"
 done
 
-if grep -Eq '"0{64}"' "$FORMULA" "$CASK"; then
-  echo "exeat: a 64-zero placeholder is still in the formula or cask" >&2
+work=$(mktemp -d)
+formula_tmp="$work/exeat.rb"
+cask_tmp="$work/exeat-cask.rb"
+cp "$FORMULA" "$formula_tmp"
+cp "$CASK" "$cask_tmp"
+
+while read -r hash file; do
+  case "$file" in
+    *.dmg) rewrite "$cask_tmp" "$file" "$hash" ;;
+    *) rewrite "$formula_tmp" "$file" "$hash" ;;
+  esac
+done < "$pairs"
+rm -f "$pairs"
+
+if grep -Eq '"0{64}"' "$formula_tmp" "$cask_tmp"; then
+  echo "exeat: a 64-zero placeholder is still in the rewritten formula or cask" >&2
   exit 1
 fi
+
+# Both temps are complete. Move them only now, so a missing digest above
+# never rewrites one file and leaves the other.
+mv "$formula_tmp" "$FORMULA"
+mv "$cask_tmp" "$CASK"
 
 echo "exeat: wrote digests for v${version}"
