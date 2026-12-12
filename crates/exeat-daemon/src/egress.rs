@@ -1,6 +1,6 @@
 //! Frontier-model egress on the daemon Unix socket.
 //!
-//! A trusted local client (skipperd) calls Anthropic, OpenAI, or xAI without
+//! A trusted local client (`planloopd`, or `skipperd` until it repins) calls Anthropic, OpenAI, or xAI without
 //! holding the real keys. The upstream host comes from a fixed table. The
 //! placeholder the client sends is checked, stripped, and replaced with the
 //! real credential through the same secret store and [`rewrite_headers`] path
@@ -220,11 +220,11 @@ fn prepare(
             code.message(caller, provider),
         )));
     }
-    let rule = ctx
-        .policy
-        .clients
-        .get(caller)
-        .expect("decide allowed the client");
+    // Same rule and same daily cap for `planloopd` and the `skipperd` alias.
+    // Remove the alias after planloop repins.
+    let policy_client = exeat_core::policy::policy_client_name(caller);
+    let rule =
+        exeat_core::policy::client_rule(&ctx.policy, caller).expect("decide allowed the client");
     let now = chrono::Utc::now();
     let day = UsageFile::utc_day(now);
     let used = ctx
@@ -232,7 +232,7 @@ fn prepare(
         .lock()
         .expect("egress")
         .usage
-        .client(&day, caller);
+        .client(&day, policy_client);
     if let Err(cap) = check_caps(rule, &used, now) {
         return Err(Box::new(cap_rejection(
             caller,
@@ -475,7 +475,12 @@ fn forward(
     match relay(&mut *upstream, client) {
         Ok(outcome) => {
             let cost = cost_micros_for(ready.model.as_deref(), outcome.usage);
-            remember(ctx, &ready.client, outcome.usage, cost);
+            remember(
+                ctx,
+                exeat_core::policy::policy_client_name(&ready.client),
+                outcome.usage,
+                cost,
+            );
             audit(
                 ctx,
                 AuditFields {

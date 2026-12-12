@@ -22,7 +22,7 @@ fn policy() -> &'static str {
 version: 1
 default: deny
 clients:
-  skipperd:
+  planloopd:
     providers: [anthropic, openai, xai]
     models: ["claude-*", "gpt-*", "grok-*"]
     daily_token_cap: 2000000
@@ -767,4 +767,65 @@ fn a_registered_sandbox_cannot_open_egress_and_the_socket_needs_no_origin() {
     let allowed = unix(&harness.socket, &request);
     assert_eq!(status_of(&allowed), 200, "{allowed}");
     assert_eq!(mock.hits.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn planloopd_and_skipperd_get_the_same_egress_and_run_decisions() {
+    let mock = spawn_mock(json_ok(r#"{"prompt_tokens":1,"completion_tokens":1}"#));
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    arm(&harness, &mock);
+    let sock = &harness.socket;
+    // The header is advisory: a name with no rule is refused, and TCP still
+    // has no egress route. Both known names take the planloopd rule.
+    let stranger = unix(
+        sock,
+        &post(
+            "/v1/egress/openai/v1/chat/completions",
+            Some("someone-else"),
+            &openai_auth(),
+            r#"{"model":"gpt-4o"}"#,
+        ),
+    );
+    assert_eq!(status_of(&stranger), 403, "{stranger}");
+    assert_eq!(error_code(&stranger), "client_not_allowed");
+    let tcp_denied = tcp(
+        harness.api,
+        &post(
+            "/v1/egress/openai/v1/chat/completions",
+            Some("planloopd"),
+            &openai_auth(),
+            r#"{"model":"gpt-4o"}"#,
+        ),
+    );
+    assert_eq!(status_of(&tcp_denied), 404, "{tcp_denied}");
+
+    for client in ["planloopd", "skipperd"] {
+        let allow = unix(
+            sock,
+            &post(
+                "/v1/egress/openai/v1/chat/completions",
+                Some(client),
+                &openai_auth(),
+                r#"{"model":"gpt-4o"}"#,
+            ),
+        );
+        assert_eq!(status_of(&allow), 200, "{client}: {allow}");
+        let deny = unix(
+            sock,
+            &post(
+                "/v1/egress/openai/v1/chat/completions",
+                Some(client),
+                &openai_auth(),
+                r#"{"model":"llama3.2"}"#,
+            ),
+        );
+        assert_eq!(status_of(&deny), 403, "{client}: {deny}");
+        assert_eq!(error_code(&deny), "model_not_allowed", "{client}");
+        let list = format!(
+            "GET /v1/egress/openai/v1/models HTTP/1.1\r\nHost: evil.example\r\nx-exeat-client: {client}\r\n{}\r\nConnection: close\r\n\r\n",
+            openai_auth()
+        );
+        let listed = unix(sock, &list);
+        assert_eq!(status_of(&listed), 200, "{client}: {listed}");
+    }
 }

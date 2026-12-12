@@ -268,7 +268,8 @@ pub struct Policy {
     pub hosts: Vec<HostRule>,
     #[serde(default)]
     pub commands: Vec<CommandRule>,
-    /// Local egress clients (`skipperd`, …). Empty denies every caller.
+    /// Local egress clients. Empty denies every caller. `planloopd` is the
+    /// client; `skipperd` is only an alias for that rule (see [`client_rule`]).
     #[serde(default)]
     pub clients: BTreeMap<String, ClientRule>,
     /// How long an ask waits for a person, in seconds. Git receives a 403
@@ -469,6 +470,36 @@ impl Policy {
     }
 }
 
+/// `planloopd` is the local egress client. `skipperd` is its previous name.
+/// Remove the alias after planloop repins.
+pub const PLANLOOPD_CLIENT: &str = "planloopd";
+/// Temporary. Remove after planloop repins.
+pub const SKIPPERD_CLIENT_ALIAS: &str = "skipperd";
+
+/// Id used for the daily cap. The deprecated header counts against `planloopd`.
+pub fn policy_client_name(name: &str) -> &str {
+    if name == SKIPPERD_CLIENT_ALIAS {
+        PLANLOOPD_CLIENT
+    } else {
+        name
+    }
+}
+
+/// The rule for `name`. `skipperd` and `planloopd` are one client: the
+/// `planloopd` entry wins, and a file that still only lists `skipperd` is
+/// used for both headers. Any other name is exact. The header is advisory
+/// and does not allow a caller the socket would otherwise refuse.
+pub fn client_rule<'a>(policy: &'a Policy, name: &str) -> Option<&'a ClientRule> {
+    let canonical = policy_client_name(name);
+    policy.clients.get(canonical).or_else(|| {
+        if canonical == PLANLOOPD_CLIENT {
+            policy.clients.get(SKIPPERD_CLIENT_ALIAS)
+        } else {
+            None
+        }
+    })
+}
+
 fn valid_client_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -625,15 +656,29 @@ mod tests {
         let bare = load_policy_str("version: 1\ndefault: deny\n").unwrap();
         assert!(bare.clients.is_empty());
         let policy = load_policy_str(
-            "version: 1\nclients:\n  skipperd:\n    providers: [openai]\n    models: [\"gpt-*\"]\n    daily_token_cap: 10\n    daily_cost_cap_usd: 20\n",
+            "version: 1\nclients:\n  planloopd:\n    providers: [openai]\n    models: [\"gpt-*\"]\n    daily_token_cap: 10\n    daily_cost_cap_usd: 20\n",
         )
         .unwrap();
-        let client = policy.clients.get("skipperd").unwrap();
+        let client = policy.clients.get("planloopd").unwrap();
         assert_eq!(client.daily_token_cap, Some(10));
         assert_eq!(client.daily_cost_cap_usd, Some(20.0));
         assert!(load_policy_str(
             "version: 1\nclients:\n  skipperd:\n    providers: [azure]\n    models: [\"gpt-*\"]\n"
         )
         .is_err());
+        let shared = client_rule(&policy, "planloopd").unwrap();
+        assert!(std::ptr::eq(
+            shared,
+            client_rule(&policy, "skipperd").unwrap()
+        ));
+        assert!(client_rule(&policy, "other").is_none());
+        let legacy = load_policy_str(
+            "version: 1\nclients:\n  skipperd:\n    providers: [openai]\n    models: [\"gpt-*\"]\n",
+        )
+        .unwrap();
+        assert!(std::ptr::eq(
+            client_rule(&legacy, "skipperd").unwrap(),
+            client_rule(&legacy, "planloopd").unwrap()
+        ));
     }
 }

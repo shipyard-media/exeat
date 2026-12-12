@@ -221,7 +221,9 @@ pub fn decide(policy: &Policy, input: &EgressDecisionInput<'_>) -> Result<(), Eg
     if !input.credential_ok {
         return Err(EgressCode::BadCredential);
     }
-    let Some(rule) = policy.clients.get(input.client) else {
+    // The header names the caller. `skipperd` is an alias of `planloopd`
+    // and does not grant a rule of its own.
+    let Some(rule) = crate::policy::client_rule(policy, input.client) else {
         return Err(EgressCode::ClientNotAllowed);
     };
     if !rule.providers.iter().any(|name| name == input.provider) {
@@ -584,7 +586,7 @@ mod tests {
 version: 1
 default: deny
 clients:
-  skipperd:
+  planloopd:
     providers: [anthropic, openai, xai]
     models: ["claude-*", "gpt-*", "grok-*"]
     daily_token_cap: 2000000
@@ -768,7 +770,11 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\
     #[test]
     fn caps_trip_when_used_reaches_the_limit() {
         let policy = policy();
-        let rule = policy.clients.get("skipperd").unwrap();
+        let rule = crate::policy::client_rule(&policy, "planloopd").unwrap();
+        assert!(std::ptr::eq(
+            rule,
+            crate::policy::client_rule(&policy, "skipperd").unwrap()
+        ));
         let now = DateTime::parse_from_rfc3339("2026-12-11T12:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
@@ -797,11 +803,93 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\
         assert_eq!(client_name(None), "unknown");
         assert_eq!(client_name(Some("  ")), "unknown");
         assert_eq!(client_name(Some("skipperd")), "skipperd");
+        assert_eq!(client_name(Some("planloopd")), "planloopd");
         assert_eq!(client_name(Some("has space")), "unknown");
         assert_eq!(
             placeholder_header("openai").unwrap().1,
             "Bearer exeat-egress-openai-placeholder"
         );
+    }
+
+    #[test]
+    fn planloopd_and_skipperd_get_the_same_egress_decisions() {
+        let policy = policy();
+        let cases = [
+            input(
+                "openai",
+                "v1/chat/completions",
+                "POST",
+                "planloopd",
+                Some("gpt-4o"),
+            ),
+            input(
+                "openai",
+                "v1/chat/completions",
+                "POST",
+                "planloopd",
+                Some("llama3.2"),
+            ),
+            input("openai", "v1/models", "GET", "planloopd", None),
+            input(
+                "anthropic",
+                "v1/messages",
+                "POST",
+                "planloopd",
+                Some("claude-sonnet-4-5"),
+            ),
+            input("openai", "v1/files", "POST", "planloopd", Some("gpt-4o")),
+        ];
+        for mut call in cases {
+            let primary = decide(&policy, &call);
+            call.client = "skipperd";
+            assert_eq!(
+                decide(&policy, &call),
+                primary,
+                "{} {} {}",
+                call.method,
+                call.path,
+                call.model.unwrap_or("-")
+            );
+        }
+        // The header does not invent a client. A name with no rule is denied
+        // even when the socket would accept the bytes.
+        let stranger = input(
+            "openai",
+            "v1/chat/completions",
+            "POST",
+            "someone-else",
+            Some("gpt-4o"),
+        );
+        assert_eq!(
+            decide(&policy, &stranger),
+            Err(EgressCode::ClientNotAllowed)
+        );
+
+        // A file that still only lists the old key serves both headers.
+        let legacy = load_policy_str(
+            "version: 1\ndefault: deny\nclients:\n  skipperd:\n    providers: [openai]\n    models: [\"gpt-*\"]\n",
+        )
+        .unwrap();
+        let allow = input(
+            "openai",
+            "v1/chat/completions",
+            "POST",
+            "planloopd",
+            Some("gpt-4o"),
+        );
+        assert!(decide(&legacy, &allow).is_ok());
+        let mut old = allow.clone();
+        old.client = "skipperd";
+        assert_eq!(decide(&legacy, &old), decide(&legacy, &allow));
+        let mut other = allow.clone();
+        other.provider = "anthropic";
+        other.path = "v1/messages";
+        other.model = Some("claude-sonnet-4-5");
+        other.client = "skipperd";
+        let mut other_new = other.clone();
+        other_new.client = "planloopd";
+        assert_eq!(decide(&legacy, &other), Err(EgressCode::ProviderNotAllowed));
+        assert_eq!(decide(&legacy, &other_new), decide(&legacy, &other));
     }
 
     #[test]
