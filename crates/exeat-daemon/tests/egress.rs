@@ -12,7 +12,7 @@ use exeat_daemon::harness::{start, start_in, Harness};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const OPENAI_KEY: &str = "sk-egress-test-REAL-9f3a";
@@ -1086,4 +1086,130 @@ fn reported_cost_counts_and_a_missing_cost_does_not() {
     assert_eq!(day.get("or-missing").unwrap().cost_micros, 0);
     assert_eq!(day.get("or-missing").unwrap().input_tokens, 32);
     assert_eq!(day.get("or-stream").unwrap().cost_micros, 8);
+}
+
+#[test]
+fn startup_warns_when_a_dollar_cap_does_not_limit_spend() {
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    let warnings = harness.ctx.warnings.lock().unwrap().clone();
+    let text = warnings.join("\n");
+    assert!(
+        text.contains("planloopd") && text.contains("only daily_token_cap is"),
+        "{text}"
+    );
+    assert!(
+        text.contains("costly") && text.contains("No limit is enforced"),
+        "{text}"
+    );
+    let health = unix(
+        &harness.socket,
+        "GET /v1/health HTTP/1.1\r\nHost: exeat\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status_of(&health), 200, "{health}");
+    let body = body_of(&health);
+    assert!(body.contains("No limit is enforced"), "{body}");
+    assert!(body.contains("only daily_token_cap is"), "{body}");
+}
+
+#[test]
+fn a_body_without_usage_is_audited_and_does_not_move_the_token_cap() {
+    let mock = spawn_mock(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"id\":\"ok\"}"
+            .to_vec(),
+    );
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    arm(&harness, &mock);
+    let request = post(
+        "/v1/egress/openai/v1/chat/completions",
+        Some("tiny"),
+        &openai_auth(),
+        r#"{"model":"gpt-4o-mini"}"#,
+    );
+    assert_eq!(status_of(&unix(&harness.socket, &request)), 200);
+    assert_eq!(status_of(&unix(&harness.socket, &request)), 200);
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    let flagged: Vec<_> = audit
+        .lines()
+        .filter(|line| line.contains("\"client\":\"tiny\"") && line.contains("usage_unreported"))
+        .collect();
+    assert_eq!(flagged.len(), 2, "{audit}");
+    let stored = std::fs::read_to_string(harness.state.join("egress-usage.json")).unwrap();
+    let file: exeat_core::egress::UsageFile = serde_json::from_str(&stored).unwrap();
+    let tiny = file
+        .days
+        .values()
+        .find_map(|clients| clients.get("tiny"))
+        .unwrap();
+    assert_eq!(tiny.input_tokens, 0);
+    assert_eq!(tiny.output_tokens, 0);
+    assert_eq!(tiny.cost_micros, 0);
+}
+
+#[test]
+fn a_client_that_leaves_mid_stream_still_counts_the_final_usage_chunk() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (partial_tx, partial_rx) = mpsc::channel();
+    let (gone_tx, gone_rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let mut sock = listener.accept().unwrap().0;
+        let _ = read_upstream_request(&mut sock);
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        sock.write_all(head.as_bytes()).unwrap();
+        sock.write_all(b"data: EARLY\n\n").unwrap();
+        sock.flush().unwrap();
+        partial_tx.send(()).unwrap();
+        let _ = gone_rx.recv_timeout(Duration::from_secs(3));
+        let rest = "data: {\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":8,\"cost\":0.0000077}}\n\ndata: [DONE]\n\n";
+        let _ = sock.write_all(rest.as_bytes());
+        let _ = sock.flush();
+    });
+
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    set_upstream_for_tests(&harness.ctx, &format!("http://{addr}")).unwrap();
+    let mut client = std::os::unix::net::UnixStream::connect(&harness.socket).unwrap();
+    let request = post(
+        "/v1/egress/openrouter/v1/chat/completions",
+        Some("or-stream"),
+        &format!("Authorization: Bearer {OPENROUTER_PLACEHOLDER}"),
+        r#"{"model":"qwen/qwen3.5-9b","stream":true}"#,
+    );
+    client.write_all(request.as_bytes()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    partial_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let mut got = Vec::new();
+    let mut tmp = [0u8; 2048];
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !got.windows(5).any(|w| w == b"EARLY") {
+        match client.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => got.extend_from_slice(&tmp[..n]),
+            Err(_) => break,
+        }
+    }
+    assert!(
+        got.windows(5).any(|w| w == b"EARLY"),
+        "first chunk was not delivered: {}",
+        String::from_utf8_lossy(&got)
+    );
+    drop(client);
+    gone_tx.send(()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let audit = loop {
+        let text = std::fs::read_to_string(&harness.audit_path).unwrap_or_default();
+        if text.contains("\"input_tokens\":9") {
+            break text;
+        }
+        if Instant::now() > deadline {
+            panic!("final usage chunk was not counted after the client left: {text}");
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    assert!(audit.contains("\"output_tokens\":8"), "{audit}");
+    assert!(audit.contains("\"client\":\"or-stream\""), "{audit}");
+    assert!(!audit.contains("usage_unreported"), "{audit}");
 }

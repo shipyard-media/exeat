@@ -470,30 +470,42 @@ impl Policy {
     }
 }
 
-/// Load-time notes for a dollar cap that cannot move. The policy still
-/// loads. Only OpenRouter reports `usage.cost`; a client whose providers
-/// are all outside that set enforces `daily_token_cap` alone.
+/// Load-time notes for a dollar cap that does not cover every call. The
+/// policy still loads. Only OpenRouter reports `usage.cost`.
 pub fn cost_cap_warnings(policy: &Policy) -> Vec<String> {
     let mut warnings = Vec::new();
     for (name, client) in &policy.clients {
         if client.daily_cost_cap_usd.is_none() {
             continue;
         }
-        if client
+        let silent: Vec<&str> = client
             .providers
             .iter()
-            .any(|provider| crate::egress::provider_reports_cost(provider))
-        {
-            continue;
+            .filter(|provider| !crate::egress::provider_reports_cost(provider))
+            .map(String::as_str)
+            .collect();
+        let reports = client.providers.len() - silent.len();
+        if reports == 0 {
+            let listed = if silent.is_empty() {
+                "none".to_string()
+            } else {
+                silent.join(", ")
+            };
+            if client.daily_token_cap.is_none() {
+                warnings.push(format!(
+                    "client '{name}' has daily_cost_cap_usd but none of its providers report a cost ({listed}) and it has no daily_token_cap. No limit is enforced"
+                ));
+            } else {
+                warnings.push(format!(
+                    "client '{name}' has daily_cost_cap_usd but none of its providers report a cost ({listed}). The dollar cap is not enforced; only daily_token_cap is"
+                ));
+            }
+        } else if !silent.is_empty() {
+            warnings.push(format!(
+                "client '{name}' has daily_cost_cap_usd, but these providers do not report a cost and their calls do not add to it: {}. OpenRouter calls still do",
+                silent.join(", ")
+            ));
         }
-        let listed = if client.providers.is_empty() {
-            "none".to_string()
-        } else {
-            client.providers.join(", ")
-        };
-        warnings.push(format!(
-            "client '{name}' has daily_cost_cap_usd but none of its providers report a cost ({listed}). Only OpenRouter reports usage.cost. The dollar cap is not enforced; daily_token_cap is"
-        ));
     }
     warnings
 }
@@ -723,16 +735,33 @@ mod tests {
         let warnings = cost_cap_warnings(&openai);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("bench"));
-        assert!(warnings[0].contains("daily_token_cap"));
+        assert!(warnings[0].contains("only daily_token_cap is"));
+        assert!(!warnings[0].contains("No limit is enforced"));
         let mixed = load_policy_str(
             "version: 1\nclients:\n  bench:\n    providers: [openai, openrouter]\n    daily_cost_cap_usd: 1\n",
         )
         .unwrap();
-        assert!(cost_cap_warnings(&mixed).is_empty());
+        let mixed_warnings = cost_cap_warnings(&mixed);
+        assert_eq!(mixed_warnings.len(), 1, "{mixed_warnings:?}");
+        assert!(mixed_warnings[0].contains("openai"));
+        assert!(mixed_warnings[0].contains("do not add"));
+        let unlimited = load_policy_str(
+            "version: 1\nclients:\n  costly:\n    providers: [openai]\n    daily_cost_cap_usd: 1\n",
+        )
+        .unwrap();
+        let unlimited_warnings = cost_cap_warnings(&unlimited);
+        assert_eq!(unlimited_warnings.len(), 1, "{unlimited_warnings:?}");
+        assert!(unlimited_warnings[0].contains("No limit is enforced"));
+        assert!(unlimited_warnings[0].contains("costly"));
         let tokens = load_policy_str(
             "version: 1\nclients:\n  bench:\n    providers: [openai]\n    daily_token_cap: 10\n",
         )
         .unwrap();
         assert!(cost_cap_warnings(&tokens).is_empty());
+        let priced = load_policy_str(
+            "version: 1\nclients:\n  bench:\n    providers: [openrouter]\n    daily_cost_cap_usd: 1\n",
+        )
+        .unwrap();
+        assert!(cost_cap_warnings(&priced).is_empty());
     }
 }

@@ -347,9 +347,14 @@ pub struct TokenUse {
     pub output_tokens: u64,
     /// Upstream `usage.cost` in micro-dollars, when the response included it.
     /// `None` means the field was absent: the audit omits `cost_usd` and the
-    /// dollar cap does not move. `Some(0)` is a reported zero.
+    /// dollar cap does not move. `Some(0)` is a reported zero. Amounts round
+    /// up, so a fraction of a micro-dollar still counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_cost_micros: Option<i64>,
+    /// A `usage` object was present. Token counts of zero with this false
+    /// mean the body did not report usage, so the token cap did not move.
+    #[serde(default)]
+    pub usage_seen: bool,
 }
 
 impl TokenUse {
@@ -392,6 +397,7 @@ fn apply_usage(usage: &serde_json::Value, use_: &mut TokenUse) {
     let Some(object) = usage.as_object() else {
         return;
     };
+    use_.usage_seen = true;
     if let Some(input) = json_u64(object.get("input_tokens")) {
         let cache = json_u64(object.get("cache_creation_input_tokens")).unwrap_or(0)
             + json_u64(object.get("cache_read_input_tokens")).unwrap_or(0);
@@ -404,25 +410,31 @@ fn apply_usage(usage: &serde_json::Value, use_: &mut TokenUse) {
     } else if let Some(output) = json_u64(object.get("completion_tokens")) {
         use_.output_tokens = output;
     }
-    // Billed USD, when the provider sent it. A later usage object (the final
-    // SSE chunk, or `response.usage`) replaces an earlier one. Absence does
-    // not clear a cost already seen. A negative or non-finite value is ignored.
-    if let Some(usd) = json_nonneg_f64(object.get("cost")) {
-        use_.reported_cost_micros = Some(usd_to_micros(usd));
+    // Billed USD, when the provider sent a number. A later usage object (the
+    // final SSE chunk, or `response.usage`) replaces an earlier one. Absence
+    // does not clear a cost already seen. A string, negative, or non-finite
+    // value is ignored. A positive fraction rounds up to the next micro-dollar.
+    if let Some(micros) = reported_usd_micros(object.get("cost")) {
+        use_.reported_cost_micros = Some(micros);
     }
+}
+
+/// Round a reported USD cost up to micro-dollars. `None` for a missing,
+/// string, negative, or non-finite value.
+fn reported_usd_micros(value: Option<&serde_json::Value>) -> Option<i64> {
+    let usd = value?.as_f64()?;
+    if !usd.is_finite() || usd < 0.0 {
+        return None;
+    }
+    let scaled = usd * 1_000_000.0;
+    if !scaled.is_finite() || scaled >= i64::MAX as f64 {
+        return Some(i64::MAX);
+    }
+    Some(scaled.ceil() as i64)
 }
 
 fn json_u64(value: Option<&serde_json::Value>) -> Option<u64> {
     value.and_then(|v| v.as_u64())
-}
-
-fn json_nonneg_f64(value: Option<&serde_json::Value>) -> Option<f64> {
-    let usd = value?.as_f64()?;
-    if usd.is_finite() && usd >= 0.0 {
-        Some(usd)
-    } else {
-        None
-    }
 }
 
 /// Side tap over an SSE body. Bytes are not modified; the caller forwards
@@ -894,6 +906,7 @@ clients:
             TokenUse {
                 input_tokens: 3,
                 output_tokens: 4,
+                usage_seen: true,
                 ..TokenUse::default()
             }
         );
@@ -957,6 +970,22 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\
         let zero =
             usage_from_json(r#"{"usage":{"prompt_tokens":16,"completion_tokens":20,"cost":0}}"#);
         assert_eq!(charged_cost_micros(zero), Some(0));
+        // Below half a micro-dollar used to round to zero. It now rounds up.
+        let dust = usage_from_json(
+            r#"{"usage":{"prompt_tokens":1,"completion_tokens":0,"cost":0.0000004}}"#,
+        );
+        assert_eq!(charged_cost_micros(dust), Some(1));
+        assert!(dust.usage_seen);
+        // A string is not a number. Tokens still count; the dollar does not.
+        let text =
+            usage_from_json(r#"{"usage":{"prompt_tokens":4,"completion_tokens":5,"cost":"0.01"}}"#);
+        assert!(text.usage_seen);
+        assert_eq!(text.input_tokens, 4);
+        assert_eq!(charged_cost_micros(text), None);
+        let bare = usage_from_json(r#"{"id":"ok"}"#);
+        assert!(!bare.usage_seen);
+        assert_eq!(bare.input_tokens, 0);
+        assert_eq!(charged_cost_micros(bare), None);
 
         let mut tap = SseUsageTap::default();
         tap.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n");

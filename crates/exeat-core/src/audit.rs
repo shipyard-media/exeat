@@ -59,7 +59,9 @@ pub struct AuditEvent {
         deserialize_with = "de_cost"
     )]
     pub cost_usd_micros: Option<i64>,
-    /// Deny or cap code. Absent when the call was allowed.
+    /// Deny or cap code. Also `usage_unreported` on an allow whose body had
+    /// no `usage` object, so the token cap did not move. Absent on an allow
+    /// that reported usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
 }

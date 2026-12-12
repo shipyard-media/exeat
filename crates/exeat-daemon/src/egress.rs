@@ -521,6 +521,11 @@ struct RelayOk {
     usage: TokenUse,
 }
 
+/// After the local client leaves, keep reading this much of the upstream
+/// body so a final SSE usage chunk can still count. A stall is bounded by
+/// [`Io::shorten_read_timeout`].
+const DRAIN_LIMIT: u64 = 2 * 1024 * 1024;
+
 fn relay(upstream: &mut dyn Io, client: &mut impl Write) -> std::result::Result<RelayOk, RelayErr> {
     let mut buf = [0u8; 8192];
     let mut pending = Vec::new();
@@ -530,8 +535,13 @@ fn relay(upstream: &mut dyn Io, client: &mut impl Write) -> std::result::Result<
     let mut tap = SseUsageTap::default();
     let mut json_body = Vec::new();
     let mut sse = false;
+    let mut client_gone = false;
+    let mut drained = 0u64;
 
     loop {
+        if client_gone && drained >= DRAIN_LIMIT {
+            break;
+        }
         let n = match upstream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
@@ -543,9 +553,14 @@ fn relay(upstream: &mut dyn Io, client: &mut impl Write) -> std::result::Result<
                 });
             }
         };
-        if client.write_all(&buf[..n]).is_err() || client.flush().is_err() {
-            // The local client left. Still count usage we have already seen.
-            break;
+        if !client_gone && (client.write_all(&buf[..n]).is_err() || client.flush().is_err()) {
+            // The local client left. OpenAI-style streams put usage and cost
+            // in the final chunk, so keep reading upstream into the tap.
+            client_gone = true;
+            upstream.shorten_read_timeout();
+        }
+        if client_gone {
+            drained = drained.saturating_add(n as u64);
         }
         started = true;
         if head.is_none() {
@@ -744,8 +759,23 @@ impl BodyDecoder {
     }
 }
 
-trait Io: Read + Write {}
-impl<T: Read + Write> Io for T {}
+trait Io: Read + Write {
+    /// Bound a drain after the local client has gone. The normal read
+    /// timeout is 180s, which is too long to sit on a disconnected caller.
+    fn shorten_read_timeout(&mut self);
+}
+
+impl Io for TcpStream {
+    fn shorten_read_timeout(&mut self) {
+        let _ = self.set_read_timeout(Some(Duration::from_secs(30)));
+    }
+}
+
+impl Io for StreamOwned<ClientConnection, TcpStream> {
+    fn shorten_read_timeout(&mut self) {
+        let _ = self.sock.set_read_timeout(Some(Duration::from_secs(30)));
+    }
+}
 
 fn connect(host: &str, base: Option<&str>) -> Result<Box<dyn Io>> {
     if let Some(base) = base {
@@ -827,7 +857,22 @@ struct AuditFields<'a> {
 }
 
 fn audit(ctx: &Shared, fields: AuditFields<'_>) {
-    let mut event = AuditEvent::new(&ctx.session.id, fields.decision, fields.reason, "egress");
+    let usage_missing =
+        fields.decision == "allow" && fields.path != Some("v1/models") && !fields.usage.usage_seen;
+    let reason = if usage_missing {
+        format!(
+            "{}; upstream did not report usage, so the token cap did not move",
+            fields.reason
+        )
+    } else {
+        fields.reason.to_string()
+    };
+    let code = if usage_missing {
+        Some("usage_unreported".to_string())
+    } else {
+        fields.code.map(str::to_string)
+    };
+    let mut event = AuditEvent::new(&ctx.session.id, fields.decision, reason, "egress");
     event.kind = Some("egress".into());
     event.client = Some(fields.client.to_string());
     event.provider = fields.provider.map(str::to_string);
@@ -837,19 +882,20 @@ fn audit(ctx: &Shared, fields: AuditFields<'_>) {
     event.input_tokens = Some(fields.usage.input_tokens);
     event.output_tokens = Some(fields.usage.output_tokens);
     event.cost_usd_micros = charged_cost_micros(fields.usage);
-    event.code = fields.code.map(str::to_string);
+    event.code = code;
     publish_safe(ctx, &event);
     let provider = fields.provider.unwrap_or("-");
     let path = fields.path.unwrap_or("-");
     let line = format!(
-        "egress decision={} client={} provider={} path={} status={} in={} out={}",
+        "egress decision={} client={} provider={} path={} status={} in={} out={} usage_seen={}",
         fields.decision,
         fields.client,
         provider,
         path,
         fields.status,
         fields.usage.input_tokens,
-        fields.usage.output_tokens
+        fields.usage.output_tokens,
+        fields.usage.usage_seen
     );
     note(ctx, &line);
 }
