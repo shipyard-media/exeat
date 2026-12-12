@@ -25,6 +25,46 @@ fn example_bin() -> PathBuf {
     path
 }
 
+/// `sockaddr_un.sun_path` is 104 bytes on macOS and must include a trailing
+/// NUL, so a path of 104 bytes or more is rejected before the rig can print
+/// READY. GitHub's macOS `TMPDIR` is `/var/folders/…/T`, and a name that also
+/// carries a full nanosecond timestamp makes `…/exeat.sock` longer than that.
+const MACOS_SUN_PATH_MAX: usize = 103;
+
+fn state_dir() -> PathBuf {
+    let name = format!(
+        "exeat-e2e-{}-{:04x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos()
+            & 0xffff
+    );
+    for base in [std::env::temp_dir(), PathBuf::from("/tmp")] {
+        let dir = base.join(&name);
+        let socket = dir.join("exeat.sock");
+        if socket.as_os_str().len() <= MACOS_SUN_PATH_MAX {
+            std::fs::create_dir_all(&dir).unwrap();
+            return dir;
+        }
+    }
+    panic!("no state directory leaves room for a macOS unix socket");
+}
+
+fn stderr_text(guard: &mut ChildGuard) -> String {
+    guard
+        .0
+        .stderr
+        .take()
+        .map(|mut stderr| {
+            let mut buf = String::new();
+            let _ = std::io::Read::read_to_string(&mut stderr, &mut buf);
+            buf
+        })
+        .unwrap_or_default()
+}
+
 const OPENAI_KEY: &str = "sk-test-placeholder-not-real";
 const ANTHROPIC_KEY: &str = "sk-ant-test-placeholder-not-real";
 const PLACEHOLDER: &str = "exeat-egress-openai-placeholder";
@@ -40,15 +80,7 @@ impl Drop for ChildGuard {
 
 #[test]
 fn the_rig_injects_the_credential_and_does_not_log_it() {
-    let dir = std::env::temp_dir().join(format!(
-        "exeat-planloop-e2e-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = state_dir();
     let policy_path = dir.join("policy.yaml");
     let secrets_path = dir.join("secrets.env");
     std::fs::write(
@@ -105,20 +137,15 @@ secrets:
     let ready = rx
         .recv_timeout(Duration::from_secs(20))
         .unwrap_or_else(|_| {
-            let err = guard.0.stderr.take();
-            let text = err
-                .map(|mut stderr| {
-                    let mut buf = String::new();
-                    use std::io::Read;
-                    let _ = stderr.read_to_string(&mut buf);
-                    buf
-                })
-                .unwrap_or_default();
+            let text = stderr_text(&mut guard);
             panic!("planloop_e2e did not print READY\n{text}");
         });
     let socket = ready
         .strip_prefix("READY ")
-        .unwrap_or_else(|| panic!("expected READY, got {ready:?}"))
+        .unwrap_or_else(|| {
+            let text = stderr_text(&mut guard);
+            panic!("expected READY, got {ready:?}\n{text}")
+        })
         .trim();
     let socket = PathBuf::from(socket);
 
