@@ -135,7 +135,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Exeat-dmg
-          path: dist/Exeat-0.1.0.dmg
+          path: dist/Exeat-*.dmg
 
   publish:
     name: publish
@@ -152,9 +152,11 @@ jobs:
           # Each job wrote "hash  filename". One file, stable order.
           cat *.sha256 | sort -k2 > SHA256SUMS
           rm -f *.sha256
-          if [ -f Exeat-0.1.0.dmg ]; then
-            sha256sum Exeat-0.1.0.dmg >> SHA256SUMS
-          fi
+          for dmg in Exeat-*.dmg; do
+            if [ -f "$dmg" ]; then
+              sha256sum "$dmg" >> SHA256SUMS
+            fi
+          done
       - uses: softprops/action-gh-release@v2
         with:
           files: |

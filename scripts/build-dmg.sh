@@ -11,6 +11,12 @@ DEFAULT_ID="Developer ID Application: Todd Williams (5JJZ666ZG4)"
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
+VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)
+if [ -z "$VERSION" ]; then
+  echo "exeat: Cargo.toml has no workspace version"
+  exit 1
+fi
+
 if [ "$(uname -s)" != "Darwin" ]; then
   echo "exeat: the disk image is built on macOS"
   exit 2
@@ -76,7 +82,7 @@ elif [ -f "$ICON_SRC" ] && command -v sips >/dev/null && command -v iconutil >/d
   echo "exeat: wrote AppIcon.icns"
 fi
 chmod 755 "$APP/Contents/MacOS/ExeatApp" "$APP/Contents/MacOS/exeat"
-cat > "$APP/Contents/Info.plist" <<'EOF'
+cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -88,9 +94,9 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleIdentifier</key>
   <string>com.exeat.app</string>
   <key>CFBundleVersion</key>
-  <string>0.1.0</string>
+  <string>${VERSION}</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>${VERSION}</string>
   <key>CFBundleExecutable</key>
   <string>ExeatApp</string>
   <key>CFBundleIconFile</key>
@@ -114,7 +120,7 @@ if [ -z "$identity" ]; then
   fi
 fi
 
-DMG="$ROOT/dist/Exeat-0.1.0.dmg"
+DMG="$ROOT/dist/Exeat-${VERSION}.dmg"
 rm -f "$DMG"
 
 if [ -n "$identity" ]; then
