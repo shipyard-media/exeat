@@ -1,0 +1,63 @@
+name: Publish crates
+
+# Manual only. A tag push does not publish. The token is the repository
+# secret CARGO_REGISTRY_TOKEN. There is no crates-io environment: that
+# would have to be created in the GitHub UI before a run could start.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to publish
+        required: true
+        default: v0.1.0
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-crates
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check the workspace version
+        env:
+          PUBLISH_REF: ${{ inputs.ref }}
+        run: |
+          set -eu
+          ref="$PUBLISH_REF"
+          want=${ref#v}
+          got=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ -z "$got" ] || [ "$got" != "$want" ]; then
+            echo "exeat: ref ${ref} has workspace version '${got}', want ${want}"
+            exit 1
+          fi
+          echo "exeat: ${ref} matches workspace version ${got}"
+      - name: Publish exeat-core, exeat-daemon, then exeat-cli
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -eu
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          # Current stable cargo waits for the index after each publish.
+          for crate in exeat-core exeat-daemon exeat-cli; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' "https://crates.io/api/v1/crates/${crate}/${version}")
+            if [ "$code" = "200" ]; then
+              echo "exeat: ${crate} ${version} is already on crates.io. Skipping."
+              continue
+            fi
+            if [ "$code" != "404" ]; then
+              echo "exeat: crates.io lookup for ${crate} ${version} returned HTTP ${code}"
+              exit 1
+            fi
+            echo "exeat: publishing ${crate} ${version}"
+            cargo publish -p "$crate" --locked
+          done
