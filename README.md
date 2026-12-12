@@ -102,7 +102,7 @@ The harness images are separate from the `exeat` binary. Build `images/Dockerfil
 
 ## Install
 
-Version 0.1.0. The git tag and the GitHub release are not published yet. Until they are, the Homebrew and disk-image commands below do not resolve. Build from source.
+Version 0.1.0. Install with Homebrew or the signed and notarized disk image. Building from source is below.
 
 You need Rust 1.85 or newer. Cargo 1.83 stops because current dependencies use edition 2024. To start a sandbox you also need Docker, or, on Apple silicon with macOS 26 or later, Apple's `container` CLI and an active pf anchor. Linux uses Docker. The menu-bar app needs macOS 14 or later. Ollama, MLX, and LM Studio are installed on their own. exeat will not pull a model for you.
 
@@ -115,11 +115,11 @@ brew install shipyard-media/tap/exeat
 brew install --cask shipyard-media/tap/exeat
 ```
 
-The same CLI binaries are what `install.sh` installs, once the GitHub release exists. It checks `SHA256SUMS` before it copies the file. `curl -fsSL https://exeat.dev/install.sh | sh` is that script, and it does not resolve until the release is published.
+The same CLI binaries are what `install.sh` installs. It checks `SHA256SUMS` before it copies the file. `curl -fsSL https://exeat.dev/install.sh | sh` is that script.
 
 ### Mac app
 
-Download [Exeat-0.1.0.dmg](https://github.com/shipyard-media/exeat/releases/download/v0.1.0/Exeat-0.1.0.dmg), check it against [SHA256SUMS](https://github.com/shipyard-media/exeat/releases/download/v0.1.0/SHA256SUMS) on that release, open the image, and drag Exeat to Applications. macOS 14 or later. The image will be signed with Developer ID and notarized once that build is done on a Mac that has the Developer ID certificate. Until the release is published, the download does not resolve. There is no installer package. `docs/RELEASING.md` is that build.
+Download [Exeat-0.1.0.dmg](https://github.com/shipyard-media/exeat/releases/download/v0.1.0/Exeat-0.1.0.dmg), check it against [SHA256SUMS](https://github.com/shipyard-media/exeat/releases/download/v0.1.0/SHA256SUMS) on that release, open the image, and drag Exeat to Applications. macOS 14 or later. The image is signed with Developer ID and notarized. There is no installer package. `docs/RELEASING.md` is that build.
 
 ### Build from source
 

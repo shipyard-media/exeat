@@ -1,8 +1,6 @@
 # Changelog
 
-## 0.1.0 — unreleased
-
-Date TBD. This version is not tagged.
+## 0.1.0 — 2026-12-12
 
 First release a developer can install and trust for a single machine. Ollama is the way in. MLX and LM Studio run on the host. Claude Code, Codex, and Grok Build also run in the same sandbox, against a local model or a hosted API.
 

@@ -96,12 +96,12 @@ shasum -a 256 exeat-0.1.0.tar.gz
 
 Install is `brew install shipyard-media/tap/exeat` and `brew install --cask shipyard-media/tap/exeat` from [shipyard-media/homebrew-tap](https://github.com/shipyard-media/homebrew-tap).
 
-The formula and cask Todd merges are on [homebrew-tap pull request 3](https://github.com/shipyard-media/homebrew-tap/pull/3), branch `exeat-0.1.0`, copied from `packaging/homebrew` at `e353f51`:
+The formula and cask Todd merges are on [homebrew-tap pull request 3](https://github.com/shipyard-media/homebrew-tap/pull/3), branch `exeat-0.1.0`, commit `70fe8ef`, synced from `packaging/homebrew` at `de6440b`:
 
 - `Formula/exeat.rb`
 - `Casks/exeat.rb`
 
-`packaging/homebrew/Formula/exeat.rb` and `packaging/homebrew/Casks/exeat.rb` in this repo are the same text as that copy. If either file here changes again before the release, copy the change onto `exeat-0.1.0` before filling checksums. Do not edit the two copies so they disagree.
+`packaging/homebrew/Formula/exeat.rb` and `packaging/homebrew/Casks/exeat.rb` at `de6440b` are the same text as that copy. If either file here changes after `de6440b`, copy the change onto `exeat-0.1.0` before filling checksums. Do not edit the two copies so they disagree.
 
 Every `sha256` starts as 64 zeros. That is a placeholder, not the release digest. After the GitHub release exists and `SHA256SUMS` matches the attached files, run the script against the tap checkout:
 
@@ -124,7 +124,7 @@ xcrun notarytool store-credentials exeat-notary \
 
 ## Steps only Todd does
 
-These are not done by a pull request. Each one needs Todd's account, keychain, or a publish he has not asked anyone else to perform.
+These are the remaining steps. This pull request's tree is the one to tag: it has the changelog date 2026-12-12, install wording for the v0.1.0 downloads, and `publish = true` on `exeat-core`, `exeat-daemon`, and `exeat-cli`. Tag the merge of this pull request. Do not tag an older commit. Signing and notarizing the disk image is in progress on Todd's Mac. Each remaining step needs his account, keychain, or a publish.
 
 1. **Developer ID certificate in his keychain.** `Developer ID Application: Todd Williams (5JJZ666ZG4)`, team `5JJZ666ZG4`. Without it, `scripts/build-dmg.sh` writes an unsigned DMG. There is no Developer ID Installer certificate and no `.pkg`.
 2. **`notarytool` keychain profile `exeat-notary`.** Created with the command above, on his Mac. `EXEAT_NOTARY_PROFILE` selects it. A missing profile leaves the DMG signed and not notarized.
@@ -136,27 +136,13 @@ These are not done by a pull request. Each one needs Todd's account, keychain, o
    ```
 
    Each line should include `arm64` and `x86_64`. The cask does not declare `depends_on arch`, because the disk image is universal and a list of both architectures would match every Mac. If `ExeatApp` lists only `arm64`, Swift did not link x86_64. Rebuild so both architectures link before that image is the release DMG. The CLI `lipo` is separate: `scripts/build-dmg.sh` always builds both Rust targets for `dist/exeat`.
-4. **Set the changelog date, then create and push the `v0.1.0` tag.** `CHANGELOG.md` says "Date TBD" until he replaces it. In the same commit, reword every phrase below so the tagged tree describes downloads that exist. This command lists them:
+4. **Create and push the `v0.1.0` tag** on the merge of this pull request. The changelog date is 2026-12-12. README and `site/index.html` describe the tag, the signed and notarized disk image, `brew install shipyard-media/tap/exeat`, the cask, and `install.sh`. This command should print nothing:
 
    ```sh
    grep -nEi 'not published|do not resolve|does not resolve|does not exist until|once the|Once the|will be signed|until the release is published|until then' README.md site/index.html
    ```
 
-   A broader `once` also matches README's "ready once `GET /v1/models` answers". That sentence stays. Do not tag until the date is set and the notarized DMG from step 3 exists. The lines the command above should show:
-
-   `README.md`:
-
-   - "The git tag and the GitHub release are not published yet. Until they are, the Homebrew and disk-image commands below do not resolve."
-   - "once the GitHub release exists" and "it does not resolve until the release is published."
-   - "The image will be signed with Developer ID and notarized once that build is done" and "Until the release is published, the download does not resolve."
-
-   `site/index.html`:
-
-   - "Version 0.1.0 is not published yet. The git tag and the GitHub release do not exist yet, so the Homebrew commands and the disk image below do not resolve."
-   - "Once the v0.1.0 release is published"
-   - "Once the release exists"
-   - "That image will be signed with Developer ID and notarized when the release is cut."
-   - "once the GitHub release exists" and "the download does not resolve until then."
+   A broader `once` still matches README's "ready once `GET /v1/models` answers". That sentence stays. Tag only after the notarized DMG from step 3 exists.
 
    ```sh
    git tag v0.1.0
@@ -164,13 +150,13 @@ These are not done by a pull request. Each one needs Todd's account, keychain, o
    ```
 
 5. **Publish the GitHub release.** The tag starts `.github/workflows/release.yml`, which opens a **draft** release and attaches the four CLI tarballs, a DMG, and `SHA256SUMS`. The draft is not public. If the workflow's DMG is unsigned, replace it on the draft with the stapled `dist/Exeat-0.1.0.dmg` and upload a `SHA256SUMS` whose DMG line is the stapled file's digest. Publish the draft in the GitHub UI only after those files match. `install.sh` and `fill-checksums.sh` download from the public release URL, which stays empty until that publish.
-6. **Fill and merge the Homebrew pull request.** It is already open: [shipyard-media/homebrew-tap#3](https://github.com/shipyard-media/homebrew-tap/pull/3), branch `exeat-0.1.0`, commit `27a37bc`. Do not merge it while the checksums are 64 zeros. After the GitHub release is published, check out that branch and, from this repo, run `sh packaging/homebrew/fill-checksums.sh /path/to/homebrew-tap`. Commit the digests to that pull request, then merge it. If `packaging/homebrew` changed after `e353f51`, sync those files onto `exeat-0.1.0` before running the script. Install is `brew install shipyard-media/tap/exeat` for the CLI and `brew install --cask shipyard-media/tap/exeat` for the app.
+6. **Fill and merge the Homebrew pull request.** It is already open: [shipyard-media/homebrew-tap#3](https://github.com/shipyard-media/homebrew-tap/pull/3), branch `exeat-0.1.0`, commit `70fe8ef`, synced from `packaging/homebrew` at `de6440b`. Do not merge it while the checksums are 64 zeros. After the GitHub release is published, check out that branch and, from this repo, run `sh packaging/homebrew/fill-checksums.sh /path/to/homebrew-tap`. Commit the digests to that pull request, then merge it. If `packaging/homebrew` changed after `de6440b`, sync those files onto `exeat-0.1.0` before running the script. Install is `brew install shipyard-media/tap/exeat` for the CLI and `brew install --cask shipyard-media/tap/exeat` for the app.
 7. **Deploy `site/` to exeat.dev.** `site/wrangler.jsonc` is a Workers static-assets site (`assets.directory` is `.`). Deploy only after the release assets exist, because the install section links to the v0.1.0 DMG and the Homebrew tap. This tree does not deploy itself.
-8. **Reserve or publish on crates.io.** This stays Todd's decision at the tag. The workspace `[workspace.package] publish = false` stays, so a crate that still inherits it cannot be published. Each crate sets `publish.workspace = true`, which means all four are unpublished today. `cargo publish` with no `-p` still refuses.
+8. **Publish on crates.io.** This stays Todd's decision at the tag. The workspace `[workspace.package] publish = false` stays, so `cargo publish` with no `-p` still refuses, and `exeat-ffi` still inherits that. This tree sets `publish = true` on `exeat-core`, `exeat-daemon`, and `exeat-cli` only.
 
    `cargo install exeat-cli` needs three crates, in this order. A path dependency is not enough to publish: cargo rejects it unless the dependency also has `version`. Those versions are already in the manifests (`version = "0.1.0"` next to `path`). Cargo does not invent a version from a path-only dependency. Leave `crates/exeat-ffi` inheriting `publish = false`. It is the static library the Mac app links, and the CLI does not need it. Its `exeat-core` dependency has the same `version = "0.1.0"` so a later publish of that crate does not hit the same error.
 
-   For each crate below, replace `publish.workspace = true` with `publish = true` in that crate's `Cargo.toml` only. The metadata to keep is already set: `version` 0.1.0 from the workspace, `license` Apache-2.0, `authors`, `repository` `https://github.com/shipyard-media/exeat`, `homepage` `https://exeat.dev`, and the crate `description` exactly as written in that manifest.
+   `publish = true` is already set on these three crates. The metadata to keep is already set: `version` 0.1.0 from the workspace, `license` Apache-2.0, `authors`, `repository` `https://github.com/shipyard-media/exeat`, `homepage` `https://exeat.dev`, and the crate `description` exactly as written in that manifest.
 
    | Order | Crate | `Cargo.toml` | `description` in the manifest |
    | --- | --- | --- | --- |
@@ -189,4 +175,4 @@ These are not done by a pull request. Each one needs Todd's account, keychain, o
    cargo publish -p exeat-cli
    ```
 
-   Publishing `exeat-cli` 0.1.0 is what reserves that name. Do not run these commands from this tree while `publish` is still false.
+   Publishing `exeat-cli` 0.1.0 is what reserves that name. Run the real `cargo publish` commands only after each dry-run succeeds. This pull request does not publish.
