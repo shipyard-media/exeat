@@ -5,13 +5,16 @@
 # only after the GitHub release exists and SHA256SUMS matches the attached
 # files:
 #
-#   sh packaging/homebrew/fill-checksums.sh
-#   sh packaging/homebrew/fill-checksums.sh /path/to/SHA256SUMS
+# The formula and cask live only in github.com/shipyard-media/homebrew-tap
+# (Formula/exeat.rb and Casks/exeat.rb). This script does not keep a second copy.
 #
-# With no argument the script downloads
+#   sh packaging/homebrew/fill-checksums.sh /path/to/homebrew-tap
+#   sh packaging/homebrew/fill-checksums.sh /path/to/homebrew-tap /path/to/SHA256SUMS
+#
+# With no checksum file the script downloads
 # https://github.com/shipyard-media/exeat/releases/download/v<version>/SHA256SUMS
 # The version is the formula's `version "..."` line. When ../../Cargo.toml
-# exists (the exeat repo), it must carry the same version.
+# exists (this exeat repo), it must carry the same version.
 #
 # Each ruby file marks a digest with a comment on its own line:
 #   # asset: <filename>
@@ -24,8 +27,15 @@ set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
-FORMULA="$HERE/Formula/exeat.rb"
-CASK="$HERE/Casks/exeat.rb"
+
+if [ -z "${1:-}" ] || [ ! -d "$1" ]; then
+  echo "exeat: usage: sh packaging/homebrew/fill-checksums.sh <homebrew-tap-checkout> [SHA256SUMS]" >&2
+  exit 1
+fi
+TAP=$(CDPATH= cd -- "$1" && pwd)
+FORMULA="$TAP/Formula/exeat.rb"
+CASK="$TAP/Casks/exeat.rb"
+SUMS_FILE=${2:-}
 
 if [ ! -f "$FORMULA" ] || [ ! -f "$CASK" ]; then
   echo "exeat: missing $FORMULA or $CASK" >&2
@@ -61,8 +71,8 @@ tmp_sums=""
 pairs=""
 work=""
 trap cleanup EXIT INT TERM
-if [ -n "${1:-}" ]; then
-  sums=$1
+if [ -n "$SUMS_FILE" ]; then
+  sums=$SUMS_FILE
   if [ ! -f "$sums" ]; then
     echo "exeat: no such file: $sums" >&2
     exit 1

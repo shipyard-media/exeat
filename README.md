@@ -102,22 +102,17 @@ The harness images are separate from the `exeat` binary. Build `images/Dockerfil
 
 ## Install
 
-Version 0.1.0. The git tag, the GitHub release, and the Homebrew tap are not published yet. Until they are, the Homebrew and disk-image commands below do not resolve. Build from source.
+Version 0.1.0. The git tag and the GitHub release are not published yet. Until they are, the Homebrew and disk-image commands below do not resolve. Build from source.
 
 You need Rust 1.85 or newer. Cargo 1.83 stops because current dependencies use edition 2024. To start a sandbox you also need Docker, or, on Apple silicon with macOS 26 or later, Apple's `container` CLI and an active pf anchor. Linux uses Docker. The menu-bar app needs macOS 14 or later. Ollama, MLX, and LM Studio are installed on their own. exeat will not pull a model for you.
 
 ### Homebrew
 
-The CLI formula and the app cask are written for the tap `shipyard-media/homebrew-exeat`. That repository does not exist until it is published.
+The CLI is the formula and the menu-bar app is the cask, from [shipyard-media/homebrew-tap](https://github.com/shipyard-media/homebrew-tap). The files to put on that tap are `packaging/homebrew/Formula/exeat.rb` and `packaging/homebrew/Casks/exeat.rb`.
 
 ```sh
-brew install shipyard-media/exeat/exeat
-```
-
-`brew tap shipyard-media/exeat` is the same tap. The menu-bar app is the cask, from `Exeat-0.1.0.dmg`:
-
-```sh
-brew install --cask shipyard-media/exeat/exeat
+brew install shipyard-media/tap/exeat
+brew install --cask shipyard-media/tap/exeat
 ```
 
 The same CLI binaries are what `install.sh` installs, once the GitHub release exists. It checks `SHA256SUMS` before it copies the file. `curl -fsSL https://exeat.dev/install.sh | sh` is that script, and it does not resolve until the release is published.
