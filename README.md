@@ -48,7 +48,7 @@ Codex and Grok Build sign in with an API key (`exeat login codex`, `exeat login 
 
 Inside the sandbox a hosted key is only ever a placeholder. A policy secret names the host variable that holds the real key (`env: OPENAI_API_KEY`) and can hand the same placeholder to the agent under more names with `also_env`; `codex.yaml` uses `also_env: [CODEX_API_KEY]` because `codex exec` reads `CODEX_API_KEY`. The proxy swaps the placeholder for the real key only on requests to the hosts the secret lists. An `exeat init` from before this keeps your old `~/.exeat/policies/codex.yaml`; copy `policies/codex.yaml` over it, or add `optional: true` on the OpenAI secret, so a local model can run with an empty secrets file.
 
-Groq (`api.groq.com`) is a frontier egress provider, not a sandbox host. Put the real key in `~/.exeat/secrets.env` as `GROQ_API_KEY=...` and add a policy secret with `env: GROQ_API_KEY` and `hosts: [api.groq.com]`. The daemon adds that key only on the egress path. `docs/API.md` has the placeholder and the socket URL.
+Groq (`api.groq.com`) and OpenRouter (`openrouter.ai`) are frontier egress providers, not sandbox hosts. Put the real keys in `~/.exeat/secrets.env` as `GROQ_API_KEY=...` and `OPENROUTER_API_KEY=...`, and add policy secrets with those env names and `hosts: [api.groq.com]` or `hosts: [openrouter.ai]` (`optional: true`). The daemon adds each key only on its egress path. `docs/API.md` has the placeholders and the socket URLs.
 
 Building the agent image downloads the CLI and is separate from the two-minute binary install. From a git checkout, `./demo/demo.sh` runs the same story against a mock API and a local git repo, with no real key.
 

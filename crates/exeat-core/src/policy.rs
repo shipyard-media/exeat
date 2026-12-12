@@ -213,7 +213,7 @@ pub fn default_prompt_args(program_or_agent: &str) -> Vec<String> {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientRule {
-    /// Provider names: `anthropic`, `groq`, `openai`, `xai`.
+    /// Provider names: `anthropic`, `groq`, `openai`, `openrouter`, `xai`.
     #[serde(default)]
     pub providers: Vec<String>,
     /// Globs matched against the JSON body's `model` (`claude-*`).

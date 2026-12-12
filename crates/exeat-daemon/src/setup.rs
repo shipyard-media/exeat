@@ -157,13 +157,13 @@ pub fn provider_name(env: &str, fallback: &str) -> String {
     let known = [
         ("CLAUDE_CODE_OAUTH", "Claude subscription"),
         ("ANTHROPIC", "Anthropic"),
+        ("OPENROUTER", "OpenRouter"),
         ("OPENAI", "OpenAI"),
         ("CODEX", "OpenAI"),
         ("GEMINI", "Google Gemini"),
         ("GOOGLE", "Google"),
         ("MISTRAL", "Mistral"),
         ("GROQ", "Groq"),
-        ("OPENROUTER", "OpenRouter"),
         ("GITHUB", "GitHub"),
         ("GH_", "GitHub"),
     ];
@@ -616,5 +616,9 @@ mod tests {
             .unwrap()
             .contains("sk-placeholder"));
         assert_eq!(provider_name("CODEX_API_KEY", "codex"), "OpenAI");
+        assert_eq!(
+            provider_name("OPENROUTER_API_KEY", "openrouter"),
+            "OpenRouter"
+        );
     }
 }
