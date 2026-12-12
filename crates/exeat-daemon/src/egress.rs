@@ -1,6 +1,6 @@
 //! Frontier-model egress on the daemon Unix socket.
 //!
-//! A trusted local client (`planloopd`, or `skipperd` until it repins) calls Anthropic, Groq, OpenAI, or xAI without
+//! A trusted local client (`planloopd`, or `skipperd` until it repins) calls Anthropic, Groq, OpenAI, OpenRouter, or xAI without
 //! holding the real keys. The upstream host comes from a fixed table. The
 //! placeholder the client sends is checked, stripped, and replaced with the
 //! real credential through the same secret store and [`rewrite_headers`] path
@@ -887,9 +887,11 @@ fn secret_needles(ctx: &Shared) -> Vec<String> {
     needles.push(egress::ANTHROPIC_PLACEHOLDER.into());
     needles.push(egress::GROQ_PLACEHOLDER.into());
     needles.push(egress::OPENAI_PLACEHOLDER.into());
+    needles.push(egress::OPENROUTER_PLACEHOLDER.into());
     needles.push(egress::XAI_PLACEHOLDER.into());
     needles.push("Bearer exeat-egress-groq-placeholder".into());
     needles.push("Bearer exeat-egress-openai-placeholder".into());
+    needles.push("Bearer exeat-egress-openrouter-placeholder".into());
     needles.push("Bearer exeat-egress-xai-placeholder".into());
     needles
 }

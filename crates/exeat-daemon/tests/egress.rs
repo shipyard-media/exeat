@@ -4,7 +4,8 @@
 //! test hook on the daemon, never taken from the request.
 
 use exeat_core::egress::{
-    ANTHROPIC_PLACEHOLDER, GROQ_PLACEHOLDER, OPENAI_PLACEHOLDER, XAI_PLACEHOLDER,
+    ANTHROPIC_PLACEHOLDER, GROQ_PLACEHOLDER, OPENAI_PLACEHOLDER, OPENROUTER_PLACEHOLDER,
+    XAI_PLACEHOLDER,
 };
 use exeat_daemon::egress::{log_text, set_upstream_for_tests};
 use exeat_daemon::harness::{start, start_in, Harness};
@@ -19,6 +20,7 @@ const ANTHROPIC_KEY: &str = "sk-ant-egress-test-REAL-9f3a";
 const OAUTH: &str = "oat-egress-test-REAL-9f3a";
 const XAI_KEY: &str = "xai-egress-test-REAL-9f3a";
 const GROQ_KEY: &str = "gsk-egress-test-REAL-9f3a";
+const OPENROUTER_KEY: &str = "sk-or-egress-test-REAL-9f3a";
 
 fn policy() -> &'static str {
     r#"
@@ -32,6 +34,10 @@ clients:
     daily_cost_cap_usd: 20
   groq-tiny:
     providers: [groq]
+    models: ["qwen/*"]
+    daily_token_cap: 5
+  openrouter-tiny:
+    providers: [openrouter]
     models: ["qwen/*"]
     daily_token_cap: 5
   tiny:
@@ -76,12 +82,18 @@ secrets:
     prefix: "Bearer "
     hosts: [api.groq.com]
     optional: true
+  - id: openrouter
+    env: OPENROUTER_API_KEY
+    header: authorization
+    prefix: "Bearer "
+    hosts: [openrouter.ai]
+    optional: true
 "#
 }
 
 fn secrets(oauth: bool, xai: bool) -> String {
     let mut text = format!(
-        "OPENAI_API_KEY={OPENAI_KEY}\nANTHROPIC_API_KEY={ANTHROPIC_KEY}\nGROQ_API_KEY={GROQ_KEY}\n"
+        "OPENAI_API_KEY={OPENAI_KEY}\nANTHROPIC_API_KEY={ANTHROPIC_KEY}\nGROQ_API_KEY={GROQ_KEY}\nOPENROUTER_API_KEY={OPENROUTER_KEY}\n"
     );
     if oauth {
         text.push_str(&format!("CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\n"));
@@ -254,7 +266,9 @@ fn no_secret(text: &str) {
             && !text.contains(ANTHROPIC_PLACEHOLDER)
             && !text.contains(XAI_PLACEHOLDER)
             && !text.contains(GROQ_KEY)
-            && !text.contains(GROQ_PLACEHOLDER),
+            && !text.contains(GROQ_PLACEHOLDER)
+            && !text.contains(OPENROUTER_KEY)
+            && !text.contains(OPENROUTER_PLACEHOLDER),
         "a credential leaked into audit or logs"
     );
 }
@@ -480,6 +494,7 @@ fn injects_the_real_credential_and_ignores_the_client_host() {
     assert!(names.contains(&"anthropic"));
     assert!(names.contains(&"xai"));
     assert!(names.contains(&"groq"));
+    assert!(names.contains(&"openrouter"));
     assert!(value.get("session").is_some());
     assert!(value.get("name").is_some());
 
@@ -884,6 +899,54 @@ fn groq_injects_the_key_on_the_openai_chat_path() {
     let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
     no_secret(&audit);
     assert!(audit.contains("\"provider\":\"groq\""));
+    assert!(audit.contains("\"input_tokens\":3"));
+    assert!(audit.contains("\"output_tokens\":2"));
+
+    let limited = unix(&harness.socket, &request);
+    assert_eq!(status_of(&limited), 429, "{limited}");
+    assert_eq!(error_code(&limited), "daily_tokens");
+    no_secret(&limited);
+}
+
+#[test]
+fn openrouter_injects_the_key_on_the_openai_chat_path() {
+    let mock = spawn_mock(json_ok(r#"{"prompt_tokens":3,"completion_tokens":2}"#));
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    arm(&harness, &mock);
+    let body = r#"{"model":"qwen/qwen-2.5-7b-instruct"}"#;
+    let request = post(
+        "/v1/egress/openrouter/v1/chat/completions",
+        Some("openrouter-tiny"),
+        &format!("Authorization: Bearer {OPENROUTER_PLACEHOLDER}"),
+        body,
+    );
+    let response = unix(&harness.socket, &request);
+    assert_eq!(status_of(&response), 200, "{response}");
+    let hit = mock.hits.lock().unwrap().pop().unwrap();
+    assert!(
+        hit.contains("POST /api/v1/chat/completions HTTP/1.1"),
+        "{hit}"
+    );
+    assert!(
+        hit.to_ascii_lowercase().contains("host: openrouter.ai"),
+        "{hit}"
+    );
+    assert!(!hit.to_ascii_lowercase().contains("api.openai.com"));
+    assert!(!hit.to_ascii_lowercase().contains("api.groq.com"));
+    assert!(has_header(
+        &hit,
+        "authorization",
+        &format!("Bearer {OPENROUTER_KEY}")
+    ));
+    assert!(!hit.contains(OPENROUTER_PLACEHOLDER));
+    assert!(!hit.contains("x-exeat-client"));
+    assert!(!hit.to_ascii_lowercase().contains("http-referer"));
+    assert!(!hit.to_ascii_lowercase().contains("x-title"));
+    drop(hit);
+
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    no_secret(&audit);
+    assert!(audit.contains("\"provider\":\"openrouter\""));
     assert!(audit.contains("\"input_tokens\":3"));
     assert!(audit.contains("\"output_tokens\":2"));
 
