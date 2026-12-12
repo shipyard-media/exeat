@@ -29,8 +29,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-const DOCKERFILE: &str = include_str!("../../../forwarder/Dockerfile");
-const FORWARDER_SOURCE: &str = include_str!("../../../forwarder/exeat-forward.c");
+const DOCKERFILE: &str = include_str!("../assets/forwarder/Dockerfile");
+const FORWARDER_SOURCE: &str = include_str!("../assets/forwarder/exeat-forward.c");
 const PROXY_PORT: u16 = 3128;
 const CONTROL_PORT: u16 = 3129;
 

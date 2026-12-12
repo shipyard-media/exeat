@@ -962,7 +962,7 @@ pub fn run_containment_checks() -> Result<()> {
             std::fs::Permissions::from_mode(0o600),
         )?;
     }
-    let policy = load_policy_str(include_str!("../../../../policies/demo.yaml"))?;
+    let policy = load_policy_str(include_str!("../../assets/policies/demo.yaml"))?;
     let secrets = SecretStore::load(&policy, Some(&dir.join("secrets.env")))?;
     let ctx = assemble(policy, secrets, dir.clone(), Duration::from_secs(40))?;
     let shutdown = Arc::new(AtomicBool::new(false));

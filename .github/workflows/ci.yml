@@ -30,6 +30,11 @@ jobs:
           cargo build -p exeat-daemon --example planloop_e2e --features test-harness
       - name: install script parses
         run: sh -n install.sh && cmp install.sh site/install.sh
+      - name: packaged assets match the originals
+        run: sh scripts/check-packaged-assets.sh
+      - name: crates.io package dry-run
+        if: runner.os == 'Linux'
+        run: cargo publish --workspace --dry-run --locked
 
   pf-syntax:
     name: pf rules parse on macOS
