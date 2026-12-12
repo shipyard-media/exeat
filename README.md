@@ -94,6 +94,8 @@ exeat run --project . claude
 
 Codex on Ollama is `codex --oss --local-provider ollama`. A hosted Claude run uses a sign-in or an API key, and gets the placeholder for exactly one of them. `exeat login claude` runs `claude setup-token` and stores `CLAUDE_CODE_OAUTH_TOKEN`. The proxy adds that token only on `api.anthropic.com`. An API key is `ANTHROPIC_API_KEY` in the same file. When both are set, the sign-in wins. `exeat run --auth anthropic claude` uses the key for one run.
 
+That sign-in is for Claude Code in the sandbox. Frontier egress to Anthropic needs an API key: `exeat login claude --api-key`. Egress with only the sign-in returns 403 `subscription_token`.
+
 Codex and Grok Build take an API key (`exeat login codex`, `exeat login grok`). Codex reads `CODEX_API_KEY`. `policies/codex.yaml` puts the same placeholder in `OPENAI_API_KEY` and `CODEX_API_KEY` (`also_env`). The proxy swaps it only on `api.openai.com`. Grok Build's key is injected only on `api.x.ai`. A hosted run without its key is refused, and the error names the variable. A local run needs no key. `SECURITY.md` covers why Codex uses an API key in this version, and why `grok login` is not offered yet.
 
 The harness images are separate from the `exeat` binary. Build `images/Dockerfile.claude` as `exeat-claude:local`, and the Codex and Grok Dockerfiles the same way (`exeat-codex:local`, `exeat-grok:local`). `./demo/demo.sh` runs the story against a mock API and a local git repo, with no real key.

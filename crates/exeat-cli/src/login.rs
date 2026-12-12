@@ -3,7 +3,8 @@
 //! The Claude sign-in is the one-year OAuth token `claude setup-token`
 //! prints. It is stored like an API key, as `CLAUDE_CODE_OAUTH_TOKEN=…` in
 //! the private secrets file (0600), and never printed. The daemon reads it
-//! on start; the sandbox only ever sees a placeholder.
+//! on start; the sandbox only ever sees a placeholder. Frontier egress does
+//! not attach it: Anthropic rejects that token on raw `/v1/messages`.
 
 use anyhow::{anyhow, Context, Result};
 use exeat_core::NAME;
@@ -271,6 +272,10 @@ Sign in Claude Code with your Claude subscription.
 3. {NAME} keeps it in {} (mode 0600) on this Mac. Agents in the sandbox only
    ever see a placeholder; the proxy adds the real token on the way to
    api.anthropic.com.
+
+This token is for Claude Code in the sandbox. Anthropic does not accept it on
+a raw /v1/messages call, so {NAME} does not send it on /v1/egress. For that,
+run `{NAME} login claude --api-key`.
 ",
             secrets.display()
         );

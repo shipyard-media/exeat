@@ -91,6 +91,12 @@ secrets:
 "#
 }
 
+fn secrets_subscription_only() -> String {
+    format!(
+        "CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\nANTHROPIC_API_KEY=\nOPENAI_API_KEY=\nXAI_API_KEY=\nGROQ_API_KEY=\nOPENROUTER_API_KEY=\n"
+    )
+}
+
 fn secrets(oauth: bool, xai: bool) -> String {
     let mut text = format!(
         "OPENAI_API_KEY={OPENAI_KEY}\nANTHROPIC_API_KEY={ANTHROPIC_KEY}\nGROQ_API_KEY={GROQ_KEY}\nOPENROUTER_API_KEY={OPENROUTER_KEY}\n"
@@ -449,8 +455,8 @@ fn injects_the_real_credential_and_ignores_the_client_host() {
     assert!(!hit.contains(OPENAI_PLACEHOLDER));
     drop(hits);
 
-    // Claude OAuth wins over the API key and is injected as Bearer, the
-    // same header the sandbox proxy uses for a subscription token.
+    // A stored subscription token does not replace the API key. The beta
+    // header the client sent is forwarded unchanged, and the OAuth token is not.
     let response = unix(
         &harness.socket,
         &post(
@@ -467,9 +473,10 @@ fn injects_the_real_credential_and_ignores_the_client_host() {
     assert_eq!(status_of(&response), 200, "{response}");
     let hits = mock.hits.lock().unwrap();
     let hit = hits.last().unwrap();
-    assert!(has_header(hit, "authorization", &format!("Bearer {OAUTH}")));
+    assert!(has_header(hit, "x-api-key", ANTHROPIC_KEY));
+    assert!(!hit.to_ascii_lowercase().contains("authorization:"));
+    assert!(!hit.contains(OAUTH));
     assert!(!hit.contains(ANTHROPIC_PLACEHOLDER));
-    assert!(!hit.contains(ANTHROPIC_KEY));
     assert!(hit.contains("anthropic-beta: oauth-2025-04-20"));
     assert!(hit.to_ascii_lowercase().contains("host: api.anthropic.com"));
     drop(hits);
@@ -528,6 +535,67 @@ fn api_key_is_injected_when_there_is_no_oauth_token() {
     assert!(has_header(&hit, "x-api-key", ANTHROPIC_KEY));
     assert!(!hit.to_ascii_lowercase().contains("authorization:"));
     assert!(!hit.contains(ANTHROPIC_PLACEHOLDER));
+}
+
+#[test]
+fn anthropic_egress_sends_the_api_key_and_refuses_a_subscription_token() {
+    let body = r#"{"model":"claude-opus-5-5"}"#;
+    let request = format!(
+        "POST /v1/egress/anthropic/v1/messages HTTP/1.1\r\nHost: evil.example\r\nx-exeat-client: planloopd\r\nx-api-key: {ANTHROPIC_PLACEHOLDER}\r\nanthropic-version: 2023-06-01\r\nanthropic-beta: oauth-2025-04-20\r\ncontent-type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let expected = format!(
+        "POST /v1/messages HTTP/1.1\r\nhost: api.anthropic.com\r\nanthropic-version: 2023-06-01\r\nanthropic-beta: oauth-2025-04-20\r\ncontent-type: application/json\r\nx-api-key: {ANTHROPIC_KEY}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+
+    let mock = spawn_mock(json_ok(r#"{"input_tokens":1,"output_tokens":1}"#));
+    let harness = start(policy(), &secrets(true, false)).unwrap();
+    arm(&harness, &mock);
+    let response = unix(&harness.socket, &request);
+    assert_eq!(status_of(&response), 200, "{response}");
+    let hit = mock.hits.lock().unwrap().pop().unwrap();
+    assert_eq!(hit, expected);
+    assert!(!hit.contains(OAUTH));
+    assert!(!hit.to_ascii_lowercase().contains("authorization:"));
+
+    let only = start(policy(), &secrets_subscription_only()).unwrap();
+    arm(&only, &mock);
+    let before = mock.hits.lock().unwrap().len();
+    let refused = unix(&only.socket, &request);
+    assert_eq!(status_of(&refused), 403, "{refused}");
+    assert_eq!(error_code(&refused), "subscription_token");
+    let value: serde_json::Value = serde_json::from_str(body_of(&refused)).unwrap();
+    assert_eq!(value["error"]["type"], "egress_denied");
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("{} login claude --api-key", exeat_core::NAME)),
+        "{message}"
+    );
+    assert!(
+        message.contains("OAuth access token is invalid"),
+        "{message}"
+    );
+    assert!(!message.contains(OAUTH));
+    assert!(!refused.contains(OAUTH));
+    assert_eq!(
+        mock.hits.lock().unwrap().len(),
+        before,
+        "a subscription token was forwarded"
+    );
+    let health = unix(
+        &only.socket,
+        "GET /v1/health HTTP/1.1\r\nHost: exeat\r\nConnection: close\r\n\r\n",
+    );
+    let health: serde_json::Value = serde_json::from_str(body_of(&health)).unwrap();
+    let providers = health["egress"]["providers"].as_array().unwrap();
+    assert!(
+        !providers.iter().any(|v| v.as_str() == Some("anthropic")),
+        "a subscription token is not an egress credential: {providers:?}"
+    );
+    let audit = std::fs::read_to_string(&only.audit_path).unwrap();
+    no_secret(&audit);
+    assert!(audit.contains("\"code\":\"subscription_token\""));
 }
 
 #[test]
