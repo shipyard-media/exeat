@@ -96,12 +96,12 @@ shasum -a 256 exeat-0.1.0.tar.gz
 
 Install is `brew install shipyard-media/tap/exeat` and `brew install --cask shipyard-media/tap/exeat` from [shipyard-media/homebrew-tap](https://github.com/shipyard-media/homebrew-tap).
 
-The formula and cask in this repo are the only copy:
+The formula and cask Todd merges are on [homebrew-tap pull request 3](https://github.com/shipyard-media/homebrew-tap/pull/3), branch `exeat-0.1.0`, copied from `packaging/homebrew` at `e353f51`:
 
-- `packaging/homebrew/Formula/exeat.rb`
-- `packaging/homebrew/Casks/exeat.rb`
+- `Formula/exeat.rb`
+- `Casks/exeat.rb`
 
-A push of those files to `shipyard-media/homebrew-tap` was denied for `cursor[bot]` (HTTP 403), so no tap pull request was opened. Todd copies them to `Formula/exeat.rb` and `Casks/exeat.rb` on a branch of that tap and opens the pull request. After that, the tap branch is the copy `fill-checksums.sh` updates. Do not edit both.
+`packaging/homebrew/Formula/exeat.rb` and `packaging/homebrew/Casks/exeat.rb` in this repo are the same text as that copy. If either file here changes again before the release, copy the change onto `exeat-0.1.0` before filling checksums. Do not edit the two copies so they disagree.
 
 Every `sha256` starts as 64 zeros. That is a placeholder, not the release digest. After the GitHub release exists and `SHA256SUMS` matches the attached files, run the script against the tap checkout:
 
@@ -164,7 +164,7 @@ These are not done by a pull request. Each one needs Todd's account, keychain, o
    ```
 
 5. **Publish the GitHub release.** The tag starts `.github/workflows/release.yml`, which opens a **draft** release and attaches the four CLI tarballs, a DMG, and `SHA256SUMS`. The draft is not public. If the workflow's DMG is unsigned, replace it on the draft with the stapled `dist/Exeat-0.1.0.dmg` and upload a `SHA256SUMS` whose DMG line is the stapled file's digest. Publish the draft in the GitHub UI only after those files match. `install.sh` and `fill-checksums.sh` download from the public release URL, which stays empty until that publish.
-6. **Open, fill, and merge the Homebrew pull request** on [shipyard-media/homebrew-tap](https://github.com/shipyard-media/homebrew-tap). Copy `packaging/homebrew/Formula/exeat.rb` to `Formula/exeat.rb` and `packaging/homebrew/Casks/exeat.rb` to `Casks/exeat.rb` on a branch, and open the pull request. Do not merge it while the checksums are 64 zeros. After the GitHub release is published, check out that branch and run `sh packaging/homebrew/fill-checksums.sh /path/to/homebrew-tap` from this repo, commit the digests, and merge. Install is `brew install shipyard-media/tap/exeat` for the CLI and `brew install --cask shipyard-media/tap/exeat` for the app.
+6. **Fill and merge the Homebrew pull request.** It is already open: [shipyard-media/homebrew-tap#3](https://github.com/shipyard-media/homebrew-tap/pull/3), branch `exeat-0.1.0`, commit `27a37bc`. Do not merge it while the checksums are 64 zeros. After the GitHub release is published, check out that branch and, from this repo, run `sh packaging/homebrew/fill-checksums.sh /path/to/homebrew-tap`. Commit the digests to that pull request, then merge it. If `packaging/homebrew` changed after `e353f51`, sync those files onto `exeat-0.1.0` before running the script. Install is `brew install shipyard-media/tap/exeat` for the CLI and `brew install --cask shipyard-media/tap/exeat` for the app.
 7. **Deploy `site/` to exeat.dev.** `site/wrangler.jsonc` is a Workers static-assets site (`assets.directory` is `.`). Deploy only after the release assets exist, because the install section links to the v0.1.0 DMG and the Homebrew tap. This tree does not deploy itself.
 8. **Reserve or publish on crates.io.** This stays Todd's decision at the tag. The workspace `[workspace.package] publish = false` stays, so a crate that still inherits it cannot be published. Each crate sets `publish.workspace = true`, which means all four are unpublished today. `cargo publish` with no `-p` still refuses.
 
