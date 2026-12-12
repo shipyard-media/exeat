@@ -3,7 +3,9 @@
 //! The upstream is a local HTTP server. Its address is installed with the
 //! test hook on the daemon, never taken from the request.
 
-use exeat_core::egress::{ANTHROPIC_PLACEHOLDER, OPENAI_PLACEHOLDER, XAI_PLACEHOLDER};
+use exeat_core::egress::{
+    ANTHROPIC_PLACEHOLDER, GROQ_PLACEHOLDER, OPENAI_PLACEHOLDER, XAI_PLACEHOLDER,
+};
 use exeat_daemon::egress::{log_text, set_upstream_for_tests};
 use exeat_daemon::harness::{start, start_in, Harness};
 use std::io::{Read, Write};
@@ -16,6 +18,7 @@ const OPENAI_KEY: &str = "sk-egress-test-REAL-9f3a";
 const ANTHROPIC_KEY: &str = "sk-ant-egress-test-REAL-9f3a";
 const OAUTH: &str = "oat-egress-test-REAL-9f3a";
 const XAI_KEY: &str = "xai-egress-test-REAL-9f3a";
+const GROQ_KEY: &str = "gsk-egress-test-REAL-9f3a";
 
 fn policy() -> &'static str {
     r#"
@@ -27,6 +30,10 @@ clients:
     models: ["claude-*", "gpt-*", "grok-*"]
     daily_token_cap: 2000000
     daily_cost_cap_usd: 20
+  groq-tiny:
+    providers: [groq]
+    models: ["qwen/*"]
+    daily_token_cap: 5
   tiny:
     providers: [openai]
     models: ["gpt-*"]
@@ -63,11 +70,19 @@ secrets:
     prefix: "Bearer "
     hosts: [api.x.ai]
     optional: true
+  - id: groq
+    env: GROQ_API_KEY
+    header: authorization
+    prefix: "Bearer "
+    hosts: [api.groq.com]
+    optional: true
 "#
 }
 
 fn secrets(oauth: bool, xai: bool) -> String {
-    let mut text = format!("OPENAI_API_KEY={OPENAI_KEY}\nANTHROPIC_API_KEY={ANTHROPIC_KEY}\n");
+    let mut text = format!(
+        "OPENAI_API_KEY={OPENAI_KEY}\nANTHROPIC_API_KEY={ANTHROPIC_KEY}\nGROQ_API_KEY={GROQ_KEY}\n"
+    );
     if oauth {
         text.push_str(&format!("CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\n"));
     }
@@ -237,7 +252,9 @@ fn no_secret(text: &str) {
             && !text.contains(XAI_KEY)
             && !text.contains(OPENAI_PLACEHOLDER)
             && !text.contains(ANTHROPIC_PLACEHOLDER)
-            && !text.contains(XAI_PLACEHOLDER),
+            && !text.contains(XAI_PLACEHOLDER)
+            && !text.contains(GROQ_KEY)
+            && !text.contains(GROQ_PLACEHOLDER),
         "a credential leaked into audit or logs"
     );
 }
@@ -462,6 +479,7 @@ fn injects_the_real_credential_and_ignores_the_client_host() {
     assert!(names.contains(&"openai"));
     assert!(names.contains(&"anthropic"));
     assert!(names.contains(&"xai"));
+    assert!(names.contains(&"groq"));
     assert!(value.get("session").is_some());
     assert!(value.get("name").is_some());
 
@@ -828,4 +846,49 @@ fn planloopd_and_skipperd_get_the_same_egress_and_run_decisions() {
         let listed = unix(sock, &list);
         assert_eq!(status_of(&listed), 200, "{client}: {listed}");
     }
+}
+
+#[test]
+fn groq_injects_the_key_on_the_openai_chat_path() {
+    let mock = spawn_mock(json_ok(r#"{"prompt_tokens":3,"completion_tokens":2}"#));
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    arm(&harness, &mock);
+    let body = r#"{"model":"qwen/qwen-2.5-7b-instruct"}"#;
+    let request = post(
+        "/v1/egress/groq/v1/chat/completions",
+        Some("groq-tiny"),
+        &format!("Authorization: Bearer {GROQ_PLACEHOLDER}"),
+        body,
+    );
+    let response = unix(&harness.socket, &request);
+    assert_eq!(status_of(&response), 200, "{response}");
+    let hit = mock.hits.lock().unwrap().pop().unwrap();
+    assert!(
+        hit.contains("POST /openai/v1/chat/completions HTTP/1.1"),
+        "{hit}"
+    );
+    assert!(
+        hit.to_ascii_lowercase().contains("host: api.groq.com"),
+        "{hit}"
+    );
+    assert!(!hit.to_ascii_lowercase().contains("api.openai.com"));
+    assert!(has_header(
+        &hit,
+        "authorization",
+        &format!("Bearer {GROQ_KEY}")
+    ));
+    assert!(!hit.contains(GROQ_PLACEHOLDER));
+    assert!(!hit.contains("x-exeat-client"));
+    drop(hit);
+
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    no_secret(&audit);
+    assert!(audit.contains("\"provider\":\"groq\""));
+    assert!(audit.contains("\"input_tokens\":3"));
+    assert!(audit.contains("\"output_tokens\":2"));
+
+    let limited = unix(&harness.socket, &request);
+    assert_eq!(status_of(&limited), 429, "{limited}");
+    assert_eq!(error_code(&limited), "daily_tokens");
+    no_secret(&limited);
 }

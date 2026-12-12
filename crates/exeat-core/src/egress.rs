@@ -14,9 +14,10 @@ use chrono::{DateTime, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const KNOWN_PROVIDERS: &[&str] = &["anthropic", "openai", "xai"];
+pub const KNOWN_PROVIDERS: &[&str] = &["anthropic", "groq", "openai", "xai"];
 
 pub const ANTHROPIC_PLACEHOLDER: &str = "exeat-egress-anthropic-placeholder";
+pub const GROQ_PLACEHOLDER: &str = "exeat-egress-groq-placeholder";
 pub const OPENAI_PLACEHOLDER: &str = "exeat-egress-openai-placeholder";
 pub const XAI_PLACEHOLDER: &str = "exeat-egress-xai-placeholder";
 
@@ -24,6 +25,7 @@ pub const XAI_PLACEHOLDER: &str = "exeat-egress-xai-placeholder";
 pub fn placeholder_header(provider: &str) -> Option<(&'static str, &'static str)> {
     match provider {
         "anthropic" => Some(("x-api-key", ANTHROPIC_PLACEHOLDER)),
+        "groq" => Some(("authorization", "Bearer exeat-egress-groq-placeholder")),
         "openai" => Some(("authorization", "Bearer exeat-egress-openai-placeholder")),
         "xai" => Some(("authorization", "Bearer exeat-egress-xai-placeholder")),
         _ => None,
@@ -31,12 +33,37 @@ pub fn placeholder_header(provider: &str) -> Option<(&'static str, &'static str)
 }
 
 /// Upstream origin. The request cannot choose this.
+///
+/// Groq's OpenAI-compatible API is `https://api.groq.com/openai/v1`. The
+/// origin here is only the host; [`upstream_request_target`] adds `/openai`.
 pub fn upstream_origin(provider: &str) -> Option<&'static str> {
     match provider {
         "anthropic" => Some("https://api.anthropic.com"),
+        "groq" => Some("https://api.groq.com"),
         "openai" => Some("https://api.openai.com"),
         "xai" => Some("https://api.x.ai"),
         _ => None,
+    }
+}
+
+/// Extra path on the origin. Empty for every provider except Groq, whose
+/// chat and models routes live under `/openai`.
+pub fn upstream_path_prefix(provider: &str) -> &'static str {
+    if provider == "groq" {
+        "/openai"
+    } else {
+        ""
+    }
+}
+
+/// Request target sent upstream. The client's path is unchanged (`v1/chat/completions`);
+/// Groq is prefixed so the wire path is `/openai/v1/chat/completions`.
+pub fn upstream_request_target(provider: &str, path: &str, query: &str) -> String {
+    let prefix = upstream_path_prefix(provider);
+    if query.is_empty() {
+        format!("{prefix}/{path}")
+    } else {
+        format!("{prefix}/{path}?{query}")
     }
 }
 
@@ -44,9 +71,14 @@ pub fn upstream_host(provider: &str) -> Option<&'static str> {
     upstream_origin(provider).and_then(|origin| origin.strip_prefix("https://"))
 }
 
+/// OpenAI chat completions and the model list. Groq uses these same paths;
+/// the `/openai` prefix is applied only when the request is built.
+const OPENAI_CHAT_PATHS: &[&str] = &["v1/chat/completions", "v1/models"];
+
 fn allowed_paths(provider: &str) -> &'static [&'static str] {
     match provider {
         "anthropic" => &["v1/messages", "v1/messages/count_tokens", "v1/models"],
+        "groq" => OPENAI_CHAT_PATHS,
         "openai" => &["v1/chat/completions", "v1/responses", "v1/models"],
         "xai" => &[
             "v1/chat/completions",
@@ -716,6 +748,55 @@ clients:
             Some("https://api.anthropic.com")
         );
         assert_eq!(upstream_origin("xai"), Some("https://api.x.ai"));
+    }
+
+    #[test]
+    fn groq_reuses_openai_chat_paths_on_api_groq_com() {
+        let route = parse_route("/v1/egress/groq/v1/chat/completions?x=1").unwrap();
+        assert_eq!(route.provider, "groq");
+        assert_eq!(route.path, "v1/chat/completions");
+        assert_eq!(upstream_host("groq"), Some("api.groq.com"));
+        assert_eq!(upstream_origin("groq"), Some("https://api.groq.com"));
+        assert_eq!(
+            upstream_request_target("groq", &route.path, &route.query),
+            "/openai/v1/chat/completions?x=1"
+        );
+        assert_eq!(
+            upstream_request_target("openai", "v1/chat/completions", ""),
+            "/v1/chat/completions"
+        );
+        assert_eq!(
+            placeholder_header("groq"),
+            Some(("authorization", "Bearer exeat-egress-groq-placeholder"))
+        );
+        assert_eq!(
+            parse_route("/v1/egress/groq/v1/responses").unwrap_err(),
+            EgressCode::PathNotAllowed
+        );
+        let policy = load_policy_str(
+            r#"
+version: 1
+default: deny
+clients:
+  bench:
+    providers: [groq]
+    models: ["qwen/*"]
+"#,
+        )
+        .unwrap();
+        let ok = input(
+            "groq",
+            "v1/chat/completions",
+            "POST",
+            "bench",
+            Some("qwen/qwen-2.5-7b-instruct"),
+        );
+        assert!(decide(&policy, &ok).is_ok());
+        let list = input("groq", "v1/models", "GET", "bench", None);
+        assert!(decide(&policy, &list).is_ok());
+        let usage = usage_from_json(r#"{"usage":{"prompt_tokens":11,"completion_tokens":4}}"#);
+        assert_eq!(usage.input_tokens, 11);
+        assert_eq!(usage.output_tokens, 4);
     }
 
     #[test]
