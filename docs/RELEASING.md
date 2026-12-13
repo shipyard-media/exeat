@@ -150,7 +150,7 @@ These are the remaining steps. This pull request's tree is the one to tag: it ha
 5. **Publish the GitHub release.** The tag starts `.github/workflows/release.yml`, which opens a **draft** release and attaches the four CLI tarballs, a DMG, and `SHA256SUMS`. The draft is not public. If the workflow's DMG is unsigned, replace it on the draft with the stapled `dist/Exeat-0.1.0.dmg` and upload a `SHA256SUMS` whose DMG line is the stapled file's digest. Publish the draft in the GitHub UI only after those files match. `install.sh` and `fill-checksums.sh` download from the public release URL, which stays empty until that publish.
 6. **Homebrew.** The v0.1.0 formula and cask are on [shipyard-media/homebrew-tap](https://github.com/shipyard-media/homebrew-tap) via [pull request 5](https://github.com/shipyard-media/homebrew-tap/pull/5) at `1928ff5`. Install is `brew install shipyard-media/tap/exeat` and `brew install --cask shipyard-media/tap/exeat`. A later release updates `packaging/homebrew`, runs `sh packaging/homebrew/fill-checksums.sh /path/to/homebrew-tap` against a checkout of that tap, and opens a new pull request.
 7. **Deploy `site/` to exeat.dev.** `site/wrangler.jsonc` is a Workers static-assets site (`assets.directory` is `.`). Deploying from `site/` attaches the `exeat.dev` custom domain (`routes` with `custom_domain: true`), which leaves `workers.dev` off. `site/.assetsignore` keeps `wrangler.jsonc`, `.wrangler`, and `.assetsignore` out of the public assets. Deploy only after the release assets exist, because the install section links to the v0.1.0 DMG and the Homebrew tap. This tree does not deploy itself.
-8. **Publish on crates.io.** This stays Todd's decision at the tag. The workspace `[workspace.package] publish = false` stays, so `cargo publish` with no `-p` still refuses, and `exeat-ffi` still inherits that. This tree sets `publish = true` on `exeat-core`, `exeat-daemon`, and `exeat-cli` only.
+8. **Publish on crates.io.** `exeat-core`, `exeat-daemon`, and `exeat-cli` 0.1.0 are already on crates.io. [Workflow run 49046355726](https://github.com/shipyard-media/exeat/actions/runs/49046355726) published them. The next publish is the next release tag. The workspace `[workspace.package] publish = false` stays, so `cargo publish` with no `-p` still refuses, and `exeat-ffi` still inherits that. This tree sets `publish = true` on `exeat-core`, `exeat-daemon`, and `exeat-cli` only.
 
    `cargo install exeat-cli` needs three crates, in this order. A path dependency is not enough to publish: cargo rejects it unless the dependency also has `version`. Those versions are already in the manifests (`version = "0.1.0"` next to `path`). Cargo does not invent a version from a path-only dependency. Leave `crates/exeat-ffi` inheriting `publish = false`. It is the static library the Mac app links, and the CLI does not need it. Its `exeat-core` dependency has the same `version = "0.1.0"` so a later publish of that crate does not hit the same error.
 
@@ -162,14 +162,12 @@ These are the remaining steps. This pull request's tree is the one to tag: it ha
    | 2 | `exeat-daemon` | `crates/exeat-daemon/Cargo.toml` | Proxy, approval broker, audit log, and container lifecycle |
    | 3 | `exeat-cli` | `crates/exeat-cli/Cargo.toml` | Command line for the exeat sandbox |
 
-   Dispatch the workflow on the tag. The `crates-io` environment allows that only when the ref is a tag named `v*`. The job fails unless `github.ref_type` is `tag`. It checks that the workspace version is the tag without the leading `v`, and skips a crate whose version is already on crates.io. With `use_trusted_publishing` left at its default, GitHub OIDC mints a short-lived token. Pass `use_trusted_publishing=false` to use the `CARGO_REGISTRY_TOKEN` repository secret for one run. The token is not printed.
+   Dispatch the workflow on the next tag, not on `v0.1.0`. That tag was cut before this workflow, and those three crates are already published. The tag must contain `.github/workflows/publish-crates.yml`. The `crates-io` environment allows the job only when the ref is a tag named `v*`. The job fails unless `github.ref_type` is `tag`. It checks that the workspace version is the tag without the leading `v`, and skips a crate whose version is already on crates.io. With `use_trusted_publishing` left at its default, GitHub OIDC mints a short-lived token. Pass `use_trusted_publishing=false` to use the `CARGO_REGISTRY_TOKEN` repository secret for one run. That secret is read only on that path. The token is not printed.
 
    ```sh
-   gh workflow run publish-crates.yml --ref v0.1.0
-   gh workflow run publish-crates.yml --ref v0.1.0 -f use_trusted_publishing=false
+   gh workflow run publish-crates.yml --ref vX.Y.Z
+   gh workflow run publish-crates.yml --ref vX.Y.Z -f use_trusted_publishing=false
    ```
-
-   The tag must contain `.github/workflows/publish-crates.yml`. `v0.1.0` was cut before this workflow. A tag that includes it is what `--ref` runs.
 
    A dry-run of `exeat-core` can succeed before anything is on crates.io. A dry-run of `exeat-daemon` or `exeat-cli` asks crates.io for `exeat-core` 0.1.0 (and the CLI also asks for `exeat-daemon` 0.1.0). Until the previous `cargo publish` has finished, that dry-run stops with `no matching package named exeat-core` (or `exeat-daemon`). That is the registry lookup, not a missing `version` field. A dry-run does not put the crate on the index.
 
@@ -182,4 +180,4 @@ These are the remaining steps. This pull request's tree is the one to tag: it ha
    cargo publish -p exeat-cli
    ```
 
-   Publishing `exeat-cli` 0.1.0 is what reserves that name. Run the real `cargo publish` commands only after each dry-run succeeds. This pull request does not publish.
+   Publishing `exeat-cli` 0.1.0 reserved that name. Run the real `cargo publish` commands only after each dry-run succeeds. This pull request does not publish.

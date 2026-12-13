@@ -1,8 +1,9 @@
 # CLI for exeat.
 # Install: brew install shipyard-media/tap/exeat
 #
-# URLs are the v0.1.0 GitHub release assets. sha256 is that file's digest
-# in SHA256SUMS. From a checkout of shipyard-media/exeat:
+# URLs are the v0.1.0 GitHub release assets. The sha256 lines below are
+# 64 zeros. packaging/homebrew/fill-checksums.sh fills them from SHA256SUMS.
+# From a checkout of shipyard-media/exeat:
 #   sh packaging/homebrew/fill-checksums.sh /path/to/homebrew-tap
 # Source tarball (this formula does not install it):
 #   https://github.com/shipyard-media/exeat/archive/refs/tags/v0.1.0.tar.gz
