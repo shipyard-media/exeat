@@ -1,10 +1,9 @@
 # CLI for exeat.
 # Install: brew install shipyard-media/tap/exeat
 #
-# URLs are the planned v0.1.0 GitHub release assets. A sha256 of 64 zeros
-# is a placeholder, not the release digest. After the release is published,
-# from a checkout of shipyard-media/exeat:
-#   sh packaging/homebrew/fill-checksums.sh /path/to/this/tap
+# URLs are the v0.1.0 GitHub release assets. sha256 is that file's digest
+# in SHA256SUMS. From a checkout of shipyard-media/exeat:
+#   sh packaging/homebrew/fill-checksums.sh /path/to/homebrew-tap
 # Source tarball (this formula does not install it):
 #   https://github.com/shipyard-media/exeat/archive/refs/tags/v0.1.0.tar.gz
 #   shasum -a 256 that file after the tag exists. It is not in SHA256SUMS.
