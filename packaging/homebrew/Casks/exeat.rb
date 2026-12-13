@@ -1,10 +1,9 @@
 # Menu bar app for exeat.
 # Install: brew install --cask shipyard-media/tap/exeat
 #
-# The URL is the planned v0.1.0 DMG. A sha256 of 64 zeros is a placeholder,
-# not the release digest. After the release is published, from a checkout
-# of shipyard-media/exeat:
-#   sh packaging/homebrew/fill-checksums.sh /path/to/this/tap
+# The URL is the v0.1.0 disk image. sha256 is that file's digest in
+# SHA256SUMS. From a checkout of shipyard-media/exeat:
+#   sh packaging/homebrew/fill-checksums.sh /path/to/homebrew-tap
 cask "exeat" do
   version "0.1.0"
   # asset: Exeat-0.1.0.dmg
