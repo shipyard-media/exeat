@@ -1,0 +1,13 @@
+# The sandbox behind `exeat mcp`: a shell and the plain tools its read,
+# write, edit, glob, grep, exec and web_fetch calls run. No agent runs here.
+# Build from the repo root:
+#   docker build -f images/Dockerfile.tools -t exeat-tools:local .
+#   container build -f images/Dockerfile.tools -t exeat-tools:local .   (Apple container)
+FROM debian:bookworm-slim
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates curl git python3 \
+  && rm -rf /var/lib/apt/lists/*
+COPY demo/entrypoint.sh /entrypoint.sh
+RUN chmod 755 /entrypoint.sh
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["sleep", "infinity"]

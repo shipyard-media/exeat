@@ -313,7 +313,9 @@ pub fn agent_auth(
     }
 }
 
-/// The three agents the app offers, plus any other the policy defines.
+/// The three agents the app offers, plus any other the policy defines. A
+/// profile with `exec: true` only holds a sandbox open for `exeat mcp`, so
+/// it is not an agent to start and is left out.
 pub fn agent_statuses(
     policy: &exeat_core::Policy,
     state_dir: &Path,
@@ -323,8 +325,8 @@ pub fn agent_statuses(
         .iter()
         .map(|s| s.to_string())
         .collect();
-    for name in policy.agents.keys() {
-        if !names.contains(name) {
+    for (name, profile) in &policy.agents {
+        if !profile.exec && !names.contains(name) {
             names.push(name.clone());
         }
     }

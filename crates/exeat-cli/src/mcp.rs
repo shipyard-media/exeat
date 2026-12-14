@@ -1,0 +1,1297 @@
+//! `exeat mcp`: an MCP server on stdin and stdout that gives another agent
+//! loop (planloop, Claude Code, any MCP client) the usual agent tools:
+//! read, write, edit, glob, grep, exec and web_fetch. Every call is one
+//! command in one exeat sandbox, started on the first call and stopped when
+//! the client goes away, so the policy, the proxy, the approvals and the
+//! audit log apply to the tools as they do to a sandboxed agent.
+//!
+//! The project folder is `/work` in the sandbox. Paths may be relative to
+//! it, start with `/work`, or start with the host path of the project.
+
+use anyhow::{anyhow, Context, Result};
+use serde_json::{json, Value};
+use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const PROTOCOL_VERSION: &str = "2025-06-18";
+/// The most characters one tool result gives back to the model.
+const MAX_RESULT_CHARS: usize = 60_000;
+const MAX_GLOB_RESULTS: usize = 500;
+const MAX_GREP_LINES: usize = 300;
+const DEFAULT_READ_LINES: usize = 2000;
+const WORK: &str = "/work";
+
+/// What one command in the sandbox gave back.
+#[derive(Debug, Clone, Default)]
+pub struct Exec {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+/// Runs a command in the sandbox. The daemon is the real one; tests use a
+/// folder on the host.
+pub trait Sandbox {
+    fn exec(&mut self, argv: &[String], stdin: &str, timeout_secs: u64) -> Result<Exec>;
+    fn stop(&mut self) {}
+}
+
+pub struct Tools<S: Sandbox> {
+    sandbox: S,
+    /// The host path of the project, so a model that uses it still lands
+    /// in `/work`.
+    host_project: Option<PathBuf>,
+}
+
+pub struct Outcome {
+    pub text: String,
+    pub is_error: bool,
+}
+
+fn ok(text: impl Into<String>) -> Outcome {
+    Outcome {
+        text: clip(text.into()),
+        is_error: false,
+    }
+}
+
+fn fail(text: impl Into<String>) -> Outcome {
+    Outcome {
+        text: clip(text.into()),
+        is_error: true,
+    }
+}
+
+fn clip(text: String) -> String {
+    if text.chars().count() <= MAX_RESULT_CHARS {
+        return text;
+    }
+    let cut: String = text.chars().take(MAX_RESULT_CHARS).collect();
+    format!("{cut}\n[cut at {MAX_RESULT_CHARS} characters]")
+}
+
+pub fn tool_specs() -> Value {
+    let read_only = json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false});
+    let writes = json!({"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false});
+    json!([
+        {
+            "name": "read",
+            "description": "Read a text file in the project. Paths are relative to the project folder. Long files come back in pieces: pass offset (the first line, from 1) and limit (how many lines) to read more.",
+            "inputSchema": {"type": "object", "properties": {
+                "path": {"type": "string", "description": "File path, relative to the project folder."},
+                "offset": {"type": "integer", "minimum": 1, "description": "First line to read, counted from 1."},
+                "limit": {"type": "integer", "minimum": 1, "description": "How many lines to read. Default 2000."}
+            }, "required": ["path"], "additionalProperties": false},
+            "annotations": read_only
+        },
+        {
+            "name": "write",
+            "description": "Create a file, or replace all of an existing file, with the given content. Missing folders are created. To change part of a file, use edit.",
+            "inputSchema": {"type": "object", "properties": {
+                "path": {"type": "string", "description": "File path, relative to the project folder."},
+                "content": {"type": "string", "description": "The whole new content of the file."}
+            }, "required": ["path", "content"], "additionalProperties": false},
+            "annotations": writes
+        },
+        {
+            "name": "edit",
+            "description": "Replace text in a file. old_text must match the file exactly, including spaces and line breaks, and must occur once unless replace_all is true. Read the file first.",
+            "inputSchema": {"type": "object", "properties": {
+                "path": {"type": "string", "description": "File path, relative to the project folder."},
+                "old_text": {"type": "string", "description": "The exact text to replace."},
+                "new_text": {"type": "string", "description": "The text to put in its place."},
+                "replace_all": {"type": "boolean", "description": "Replace every occurrence. Default false."}
+            }, "required": ["path", "old_text", "new_text"], "additionalProperties": false},
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false}
+        },
+        {
+            "name": "glob",
+            "description": "Find files by name pattern, such as **/*.rs or src/*.py. A pattern with no slash matches the file name in any folder. Use it to learn real paths before reading or writing.",
+            "inputSchema": {"type": "object", "properties": {
+                "pattern": {"type": "string", "description": "Glob pattern: * and ? within a name, ** across folders, {a,b} for either."},
+                "path": {"type": "string", "description": "Folder to search in, relative to the project folder. Default: the whole project."}
+            }, "required": ["pattern"], "additionalProperties": false},
+            "annotations": read_only
+        },
+        {
+            "name": "grep",
+            "description": "Search file contents with a regular expression (extended syntax). Returns path:line:text for each match.",
+            "inputSchema": {"type": "object", "properties": {
+                "pattern": {"type": "string", "description": "Extended regular expression."},
+                "path": {"type": "string", "description": "File or folder to search, relative to the project folder. Default: the whole project."},
+                "glob": {"type": "string", "description": "Only search files whose name matches this, such as *.md."},
+                "ignore_case": {"type": "boolean", "description": "Match regardless of case."}
+            }, "required": ["pattern"], "additionalProperties": false},
+            "annotations": read_only
+        },
+        {
+            "name": "exec",
+            "description": "Run a shell command in the sandbox, in the project folder. Use it to run programs, tests or scripts. Network access is limited to what the exeat policy allows, and some actions wait for the user's approval.",
+            "inputSchema": {"type": "object", "properties": {
+                "command": {"type": "string", "description": "The command, run with sh -c."},
+                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Stop the command after this many seconds. Default 120."}
+            }, "required": ["command"], "additionalProperties": false},
+            "annotations": {"destructiveHint": true, "idempotentHint": false, "openWorldHint": true}
+        },
+        {
+            "name": "web_fetch",
+            "description": "Fetch a web page or file over http(s) and return its text. HTML is reduced to plain text. Only hosts the exeat policy allows can be reached.",
+            "inputSchema": {"type": "object", "properties": {
+                "url": {"type": "string", "description": "An http or https URL."}
+            }, "required": ["url"], "additionalProperties": false},
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true}
+        }
+    ])
+}
+
+fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, Outcome> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| fail(format!("missing the {key} argument")))
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn opt_usize(args: &Value, key: &str) -> Option<usize> {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+}
+
+fn opt_bool(args: &Value, key: &str) -> bool {
+    args.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+impl<S: Sandbox> Tools<S> {
+    pub fn new(sandbox: S, host_project: Option<PathBuf>) -> Self {
+        Self {
+            sandbox,
+            host_project,
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.sandbox.stop();
+    }
+
+    /// The sandbox path for a path the model gave: under `/work`, with no
+    /// `..` that climbs out of it.
+    pub fn resolve(&self, raw: &str) -> Result<String, Outcome> {
+        let raw = raw.trim();
+        let mut rest = raw;
+        if let Some(host) = &self.host_project {
+            let host = host.to_string_lossy();
+            if let Some(tail) = raw.strip_prefix(host.as_ref()) {
+                if tail.is_empty() || tail.starts_with('/') {
+                    rest = tail;
+                }
+            }
+        }
+        if rest == raw {
+            match raw.strip_prefix(WORK) {
+                Some(tail) if tail.is_empty() || tail.starts_with('/') => rest = tail,
+                _ if raw.starts_with('/') || raw.starts_with('~') => {
+                    return Err(fail(format!(
+                        "{raw} is outside the project folder; use a path relative to it"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        for part in rest.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if parts.pop().is_none() {
+                        return Err(fail(format!("{raw} climbs out of the project folder")));
+                    }
+                }
+                other => parts.push(other),
+            }
+        }
+        if parts.is_empty() {
+            Ok(WORK.to_string())
+        } else {
+            Ok(format!("{WORK}/{}", parts.join("/")))
+        }
+    }
+
+    fn run(&mut self, argv: &[&str], stdin: &str, timeout: u64) -> Result<Exec, Outcome> {
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        self.sandbox
+            .exec(&argv, stdin, timeout)
+            .map_err(|err| fail(format!("exeat could not run this in the sandbox: {err:#}")))
+    }
+
+    pub fn call(&mut self, name: &str, args: &Value) -> Outcome {
+        let result = match name {
+            "read" => self.read(args),
+            "write" => self.write(args),
+            "edit" => self.edit(args),
+            "glob" => self.glob(args),
+            "grep" => self.grep(args),
+            "exec" => self.exec(args),
+            "web_fetch" => self.web_fetch(args),
+            other => Err(fail(format!("there is no tool named {other}"))),
+        };
+        result.unwrap_or_else(|outcome| outcome)
+    }
+
+    fn cat(&mut self, path: &str) -> Result<String, Outcome> {
+        let out = self.run(&["cat", "--", path], "", 60)?;
+        if out.code != Some(0) {
+            let why = out.stderr.trim();
+            return Err(fail(if why.contains("No such file") {
+                format!(
+                    "{} does not exist. Use glob to find the real path.",
+                    shown(path)
+                )
+            } else if why.contains("Is a directory") {
+                format!(
+                    "{} is a folder, not a file. Use glob to list it.",
+                    shown(path)
+                )
+            } else {
+                format!("could not read {}: {why}", shown(path))
+            }));
+        }
+        if out.stdout.contains('\0') {
+            return Err(fail(format!("{} is not a text file", shown(path))));
+        }
+        if out.truncated {
+            return Err(fail(format!("{} is too large to read here", shown(path))));
+        }
+        Ok(out.stdout)
+    }
+
+    fn read(&mut self, args: &Value) -> Result<Outcome, Outcome> {
+        let path = self.resolve(arg_str(args, "path")?)?;
+        let text = self.cat(&path)?;
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let total = lines.len();
+        let offset = opt_usize(args, "offset").unwrap_or(1).max(1);
+        let limit = opt_usize(args, "limit")
+            .unwrap_or(DEFAULT_READ_LINES)
+            .max(1);
+        if total == 0 {
+            return Ok(ok(format!("{} is empty.", shown(&path))));
+        }
+        if offset > total {
+            return Err(fail(format!(
+                "{} has {total} lines; offset {offset} is past the end",
+                shown(&path)
+            )));
+        }
+        let end = (offset - 1 + limit).min(total);
+        let body: String = lines[offset - 1..end].concat();
+        if offset == 1 && end == total {
+            return Ok(ok(body));
+        }
+        Ok(ok(format!(
+            "{body}\n[lines {offset}-{end} of {total}; pass offset {} to read on]",
+            end + 1
+        )))
+    }
+
+    fn put(&mut self, path: &str, content: &str) -> Result<(), Outcome> {
+        let out = self.run(
+            &[
+                "sh",
+                "-c",
+                "mkdir -p -- \"$(dirname -- \"$1\")\" && cat > \"$1\"",
+                "sh",
+                path,
+            ],
+            content,
+            60,
+        )?;
+        if out.code != Some(0) {
+            return Err(fail(format!(
+                "could not write {}: {}",
+                shown(path),
+                out.stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, args: &Value) -> Result<Outcome, Outcome> {
+        let path = self.resolve(arg_str(args, "path")?)?;
+        if path == WORK {
+            return Err(fail("write needs a file path, not the project folder"));
+        }
+        let content = arg_str(args, "content")?;
+        self.put(&path, content)?;
+        Ok(ok(format!(
+            "Wrote {} ({} bytes).",
+            shown(&path),
+            content.len()
+        )))
+    }
+
+    fn edit(&mut self, args: &Value) -> Result<Outcome, Outcome> {
+        let path = self.resolve(arg_str(args, "path")?)?;
+        let old = arg_str(args, "old_text")?;
+        let new = arg_str(args, "new_text")?;
+        if old.is_empty() {
+            return Err(fail(
+                "old_text is empty; to create or replace a whole file, use write",
+            ));
+        }
+        if old == new {
+            return Err(fail(
+                "old_text and new_text are the same, so nothing would change",
+            ));
+        }
+        let text = self.cat(&path)?;
+        let count = text.matches(old).count();
+        if count == 0 {
+            return Err(fail(format!(
+                "old_text was not found in {}. Read the file and copy the text exactly.",
+                shown(&path)
+            )));
+        }
+        let all = opt_bool(args, "replace_all");
+        if count > 1 && !all {
+            return Err(fail(format!(
+                "old_text occurs {count} times in {}. Add surrounding text so it occurs once, or set replace_all.",
+                shown(&path)
+            )));
+        }
+        let changed = if all {
+            text.replace(old, new)
+        } else {
+            text.replacen(old, new, 1)
+        };
+        self.put(&path, &changed)?;
+        Ok(ok(format!(
+            "Edited {}: replaced {} occurrence{}.",
+            shown(&path),
+            if all { count } else { 1 },
+            if all && count > 1 { "s" } else { "" }
+        )))
+    }
+
+    fn glob(&mut self, args: &Value) -> Result<Outcome, Outcome> {
+        let pattern = arg_str(args, "pattern")?.trim().trim_start_matches("./");
+        let base = self.resolve(opt_str(args, "path").unwrap_or("."))?;
+        let out = self.run(
+            &[
+                "find", &base, "-name", ".git", "-prune", "-o", "-type", "f", "-print",
+            ],
+            "",
+            60,
+        )?;
+        if out.code != Some(0) && out.stdout.is_empty() {
+            return Err(fail(format!(
+                "could not list {}: {}",
+                shown(&base),
+                out.stderr.trim()
+            )));
+        }
+        let prefix = format!("{base}/");
+        let patterns = expand_braces(pattern);
+        let mut found: Vec<String> = out
+            .stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix(&prefix))
+            .filter(|rel| patterns.iter().any(|p| glob_match(p, rel)))
+            .map(|rel| shown(&format!("{prefix}{rel}")))
+            .collect();
+        found.sort();
+        if found.is_empty() {
+            return Ok(ok(format!("No files match {pattern} in {}.", shown(&base))));
+        }
+        let total = found.len();
+        found.truncate(MAX_GLOB_RESULTS);
+        let mut text = found.join("\n");
+        if total > MAX_GLOB_RESULTS {
+            text.push_str(&format!(
+                "\n[{total} files match; the first {MAX_GLOB_RESULTS} are shown]"
+            ));
+        }
+        Ok(ok(text))
+    }
+
+    fn grep(&mut self, args: &Value) -> Result<Outcome, Outcome> {
+        let pattern = arg_str(args, "pattern")?;
+        let base = self.resolve(opt_str(args, "path").unwrap_or("."))?;
+        let mut argv = vec!["grep", "-rnIE", "--exclude-dir=.git"];
+        if opt_bool(args, "ignore_case") {
+            argv.push("-i");
+        }
+        let include;
+        if let Some(glob) = opt_str(args, "glob") {
+            include = format!("--include={glob}");
+            argv.push(&include);
+        }
+        argv.extend(["-e", pattern, "--", &base]);
+        let out = self.run(&argv, "", 60)?;
+        match out.code {
+            Some(1) => return Ok(ok(format!("No matches for {pattern}."))),
+            Some(0) => {}
+            _ => return Err(fail(format!("grep failed: {}", out.stderr.trim()))),
+        }
+        let prefix = format!("{WORK}/");
+        let lines: Vec<String> = out
+            .stdout
+            .lines()
+            .map(|line| line.strip_prefix(&prefix).unwrap_or(line).to_string())
+            .collect();
+        let total = lines.len();
+        let mut text = lines
+            .into_iter()
+            .take(MAX_GREP_LINES)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if total > MAX_GREP_LINES || out.truncated {
+            text.push_str(
+                "
+[more matches than shown; narrow the pattern, path or glob]",
+            );
+        }
+        Ok(ok(text))
+    }
+
+    fn exec(&mut self, args: &Value) -> Result<Outcome, Outcome> {
+        let command = arg_str(args, "command")?;
+        let timeout = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(120)
+            .clamp(1, 600);
+        let out = self.run(&["sh", "-c", command], "", timeout)?;
+        let mut text = String::new();
+        if out.timed_out {
+            text.push_str(&format!("timed out after {timeout} seconds\n"));
+        } else {
+            match out.code {
+                Some(code) => text.push_str(&format!("exit code {code}\n")),
+                None => text.push_str("no exit code\n"),
+            }
+        }
+        if !out.stdout.is_empty() {
+            text.push_str(&out.stdout);
+            if !out.stdout.ends_with('\n') {
+                text.push('\n');
+            }
+        }
+        if !out.stderr.trim().is_empty() {
+            text.push_str("[stderr]\n");
+            text.push_str(&out.stderr);
+        }
+        if out.truncated {
+            text.push_str("\n[output was cut]");
+        }
+        if out.timed_out || out.code != Some(0) {
+            Err(fail(text))
+        } else {
+            Ok(ok(text))
+        }
+    }
+
+    fn web_fetch(&mut self, args: &Value) -> Result<Outcome, Outcome> {
+        let url = arg_str(args, "url")?.trim();
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err(fail("url must start with https:// or http://"));
+        }
+        const MARK: &str = "\n__exeat_fetch__ ";
+        let write_out = format!("{MARK}%{{http_code}} %{{content_type}}");
+        let out = self.run(
+            &[
+                "curl",
+                "-sS",
+                "-L",
+                "--max-redirs",
+                "5",
+                "--max-time",
+                "60",
+                "--max-filesize",
+                "5000000",
+                "-A",
+                "exeat-mcp",
+                "-w",
+                &write_out,
+                "--",
+                url,
+            ],
+            "",
+            75,
+        )?;
+        let (body, trailer) = match out.stdout.rsplit_once(MARK) {
+            Some((body, trailer)) => (body, trailer.trim()),
+            None => (out.stdout.as_str(), ""),
+        };
+        let (status, content_type) = trailer.split_once(' ').unwrap_or((trailer, ""));
+        let status: u16 = status.parse().unwrap_or(0);
+        if out.code != Some(0) || status == 0 {
+            let why = out.stderr.trim();
+            let hint = if why.contains("403") || why.contains("CONNECT") {
+                "\nThe exeat policy may not allow this host."
+            } else {
+                ""
+            };
+            return Err(fail(format!("could not fetch {url}: {why}{hint}")));
+        }
+        let text = if content_type.contains("html") {
+            html_to_text(body)
+        } else {
+            body.to_string()
+        };
+        let head = format!("HTTP {status} {content_type}\n\n");
+        if status >= 400 {
+            Err(fail(format!("{head}{text}")))
+        } else {
+            Ok(ok(format!("{head}{text}")))
+        }
+    }
+}
+
+/// `/work/a/b` as the model should see it: `a/b`, or `.` for the folder.
+fn shown(path: &str) -> String {
+    match path.strip_prefix(WORK) {
+        Some("") => ".".into(),
+        Some(rest) => rest.trim_start_matches('/').to_string(),
+        None => path.to_string(),
+    }
+}
+
+/// `{a,b}` alternatives, expanded into separate patterns. One level of
+/// nesting per pass, repeated until none is left.
+pub fn expand_braces(pattern: &str) -> Vec<String> {
+    let Some(open) = pattern.find('{') else {
+        return vec![pattern.to_string()];
+    };
+    let Some(close_rel) = pattern[open..].find('}') else {
+        return vec![pattern.to_string()];
+    };
+    let close = open + close_rel;
+    let (head, inner, tail) = (
+        &pattern[..open],
+        &pattern[open + 1..close],
+        &pattern[close + 1..],
+    );
+    inner
+        .split(',')
+        .flat_map(|alt| expand_braces(&format!("{head}{alt}{tail}")))
+        .collect()
+}
+
+/// Glob match of a relative path. With no slash the pattern matches the
+/// file name in any folder, as in .gitignore. `**` matches any number of
+/// folders.
+pub fn glob_match(pattern: &str, path: &str) -> bool {
+    if !pattern.contains('/') {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        return segment_match(pattern.as_bytes(), name.as_bytes());
+    }
+    let pat: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = path.split('/').collect();
+    segments_match(&pat, &parts)
+}
+
+fn segments_match(pat: &[&str], parts: &[&str]) -> bool {
+    match pat.split_first() {
+        None => parts.is_empty(),
+        Some((&"**", rest)) => (0..=parts.len()).any(|skip| segments_match(rest, &parts[skip..])),
+        Some((first, rest)) => match parts.split_first() {
+            Some((part, more)) => {
+                segment_match(first.as_bytes(), part.as_bytes()) && segments_match(rest, more)
+            }
+            None => false,
+        },
+    }
+}
+
+fn segment_match(pat: &[u8], text: &[u8]) -> bool {
+    match pat.split_first() {
+        None => text.is_empty(),
+        Some((b'*', rest)) => (0..=text.len()).any(|skip| segment_match(rest, &text[skip..])),
+        Some((b'?', rest)) => !text.is_empty() && segment_match(rest, &text[1..]),
+        Some((b'[', rest)) => {
+            let Some(end) = rest.iter().position(|&c| c == b']') else {
+                return text.first() == Some(&b'[') && segment_match(rest, &text[1..]);
+            };
+            let Some(&c) = text.first() else {
+                return false;
+            };
+            let (negate, set) = match rest[..end].split_first() {
+                Some((b'!' | b'^', set)) => (true, set),
+                _ => (false, &rest[..end]),
+            };
+            let mut hit = false;
+            let mut i = 0;
+            while i < set.len() {
+                if i + 2 < set.len() && set[i + 1] == b'-' {
+                    hit |= set[i] <= c && c <= set[i + 2];
+                    i += 3;
+                } else {
+                    hit |= set[i] == c;
+                    i += 1;
+                }
+            }
+            hit != negate && segment_match(&rest[end + 1..], &text[1..])
+        }
+        Some((&p, rest)) => text.first() == Some(&p) && segment_match(rest, &text[1..]),
+    }
+}
+
+/// Plain text from HTML: no scripts, styles or tags, the common entities
+/// decoded, blank runs squeezed.
+pub fn html_to_text(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut i = 0;
+    let bytes = html.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let rest = &lower[i..];
+            let skip_to = ["script", "style", "noscript", "svg", "template"]
+                .iter()
+                .find(|tag| {
+                    rest[1..].starts_with(*tag)
+                        && rest[1 + tag.len()..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c == '>' || c.is_whitespace())
+                })
+                .map(|tag| format!("</{tag}"));
+            if let Some(end_tag) = skip_to {
+                match rest.find(&end_tag) {
+                    Some(pos) => {
+                        i += pos;
+                        i += rest[pos..].find('>').map_or(rest.len() - pos, |p| p + 1);
+                    }
+                    None => break,
+                }
+                continue;
+            }
+            let Some(close) = rest.find('>') else {
+                break;
+            };
+            let tag = &rest[1..close];
+            let name = tag
+                .trim_start_matches('/')
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .next()
+                .unwrap_or("");
+            if matches!(
+                name,
+                "p" | "div"
+                    | "br"
+                    | "li"
+                    | "tr"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "section"
+                    | "article"
+                    | "header"
+                    | "footer"
+                    | "pre"
+                    | "blockquote"
+                    | "table"
+                    | "ul"
+                    | "ol"
+                    | "title"
+            ) {
+                out.push('\n');
+            }
+            i += close + 1;
+            continue;
+        }
+        let next = html[i..].find('<').map_or(html.len(), |p| i + p);
+        out.push_str(&decode_entities(&html[i..next]));
+        i = next;
+    }
+    let mut text = String::new();
+    for line in out.lines() {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !line.is_empty() {
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    text.trim().to_string()
+}
+
+fn decode_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let Some(semi) = rest[..rest.len().min(12)].find(';') else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" | "#39" => Some('\''),
+            "nbsp" => Some(' '),
+            _ => entity
+                .strip_prefix("#x")
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Serve MCP over newline-delimited JSON-RPC until the client closes stdin.
+pub fn serve<S: Sandbox, R: BufRead, W: Write>(
+    tools: &mut Tools<S>,
+    input: R,
+    mut output: W,
+) -> Result<()> {
+    for line in input.lines() {
+        let line = line.context("read stdin")?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let message: Value = match serde_json::from_str(&line) {
+            Ok(value) => value,
+            Err(err) => {
+                let reply = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("parse error: {err}")}});
+                writeln!(output, "{reply}")?;
+                output.flush()?;
+                continue;
+            }
+        };
+        if let Some(reply) = handle(tools, &message) {
+            writeln!(output, "{reply}")?;
+            output.flush()?;
+        }
+    }
+    tools.stop();
+    Ok(())
+}
+
+pub const INSTRUCTIONS: &str = "Tools that work in one exeat sandbox. The project folder is the working folder: use paths relative to it. Use glob to find real paths before reading or writing. Network access, from exec and web_fetch, is limited to what the exeat policy allows.";
+
+pub fn handle<S: Sandbox>(tools: &mut Tools<S>, message: &Value) -> Option<Value> {
+    let id = message.get("id").cloned();
+    let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+    // A notification gets no reply.
+    let id = id?;
+    let result = match method {
+        "initialize" => {
+            let version = message
+                .pointer("/params/protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(PROTOCOL_VERSION);
+            json!({
+                "protocolVersion": version,
+                "capabilities": {"tools": {"listChanged": false}},
+                "serverInfo": {"name": exeat_core::NAME, "version": env!("CARGO_PKG_VERSION")},
+                "instructions": INSTRUCTIONS
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({"tools": tool_specs()}),
+        "tools/call" => {
+            let name = message
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let args = message
+                .pointer("/params/arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let outcome = tools.call(name, &args);
+            json!({
+                "content": [{"type": "text", "text": outcome.text}],
+                "isError": outcome.is_error
+            })
+        }
+        other => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32601, "message": format!("unknown method {other}")}
+            }))
+        }
+    };
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+/// The sandbox behind the daemon's API: started on the first command,
+/// stopped by `stop`.
+pub struct DaemonSandbox {
+    state: PathBuf,
+    profile: String,
+    project: Option<PathBuf>,
+    session: Option<String>,
+}
+
+impl DaemonSandbox {
+    pub fn new(state: PathBuf, profile: String, project: Option<PathBuf>) -> Self {
+        Self {
+            state,
+            profile,
+            project,
+            session: None,
+        }
+    }
+
+    fn session(&mut self) -> Result<String> {
+        if let Some(id) = &self.session {
+            return Ok(id.clone());
+        }
+        let mut body = json!({"agent": self.profile});
+        if let Some(project) = &self.project {
+            body["project"] = json!(project);
+        }
+        let reply = request(
+            &self.state,
+            "POST",
+            "/v1/sessions",
+            &body.to_string(),
+            Duration::from_secs(150),
+        )?;
+        let id = reply
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("the daemon started no session: {reply}"))?
+            .to_string();
+        self.session = Some(id.clone());
+        Ok(id)
+    }
+}
+
+impl Sandbox for DaemonSandbox {
+    fn exec(&mut self, argv: &[String], stdin: &str, timeout_secs: u64) -> Result<Exec> {
+        let id = self.session()?;
+        let body = json!({"argv": argv, "stdin": stdin, "timeout_secs": timeout_secs});
+        let reply = request(
+            &self.state,
+            "POST",
+            &format!("/v1/sessions/{id}/exec"),
+            &body.to_string(),
+            Duration::from_secs(timeout_secs + 30),
+        );
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(err) => {
+                // The sandbox stopped under us: start a new one next time.
+                if format!("{err:#}").contains("not running") {
+                    self.session = None;
+                }
+                return Err(err);
+            }
+        };
+        let text = |key: &str| {
+            reply
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        Ok(Exec {
+            code: reply
+                .get("exit_code")
+                .and_then(Value::as_i64)
+                .and_then(|c| i32::try_from(c).ok()),
+            stdout: text("stdout"),
+            stderr: text("stderr"),
+            timed_out: reply
+                .get("timed_out")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            truncated: reply
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+
+    fn stop(&mut self) {
+        if let Some(id) = self.session.take() {
+            let _ = request(
+                &self.state,
+                "POST",
+                &format!("/v1/sessions/{id}/stop"),
+                "{}",
+                Duration::from_secs(60),
+            );
+        }
+    }
+}
+
+/// One request to the daemon's Unix socket, with a JSON reply.
+fn request(state: &Path, method: &str, path: &str, body: &str, timeout: Duration) -> Result<Value> {
+    let socket = state.join(exeat_core::brand::socket_file_name());
+    let mut stream = std::os::unix::net::UnixStream::connect(&socket).with_context(|| {
+        format!(
+            "connect {} (is `{} daemon` running?)",
+            socket.display(),
+            exeat_core::NAME
+        )
+    })?;
+    stream.set_read_timeout(Some(timeout))?;
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response)?;
+    let text = String::from_utf8_lossy(&response);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let value: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({"error": body}));
+    if !head.starts_with("HTTP/1.1 2") {
+        let message = value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or(body)
+            .to_string();
+        return Err(anyhow!("{message}"));
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs commands on the host, with `/work` standing for a temp folder.
+    struct Folder {
+        root: PathBuf,
+    }
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("exeat-mcp-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            Self { root }
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl Sandbox for &Folder {
+        fn exec(&mut self, argv: &[String], stdin: &str, _: u64) -> Result<Exec> {
+            let root = self.root.to_string_lossy().to_string();
+            let argv: Vec<String> = argv.iter().map(|a| a.replace(WORK, &root)).collect();
+            let mut child = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .current_dir(&self.root)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?;
+            child.stdin.take().unwrap().write_all(stdin.as_bytes())?;
+            let out = child.wait_with_output()?;
+            let back = |b: &[u8]| String::from_utf8_lossy(b).replace(&root, WORK);
+            Ok(Exec {
+                code: out.status.code(),
+                stdout: back(&out.stdout),
+                stderr: back(&out.stderr),
+                timed_out: false,
+                truncated: false,
+            })
+        }
+    }
+
+    fn call(tools: &mut Tools<&Folder>, name: &str, args: Value) -> Outcome {
+        tools.call(name, &args)
+    }
+
+    #[test]
+    fn paths_stay_in_the_project_folder() {
+        let folder = Folder::new("paths");
+        let tools = Tools::new(&folder, Some(PathBuf::from("/Users/me/app")));
+        let ok = |p: &str| tools.resolve(p).ok().unwrap();
+        assert_eq!(ok("a.txt"), "/work/a.txt");
+        assert_eq!(ok("./src/../a.txt"), "/work/a.txt");
+        assert_eq!(ok("/work/src/a.rs"), "/work/src/a.rs");
+        assert_eq!(ok("/Users/me/app/src/a.rs"), "/work/src/a.rs");
+        assert_eq!(ok("."), "/work");
+        for bad in [
+            "../x",
+            "/etc/passwd",
+            "a/../../x",
+            "~/x",
+            "/workers/x",
+            "/Users/me/apple",
+        ] {
+            assert!(tools.resolve(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn write_read_and_edit_a_file() {
+        let folder = Folder::new("rw");
+        let mut tools = Tools::new(&folder, None);
+        let w = call(
+            &mut tools,
+            "write",
+            json!({"path": "out/notes.txt", "content": "one\ntwo\nthree\n"}),
+        );
+        assert!(!w.is_error, "{}", w.text);
+        assert_eq!(
+            std::fs::read_to_string(folder.root.join("out/notes.txt")).unwrap(),
+            "one\ntwo\nthree\n"
+        );
+        let r = call(&mut tools, "read", json!({"path": "out/notes.txt"}));
+        assert_eq!(r.text, "one\ntwo\nthree\n");
+        let part = call(
+            &mut tools,
+            "read",
+            json!({"path": "out/notes.txt", "offset": 2, "limit": 1}),
+        );
+        assert!(part.text.starts_with("two\n"), "{}", part.text);
+        assert!(part.text.contains("lines 2-2 of 3"), "{}", part.text);
+
+        let e = call(
+            &mut tools,
+            "edit",
+            json!({"path": "out/notes.txt", "old_text": "two", "new_text": "2"}),
+        );
+        assert!(!e.is_error, "{}", e.text);
+        assert_eq!(
+            std::fs::read_to_string(folder.root.join("out/notes.txt")).unwrap(),
+            "one\n2\nthree\n"
+        );
+        let missing = call(
+            &mut tools,
+            "edit",
+            json!({"path": "out/notes.txt", "old_text": "four", "new_text": "4"}),
+        );
+        assert!(missing.is_error);
+        assert!(missing.text.contains("not found"), "{}", missing.text);
+    }
+
+    #[test]
+    fn edit_needs_a_unique_match_unless_told_to_replace_all() {
+        let folder = Folder::new("edit");
+        std::fs::write(folder.root.join("a.txt"), "x x x").unwrap();
+        let mut tools = Tools::new(&folder, None);
+        let twice = call(
+            &mut tools,
+            "edit",
+            json!({"path": "a.txt", "old_text": "x", "new_text": "y"}),
+        );
+        assert!(twice.is_error);
+        assert!(twice.text.contains("occurs 3 times"), "{}", twice.text);
+        let all = call(
+            &mut tools,
+            "edit",
+            json!({"path": "a.txt", "old_text": "x", "new_text": "y", "replace_all": true}),
+        );
+        assert!(!all.is_error, "{}", all.text);
+        assert_eq!(
+            std::fs::read_to_string(folder.root.join("a.txt")).unwrap(),
+            "y y y"
+        );
+    }
+
+    #[test]
+    fn a_missing_file_is_an_error_that_points_to_glob() {
+        let folder = Folder::new("missing");
+        let mut tools = Tools::new(&folder, None);
+        let r = call(&mut tools, "read", json!({"path": "data/notes.txt"}));
+        assert!(r.is_error);
+        assert!(r.text.contains("does not exist"), "{}", r.text);
+        assert!(r.text.contains("glob"), "{}", r.text);
+    }
+
+    #[test]
+    fn glob_and_grep_find_real_paths() {
+        let folder = Folder::new("find");
+        std::fs::create_dir_all(folder.root.join("src/deep")).unwrap();
+        std::fs::create_dir_all(folder.root.join(".git")).unwrap();
+        std::fs::write(folder.root.join("src/a.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(folder.root.join("src/deep/b.rs"), "// TODO later\n").unwrap();
+        std::fs::write(folder.root.join("README.md"), "todo: docs\n").unwrap();
+        std::fs::write(folder.root.join(".git/config"), "TODO\n").unwrap();
+        let mut tools = Tools::new(&folder, None);
+
+        let all = call(&mut tools, "glob", json!({"pattern": "*.rs"}));
+        assert_eq!(all.text, "src/a.rs\nsrc/deep/b.rs");
+        let top = call(&mut tools, "glob", json!({"pattern": "src/*.rs"}));
+        assert_eq!(top.text, "src/a.rs");
+        let deep = call(&mut tools, "glob", json!({"pattern": "**/*.{rs,md}"}));
+        assert_eq!(deep.text, "README.md\nsrc/a.rs\nsrc/deep/b.rs");
+        let none = call(&mut tools, "glob", json!({"pattern": "*.py"}));
+        assert!(
+            !none.is_error && none.text.starts_with("No files"),
+            "{}",
+            none.text
+        );
+
+        let hits = call(
+            &mut tools,
+            "grep",
+            json!({"pattern": "todo", "ignore_case": true}),
+        );
+        assert!(
+            hits.text.contains("README.md:1:todo: docs"),
+            "{}",
+            hits.text
+        );
+        assert!(
+            hits.text.contains("src/deep/b.rs:1:// TODO later"),
+            "{}",
+            hits.text
+        );
+        assert!(!hits.text.contains(".git"), "{}", hits.text);
+        let only_md = call(
+            &mut tools,
+            "grep",
+            json!({"pattern": "todo", "ignore_case": true, "glob": "*.md"}),
+        );
+        assert_eq!(only_md.text, "README.md:1:todo: docs");
+        let nothing = call(&mut tools, "grep", json!({"pattern": "zzz"}));
+        assert!(!nothing.is_error);
+        assert!(nothing.text.starts_with("No matches"));
+    }
+
+    #[test]
+    fn exec_reports_the_exit_code_and_fails_on_nonzero() {
+        let folder = Folder::new("exec");
+        let mut tools = Tools::new(&folder, None);
+        let good = call(&mut tools, "exec", json!({"command": "echo hi"}));
+        assert!(!good.is_error);
+        assert_eq!(good.text, "exit code 0\nhi\n");
+        let bad = call(
+            &mut tools,
+            "exec",
+            json!({"command": "echo oops >&2; exit 3"}),
+        );
+        assert!(bad.is_error);
+        assert!(bad.text.starts_with("exit code 3\n"), "{}", bad.text);
+        assert!(bad.text.contains("[stderr]\noops"), "{}", bad.text);
+    }
+
+    #[test]
+    fn web_fetch_only_takes_http_urls() {
+        let folder = Folder::new("fetch");
+        let mut tools = Tools::new(&folder, None);
+        let r = call(
+            &mut tools,
+            "web_fetch",
+            json!({"url": "file:///etc/passwd"}),
+        );
+        assert!(r.is_error);
+    }
+
+    #[test]
+    fn html_becomes_readable_text() {
+        let html = "<html><head><title>T</title><style>p{}</style></head><body><script>x()</script><h1>Teams</h1><p>Red &amp; Blue&nbsp;win</p><ul><li>one</li><li>two</li></ul></body></html>";
+        assert_eq!(html_to_text(html), "T\nTeams\nRed & Blue win\none\ntwo");
+    }
+
+    #[test]
+    fn globs_match_like_gitignore() {
+        assert!(glob_match("*.rs", "a/b/c.rs"));
+        assert!(!glob_match("src/*.rs", "src/a/b.rs"));
+        assert!(glob_match("src/**/*.rs", "src/a.rs"));
+        assert!(glob_match("src/**/*.rs", "src/a/b.rs"));
+        assert!(glob_match("data/file?.csv", "data/file1.csv"));
+        assert!(glob_match("[!a]*.txt", "b.txt"));
+        assert!(!glob_match("[!a]*.txt", "a.txt"));
+        assert_eq!(expand_braces("*.{rs,md}"), vec!["*.rs", "*.md"]);
+    }
+
+    #[test]
+    fn the_server_answers_initialize_list_and_call() {
+        let folder = Folder::new("serve");
+        let mut tools = Tools::new(&folder, None);
+        let input = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"write","arguments":{"path":"x.txt","content":"hi"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"nope"}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let mut out = Vec::new();
+        serve(&mut tools, input.as_bytes(), &mut out).unwrap();
+        let replies: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 4, "the notification gets no reply");
+        assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
+        let names: Vec<&str> = replies[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["read", "write", "edit", "glob", "grep", "exec", "web_fetch"]
+        );
+        assert_eq!(replies[2]["result"]["isError"], false);
+        assert_eq!(
+            std::fs::read_to_string(folder.root.join("x.txt")).unwrap(),
+            "hi"
+        );
+        assert_eq!(replies[3]["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn read_tools_say_they_only_read_and_exec_does_not_claim_either() {
+        let specs = tool_specs();
+        let hint = |name: &str| {
+            specs
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap()["annotations"]
+                .get("readOnlyHint")
+                .cloned()
+        };
+        for name in ["read", "glob", "grep", "web_fetch"] {
+            assert_eq!(hint(name), Some(json!(true)), "{name}");
+        }
+        for name in ["write", "edit"] {
+            assert_eq!(hint(name), Some(json!(false)), "{name}");
+        }
+        assert_eq!(hint("exec"), None, "exec can read or write");
+    }
+}

@@ -190,6 +190,11 @@ fn route(
         {
             stop_session(ctx, path, backend)
         }
+        ("POST", path, Surface::Host)
+            if path.starts_with("/v1/sessions/") && path.ends_with("/exec") =>
+        {
+            exec_session(ctx, request, path, backend)
+        }
         ("GET", "/v1/stats", Surface::Host) => crate::stats::stats_response(ctx, request),
         ("GET", "/v1/setup", Surface::Host) => crate::setup::setup_response(ctx, backend),
         ("GET", "/v1/ollama", Surface::Host) => json_response(
@@ -832,6 +837,153 @@ fn stop_session(
     )
 }
 
+/// The longest a single exec may run.
+pub const MAX_EXEC_SECS: u64 = 600;
+/// The most stdin an exec takes, and the most it returns from each of
+/// stdout and stderr.
+pub const MAX_EXEC_STDIN: usize = 8 * 1024 * 1024;
+pub const MAX_EXEC_OUTPUT: usize = 4 * 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecBody {
+    argv: Vec<String>,
+    #[serde(default)]
+    stdin: String,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+/// `POST /v1/sessions/{id}/exec`: run one command in a running sandbox
+/// whose agent profile has `exec: true`. The command runs as the sandbox
+/// user, in `/work`, behind the same proxy and policy as the agents.
+fn exec_session(
+    ctx: &Shared,
+    request: &HttpRequest,
+    path: &str,
+    backend: Option<&Arc<dyn Backend>>,
+) -> crate::httpx::HttpResponse {
+    let error = |status: u16, message: String| {
+        json_response(status, &json!({ "error": message }).to_string())
+    };
+    let id = path
+        .trim_start_matches("/v1/sessions/")
+        .trim_end_matches("/exec")
+        .trim_matches('/');
+    let Some(backend) = backend else {
+        return error(503, "no container backend".into());
+    };
+    let body: ExecBody = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(err) => return error(400, err.to_string()),
+    };
+    if body.argv.is_empty() || body.argv[0].is_empty() {
+        return error(400, "argv needs a command".into());
+    }
+    if body.argv.iter().any(|arg| arg.contains('\0')) {
+        return error(400, "argv may not contain NUL".into());
+    }
+    if body.stdin.len() > MAX_EXEC_STDIN {
+        return error(400, format!("stdin is over {MAX_EXEC_STDIN} bytes"));
+    }
+    let needles = ctx.secrets.needles();
+    if needles.iter().any(|secret| {
+        !secret.is_empty()
+            && (body.stdin.contains(secret.as_str())
+                || body.argv.iter().any(|arg| arg.contains(secret.as_str())))
+    }) {
+        return error(
+            400,
+            "the command or its input holds a real secret from secrets.env; the sandbox only ever gets placeholders".into(),
+        );
+    }
+    let secs = body.timeout_secs.unwrap_or(60);
+    if secs == 0 || secs > MAX_EXEC_SECS {
+        return error(400, format!("timeout_secs must be 1 to {MAX_EXEC_SECS}"));
+    }
+    let record = {
+        let sandboxes = ctx.sandboxes.lock().expect("sandboxes");
+        let Some(record) = sandboxes.get(id) else {
+            return error(404, "no such session".into());
+        };
+        if record.status != "running" || record.stop_requested {
+            return error(409, format!("session {id} is not running"));
+        }
+        record.clone()
+    };
+    let allowed = record
+        .agent
+        .as_deref()
+        .and_then(|agent| ctx.policy.agent(agent))
+        .is_some_and(|profile| profile.exec);
+    if !allowed {
+        return error(
+            403,
+            format!(
+                "session {id} runs agent '{}', whose profile does not set `exec: true`",
+                record.agent.as_deref().unwrap_or("")
+            ),
+        );
+    }
+    let exec = crate::backend::ExecRequest {
+        argv: body.argv.clone(),
+        stdin: body.stdin.into_bytes(),
+        timeout: Duration::from_secs(secs),
+        max_output: MAX_EXEC_OUTPUT,
+    };
+    let result = backend.exec(&record.container_id, &exec);
+    let mut event = exeat_core::AuditEvent::new(
+        &ctx.session.id,
+        if result.is_ok() { "allow" } else { "error" },
+        match &result {
+            Ok(out) => format!(
+                "exec {} ({})",
+                exec_summary(&body.argv, &needles),
+                match (out.timed_out, out.code) {
+                    (true, _) => "timed out".to_string(),
+                    (false, Some(code)) => format!("exit {code}"),
+                    (false, None) => "no exit code".to_string(),
+                }
+            ),
+            Err(err) => format!("exec failed: {err:#}"),
+        },
+        "exec",
+    );
+    event.sandbox = Some(record.id.clone());
+    event.command = record.agent.clone();
+    ctx.publish_audit(&event);
+    match result {
+        Ok(out) => {
+            let text = |bytes: &[u8]| {
+                exeat_core::redact::redact(&String::from_utf8_lossy(bytes), &needles)
+            };
+            json_response(
+                200,
+                &json!({
+                    "exit_code": out.code,
+                    "stdout": text(&out.stdout),
+                    "stderr": text(&out.stderr),
+                    "timed_out": out.timed_out,
+                    "truncated": out.truncated,
+                })
+                .to_string(),
+            )
+        }
+        Err(err) => error(500, format!("{err:#}")),
+    }
+}
+
+/// The command for the audit line: redacted, one line, at most 200
+/// characters.
+fn exec_summary(argv: &[String], needles: &[String]) -> String {
+    let line = exeat_core::redact::redact(&argv.join(" "), needles).replace(['\n', '\r'], " ");
+    if line.chars().count() > 200 {
+        format!("{}…", line.chars().take(200).collect::<String>())
+    } else {
+        line
+    }
+}
+
 #[derive(Deserialize)]
 struct MountBody {
     source: String,
@@ -1156,12 +1308,19 @@ fn launch(
     // No placeholder for a credential the host does not have, nor for an
     // agent credential this run did not select: Claude Code prefers
     // ANTHROPIC_API_KEY over CLAUDE_CODE_OAUTH_TOKEN, so it must not see both.
+    // Nor does a sandbox that only runs commands for `exeat mcp`: a tool
+    // call could otherwise spend a hosted credential.
+    let exec_only = !body.agent.is_empty()
+        && ctx
+            .policy
+            .agent(&body.agent)
+            .is_some_and(|agent| agent.exec);
     let mut exclude: BTreeSet<String> = ctx
         .policy
         .secrets
         .iter()
         // A local-model run gets no credential placeholder at all.
-        .filter(|secret| local.is_some() || !ctx.secrets.has(&secret.id))
+        .filter(|secret| local.is_some() || exec_only || !ctx.secrets.has(&secret.id))
         .map(|secret| secret.id.clone())
         .collect();
     for agent in ctx.policy.agents.values() {

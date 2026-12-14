@@ -275,6 +275,12 @@ impl Backend for DockerBackend {
     fn container_ipv4(&self, id: &str, network: &str) -> Result<String> {
         self.inspect_ipv4(id, network)
     }
+
+    fn exec(&self, container_id: &str, request: &super::ExecRequest) -> Result<super::ExecOutput> {
+        let mut cmd = self.command();
+        cmd.args(["exec", "-i", container_id]);
+        super::run_exec(cmd, request)
+    }
 }
 
 pub fn run_args(spec: &SandboxSpec) -> Vec<String> {

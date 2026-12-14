@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Tools for another agent loop
+
+- `exeat mcp [--project DIR] [--profile tools]` is an MCP server on stdio with `read`, `write`, `edit`, `glob`, `grep`, `exec` and `web_fetch`. Every call is one command in one sandbox of the `tools` profile, started on the first call and stopped when the client disconnects, so the policy, proxy, approvals and audit log apply. Paths stay inside `/work`. The read tools declare `readOnlyHint: true`, `write` and `edit` declare `false`, and `exec` declares neither.
+- `POST /v1/sessions/{id}/exec` runs one command in a running sandbox whose profile sets `exec: true`. Host surfaces only, with a timeout inside the sandbox, capped output, secret checks on the way in, redaction on the way out, and an audit line per call.
+- The shipped policies have a `tools` profile (`exeat-tools:local`, built from `images/Dockerfile.tools`). A profile with `exec: true` gets no credential placeholder and is not listed as an agent in `/v1/setup`.
+
 ## 0.1.0 — 2026-12-12
 
 First release a developer can install and trust for a single machine. Ollama is the way in. MLX and LM Studio run on the host. Claude Code, Codex, and Grok Build also run in the same sandbox, against a local model or a hosted API.

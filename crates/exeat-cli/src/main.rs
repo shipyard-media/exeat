@@ -1,5 +1,6 @@
 mod doctor;
 mod login;
+mod mcp;
 
 /// `println!` panics when stdout is a closed pipe (`exeat approvals | head`).
 /// These exit 0 quietly instead.
@@ -73,6 +74,7 @@ fn run() -> Result<()> {
         Some("local-server") => cmd_local_server(&state, &args[1..]),
         Some("egress") => cmd_egress(&state, &args[1..]),
         Some("policy") => cmd_policy(&state, &args[1..]),
+        Some("mcp") => cmd_mcp(state, &args[1..]),
         Some("setup-firewall") => cmd_firewall(true, &args[1..]),
         Some("prepare-network") => cmd_prepare_network(),
         Some("remove-firewall") | Some("uninstall-firewall") => cmd_firewall(false, &[]),
@@ -106,6 +108,7 @@ fn print_usage() {
   {NAME} mlx stop
   {NAME} egress status                            (today's tokens and reported upstream cost)
   {NAME} policy check [--policy FILE]             (print dollar-cap warnings)
+  {NAME} mcp [--project ~/code/app] [--profile tools]   (agent tools over MCP on stdio, run in a sandbox)
   {NAME} run --auth anthropic claude -p 'task'    (use the API key, not your sign-in)
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
   {NAME} login claude [--stdin]
@@ -149,6 +152,41 @@ fn take_state(args: &mut Vec<String>) -> PathBuf {
         index += 1;
     }
     state
+}
+
+/// `exeat mcp`: serve read, write, edit, glob, grep, exec and web_fetch to
+/// an MCP client on stdio. Each call runs in one sandbox of the `tools`
+/// profile (or `--profile`), started on the first call.
+fn cmd_mcp(state: PathBuf, args: &[String]) -> Result<()> {
+    let mut project = None;
+    let mut profile = "tools".to_string();
+    let mut index = 0;
+    while index < args.len() {
+        let value = || {
+            args.get(index + 1)
+                .cloned()
+                .ok_or_else(|| anyhow!("{} needs a value", args[index]))
+        };
+        match args[index].as_str() {
+            "--project" => {
+                let dir = PathBuf::from(value()?);
+                let dir = dir
+                    .canonicalize()
+                    .with_context(|| format!("project folder {}", dir.display()))?;
+                project = Some(dir);
+                index += 2;
+            }
+            "--profile" => {
+                profile = value()?;
+                index += 2;
+            }
+            other => return Err(anyhow!("unknown mcp option '{other}'")),
+        }
+    }
+    let sandbox = mcp::DaemonSandbox::new(state, profile, project.clone());
+    let mut tools = mcp::Tools::new(sandbox, project);
+    let stdin = std::io::stdin();
+    mcp::serve(&mut tools, stdin.lock(), std::io::stdout())
 }
 
 fn cmd_policy(state: &std::path::Path, args: &[String]) -> Result<()> {

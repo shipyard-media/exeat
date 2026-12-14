@@ -68,29 +68,34 @@ impl AppleBackend {
     }
 
     fn output(&self, args: &[String]) -> Result<std::process::Output> {
+        let rest = if args.first().map(String::as_str) == Some("container") {
+            &args[1..]
+        } else {
+            args
+        };
+        let mut cmd = self.base_command()?;
+        cmd.args(rest)
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("spawn {}", self.bin.display()))
+    }
+
+    /// The `container` CLI, as the user that owns the containers.
+    fn base_command(&self) -> Result<Command> {
         if self.bin.as_os_str() == "container" && cfg!(not(target_os = "macos")) {
             return Err(anyhow!(
                 "Apple container runs on macOS 26 or later on Apple silicon ({DESIGNED_AGAINST}). Install the signed package from {} and run `container system start`.",
                 super::select::APPLE_RELEASES
             ));
         }
-        let rest = if args.first().map(String::as_str) == Some("container") {
-            &args[1..]
-        } else {
-            args
-        };
-        let mut cmd = match &self.run_as {
+        Ok(match &self.run_as {
             Some(user) => {
                 let mut cmd = Command::new("sudo");
                 cmd.args(["-u", user, "-H", "--"]).arg(&self.bin);
                 cmd
             }
             None => Command::new(&self.bin),
-        };
-        cmd.args(rest)
-            .stdin(Stdio::null())
-            .output()
-            .with_context(|| format!("spawn {}", self.bin.display()))
+        })
     }
 
     fn checked(&self, args: &[String]) -> Result<String> {
@@ -279,6 +284,12 @@ impl Backend for AppleBackend {
             container_id.into(),
         ]);
         Ok(())
+    }
+
+    fn exec(&self, container_id: &str, request: &super::ExecRequest) -> Result<super::ExecOutput> {
+        let mut cmd = self.base_command()?;
+        cmd.args(["exec", "-i", container_id]);
+        super::run_exec(cmd, request)
     }
 }
 

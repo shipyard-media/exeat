@@ -133,6 +133,7 @@ struct FakeBackend {
     stopped: std::sync::Mutex<bool>,
     wake: std::sync::Condvar,
     specs: std::sync::Mutex<Vec<exeat_daemon::backend::SandboxSpec>>,
+    execs: std::sync::Mutex<Vec<(String, exeat_daemon::backend::ExecRequest)>>,
 }
 
 impl FakeBackend {
@@ -141,6 +142,7 @@ impl FakeBackend {
             stopped: std::sync::Mutex::new(false),
             wake: std::sync::Condvar::new(),
             specs: std::sync::Mutex::new(Vec::new()),
+            execs: std::sync::Mutex::new(Vec::new()),
         })
     }
 }
@@ -188,6 +190,26 @@ impl exeat_daemon::backend::Backend for FakeBackend {
         *self.stopped.lock().unwrap() = true;
         self.wake.notify_all();
         Ok(())
+    }
+    fn exec(
+        &self,
+        container: &str,
+        request: &exeat_daemon::backend::ExecRequest,
+    ) -> anyhow::Result<exeat_daemon::backend::ExecOutput> {
+        self.execs
+            .lock()
+            .unwrap()
+            .push((container.to_string(), request.clone()));
+        Ok(exeat_daemon::backend::ExecOutput {
+            code: Some(0),
+            stdout: format!(
+                "ran {} with {} bytes of input",
+                request.argv.join(" "),
+                request.stdin.len()
+            )
+            .into_bytes(),
+            ..Default::default()
+        })
     }
 }
 
@@ -1383,4 +1405,143 @@ fn grok_runs_with_its_key_placeholder_and_a_task() {
     assert_eq!(grok["auth"], "api-key");
     assert!(!setup.to_string().contains("xai-fake-real"));
     let _ = std::fs::remove_dir_all(&project);
+}
+
+const TOOLS_POLICY: &str = r#"
+version: 1
+default: deny
+agents:
+  claude:
+    image: exeat-claude:local
+    command: ["claude"]
+    secrets: ["anthropic"]
+  tools:
+    image: exeat-tools:local
+    command: ["sleep", "infinity"]
+    prompt_args: []
+    exec: true
+secrets:
+  - id: anthropic
+    env: ANTHROPIC_API_KEY
+    header: x-api-key
+    hosts: ["api.anthropic.com"]
+"#;
+
+fn start_session(api: std::net::SocketAddr, agent: &str, project: &std::path::Path) -> String {
+    let reply = post(
+        api,
+        "/v1/sessions",
+        &serde_json::json!({"agent": agent, "project": project}).to_string(),
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    json_body(&reply)["id"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn the_host_runs_a_command_in_a_tools_sandbox() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("exec");
+    let id = start_session(harness.api, "tools", &project);
+    {
+        let specs = backend.specs.lock().unwrap();
+        assert_eq!(specs[0].image, "exeat-tools:local");
+        assert!(
+            !format!("{:?}", specs[0].env).contains("ANTHROPIC_API_KEY"),
+            "the tools sandbox gets no credential"
+        );
+    }
+    let reply = post(
+        harness.api,
+        &format!("/v1/sessions/{id}/exec"),
+        r#"{"argv":["cat","--","/work/a.txt"],"stdin":"abc","timeout_secs":5}"#,
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let out = json_body(&reply);
+    assert_eq!(out["exit_code"], 0);
+    assert_eq!(
+        out["stdout"],
+        "ran cat -- /work/a.txt with 3 bytes of input"
+    );
+    assert_eq!(out["timed_out"], false);
+    let execs = backend.execs.lock().unwrap();
+    assert_eq!(execs.len(), 1);
+    assert_eq!(execs[0].1.timeout, Duration::from_secs(5));
+    drop(execs);
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    assert!(
+        audit
+            .lines()
+            .any(|l| l.contains("\"exec cat -- /work/a.txt (exit 0)\"") && l.contains(&id)),
+        "{audit}"
+    );
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn exec_is_refused_for_an_agent_sandbox_a_secret_or_a_bad_request() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("exec-refused");
+    let claude = start_session(harness.api, "claude", &project);
+    let reply = post(
+        harness.api,
+        &format!("/v1/sessions/{claude}/exec"),
+        r#"{"argv":["ls"]}"#,
+    );
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+    assert!(body(&reply).contains("exec: true"), "{reply}");
+
+    let missing = post(
+        harness.api,
+        "/v1/sessions/sbx_nope/exec",
+        r#"{"argv":["ls"]}"#,
+    );
+    assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+
+    let tools = start_session(harness.api, "tools", &project);
+    let path = format!("/v1/sessions/{tools}/exec");
+    let secret = post(
+        harness.api,
+        &path,
+        r#"{"argv":["echo","sk-ant-placeholder-for-tests"]}"#,
+    );
+    assert!(secret.starts_with("HTTP/1.1 400"), "{secret}");
+    assert!(!body(&secret).contains("sk-ant-placeholder-for-tests"));
+    for bad in [
+        r#"{"argv":[]}"#,
+        r#"{"argv":["ls"],"timeout_secs":0}"#,
+        r#"{"argv":["ls"],"timeout_secs":601}"#,
+        r#"{"argv":["ls"],"shell":true}"#,
+    ] {
+        let reply = post(harness.api, &path, bad);
+        assert!(reply.starts_with("HTTP/1.1 400"), "{bad}: {reply}");
+    }
+    assert!(backend.execs.lock().unwrap().is_empty());
+
+    // The sandbox's own control port has no exec.
+    let from_inside = post(harness.sandbox, &path, r#"{"argv":["ls"]}"#);
+    assert!(from_inside.starts_with("HTTP/1.1 404"), "{from_inside}");
+    assert!(backend.execs.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn the_tools_profile_is_not_offered_as_an_agent() {
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, FakeBackend::new())
+            .expect("harness");
+    let setup = json_body(&get(harness.api, "/v1/setup"));
+    let names: Vec<&str> = setup["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"claude"));
+    assert!(!names.contains(&"tools"), "{names:?}");
 }
