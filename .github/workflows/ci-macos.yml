@@ -51,19 +51,7 @@ jobs:
         run: sh scripts/check-packaged-assets.sh
       - name: crate index lookup
         run: sh scripts/crate-published-e2e.sh
-
-  pf-syntax:
-    name: pf rules parse on macOS
-    # Runs on a push to main, or on a pull request that carries the ready-to-merge label.
-    # A skipped job reports success, so a pull request without the label is not blocked.
-    if: >-
-      github.event_name == 'push' ||
-      contains(github.event.pull_request.labels.*.name, 'ready-to-merge')
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: build
+      - name: build exeat-cli (debug) for pf
         run: cargo build -p exeat-cli
       - name: parse the generated anchor and pf.conf
         run: |
@@ -82,18 +70,6 @@ jobs:
           ./target/debug/exeat setup-firewall --print-conf > "$out/pf.conf"
           cat "$out/pf.conf"
           sudo pfctl -nvf "$out/pf.conf"
-
-  swift-macos:
-    name: swift macos
-    # Runs on a push to main, or on a pull request that carries the ready-to-merge label.
-    # A skipped job reports success, so a pull request without the label is not blocked.
-    if: >-
-      github.event_name == 'push' ||
-      contains(github.event.pull_request.labels.*.name, 'ready-to-merge')
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
       - name: static library for the host arch
         run: |
           cargo build --release -p exeat-ffi
