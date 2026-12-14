@@ -1,0 +1,104 @@
+# macOS jobs, split out of ci.yml so they do not run on every push to a pull request.
+# GitHub's hosted macOS pool is small and jobs wait for a runner and get cancelled.
+#   - push to main: always runs.
+#   - pull request: runs only while it carries the ready-to-merge label. The reviewer adds the label
+#     right before merging; the labeled event runs it, and later pushes re-run it while the label stays.
+# The workflow still triggers on every pull request event, so the job-level if (not an on: filter)
+# decides, and the job reports Skipped (counts as passing) when the label is absent.
+name: CI (macOS)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, reopened, synchronize, labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-macos-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust:
+    name: rust macos-15
+    # Runs on a push to main, or on a pull request that carries the ready-to-merge label.
+    # A skipped job reports success, so a pull request without the label is not blocked.
+    if: >-
+      github.event_name == 'push' ||
+      contains(github.event.pull_request.labels.*.name, 'ready-to-merge')
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: test
+        run: cargo test --workspace
+      - name: test harness
+        run: |
+          cargo clippy --workspace --all-targets --features test-harness -- -D warnings
+          cargo test --workspace --features test-harness
+          cargo build -p exeat-daemon --example planloop_e2e --features test-harness
+      - name: install script parses
+        run: sh -n install.sh && cmp install.sh site/install.sh
+      - name: packaged assets match the originals
+        run: sh scripts/check-packaged-assets.sh
+      - name: crate index lookup
+        run: sh scripts/crate-published-e2e.sh
+
+  pf-syntax:
+    name: pf rules parse on macOS
+    # Runs on a push to main, or on a pull request that carries the ready-to-merge label.
+    # A skipped job reports success, so a pull request without the label is not blocked.
+    if: >-
+      github.event_name == 'push' ||
+      contains(github.event.pull_request.labels.*.name, 'ready-to-merge')
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build
+        run: cargo build -p exeat-cli
+      - name: parse the generated anchor and pf.conf
+        run: |
+          set -eu
+          out="$RUNNER_TEMP/pf"
+          mkdir -p "$out"
+          ./target/debug/exeat setup-firewall --print --iface bridge100 > "$out/anchor"
+          cat "$out/anchor"
+          grep -qxF 'block drop in log quick on bridge100 inet6 all' "$out/anchor"
+          grep -qxF 'block drop out log quick on bridge100 inet6 all' "$out/anchor"
+          sudo pfctl -nvf "$out/anchor"
+          # Load the anchor path the merged pf.conf refers to, then parse
+          # the whole file. Nothing is loaded into the kernel with -n.
+          sudo mkdir -p /etc/pf.anchors
+          sudo cp "$out/anchor" /etc/pf.anchors/exeat
+          ./target/debug/exeat setup-firewall --print-conf > "$out/pf.conf"
+          cat "$out/pf.conf"
+          sudo pfctl -nvf "$out/pf.conf"
+
+  swift-macos:
+    name: swift macos
+    # Runs on a push to main, or on a pull request that carries the ready-to-merge label.
+    # A skipped job reports success, so a pull request without the label is not blocked.
+    if: >-
+      github.event_name == 'push' ||
+      contains(github.event.pull_request.labels.*.name, 'ready-to-merge')
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: static library for the host arch
+        run: |
+          cargo build --release -p exeat-ffi
+          mkdir -p dist
+          cp target/release/libexeat_ffi.a dist/libexeat_ffi.a
+      - name: build and test
+        working-directory: apps/mac
+        run: swift test
