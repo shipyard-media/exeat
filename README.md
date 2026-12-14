@@ -169,6 +169,29 @@ swift run ExeatApp
 
 `scripts/build-xcframework.sh` writes `dist/libexeat_ffi.a`. It exits 2 on Linux. `Package.swift` targets macOS 14. The app talks to the daemon on `~/.exeat/exeat.sock`. `docs/MAC_APP.md` is the window and the build. `scripts/app-screenshots.sh` renders the window on a Mac. Those PNGs are not checked into this repository.
 
+## Tools for another agent loop
+
+`exeat mcp` is an MCP server on stdin and stdout. It gives any MCP client (planloop, Claude Code, your own loop) the tools coding agents usually have, and runs every call in one exeat sandbox:
+
+| Tool | What it does |
+| --- | --- |
+| `read` | Read a text file, in pieces when it is long |
+| `write` | Create or replace a file |
+| `edit` | Replace exact text in a file |
+| `glob` | Find files by name pattern |
+| `grep` | Search file contents |
+| `exec` | Run a shell command |
+| `web_fetch` | Fetch a URL as text |
+
+```sh
+docker build -f images/Dockerfile.tools -t exeat-tools:local .
+exeat mcp --project ~/code/app
+```
+
+The sandbox starts on the first call and stops when the client disconnects. It uses the `tools` profile from the daemon's policy (`--profile` picks another one with `exec: true`). The project folder is `/work`, and paths outside it are refused. The policy, the proxy, approvals such as `git push`, and the audit log apply to these calls as they do to a sandboxed agent: `exec` and `web_fetch` reach only the hosts the policy allows, and each command is an `exec` line in `audit.jsonl`. The tools sandbox gets no credential placeholder. `read`, `glob`, `grep` and `web_fetch` say they only read (`readOnlyHint`). `write` and `edit` say they change things. `exec` says neither, because a command can do either.
+
+The shipped policies have the `tools` profile. A policy that `exeat init` copied earlier does not, so add it from `policies/default.yaml`.
+
 ## Part of a stack
 
 - [Musterbook](https://github.com/shipyard-media/musterbook)

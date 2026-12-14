@@ -268,6 +268,24 @@ With no query, the whole file is returned. A file larger than 4 MiB (4194304 byt
 
 Force-removes the container. The session turns `exited` within about two seconds, once its log is complete, and the audit log gets an `exit` line that reads "claude stopped by you". `exit_code` is what the engine reports; when it reports none (Apple container 1.7.1 deletes the container without a status), it is `137`, as `docker rm -f` gives. `404` for an unknown id, `409` when it is not running or a stop is already under way ("already stopping").
 
+## `POST /v1/sessions/{id}/exec`
+
+Runs one command in a running sandbox whose agent profile sets `exec: true` (the `tools` profile `exeat mcp` uses). Host surfaces only: the sandbox control port answers 404.
+
+```json
+{ "argv": ["cat", "--", "/work/README.md"], "stdin": "", "timeout_secs": 60 }
+```
+
+The command runs as the sandbox user, in `/work`, under `timeout` inside the sandbox. `timeout_secs` is 1 to 600 (default 60). `stdin` is at most 8 MiB. An argv or stdin that holds a real secret from `secrets.env` is refused with `400`, and the error does not repeat it. Unknown fields are `400`.
+
+```json
+{ "exit_code": 0, "stdout": "...", "stderr": "", "timed_out": false, "truncated": false }
+```
+
+stdout and stderr are each cut at 4 MiB (`truncated`), read as UTF-8 with bad bytes replaced, and redacted of real secrets. `timed_out` is true when the time ran out; `exit_code` is then `124` or `137`, or null when the engine itself had to be stopped. Each call writes one audit line on the `exec` channel with the command (redacted, at most 200 characters) and how it ended. `403` when the session's profile lacks `exec: true`, `404` for an unknown session, `409` when it is not running.
+
+A profile with `exec: true` gets no credential placeholder, and `GET /v1/setup` does not list it as an agent.
+
 ## `GET /v1/stats?since=today`
 
 Counts read from the audit log (and its rotated `.1` file) at or after `since`: `today` (local midnight, the default) or an RFC3339 time. Approval states come from the live list.

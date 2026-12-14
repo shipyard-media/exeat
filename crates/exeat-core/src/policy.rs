@@ -141,6 +141,12 @@ pub struct AgentProfile {
     /// over its OAuth token) cannot see them.
     #[serde(default)]
     pub auth: Vec<String>,
+    /// The host may run single commands in this agent's sandboxes through
+    /// `POST /v1/sessions/{id}/exec`. Set it on a profile that only keeps
+    /// the sandbox open (`exeat mcp` uses the `tools` profile), not on one
+    /// that runs its own agent.
+    #[serde(default)]
+    pub exec: bool,
 }
 
 impl AgentProfile {

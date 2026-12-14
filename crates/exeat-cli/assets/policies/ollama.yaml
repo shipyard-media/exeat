@@ -3,6 +3,16 @@
 version: 1
 default: deny
 agents:
+  # Holds a sandbox open for `exeat mcp`, which runs one command at a time
+  # in it for another agent loop (read, write, edit, glob, grep, exec,
+  # web_fetch). It gets no credential. Not an agent to start by hand. Build:
+  #   docker build -f images/Dockerfile.tools -t exeat-tools:local .
+  tools:
+    image: exeat-tools:local
+    command: ["sleep", "infinity"]
+    prompt_args: []
+    exec: true
+    description: Sandbox for the exeat mcp tools
   # Codex CLI in --oss mode talks to Ollama. `exeat run --model llama3.1 ollama`
   # appends `--model llama3.1` and sets OLLAMA_MODEL, OLLAMA_HOST, and
   # CODEX_OSS_BASE_URL to the proxied http://127.0.0.1:11434.
