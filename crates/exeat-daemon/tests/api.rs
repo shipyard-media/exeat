@@ -1481,6 +1481,86 @@ fn the_host_runs_a_command_in_a_tools_sandbox() {
 }
 
 #[test]
+fn an_idle_tools_sandbox_is_stopped() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let dyn_backend: std::sync::Arc<dyn exeat_daemon::backend::Backend> = backend.clone();
+    let project = temp_project("idle");
+    let id = start_session(harness.api, "tools", &project);
+    let reap = |after: Duration| {
+        exeat_daemon::api::reap_idle(&harness.ctx, &dyn_backend, Instant::now() + after)
+    };
+    assert!(reap(Duration::ZERO).is_empty(), "first seen now");
+    let reply = post(
+        harness.api,
+        &format!("/v1/sessions/{id}/exec"),
+        r#"{"argv":["true"]}"#,
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(
+        reap(Duration::from_secs(29 * 60)).is_empty(),
+        "a command was run within the last 30 minutes"
+    );
+    assert_eq!(reap(Duration::from_secs(31 * 60)), vec![id.clone()]);
+    assert!(
+        *backend.stopped.lock().unwrap(),
+        "the container was removed"
+    );
+    assert!(
+        reap(Duration::from_secs(62 * 60)).is_empty(),
+        "stopped once"
+    );
+    let after = post(
+        harness.api,
+        &format!("/v1/sessions/{id}/exec"),
+        r#"{"argv":["true"]}"#,
+    );
+    assert!(after.starts_with("HTTP/1.1 409"), "{after}");
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    assert!(
+        audit
+            .lines()
+            .any(|l| l.contains("stopped after 1800s with no command") && l.contains(&id)),
+        "{audit}"
+    );
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn idle_stop_can_be_turned_off_and_skips_agent_sandboxes() {
+    for (agent, policy) in [
+        (
+            "tools",
+            TOOLS_POLICY.replace(
+                "    exec: true\n",
+                "    exec: true\n    idle_stop_secs: 0\n",
+            ),
+        ),
+        ("claude", TOOLS_POLICY.to_string()),
+    ] {
+        let backend = FakeBackend::new();
+        let harness =
+            exeat_daemon::harness::start_with_backend(&policy, RUN_SECRETS, backend.clone())
+                .expect("harness");
+        let dyn_backend: std::sync::Arc<dyn exeat_daemon::backend::Backend> = backend.clone();
+        let project = temp_project("idle-off");
+        start_session(harness.api, agent, &project);
+        for after in [0, 24 * 3600] {
+            let stopped = exeat_daemon::api::reap_idle(
+                &harness.ctx,
+                &dyn_backend,
+                Instant::now() + Duration::from_secs(after),
+            );
+            assert!(stopped.is_empty(), "{agent}: {stopped:?}");
+        }
+        assert!(!*backend.stopped.lock().unwrap(), "{agent}");
+        let _ = std::fs::remove_dir_all(&project);
+    }
+}
+
+#[test]
 fn exec_is_refused_for_an_agent_sandbox_a_secret_or_a_bad_request() {
     let backend = FakeBackend::new();
     let harness =

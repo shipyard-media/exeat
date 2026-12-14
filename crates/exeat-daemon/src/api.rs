@@ -800,29 +800,52 @@ fn stop_session(
     };
     let container = {
         let mut sandboxes = ctx.sandboxes.lock().expect("sandboxes");
-        let Some(record) = sandboxes.get_mut(id) else {
-            return json_response(404, &json!({"error":"no such session"}).to_string());
-        };
-        if record.status != "running" {
-            return json_response(
-                409,
-                &json!({"error": format!("session {id} is {}", record.status)}).to_string(),
-            );
+        match claim_stop(&mut sandboxes, id) {
+            Ok(container) => container,
+            Err((status, error)) => {
+                return json_response(status, &json!({ "error": error }).to_string())
+            }
         }
-        if record.stop_requested {
-            return json_response(
-                409,
-                &json!({"error": format!("session {id} is already stopping")}).to_string(),
-            );
-        }
-        record.stop_requested = true;
-        record.container_id.clone()
     };
-    if let Err(err) = backend.remove(&container) {
+    match finish_stop(ctx, id, &container, backend) {
+        Ok(record) => json_response(
+            200,
+            &serde_json::to_string(&record).unwrap_or_else(|_| "{}".into()),
+        ),
+        Err(error) => json_response(500, &json!({ "error": error }).to_string()),
+    }
+}
+
+/// Marks a running sandbox as stopping and returns its container id.
+fn claim_stop(
+    sandboxes: &mut std::collections::BTreeMap<String, SandboxRecord>,
+    id: &str,
+) -> Result<String, (u16, String)> {
+    let Some(record) = sandboxes.get_mut(id) else {
+        return Err((404, "no such session".into()));
+    };
+    if record.status != "running" {
+        return Err((409, format!("session {id} is {}", record.status)));
+    }
+    if record.stop_requested {
+        return Err((409, format!("session {id} is already stopping")));
+    }
+    record.stop_requested = true;
+    Ok(record.container_id.clone())
+}
+
+/// Removes the container of a sandbox that [`claim_stop`] marked.
+fn finish_stop(
+    ctx: &Shared,
+    id: &str,
+    container: &str,
+    backend: &Arc<dyn Backend>,
+) -> Result<Option<SandboxRecord>, String> {
+    if let Err(err) = backend.remove(container) {
         if let Some(record) = ctx.sandboxes.lock().expect("sandboxes").get_mut(id) {
             record.stop_requested = false;
         }
-        return json_response(500, &json!({"error": format!("{err:#}")}).to_string());
+        return Err(format!("{err:#}"));
     }
     // The container is gone. Tell `finish_session` now: Apple container's
     // inspect cannot tell a deleted container from a slow one, and its wait
@@ -830,11 +853,124 @@ fn stop_session(
     if let Some(signal) = ctx.stop_signals.lock().expect("stop signals").get(id) {
         let _ = signal.send(WaitEvent::Stopped);
     }
-    let record = ctx.sandboxes.lock().expect("sandboxes").get(id).cloned();
-    json_response(
-        200,
-        &serde_json::to_string(&record).unwrap_or_else(|_| "{}".into()),
-    )
+    Ok(ctx.sandboxes.lock().expect("sandboxes").get(id).cloned())
+}
+
+/// How often the idle reaper looks.
+const REAP_EVERY: Duration = Duration::from_secs(15);
+
+/// Stops `exec: true` sandboxes that have gone their profile's
+/// `idle_stop_secs` with no command, until `shutdown`. `exeat mcp` stops
+/// its sandbox when its client hangs up; this catches a client that was
+/// killed before it could.
+pub fn idle_reaper_loop(ctx: Arc<Shared>, backend: Arc<dyn Backend>, shutdown: Arc<AtomicBool>) {
+    let mut next = Instant::now() + REAP_EVERY;
+    while !shutdown.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(250));
+        if Instant::now() >= next {
+            reap_idle(&ctx, &backend, Instant::now());
+            next = Instant::now() + REAP_EVERY;
+        }
+    }
+}
+
+/// One pass of the idle reaper at `now`. Returns the ids it stopped.
+pub fn reap_idle(ctx: &Shared, backend: &Arc<dyn Backend>, now: Instant) -> Vec<String> {
+    let mut claimed = Vec::new();
+    {
+        // Lock order: activity, then sandboxes. `exec_session` takes them
+        // one at a time and counts its command as running before it checks
+        // the record, so a command is either seen here or refused there.
+        let mut activity = ctx.exec_activity.lock().expect("exec activity");
+        let mut sandboxes = ctx.sandboxes.lock().expect("sandboxes");
+        activity.retain(|id, entry| {
+            entry.running > 0
+                || sandboxes
+                    .get(id)
+                    .is_some_and(|record| record.status == "running")
+        });
+        let candidates: Vec<(String, Duration)> = sandboxes
+            .values()
+            .filter(|record| record.status == "running" && !record.stop_requested)
+            .filter_map(|record| {
+                let profile = ctx.policy.agent(record.agent.as_deref()?)?;
+                Some((record.id.clone(), profile.idle_stop()?))
+            })
+            .collect();
+        for (id, limit) in candidates {
+            let entry = activity
+                .entry(id.clone())
+                .or_insert(crate::state::ExecActivity {
+                    last: now,
+                    running: 0,
+                });
+            if entry.running > 0 || now.saturating_duration_since(entry.last) < limit {
+                continue;
+            }
+            if let Ok(container) = claim_stop(&mut sandboxes, &id) {
+                claimed.push((id, container, limit));
+            }
+        }
+    }
+    let mut stopped = Vec::new();
+    for (id, container, limit) in claimed {
+        let result = finish_stop(ctx, &id, &container, backend);
+        let mut event = exeat_core::AuditEvent::new(
+            &ctx.session.id,
+            if result.is_ok() { "allow" } else { "error" },
+            match &result {
+                Ok(_) => format!("stopped after {}s with no command", limit.as_secs()),
+                Err(err) => format!("idle stop failed: {err}"),
+            },
+            "exec",
+        );
+        event.sandbox = Some(id.clone());
+        ctx.publish_audit(&event);
+        if result.is_ok() {
+            stopped.push(id);
+        }
+    }
+    stopped
+}
+
+/// Counts one command as running in a sandbox until dropped.
+struct ExecGuard<'a> {
+    ctx: &'a Shared,
+    id: String,
+}
+
+impl<'a> ExecGuard<'a> {
+    fn new(ctx: &'a Shared, id: &str) -> Self {
+        let now = Instant::now();
+        ctx.exec_activity
+            .lock()
+            .expect("exec activity")
+            .entry(id.to_string())
+            .or_insert(crate::state::ExecActivity {
+                last: now,
+                running: 0,
+            })
+            .running += 1;
+        ExecGuard {
+            ctx,
+            id: id.to_string(),
+        }
+    }
+}
+
+impl Drop for ExecGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(entry) = self
+            .ctx
+            .exec_activity
+            .lock()
+            .expect("exec activity")
+            .get_mut(&self.id)
+        {
+            entry.running = entry.running.saturating_sub(1);
+            entry.last = Instant::now();
+        }
+    }
 }
 
 /// The longest a single exec may run.
@@ -901,6 +1037,9 @@ fn exec_session(
     if secs == 0 || secs > MAX_EXEC_SECS {
         return error(400, format!("timeout_secs must be 1 to {MAX_EXEC_SECS}"));
     }
+    // Counted before the record check, so the idle reaper cannot stop the
+    // sandbox between the check and the command.
+    let _running = ExecGuard::new(ctx, id);
     let record = {
         let sandboxes = ctx.sandboxes.lock().expect("sandboxes");
         let Some(record) = sandboxes.get(id) else {

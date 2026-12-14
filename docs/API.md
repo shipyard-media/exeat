@@ -284,7 +284,7 @@ The command runs as the sandbox user, in `/work`, under `timeout` inside the san
 
 stdout and stderr are each cut at 4 MiB (`truncated`), read as UTF-8 with bad bytes replaced, and redacted of real secrets. `timed_out` is true when the time ran out; `exit_code` is then `124` or `137`, or null when the engine itself had to be stopped. Each call writes one audit line on the `exec` channel with the command (redacted, at most 200 characters) and how it ended. `403` when the session's profile lacks `exec: true`, `404` for an unknown session, `409` when it is not running.
 
-A profile with `exec: true` gets no credential placeholder, and `GET /v1/setup` does not list it as an agent.
+A profile with `exec: true` gets no credential placeholder, and `GET /v1/setup` does not list it as an agent. The daemon stops a sandbox of such a profile once it has gone `idle_stop_secs` (default 1800, `0` for never) with no command running, and writes an `exec` audit line saying so; a command that arrives after that gets `409`.
 
 ## `GET /v1/stats?since=today`
 

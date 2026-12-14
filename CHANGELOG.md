@@ -6,6 +6,7 @@
 
 - `exeat mcp [--project DIR] [--profile tools]` is an MCP server on stdio with `read`, `write`, `edit`, `glob`, `grep`, `exec` and `web_fetch`. Every call is one command in one sandbox of the `tools` profile, started on the first call and stopped when the client disconnects, so the policy, proxy, approvals and audit log apply. Paths stay inside `/work`. The read tools declare `readOnlyHint: true`, `write` and `edit` declare `false`, and `exec` declares neither.
 - `POST /v1/sessions/{id}/exec` runs one command in a running sandbox whose profile sets `exec: true`. Host surfaces only, with a timeout inside the sandbox, capped output, secret checks on the way in, redaction on the way out, and an audit line per call.
+- The daemon stops an `exec: true` sandbox that has run no command for `idle_stop_secs` (default 1800, `0` for never), so one whose `exeat mcp` was killed does not run on.
 - The shipped policies have a `tools` profile (`exeat-tools:local`, built from `images/Dockerfile.tools`). A profile with `exec: true` gets no credential placeholder and is not listed as an agent in `/v1/setup`.
 
 ## 0.1.0 — 2026-12-12

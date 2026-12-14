@@ -140,6 +140,16 @@ impl Events {
     }
 }
 
+/// What the idle reaper knows about one `exec: true` sandbox.
+#[derive(Debug, Clone, Copy)]
+pub struct ExecActivity {
+    /// When the last command ended, or when the reaper first saw the
+    /// sandbox.
+    pub last: std::time::Instant,
+    /// Commands running now.
+    pub running: u32,
+}
+
 pub struct Shared {
     pub policy: Policy,
     pub session: Session,
@@ -178,6 +188,9 @@ pub struct Shared {
     /// it removes the container, so `finish_session` does not wait for a
     /// backend that cannot tell a deletion from a slow inspect.
     pub stop_signals: Mutex<BTreeMap<String, Sender<WaitEvent>>>,
+    /// Commands in flight and the time of the last one, for each running
+    /// `exec: true` sandbox. The idle reaper reads it.
+    pub exec_activity: Mutex<BTreeMap<String, ExecActivity>>,
     /// The git guard of each running sandbox with a project folder.
     /// `finish_session` takes it out for one last check before the record
     /// is marked exited.

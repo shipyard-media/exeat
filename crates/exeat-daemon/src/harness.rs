@@ -156,6 +156,11 @@ fn start_full(
         let shutdown = Arc::clone(&shutdown);
         std::thread::spawn(move || proxy_loop(proxy_listener, ctx, shutdown));
     }
+    if let Some(backend) = backend.clone() {
+        let ctx = Arc::clone(&ctx);
+        let shutdown = Arc::clone(&shutdown);
+        std::thread::spawn(move || crate::api::idle_reaper_loop(ctx, backend, shutdown));
+    }
     {
         let ctx = Arc::clone(&ctx);
         let shutdown = Arc::clone(&shutdown);
@@ -263,6 +268,7 @@ pub fn assemble(
         warnings: Mutex::new(Vec::new()),
         dedup: crate::auditlog::Dedup::new(Duration::from_secs(30)),
         stop_signals: Mutex::new(BTreeMap::new()),
+        exec_activity: Mutex::new(BTreeMap::new()),
         git_guards: Mutex::new(BTreeMap::new()),
         local_server: Mutex::new(local_server),
         mlx: {
