@@ -6,6 +6,7 @@
 
 - `exeat login grok --subscription` signs Grok Build in with a Grok subscription, in exeat's own Grok home (`~/.exeat/grok`). `--device-auth` works with no browser. `exeat logout grok` removes it. The daemon refreshes the session on the host; the sandbox gets a placeholder through Grok's auth-provider hook, and the proxy adds the real token only on `cli-chat-proxy.grok.com`. A new credential kind, `grok-subscription`. When an xAI key is also stored, the subscription wins; `--auth xai` picks the key.
 - Google's Antigravity CLI (`agy`) runs in the sandbox with a Gemini API key: `policies/agy.yaml`, `images/Dockerfile.agy` (`exeat-agy:local`), and `exeat login agy`. The key is injected only on `generativelanguage.googleapis.com`. `exeat init` writes the new policy. Google account sign-in, ADC, and SSO are not offered (see `SECURITY.md`).
+- Frontier egress can call Google Gemini: `/v1/egress/gemini/v1/chat/completions` and `v1/models`, sent to Gemini's OpenAI-compatible API with `GEMINI_API_KEY`. A client such as planloopd uses the placeholder `Bearer exeat-egress-gemini-placeholder` and never holds the key.
 - An existing `~/.exeat/policies/grok.yaml` is not rewritten. Remove it and run `exeat init` to get the subscription option.
 
 ### Tools for another agent loop

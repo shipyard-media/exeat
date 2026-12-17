@@ -26,6 +26,7 @@ const SECRETS_TEMPLATE: &str = "\
 # ANTHROPIC_API_KEY=
 # OPENAI_API_KEY=
 # XAI_API_KEY=
+# Gemini, for agy in the sandbox and for Gemini through egress.
 # GEMINI_API_KEY=
 # Groq (api.groq.com) and OpenRouter (openrouter.ai) for frontier egress.
 # Not written by `exeat login`.

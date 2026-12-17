@@ -20,11 +20,11 @@ Responses are JSON unless noted. A non-2xx body is `{"error":"..."}`, except egr
 }
 ```
 
-`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`. `egress.providers` lists the frontier providers that have a credential egress can send (`anthropic`, `groq`, `openai`, `openrouter`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
+`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`. `egress.providers` lists the frontier providers that have a credential egress can send (`anthropic`, `gemini`, `groq`, `openai`, `openrouter`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
 
 ## Frontier egress (`/v1/egress`)
 
-A trusted local client such as planloopd calls Anthropic, Groq, OpenAI, OpenRouter, or xAI through the daemon without holding the real keys. These routes exist only on the daemon Unix socket `~/.exeat/exeat.sock`. The sandbox control port and every TCP listener, including `127.0.0.1`, answer `404` for `/v1/egress/*`. `api.groq.com` and `openrouter.ai` are not on any sandbox host list; only this egress path dials them.
+A trusted local client such as planloopd calls Anthropic, Google Gemini, Groq, OpenAI, OpenRouter, or xAI through the daemon without holding the real keys. These routes exist only on the daemon Unix socket `~/.exeat/exeat.sock`. The sandbox control port and every TCP listener, including `127.0.0.1`, answer `404` for `/v1/egress/*`. `api.groq.com` and `openrouter.ai` are not on any sandbox host list; only this egress path dials them.
 
 `x-exeat-client` names the caller (`planloopd`). `skipperd` is a deprecated alias for that same policy. A missing header is client `unknown`. The tag is advisory: the socket is mode `0600`, so only the same user can connect.
 
@@ -38,12 +38,13 @@ TODO: an optional per-client token file `~/.exeat/clients/<name>.token` would re
 | provider | upstream origin | allowed paths |
 | --- | --- | --- |
 | `anthropic` | `https://api.anthropic.com` | `v1/messages`, `v1/messages/count_tokens`, `v1/models` |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | `v1/chat/completions`, `v1/models` |
 | `groq` | `https://api.groq.com/openai/v1` | `v1/chat/completions`, `v1/models` |
 | `openrouter` | `https://openrouter.ai/api/v1` | `v1/chat/completions`, `v1/models` |
 | `openai` | `https://api.openai.com` | `v1/chat/completions`, `v1/responses`, `v1/models` |
 | `xai` | `https://api.x.ai` | `v1/chat/completions`, `v1/responses`, `v1/messages`, `v1/models` |
 
-Groq and OpenRouter use the same chat-completions request, response, and usage fields as OpenAI. For Groq the client path is `/v1/egress/groq/v1/chat/completions`. The daemon sends that as `POST /openai/v1/chat/completions` with `Host: api.groq.com`, which is `https://api.groq.com/openai/v1/chat/completions`. A client's OpenAI-compatible base URL on this socket is `http://exeat/v1/egress/groq/v1`. For OpenRouter the client path is `/v1/egress/openrouter/v1/chat/completions`. The daemon sends that as `POST /api/v1/chat/completions` with `Host: openrouter.ai`, which is `https://openrouter.ai/api/v1/chat/completions`. A client's OpenAI-compatible base URL on this socket is `http://exeat/v1/egress/openrouter/v1`.
+Groq and OpenRouter use the same chat-completions request, response, and usage fields as OpenAI. For Groq the client path is `/v1/egress/groq/v1/chat/completions`. The daemon sends that as `POST /openai/v1/chat/completions` with `Host: api.groq.com`, which is `https://api.groq.com/openai/v1/chat/completions`. A client's OpenAI-compatible base URL on this socket is `http://exeat/v1/egress/groq/v1`. For OpenRouter the client path is `/v1/egress/openrouter/v1/chat/completions`. The daemon sends that as `POST /api/v1/chat/completions` with `Host: openrouter.ai`, which is `https://openrouter.ai/api/v1/chat/completions`. A client's OpenAI-compatible base URL on this socket is `http://exeat/v1/egress/openrouter/v1`. Gemini's OpenAI-compatible API has no `v1` segment: the client path `/v1/egress/gemini/v1/chat/completions` is sent as `POST /v1beta/openai/chat/completions` with `Host: generativelanguage.googleapis.com`. A client's base URL on this socket is `http://exeat/v1/egress/gemini/v1`.
 
 `POST` is allowed on every path in that list. `GET` is allowed only for `v1/models`. The upstream host comes only from this table. The client's `Host` header is ignored. An absolute URL, a `..` segment, or percent-encoded traversal (`%2e`, `%2f`, `%5c`, `%00`) is `403 path_not_allowed`. Any other path is `403 path_not_allowed`.
 
@@ -56,12 +57,13 @@ A Claude subscription token is not sent. `exeat login claude` stores the value `
 | provider | header the client sends |
 | --- | --- |
 | `anthropic` | `x-api-key: exeat-egress-anthropic-placeholder` |
+| `gemini` | `Authorization: Bearer exeat-egress-gemini-placeholder` |
 | `groq` | `Authorization: Bearer exeat-egress-groq-placeholder` |
 | `openrouter` | `Authorization: Bearer exeat-egress-openrouter-placeholder` |
 | `openai` | `Authorization: Bearer exeat-egress-openai-placeholder` |
 | `xai` | `Authorization: Bearer exeat-egress-xai-placeholder` |
 
-The real Groq key is `GROQ_API_KEY` in `~/.exeat/secrets.env` (mode `0600`), one `KEY=value` line, the same file as `OPENAI_API_KEY`. The real OpenRouter key is `OPENROUTER_API_KEY` in that same file. The daemon policy also needs a secret that binds each variable to its host (`api.groq.com`, `openrouter.ai`). Without it the call is `403 no_upstream_key`. `exeat init` writes commented `GROQ_API_KEY=` and `OPENROUTER_API_KEY=` lines; it does not fill the values, and `exeat login grok` is the xAI key, not either of these.
+The real Groq key is `GROQ_API_KEY` in `~/.exeat/secrets.env` (mode `0600`), one `KEY=value` line, the same file as `OPENAI_API_KEY`. The real OpenRouter key is `OPENROUTER_API_KEY` in that same file, and the Gemini key is `GEMINI_API_KEY` (`exeat login agy` stores it). The daemon policy also needs a secret that binds each variable to its host (`api.groq.com`, `openrouter.ai`, `generativelanguage.googleapis.com`). Egress sends the key in the header that secret names. Google documents `Authorization: Bearer` for its OpenAI-compatible API, so bind the Gemini key that way for egress; `policies/agy.yaml` binds it as `x-goog-api-key` for agy in the sandbox. Without it the call is `403 no_upstream_key`. `exeat init` writes commented `GROQ_API_KEY=` and `OPENROUTER_API_KEY=` lines; it does not fill the values, and `exeat login grok` is the xAI key, not either of these.
 
 ```yaml
 secrets:
@@ -77,11 +79,18 @@ secrets:
     prefix: "Bearer "
     hosts: [openrouter.ai]
     optional: true
+  - id: gemini
+    env: GEMINI_API_KEY
+    header: authorization
+    prefix: "Bearer "
+    hosts: [generativelanguage.googleapis.com]
+    optional: true
 ```
 
 ```
 GROQ_API_KEY=gsk_...
 OPENROUTER_API_KEY=sk-or-...
+GEMINI_API_KEY=AIza...
 ```
 
 Anything else is `403 bad_credential`. `x-exeat-client` is stripped before the upstream request. These headers are forwarded: `anthropic-version`, `anthropic-beta`, `content-type`, `accept`, `openai-beta`.

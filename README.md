@@ -42,12 +42,13 @@ Frontier egress is a second door, only on the Unix socket `~/.exeat/exeat.sock`.
 | Provider | Placeholder the client sends | Upstream |
 | --- | --- | --- |
 | Anthropic | `x-api-key: exeat-egress-anthropic-placeholder` | `https://api.anthropic.com` |
+| Google Gemini | `Authorization: Bearer exeat-egress-gemini-placeholder` | `https://generativelanguage.googleapis.com/v1beta/openai` |
 | Groq | `Authorization: Bearer exeat-egress-groq-placeholder` | `https://api.groq.com/openai/v1` |
 | OpenAI | `Authorization: Bearer exeat-egress-openai-placeholder` | `https://api.openai.com` |
 | OpenRouter | `Authorization: Bearer exeat-egress-openrouter-placeholder` | `https://openrouter.ai/api/v1` |
 | xAI | `Authorization: Bearer exeat-egress-xai-placeholder` | `https://api.x.ai` |
 
-Groq and OpenRouter use the OpenAI chat-completions paths. The client calls `/v1/egress/groq/v1/chat/completions` or `/v1/egress/openrouter/v1/chat/completions`. The daemon sends `/openai/v1/...` to `api.groq.com`, or `/api/v1/...` to `openrouter.ai`. Those two hosts are egress-only. The shipped sandbox policies allow Anthropic, OpenAI, and xAI as hosted APIs, for Claude Code, Codex, and Grok Build.
+Groq and OpenRouter use the OpenAI chat-completions paths. The client calls `/v1/egress/groq/v1/chat/completions` or `/v1/egress/openrouter/v1/chat/completions`. The daemon sends `/openai/v1/...` to `api.groq.com`, or `/api/v1/...` to `openrouter.ai`. Gemini uses its OpenAI-compatible API: the client calls `/v1/egress/gemini/v1/chat/completions`, and the daemon sends `/v1beta/openai/chat/completions` to `generativelanguage.googleapis.com`. Groq and OpenRouter are egress-only hosts. The shipped sandbox policies allow Anthropic, OpenAI, and xAI as hosted APIs, for Claude Code, Codex, and Grok Build.
 
 Egress stays denied until the policy you pass to `exeat daemon` has a `clients` entry. Caps, allowed paths, and the audit line are in `docs/API.md`. `exeat egress status` prints today's totals. With none recorded it prints the UTC date and `no egress usage recorded`.
 
