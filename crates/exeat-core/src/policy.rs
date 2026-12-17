@@ -147,9 +147,32 @@ pub struct AgentProfile {
     /// that runs its own agent.
     #[serde(default)]
     pub exec: bool,
+    /// For an `exec: true` profile: stop the sandbox once no command has
+    /// run in it for this many seconds, so a sandbox whose client went
+    /// away without stopping it does not run on. Default 1800; 0 never
+    /// stops it.
+    #[serde(default)]
+    pub idle_stop_secs: Option<u64>,
 }
 
+/// How long an `exec: true` sandbox may sit with no command before the
+/// daemon stops it, unless its profile says otherwise.
+pub const DEFAULT_IDLE_STOP_SECS: u64 = 1800;
+
 impl AgentProfile {
+    /// How long this profile's sandboxes may go without a command before
+    /// the daemon stops them. None for agent profiles and for
+    /// `idle_stop_secs: 0`.
+    pub fn idle_stop(&self) -> Option<std::time::Duration> {
+        if !self.exec {
+            return None;
+        }
+        match self.idle_stop_secs.unwrap_or(DEFAULT_IDLE_STOP_SECS) {
+            0 => None,
+            secs => Some(std::time::Duration::from_secs(secs)),
+        }
+    }
+
     /// The profile's `prompt_args`, or the default for its program.
     pub fn effective_prompt_args(&self, name: &str) -> Vec<String> {
         if let Some(args) = &self.prompt_args {

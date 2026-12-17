@@ -47,6 +47,11 @@ pub struct SandboxRecord {
     /// True once someone asked the daemon to stop it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stop_requested: bool,
+    /// Set when the daemon stopped it on its own because it ran no command
+    /// for this many seconds (the profile's `idle_stop_secs`), so the exit
+    /// is not put down to a person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_stopped_after: Option<u64>,
     /// Things the human should know about this sandbox, such as a project
     /// whose `.git` is a worktree pointer or a `.git` the guard lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -140,6 +145,16 @@ impl Events {
     }
 }
 
+/// What the idle reaper knows about one `exec: true` sandbox.
+#[derive(Debug, Clone, Copy)]
+pub struct ExecActivity {
+    /// When the last command ended, or when the reaper first saw the
+    /// sandbox.
+    pub last: std::time::Instant,
+    /// Commands running now.
+    pub running: u32,
+}
+
 pub struct Shared {
     pub policy: Policy,
     pub session: Session,
@@ -178,6 +193,9 @@ pub struct Shared {
     /// it removes the container, so `finish_session` does not wait for a
     /// backend that cannot tell a deletion from a slow inspect.
     pub stop_signals: Mutex<BTreeMap<String, Sender<WaitEvent>>>,
+    /// Commands in flight and the time of the last one, for each running
+    /// `exec: true` sandbox. The idle reaper reads it.
+    pub exec_activity: Mutex<BTreeMap<String, ExecActivity>>,
     /// The git guard of each running sandbox with a project folder.
     /// `finish_session` takes it out for one last check before the record
     /// is marked exited.
