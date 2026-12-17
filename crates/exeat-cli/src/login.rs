@@ -22,18 +22,34 @@ pub const CLAUDE_TOKEN_PREFIX: &str = "sk-ant-oat";
 
 /// Why exeat does not offer a ChatGPT login for Codex in V1.
 pub const CODEX_DECISION: &str = "\
-Codex signs in to exeat with an API key only, for now.
+Codex signs in to exeat with an OpenAI API key, or with a Codex access token
+from a ChatGPT Business or Enterprise workspace (`exeat login codex
+--access-token`).
 
-A ChatGPT login for Codex is a set of short-lived tokens that Codex refreshes
-itself, with single-use refresh tokens: if exeat refreshed a copy, your own
-Codex on this Mac would be signed out. The token also reaches all of
-chatgpt.com's backend, not just model calls. Doing this safely needs a
-separate exeat-owned login, host-side refresh, and path-scoped injection;
-that is planned after V1.
+The ChatGPT browser login (`codex login`) is not offered: it is a set of
+short-lived tokens that Codex refreshes itself, with single-use refresh
+tokens, so the sandbox would need a refreshable login or exeat would need
+to rewrite Codex's own auth file. See SECURITY.md.
 
 Use an OpenAI API key (OPENAI_API_KEY, from platform.openai.com). Paste it
 below to keep it in ~/.exeat/secrets.env (mode 0600), then start the daemon
 with the Codex policy.";
+
+pub const CODEX_ACCESS_DECISION: &str = "\
+A Codex access token comes from your ChatGPT workspace's Access tokens page
+(Business and Enterprise workspaces, if the owner allows it). Pick the Codex
+scope and an expiry. It starts with `at-`, does not refresh, and runs Codex
+as you, so revoke it there when you stop using it.
+
+exeat keeps it as CODEX_ACCESS_TOKEN in ~/.exeat/secrets.env (mode 0600).
+The sandbox gets a placeholder; the proxy adds the real token only on
+chatgpt.com's Codex routes and on auth.openai.com's token check.";
+
+pub const CODEX_ACCESS_TOKEN: KeyKind = KeyKind {
+    env: "CODEX_ACCESS_TOKEN",
+    what: "Codex access token",
+    prefix: "at-",
+};
 
 /// How Grok Build signs in to exeat, shown before `exeat login grok`.
 pub const GROK_DECISION: &str = "\
@@ -381,6 +397,70 @@ pub fn login_key(
     );
     restart_note(daemon_running);
     Ok(true)
+}
+
+/// `exeat login codex --access-token`. Unlike an API key, a token that
+/// does not start with `at-` is refused: Codex would read it as a different
+/// kind of credential.
+pub fn login_codex_access_token(state: &Path, stdin: bool, daemon_running: bool) -> Result<()> {
+    let secrets = state.join("secrets.env");
+    let line = if stdin {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+        text
+    } else {
+        read_secret_line("Paste your Codex access token: ")?
+    };
+    let token = codex_access_token(&line).map_err(|err| anyhow!(err))?;
+    save_secret(&secrets, CODEX_ACCESS_TOKEN.env, &token)?;
+    drop(token);
+    println!(
+        "Saved your Codex access token as {} in {}.",
+        CODEX_ACCESS_TOKEN.env,
+        secrets.display()
+    );
+    restart_note(daemon_running);
+    Ok(())
+}
+
+/// A pasted Codex access token, trimmed, or why it was refused. The error
+/// never contains the token.
+pub fn codex_access_token(line: &str) -> std::result::Result<String, String> {
+    let (token, _) = check_secret(line, CODEX_ACCESS_TOKEN.prefix, "Codex access tokens")?;
+    if !token.starts_with(CODEX_ACCESS_TOKEN.prefix) {
+        return Err(
+            "that is not a Codex access token (they start with `at-`). Create one on your ChatGPT workspace's Access tokens page."
+                .into(),
+        );
+    }
+    Ok(token)
+}
+
+/// `exeat logout codex`: removes the Codex access token, not the API key.
+pub fn logout_codex(state: &Path, daemon_running: bool) -> Result<()> {
+    let secrets = state.join("secrets.env");
+    let found = match fs::read_to_string(&secrets) {
+        Ok(text) => {
+            let (kept, found) = remove(&text, CODEX_ACCESS_TOKEN.env);
+            if found {
+                write_private(&secrets, &kept)?;
+            }
+            found
+        }
+        Err(_) => false,
+    };
+    if found {
+        println!(
+            "Removed your Codex access token from {}. It stays valid until it expires or you revoke it on your ChatGPT workspace's Access tokens page.",
+            secrets.display()
+        );
+        if daemon_running {
+            println!("Restart the daemon so it stops using it.");
+        }
+    } else {
+        println!("No Codex access token was saved.");
+    }
+    Ok(())
 }
 
 /// `exeat logout claude`.
@@ -771,11 +851,26 @@ mod tests {
         for needle in [
             "API key",
             "refresh",
-            "chatgpt.com",
-            "after V1",
+            "--access-token",
+            "SECURITY.md",
             "OPENAI_API_KEY",
         ] {
             assert!(CODEX_DECISION.contains(needle), "{needle}");
         }
+        for needle in ["at-", "revoke", "CODEX_ACCESS_TOKEN", "placeholder"] {
+            assert!(CODEX_ACCESS_DECISION.contains(needle), "{needle}");
+        }
+    }
+
+    #[test]
+    fn a_codex_access_token_must_start_with_at() {
+        assert_eq!(
+            codex_access_token("  at-fake-token-for-tests\n").unwrap(),
+            "at-fake-token-for-tests"
+        );
+        let refused = codex_access_token("eyJhbGciOiJSUzI1NiJ9.fake.jwt").unwrap_err();
+        assert!(refused.contains("at-"), "{refused}");
+        assert!(!refused.contains("eyJ"), "{refused}");
+        assert!(codex_access_token("").is_err());
     }
 }

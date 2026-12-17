@@ -43,16 +43,25 @@ These are real gaps. They are not blocked by the current code.
 - Frontier egress does not attach this token. `/v1/egress/anthropic/...` is a raw Messages call from another local client, not from Claude Code. Anthropic limits subscription OAuth and `claude setup-token` tokens to Claude Code and its other native apps ([Authentication and credential use](https://code.claude.com/docs/en/legal-and-compliance)). The Messages API rejects them with HTTP 401 `OAuth access token is invalid`, including when `anthropic-beta: oauth-2025-04-20` is present. exeat does not imitate Claude Code's headers or system prompt to get around that. Egress sends an API key (`exeat login claude --api-key`) as `x-api-key`. With only the sign-in stored, the daemon returns 403 `subscription_token` and does not open a connection to `api.anthropic.com`. The token is not refreshed: `claude setup-token` prints a one-year bearer string and no refresh token, and `platform.claude.com` stays off the policy.
 - To revoke it: `exeat logout claude` removes it from this Mac (restart the daemon); the token itself stays valid until it expires unless you also sign out or revoke it in your Claude account settings on claude.ai.
 
-## Codex: API keys only, for now
+## Codex: an API key or a Codex access token
 
-Codex can sign in with a ChatGPT account, but exeat V1 does not offer that; Codex uses an API key (`OPENAI_API_KEY`, also handed to Codex as `CODEX_API_KEY`). The reasons:
+Codex runs with an OpenAI API key (`OPENAI_API_KEY`, also handed to Codex as `CODEX_API_KEY`) or a Codex access token (`CODEX_ACCESS_TOKEN`, `exeat login codex --access-token`). When both are stored, the access token wins; `exeat run --auth openai codex` uses the key for one run.
 
-- Codex keeps a ChatGPT login in `~/.codex/auth.json` (or the OS keyring) as an `id_token` and an `access_token` (both JWTs), a `refresh_token`, and an `account_id`. It sends `Authorization: Bearer <access_token>` and `chatgpt-account-id` to `https://chatgpt.com/backend-api/codex`, and refreshes itself against `https://auth.openai.com/oauth/token` when the access token is within five minutes of expiry or the last refresh is more than eight days old.
+A Codex access token is made by an admin of a ChatGPT Business or Enterprise workspace, on its Access tokens page, with an expiry. It starts with `at-` and has no refresh token. How exeat holds it:
+
+- It lives on this Mac only, in `~/.exeat/secrets.env`, mode 0600. `exeat login` refuses anything that does not start with `at-` and never prints the token.
+- The sandbox gets a per-session placeholder that also starts with `at-`, so Codex treats it as an access token. The proxy swaps `Authorization: Bearer <placeholder>` for the real token only on `chatgpt.com` under `/backend-api/codex/` (and `GET /backend-api/wham/usage`), and on `auth.openai.com` only for `GET /api/accounts/v1/user-auth-credential/whoami`, the call Codex makes to look the token up. Every other path on those hosts is denied, so the token cannot reach the rest of ChatGPT.
+- `exeat logout codex` removes it from this Mac. The token stays valid until it expires unless an admin revokes it.
+
+Agent Identity tokens, which Codex also reads from `CODEX_ACCESS_TOKEN`, are not accepted.
+
+The ChatGPT browser sign-in (`codex login`) is not offered, because it would put a refreshable account login in reach of the sandbox:
+
+- Codex keeps that login in `~/.codex/auth.json` (or the OS keyring) as an `id_token` and an `access_token` (both JWTs), a `refresh_token`, and an `account_id`. It refreshes itself against `https://auth.openai.com/oauth/token` when the access token is near expiry.
 - A placeholder `auth.json` would need a forged, unsigned JWT that Codex parses for expiry, plan, and account (an internal format that changes often), and the host would have to run the refresh itself against an undocumented endpoint with Codex's client id.
-- OpenAI refresh tokens are single-use, so if exeat refreshed a copy of your login, your own Codex on this Mac would be signed out ("refresh token was already used"). exeat would need its own, separate login.
-- That bearer reaches the whole `chatgpt.com` backend API, not only model calls, so injecting it would need path scoping on a host that also serves the ChatGPT web app.
+- OpenAI refresh tokens are single-use, so if exeat refreshed a copy of your login, your own Codex on this Mac would be signed out ("refresh token was already used").
 
-The plan is to revisit after V1 with a separate exeat-owned Codex login, host-side refresh, and path-scoped injection. ChatGPT Enterprise "Codex access tokens" (`CODEX_ACCESS_TOKEN`) may be a cleaner route, but only for Enterprise.
+ChatGPT Plus and Pro accounts have no access tokens, so on those plans Codex in the sandbox needs an API key.
 
 ## Grok Build: a subscription or an API key
 

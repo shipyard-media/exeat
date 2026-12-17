@@ -822,6 +822,87 @@ hosts:
     }
 
     #[test]
+    fn a_codex_access_token_reaches_only_codex_routes() {
+        let policy = load_policy_str(include_str!("../../../policies/codex.yaml")).unwrap();
+        let session = Session::materialize(&policy, "ses_t").unwrap();
+        let token = session
+            .placeholder("codex-access-token")
+            .unwrap()
+            .to_string();
+        // Codex reads CODEX_ACCESS_TOKEN as a workspace token only with `at-`.
+        assert!(token.starts_with("at-"), "{token}");
+        assert!(!session.placeholder("openai").unwrap().starts_with("at-"));
+        assert_eq!(
+            policy.agent("codex").unwrap().auth,
+            vec!["codex-access-token".to_string(), "openai".to_string()]
+        );
+        let bearer = format!("Bearer {token}");
+        let at = |host: &str, method: &str, path: &str, auth: &str| {
+            let headers = vec![("authorization".to_string(), auth.to_string())];
+            decide_network(
+                &policy,
+                &session,
+                &NetworkRequest {
+                    destination_host: host,
+                    destination_port: 443,
+                    method,
+                    path,
+                    host_header: Some(host),
+                    headers: &headers,
+                },
+            )
+        };
+        for (host, method, path) in [
+            ("chatgpt.com", "POST", "/backend-api/codex/responses"),
+            (
+                "chatgpt.com",
+                "GET",
+                "/backend-api/codex/models?client_version=1",
+            ),
+            ("chatgpt.com", "GET", "/backend-api/wham/usage"),
+            (
+                "auth.openai.com",
+                "GET",
+                "/api/accounts/v1/user-auth-credential/whoami",
+            ),
+        ] {
+            match at(host, method, path, &bearer) {
+                Decision::Allow { injections, .. } => {
+                    assert_eq!(injections.len(), 1, "{host}{path}");
+                    assert_eq!(injections[0].secret_id, "codex-access-token");
+                    assert_eq!(injections[0].prefix, "Bearer ");
+                }
+                other => panic!("{host}{path}: {other:?}"),
+            }
+        }
+        for (host, method, path) in [
+            ("chatgpt.com", "POST", "/backend-api/conversation"),
+            ("chatgpt.com", "GET", "/backend-api/me"),
+            (
+                "chatgpt.com",
+                "POST",
+                "/backend-api/wham/remote/control/server",
+            ),
+            ("chatgpt.com", "DELETE", "/backend-api/codex/responses"),
+            ("auth.openai.com", "POST", "/oauth/token"),
+            ("auth.openai.com", "GET", "/api/accounts/me"),
+            ("api.openai.com", "POST", "/v1/responses"),
+            ("api.x.ai", "POST", "/v1/responses"),
+        ] {
+            assert!(
+                matches!(at(host, method, path, &bearer), Decision::Deny { .. }),
+                "{method} {host}{path}"
+            );
+        }
+        // The API key never goes to chatgpt.com.
+        let key = format!("Bearer {}", session.placeholder("openai").unwrap());
+        assert!(matches!(
+            at("chatgpt.com", "POST", "/backend-api/codex/responses", &key),
+            Decision::Deny { .. }
+        ));
+    }
+
+    #[test]
     fn a_host_can_take_either_of_two_credentials() {
         let policy = load_policy_str(CLAUDE).unwrap();
         let session = Session::materialize(&policy, "ses_t").unwrap();

@@ -99,13 +99,13 @@ Codex on Ollama is `codex --oss --local-provider ollama`. A hosted Claude run us
 
 That sign-in is for Claude Code in the sandbox. Frontier egress to Anthropic needs an API key: `exeat login claude --api-key`. Egress with only the sign-in returns 403 `subscription_token`.
 
-Codex takes an API key (`exeat login codex`). Codex reads `CODEX_API_KEY`. `policies/codex.yaml` puts the same placeholder in `OPENAI_API_KEY` and `CODEX_API_KEY` (`also_env`). The proxy swaps it only on `api.openai.com`.
+Codex takes an API key (`exeat login codex`) or a Codex access token from a ChatGPT Business or Enterprise workspace (`exeat login codex --access-token`). Codex reads `CODEX_API_KEY`; `policies/codex.yaml` puts the same placeholder in `OPENAI_API_KEY` and `CODEX_API_KEY` (`also_env`), and the proxy swaps it only on `api.openai.com`. The access token is injected only on the Codex paths of `chatgpt.com` and the one lookup Codex makes on `auth.openai.com`. When both are stored, the access token wins; `exeat run --auth openai codex` uses the key. `exeat logout codex` removes the token. The ChatGPT browser sign-in is not offered; `SECURITY.md` says why.
 
 Grok Build takes a Grok subscription or an xAI API key. `exeat login grok --subscription` runs `grok login` in exeat's own Grok home, `~/.exeat/grok` (add `--device-auth` on a machine with no browser). It is a separate sign-in from the Grok on your Mac, so neither signs the other out. The daemon keeps that session fresh on the host. The sandbox gets a placeholder through Grok's auth-provider hook, and the proxy adds the real token only on `cli-chat-proxy.grok.com`. `exeat logout grok` removes it. `exeat login grok` stores an API key, injected only on `api.x.ai`. When both are there, the subscription wins; `exeat run --auth xai grok` uses the key for one run.
 
 Antigravity takes a Gemini API key (`exeat login agy`), stored as `GEMINI_API_KEY` and injected only on `generativelanguage.googleapis.com` as `x-goog-api-key`. The image sets `"modelProvider": "gemini"` so `agy` uses the key. Signing in with a Google account is not offered; `SECURITY.md` says why.
 
-A hosted run without its key or sign-in is refused, and the error names it. A local run needs no key. `SECURITY.md` covers why Codex uses an API key in this version.
+A hosted run without its key or sign-in is refused, and the error names it. A local run needs no key. `SECURITY.md` covers why the ChatGPT browser sign-in is left out.
 
 The harness images are separate from the `exeat` binary. Build `images/Dockerfile.claude` as `exeat-claude:local`, and the Codex, Grok, and Antigravity Dockerfiles the same way (`exeat-codex:local`, `exeat-grok:local`, `exeat-agy:local`). `images/Dockerfile.agy` downloads `agy` from Google's installer while the image builds. `./demo/demo.sh` runs the story against a mock API and a local git repo, with no real key.
 

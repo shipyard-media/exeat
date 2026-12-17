@@ -157,6 +157,7 @@ pub fn provider_name(env: &str, fallback: &str) -> String {
     let known = [
         ("CLAUDE_CODE_OAUTH", "Claude subscription"),
         ("EXEAT_GROK_SESSION", "Grok subscription"),
+        ("CODEX_ACCESS_TOKEN", "Codex access token"),
         ("ANTHROPIC", "Anthropic"),
         ("OPENROUTER", "OpenRouter"),
         ("OPENAI", "OpenAI"),
@@ -289,6 +290,12 @@ pub fn agent_auth(
             .any(|id| kind_of(id) == "grok-subscription")
         {
             format!("`{NAME} login {name} --subscription`")
+        } else if profile
+            .auth
+            .iter()
+            .any(|id| kind_of(id) == "codex-access-token")
+        {
+            format!("`{NAME} login {name} --access-token`")
         } else {
             format!("`{NAME} login {name}`")
         };

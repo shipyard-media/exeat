@@ -51,11 +51,29 @@ pub struct SecretRule {
 }
 
 /// Credential kinds a secret may declare.
-pub const CREDENTIAL_KINDS: &[&str] = &["api-key", "claude-subscription", "grok-subscription"];
+pub const CREDENTIAL_KINDS: &[&str] = &[
+    "api-key",
+    "claude-subscription",
+    "grok-subscription",
+    "codex-access-token",
+];
 
 /// A sign-in with a subscription account rather than an API key.
 pub fn is_subscription_kind(kind: &str) -> bool {
-    matches!(kind, "claude-subscription" | "grok-subscription")
+    matches!(
+        kind,
+        "claude-subscription" | "grok-subscription" | "codex-access-token"
+    )
+}
+
+/// What a kind's placeholder must start with for the agent to accept it.
+/// Codex reads `CODEX_ACCESS_TOKEN` as a workspace access token only when it
+/// starts with `at-`; anything else it parses as a JWT and refuses.
+pub fn placeholder_start(kind: &str) -> &'static str {
+    match kind {
+        "codex-access-token" => "at-",
+        _ => "",
+    }
 }
 
 impl SecretRule {
@@ -605,7 +623,12 @@ impl Session {
         let mut placeholders = BTreeMap::new();
         for secret in &policy.secrets {
             let placeholder = if secret.placeholder.is_empty() {
-                format!("{}{}", placeholder_prefix(), random_token(16)?)
+                format!(
+                    "{}{}{}",
+                    placeholder_start(secret.credential_kind()),
+                    placeholder_prefix(),
+                    random_token(16)?
+                )
             } else {
                 secret.placeholder.clone()
             };

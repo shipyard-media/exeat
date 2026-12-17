@@ -1243,30 +1243,46 @@ fn unknown_agent(ctx: &Shared, agent: &str) -> String {
     format!("this daemon's policy has no '{agent}' agent.{hint}")
 }
 
-/// A hosted run whose agent lists secrets, and the host has none of them.
-/// Local runs never call this. Claude's `auth` list is not checked here:
-/// a missing sign-in is reported by setup, and the run still starts.
+/// A hosted run whose agent lists secrets or `auth` alternatives, and the
+/// host has none of them. Local runs never call this. An `auth` list with a
+/// Claude sign-in is not checked here: a missing sign-in is reported by
+/// setup, and the run still starts, so Claude Code can say so itself.
 fn hosted_credential_error(ctx: &Shared, agent_name: &str) -> Option<String> {
     let agent = ctx.policy.agent(agent_name)?;
-    if !agent.auth.is_empty() || agent.secrets.is_empty() {
+    let ids = if agent.auth.is_empty() {
+        &agent.secrets
+    } else {
+        &agent.auth
+    };
+    if ids.is_empty() {
         return None;
     }
-    if agent.secrets.iter().any(|id| ctx.secrets.has(id)) {
+    if agent.auth.iter().any(|id| {
+        ctx.policy
+            .secret(id)
+            .is_some_and(|rule| rule.credential_kind() == "claude-subscription")
+    }) {
         return None;
     }
-    let names: Vec<&str> = agent
-        .secrets
+    if ids.iter().any(|id| ctx.secrets.has(id)) {
+        return None;
+    }
+    let names: Vec<&str> = ids
         .iter()
         .map(|id| {
-            ctx.policy
-                .secret(id)
-                .map(|rule| rule.env.as_str())
-                .unwrap_or(id.as_str())
+            match ctx.policy.secret(id) {
+                // Kept in exeat's Grok home, not in the secrets file.
+                Some(rule) if rule.credential_kind() == "grok-subscription" => {
+                    "a Grok sign-in (`--subscription`)"
+                }
+                Some(rule) => rule.env.as_str(),
+                None => id.as_str(),
+            }
         })
         .collect();
     Some(format!(
         "{agent_name} needs {} in the secrets file for the hosted API (`{NAME} login {agent_name}`). A local model needs no key: `{NAME} run --ollama llama3.2 {agent_name}`.",
-        names.join(", ")
+        names.join(if agent.auth.is_empty() { ", " } else { " or " })
     ))
 }
 

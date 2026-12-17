@@ -760,8 +760,12 @@ fn codex_gets_its_key_placeholder_under_codex_api_key_too() {
     drop(specs);
 
     let setup = json_body(&get(harness.api, "/v1/setup"));
-    let key = &setup["keys"][0];
-    assert_eq!(key["provider"], "OpenAI");
+    let key = setup["keys"]
+        .as_array()
+        .expect("keys")
+        .iter()
+        .find(|key| key["provider"] == "OpenAI")
+        .expect("the OpenAI key");
     assert_eq!(key["also_env"][0], "CODEX_API_KEY");
     assert!(!setup.to_string().contains("sk-proj-placeholder-for-tests"));
     let _ = std::fs::remove_dir_all(&project);
@@ -1152,6 +1156,7 @@ fn a_local_codex_run_needs_no_api_key() {
     );
     assert!(hosted.starts_with("HTTP/1.1 400"), "{hosted}");
     assert!(body(&hosted).contains("OPENAI_API_KEY"), "{hosted}");
+    assert!(body(&hosted).contains("CODEX_ACCESS_TOKEN"), "{hosted}");
     assert!(body(&hosted).contains("needs no key"), "{hosted}");
 
     let local = post(

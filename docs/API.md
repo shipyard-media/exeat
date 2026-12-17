@@ -207,7 +207,7 @@ Running and recently exited sandboxes started by this daemon.
 }
 ```
 
-`started`, `project` (the host folder mounted at `/work`), `model` (an Ollama run), and `backend` are present for sandboxes started by this version. `credential` is the kind of credential the agent got (`claude-subscription`, `grok-subscription`, or `api-key`) and `auth` the policy secret id behind it; both are absent when the run got none. Never a value.
+`started`, `project` (the host folder mounted at `/work`), `model` (an Ollama run), and `backend` are present for sandboxes started by this version. `credential` is the kind of credential the agent got (`claude-subscription`, `grok-subscription`, `codex-access-token`, or `api-key`) and `auth` the policy secret id behind it; both are absent when the run got none. Never a value.
 
 `warnings` lists things to know about this sandbox, for example "git inside this sandbox can't use this worktree; its git dir is outside the project" for a project whose `.git` is a pointer file, or that the git guard could not find a moved `.git`. It is absent when empty.
 
@@ -397,7 +397,7 @@ Whether this Mac can start an agent now. Key values are never returned, only pro
 
 - `backend.running` comes from `container system status` or `docker info`, with a 3 second limit. `fix` is `container system start` or `open -a Docker`.
 - `firewall.state` is `active`, `stale` (installed but not protecting the bridge in use: pf disabled, a different bridge, or a restart since setup), `missing` (no anchor), or `not_needed` when the backend is Docker. It is the same check every Apple sandbox start runs.
-- `keys` lists the policy's secrets (`configured` is false for an optional one the host does not have; `kind` is `api-key`, `claude-subscription`, or `grok-subscription`), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`, by provider and variable name, never a value. `also_env` lists the other names the sandbox sees the same placeholder under (`CODEX_API_KEY` for Codex); a `CODEX_API_KEY` line in `secrets.env` is not listed as a second key.
+- `keys` lists the policy's secrets (`configured` is false for an optional one the host does not have; `kind` is `api-key`, `claude-subscription`, `grok-subscription`, or `codex-access-token`), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`, by provider and variable name, never a value. `also_env` lists the other names the sandbox sees the same placeholder under (`CODEX_API_KEY` for Codex); a `CODEX_API_KEY` line in `secrets.env` is not listed as a second key.
 - Each agent the policy defines has `auth`: `subscription`, `api-key`, `none` (nothing configured), or `not-needed` (a local model), and `auth_detail`, the same as a sentence: "Claude: signed in with your subscription", "Claude: API key. `exeat login claude` signs in with your subscription instead.", "Claude: not signed in. Run `exeat login claude`, or add an API key to ~/.exeat/secrets.env." When both are configured, the subscription wins and the sentence says how to use the key instead.
 - `agents` always includes `claude`, `codex`, and `ollama`, plus any other profile in the policy.
 

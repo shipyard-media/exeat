@@ -115,8 +115,10 @@ fn print_usage() {
   {NAME} logout claude
   {NAME} login claude --api-key [--stdin]
   {NAME} login codex [--stdin]
+  {NAME} login codex --access-token [--stdin]     (a ChatGPT Business or Enterprise Codex token)
+  {NAME} logout codex
   {NAME} login grok [--stdin]
-  {NAME} login grok --subscription [--device-auth]   (your SuperGrok or X Premium sign-in)
+  {NAME} login grok --subscription [--device-auth]   (your Grok subscription sign-in)
   {NAME} logout grok
   {NAME} login agy [--stdin]                     (a Gemini API key for the Antigravity CLI)
   {NAME} --version
@@ -340,12 +342,19 @@ fn cmd_login(state: &std::path::Path, args: &[String]) -> Result<()> {
     let api_key = args.iter().any(|arg| arg == "--api-key");
     let subscription = args.iter().any(|arg| arg == "--subscription");
     let device_auth = args.iter().any(|arg| arg == "--device-auth");
+    let access_token = args.iter().any(|arg| arg == "--access-token");
     let running = daemon_running(state);
     match args.first().map(String::as_str) {
         Some("claude") if api_key => {
             login::login_key(state, &login::ANTHROPIC_KEY, false, running).map(|_| ())
         }
         Some("claude") => login::login_claude(state, &options, running),
+        Some("codex") if access_token => {
+            if !options.stdin {
+                eprintln!("{}\n", login::CODEX_ACCESS_DECISION);
+            }
+            login::login_codex_access_token(state, options.stdin, running)
+        }
         Some("codex") => {
             if !options.stdin {
                 eprintln!("{}\n", login::CODEX_DECISION);
@@ -368,7 +377,7 @@ fn cmd_login(state: &std::path::Path, args: &[String]) -> Result<()> {
             login::login_key(state, &login::GEMINI_KEY, false, running).map(|_| ())
         }
         _ => Err(anyhow!(
-            "usage: {NAME} login claude [--api-key] [--stdin] | {NAME} login codex [--stdin] | {NAME} login grok [--stdin] | {NAME} login grok --subscription [--device-auth] | {NAME} login agy [--stdin]"
+            "usage: {NAME} login claude [--api-key] [--stdin] | {NAME} login codex [--stdin] | {NAME} login codex --access-token [--stdin] | {NAME} login grok [--stdin] | {NAME} login grok --subscription [--device-auth] | {NAME} login agy [--stdin]"
         )),
     }
 }
@@ -377,7 +386,10 @@ fn cmd_logout(state: &std::path::Path, args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("claude") => login::logout_claude(state, daemon_running(state)),
         Some("grok") => login::logout_grok(state, daemon_running(state)),
-        _ => Err(anyhow!("usage: {NAME} logout claude | {NAME} logout grok")),
+        Some("codex") => login::logout_codex(state, daemon_running(state)),
+        _ => Err(anyhow!(
+            "usage: {NAME} logout claude | {NAME} logout codex | {NAME} logout grok"
+        )),
     }
 }
 
