@@ -697,18 +697,24 @@ hosts:
             }
             other => panic!("{other:?}"),
         }
-        // The signed-in hosts are not in V1's policy at all.
-        for host in [
-            "auth.x.ai",
-            "cli-chat-proxy.grok.com",
-            "code.grok.com",
-            "x.ai",
-        ] {
+        // The sign-in hosts stay closed: the daemon refreshes the
+        // subscription itself, outside the sandbox.
+        for host in ["auth.x.ai", "code.grok.com", "x.ai"] {
             assert!(
                 matches!(ask(&policy, &session, host, &[]), Decision::Deny { .. }),
                 "{host}"
             );
         }
+        // The key never goes to the subscription host.
+        assert!(matches!(
+            ask(
+                &policy,
+                &session,
+                "cli-chat-proxy.grok.com",
+                &[("authorization", format!("Bearer {key}"))]
+            ),
+            Decision::Deny { .. }
+        ));
         // The key placeholder in the wrong header, or without Bearer: refused.
         assert!(matches!(
             ask(&policy, &session, "api.x.ai", &[("x-api-key", key.clone())]),
@@ -718,6 +724,101 @@ hosts:
             ask(&policy, &session, "api.x.ai", &[("authorization", key)]),
             Decision::Deny { .. }
         ));
+    }
+
+    #[test]
+    fn a_grok_subscription_goes_to_grok_s_session_host_and_nowhere_else() {
+        let policy = load_policy_str(include_str!("../../../policies/grok.yaml")).unwrap();
+        let session = Session::materialize(&policy, "ses_t").unwrap();
+        let token = session
+            .placeholder("grok-subscription")
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            policy
+                .secret("grok-subscription")
+                .unwrap()
+                .credential_kind(),
+            "grok-subscription"
+        );
+        assert_eq!(
+            policy.agent("grok").unwrap().auth,
+            vec!["grok-subscription".to_string(), "xai".to_string()]
+        );
+        match ask(
+            &policy,
+            &session,
+            "cli-chat-proxy.grok.com",
+            &[("authorization", format!("Bearer {token}"))],
+        ) {
+            Decision::Allow { injections, .. } => {
+                assert_eq!(injections.len(), 1);
+                assert_eq!(injections[0].secret_id, "grok-subscription");
+                assert_eq!(injections[0].header, "authorization");
+                assert_eq!(injections[0].prefix, "Bearer ");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Not to the API host, not to the sign-in host, not in another header.
+        for host in ["api.x.ai", "auth.x.ai", "code.grok.com"] {
+            assert!(
+                matches!(
+                    ask(
+                        &policy,
+                        &session,
+                        host,
+                        &[("authorization", format!("Bearer {token}"))]
+                    ),
+                    Decision::Deny { .. }
+                ),
+                "{host}"
+            );
+        }
+        assert!(matches!(
+            ask(
+                &policy,
+                &session,
+                "cli-chat-proxy.grok.com",
+                &[("x-api-key", token)]
+            ),
+            Decision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn agy_gets_its_gemini_key_on_google_s_api_and_nowhere_else() {
+        let policy = load_policy_str(include_str!("../../../policies/agy.yaml")).unwrap();
+        let session = Session::materialize(&policy, "ses_t").unwrap();
+        let key = session.placeholder("gemini").unwrap().to_string();
+        assert_eq!(
+            policy.agent("agy").unwrap().effective_prompt_args("agy"),
+            vec!["-p"]
+        );
+        assert_eq!(
+            policy.agent("agy").unwrap().command,
+            vec!["agy", "--dangerously-skip-permissions"]
+        );
+        match ask(
+            &policy,
+            &session,
+            "generativelanguage.googleapis.com",
+            &[("x-goog-api-key", key.clone())],
+        ) {
+            Decision::Allow { injections, .. } => {
+                assert_eq!(injections[0].secret_id, "gemini");
+                assert_eq!(injections[0].header, "x-goog-api-key");
+            }
+            other => panic!("{other:?}"),
+        }
+        for host in ["oauth2.googleapis.com", "accounts.google.com", "api.x.ai"] {
+            assert!(
+                matches!(
+                    ask(&policy, &session, host, &[("x-goog-api-key", key.clone())]),
+                    Decision::Deny { .. }
+                ),
+                "{host}"
+            );
+        }
     }
 
     #[test]

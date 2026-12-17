@@ -54,11 +54,28 @@ Codex can sign in with a ChatGPT account, but exeat V1 does not offer that; Code
 
 The plan is to revisit after V1 with a separate exeat-owned Codex login, host-side refresh, and path-scoped injection. ChatGPT Enterprise "Codex access tokens" (`CODEX_ACCESS_TOKEN`) may be a cleaner route, but only for Enterprise.
 
-## Grok Build: API keys only, for now
+## Grok Build: a subscription or an API key
 
-Grok Build (`grok`, https://docs.grok.com/build/overview) runs with an xAI API key in V1. `exeat login grok` stores it as `XAI_API_KEY` in `~/.exeat/secrets.env` (0600) without printing it; the sandbox gets a placeholder, and the proxy adds `Authorization: Bearer <key>` only on requests to `api.x.ai`, Grok's API-key path. `policies/grok.yaml` does not list the hosts a signed-in Grok uses: `auth.x.ai` (OAuth), `cli-chat-proxy.grok.com` (inference for signed-in sessions), and `code.grok.com`, so they are denied (https://docs.grok.com/build/enterprise#network-requirements). The image runs Grok with `--no-auto-update`, so it needs no install or update hosts.
+Grok Build (`grok`, https://docs.grok.com/build/overview) can use a Grok subscription or an xAI API key.
 
-`grok login` is not supported yet. Its session is an OIDC token from `auth.x.ai` that Grok refreshes itself; keeping that refresh on the host, outside the sandbox, needs an exeat-owned login and host-side refresh. Grok's `auth_provider_command` hook (enterprise docs) is a promising route for later: the sandboxed Grok could get a placeholder from it while the proxy injects the real bearer only for `cli-chat-proxy.grok.com`.
+`exeat login grok --subscription` runs `grok login` with `GROK_HOME` set to `~/.exeat/grok`, and with xAI keys and Grok's own auth-provider variables removed from its environment. That sign-in belongs to exeat, apart from the Grok on your Mac. xAI refresh tokens are single-use, so sharing one login would sign one of them out. exeat checks the result and makes `~/.exeat/grok` 0700 and `auth.json` 0600.
+
+The daemon reads `auth.json` and refreshes the access token on the host, five minutes before it expires. It finds the token endpoint from `https://auth.x.ai/.well-known/openid-configuration`, accepts only an `https://*.x.ai` endpoint with no port, and writes the rotated tokens back atomically, 0600. If a refresh fails, the token still in date is used until it expires; then the run fails and says to sign in again. The refresh token never leaves the host.
+
+The sandbox never sees the token. Its image sets `GROK_AUTH_PROVIDER_COMMAND` to a small script that prints the session placeholder as Grok's external token, issuer `https://auth.x.ai`. The proxy swaps the placeholder for the real token only in `Authorization: Bearer` on `cli-chat-proxy.grok.com`, where a signed-in Grok sends its model calls. `auth.x.ai` and `code.grok.com` stay denied, so the sandbox cannot refresh or reach the account pages. The redactor knows the current token and the last few, so none appears in output or the audit log.
+
+`exeat login grok` stores an xAI API key as `XAI_API_KEY` in `~/.exeat/secrets.env` (0600) without printing it; the proxy adds it only on `api.x.ai`. The image runs Grok with `--no-auto-update`, so it needs no install or update hosts.
+
+## Antigravity (agy): a Gemini API key only
+
+Google's Antigravity CLI (`agy`) runs with a Gemini API key. `exeat login agy` stores it as `GEMINI_API_KEY`. The image sets `"modelProvider": "gemini"` in agy's settings, which Google's documentation says makes agy use `GEMINI_API_KEY` (https://antigravity.google/docs/install). The proxy adds the key as `x-goog-api-key` only on `generativelanguage.googleapis.com`.
+
+The other ways agy signs in are not offered:
+
+- Google account sign-in keeps an OAuth refresh token in the OS keyring, and agy refreshes it itself. In a sandbox that refresh token would have to sit inside the container, which is what exeat exists to prevent. agy is closed source, so the endpoints and headers a host-side refresh would need cannot be checked.
+- Application Default Credentials (`AGY_ADC_AUTH=true`) and Advanced SSO have the same problem: a refreshable Google credential inside the sandbox.
+
+agy runs with `--dangerously-skip-permissions` in the sandbox, because nobody is there to answer its prompts; the sandbox, proxy, and approvals are the limits. The image downloads `agy` from Google's installer when it is built, and agy may try to update itself; the update host is not in the policy, so that is denied.
 
 ## Local models
 

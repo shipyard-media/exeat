@@ -1,13 +1,27 @@
-# Policy for Grok Build (xAI's coding agent CLI). The real XAI_API_KEY stays
-# on the host. Inside the sandbox XAI_API_KEY holds a generated exeat
-# placeholder; the proxy swaps it for the real key only on requests to
-# api.x.ai, the API-key path (https://docs.grok.com/build/enterprise).
+# Policy for Grok Build (xAI's coding agent CLI). Your real credential stays
+# on the host.
 #
-# V1 supports an API key only (`exeat login grok`). The signed-in hosts,
-# auth.x.ai (OAuth), cli-chat-proxy.grok.com (inference for signed-in
-# sessions) and code.grok.com, are deliberately not listed, so they are
-# denied. Install and update hosts (x.ai, storage.googleapis.com) are not
-# needed: the image is built ahead of time and runs with --no-auto-update.
+# Two ways to sign Grok Build in, most preferred first:
+#   grok-subscription  your SuperGrok or X Premium login.
+#                      `exeat login grok --subscription` runs `grok login`
+#                      with GROK_HOME=~/.exeat/grok, so exeat has a sign-in
+#                      of its own, separate from the Grok on this Mac. The
+#                      daemon refreshes its access token on the host and
+#                      writes the rotated refresh token back (mode 0600).
+#   xai                an xAI API key, XAI_API_KEY in ~/.exeat/secrets.env
+#                      (`exeat login grok`).
+# A run gets the placeholder of exactly one: the sign-in when there is one,
+# else the key. `exeat run --auth xai grok` uses the key.
+#
+# Inside the sandbox each variable holds a generated exeat placeholder. The
+# image's `exeat-grok-token` hands the sign-in placeholder to Grok Build as
+# its auth_provider_command; the proxy swaps it for the current access token
+# only on requests to cli-chat-proxy.grok.com, and the API key placeholder
+# only on requests to api.x.ai. auth.x.ai (sign-in and refresh) and
+# code.grok.com (the grok.com/code relay) are not listed, so they are
+# denied: the refresh token never enters the sandbox. Install and update
+# hosts (x.ai, storage.googleapis.com) are not needed: the image is built
+# ahead of time and runs with --no-auto-update.
 version: 1
 default: deny
 agents:
@@ -26,17 +40,29 @@ agents:
     command: ["grok", "--no-auto-update"]
     # A task runs as: grok --no-auto-update -p "Fix the failing tests".
     prompt_args: ["-p"]
-    secrets: ["xai"]
+    auth: ["grok-subscription", "xai"]
     description: Grok Build CLI
 secrets:
+  - id: grok-subscription
+    kind: grok-subscription
+    # Not read from secrets.env: the daemon keeps this sign-in in
+    # ~/.exeat/grok/auth.json and refreshes it. The sandbox sees a
+    # placeholder under this name, and exeat-grok-token prints it.
+    env: EXEAT_GROK_SESSION_TOKEN
+    # Grok Build sends a signed-in token as `Authorization: Bearer <token>`,
+    # with `X-XAI-Token-Auth: xai-grok-cli`, which passes through unchanged.
+    header: authorization
+    prefix: "Bearer "
+    hosts: ["cli-chat-proxy.grok.com"]
+    optional: true
   - id: xai
     kind: api-key
     env: XAI_API_KEY
     header: authorization
     prefix: "Bearer "
     hosts: ["api.x.ai"]
-    # A local model needs no key, so the daemon starts without this.
-    # A hosted Grok run without it is refused.
+    # A local model needs no key or sign-in, so the daemon starts without
+    # either. `exeat doctor` and the Mac app report a hosted Grok that has neither.
     optional: true
 hosts:
   # Ollama on this Mac, for runs with a local model (`exeat run --ollama
@@ -48,6 +74,11 @@ hosts:
   - host: api.x.ai
     action: allow
     secret: xai
+    methods: ["GET", "POST", "HEAD"]
+  # Inference, models and account info for a signed-in Grok Build.
+  - host: cli-chat-proxy.grok.com
+    action: allow
+    secret: grok-subscription
     methods: ["GET", "POST", "HEAD"]
   - host: registry.npmjs.org
     action: allow

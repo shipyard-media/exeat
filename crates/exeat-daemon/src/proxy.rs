@@ -751,7 +751,7 @@ fn exchange_clear(payload: &[u8], addr: SocketAddr) -> Result<Vec<u8>> {
     read_http_response(&mut stream, MAX_BODY_BYTES)
 }
 
-fn exchange_tls(host: &str, port: u16, payload: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn exchange_tls(host: &str, port: u16, payload: &[u8]) -> Result<Vec<u8>> {
     let stream = TcpStream::connect_timeout(&public_addr(host, port)?, Duration::from_secs(10))?;
     install_crypto();
     let name = ServerName::try_from(host.to_string()).map_err(|_| anyhow!("bad server name"))?;

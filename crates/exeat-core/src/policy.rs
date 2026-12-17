@@ -38,8 +38,10 @@ pub struct SecretRule {
     pub placeholder: String,
     pub hosts: Vec<String>,
     /// What the credential is, for the audit log and the setup check:
-    /// `api-key` (the default) or `claude-subscription` (the one-year
-    /// OAuth token from `claude setup-token`).
+    /// `api-key` (the default), `claude-subscription` (the one-year OAuth
+    /// token from `claude setup-token`) or `grok-subscription` (an
+    /// exeat-owned Grok sign-in whose access token the daemon refreshes on
+    /// the host; see `exeat login grok --subscription`).
     #[serde(default)]
     pub kind: String,
     /// The daemon starts without it. A missing optional secret gets no
@@ -49,7 +51,12 @@ pub struct SecretRule {
 }
 
 /// Credential kinds a secret may declare.
-pub const CREDENTIAL_KINDS: &[&str] = &["api-key", "claude-subscription"];
+pub const CREDENTIAL_KINDS: &[&str] = &["api-key", "claude-subscription", "grok-subscription"];
+
+/// A sign-in with a subscription account rather than an API key.
+pub fn is_subscription_kind(kind: &str) -> bool {
+    matches!(kind, "claude-subscription" | "grok-subscription")
+}
 
 impl SecretRule {
     /// `api-key` unless the policy says otherwise.
@@ -233,6 +240,7 @@ pub fn default_prompt_args(program_or_agent: &str) -> Vec<String> {
         "claude" | "claude-code" => vec!["-p".into()],
         "codex" | "codex-cli" | "ollama" => vec!["exec".into()],
         "grok" => vec!["-p".into()],
+        "agy" => vec!["-p".into()],
         _ => Vec::new(),
     }
 }

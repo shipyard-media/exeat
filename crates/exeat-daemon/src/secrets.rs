@@ -3,24 +3,46 @@ use exeat_core::Policy;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
+use crate::grok_session::GrokSession;
+
 /// Real credentials. They stay in this process. Debug output lists ids only.
+///
+/// Most are fixed values from the secrets file. A `grok-subscription`
+/// secret is a sign-in whose access token the daemon refreshes on the
+/// host ([`GrokSession`]); its value is read at each use.
 #[derive(Clone)]
 pub struct SecretStore {
     by_id: BTreeMap<String, Zeroizing<String>>,
+    sessions: BTreeMap<String, Arc<GrokSession>>,
 }
 
 impl std::fmt::Debug for SecretStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SecretStore")
             .field("ids", &self.by_id.keys().collect::<Vec<_>>())
+            .field("sessions", &self.sessions.keys().collect::<Vec<_>>())
             .finish()
     }
 }
 
 impl SecretStore {
+    /// Secrets from `file` and the environment. Subscription sign-ins that
+    /// live in a state directory are not loaded; see [`Self::load_with_state`].
     pub fn load(policy: &Policy, file: Option<&Path>) -> Result<Self> {
+        Self::load_with_state(policy, file, None)
+    }
+
+    /// [`Self::load`], plus the sign-ins kept under `state_dir`: a
+    /// `grok-subscription` secret reads `<state>/grok/auth.json`, written by
+    /// `exeat login grok --subscription`.
+    pub fn load_with_state(
+        policy: &Policy,
+        file: Option<&Path>,
+        state_dir: Option<&Path>,
+    ) -> Result<Self> {
         let mut env_values = BTreeMap::new();
         if let Some(path) = file {
             let text = fs::read_to_string(path)
@@ -38,7 +60,34 @@ impl SecretStore {
             }
         }
         let mut by_id = BTreeMap::new();
+        let mut sessions = BTreeMap::new();
         for secret in &policy.secrets {
+            if secret.credential_kind() == "grok-subscription" {
+                let loaded = match state_dir {
+                    Some(dir) => GrokSession::load(&crate::grok_session::auth_path(dir)),
+                    None => Ok(None),
+                };
+                match loaded {
+                    Ok(Some(session)) => {
+                        sessions.insert(secret.id.clone(), Arc::new(session));
+                    }
+                    Ok(None) if secret.optional => {}
+                    Ok(None) => {
+                        return Err(anyhow!(
+                            "missing Grok sign-in for '{}'. Run `{} login grok --subscription`.",
+                            secret.id,
+                            exeat_core::NAME
+                        ))
+                    }
+                    Err(err) if secret.optional => eprintln!(
+                        "{}: ignoring the Grok sign-in for '{}': {err:#}",
+                        exeat_core::NAME,
+                        secret.id
+                    ),
+                    Err(err) => return Err(err),
+                }
+                continue;
+            }
             let found = env_values
                 .get(&secret.env)
                 .cloned()
@@ -70,23 +119,40 @@ impl SecretStore {
             }
             by_id.insert(secret.id.clone(), Zeroizing::new(value));
         }
-        Ok(Self { by_id })
+        Ok(Self { by_id, sessions })
     }
 
     /// The host has this secret.
     pub fn has(&self, id: &str) -> bool {
-        self.by_id.contains_key(id)
+        self.by_id.contains_key(id) || self.sessions.contains_key(id)
     }
 
+    /// The real value for `id`. For a sign-in, the current access token,
+    /// refreshed first when it is about to expire; None when that fails, so
+    /// the request is refused rather than sent with a stale token.
     pub fn get(&self, id: &str) -> Option<String> {
+        if let Some(session) = self.sessions.get(id) {
+            return match session.token() {
+                Ok(token) => Some(token),
+                Err(err) => {
+                    eprintln!("{}: {err:#}", exeat_core::NAME);
+                    None
+                }
+            };
+        }
         self.by_id.get(id).map(|value| value.as_str().to_string())
     }
 
     pub fn needles(&self) -> Vec<String> {
-        self.by_id
+        let mut out: Vec<String> = self
+            .by_id
             .values()
             .map(|value| value.as_str().to_string())
-            .collect()
+            .collect();
+        for session in self.sessions.values() {
+            out.extend(session.needles());
+        }
+        out
     }
 
     pub fn ensure_session_placeholders(
@@ -98,6 +164,19 @@ impl SecretStore {
             let placeholder = session
                 .placeholder(&secret.id)
                 .ok_or_else(|| anyhow!("missing placeholder for '{}'", secret.id))?;
+            if let Some(session) = self.sessions.get(&secret.id) {
+                if session
+                    .needles()
+                    .iter()
+                    .any(|real| real.as_str() == placeholder || real.contains(placeholder))
+                {
+                    return Err(anyhow!(
+                        "host secret '{}' collides with the sandbox placeholder",
+                        secret.id
+                    ));
+                }
+                continue;
+            }
             let Some(real) = self.by_id.get(&secret.id) else {
                 if secret.optional {
                     continue;

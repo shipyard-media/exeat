@@ -116,6 +116,9 @@ fn print_usage() {
   {NAME} login claude --api-key [--stdin]
   {NAME} login codex [--stdin]
   {NAME} login grok [--stdin]
+  {NAME} login grok --subscription [--device-auth]   (your SuperGrok or X Premium sign-in)
+  {NAME} logout grok
+  {NAME} login agy [--stdin]                     (a Gemini API key for the Antigravity CLI)
   {NAME} --version
   {NAME} inbox
   {NAME} setup-firewall [--iface bridge100] [--print | --print-conf]
@@ -335,6 +338,8 @@ fn cmd_login(state: &std::path::Path, args: &[String]) -> Result<()> {
         stdin: args.iter().any(|arg| arg == "--stdin"),
     };
     let api_key = args.iter().any(|arg| arg == "--api-key");
+    let subscription = args.iter().any(|arg| arg == "--subscription");
+    let device_auth = args.iter().any(|arg| arg == "--device-auth");
     let running = daemon_running(state);
     match args.first().map(String::as_str) {
         Some("claude") if api_key => {
@@ -347,14 +352,23 @@ fn cmd_login(state: &std::path::Path, args: &[String]) -> Result<()> {
             }
             login::login_key(state, &login::OPENAI_KEY, true, running).map(|_| ())
         }
+        Some("grok") if subscription => {
+            login::login_grok_subscription(state, device_auth, running)
+        }
         Some("grok") => {
             if !options.stdin {
                 eprintln!("{}\n", login::GROK_DECISION);
             }
             login::login_key(state, &login::XAI_KEY, false, running).map(|_| ())
         }
+        Some("agy") | Some("gemini") => {
+            if !options.stdin {
+                eprintln!("{}\n", login::AGY_DECISION);
+            }
+            login::login_key(state, &login::GEMINI_KEY, false, running).map(|_| ())
+        }
         _ => Err(anyhow!(
-            "usage: {NAME} login claude [--api-key] [--stdin] | {NAME} login codex [--stdin] | {NAME} login grok [--stdin]"
+            "usage: {NAME} login claude [--api-key] [--stdin] | {NAME} login codex [--stdin] | {NAME} login grok [--stdin] | {NAME} login grok --subscription [--device-auth] | {NAME} login agy [--stdin]"
         )),
     }
 }
@@ -362,7 +376,8 @@ fn cmd_login(state: &std::path::Path, args: &[String]) -> Result<()> {
 fn cmd_logout(state: &std::path::Path, args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("claude") => login::logout_claude(state, daemon_running(state)),
-        _ => Err(anyhow!("usage: {NAME} logout claude")),
+        Some("grok") => login::logout_grok(state, daemon_running(state)),
+        _ => Err(anyhow!("usage: {NAME} logout claude | {NAME} logout grok")),
     }
 }
 

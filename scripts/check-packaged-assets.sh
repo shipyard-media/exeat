@@ -25,5 +25,6 @@ check policies/codex.yaml crates/exeat-cli/assets/policies/codex.yaml
 check policies/default.yaml crates/exeat-cli/assets/policies/default.yaml
 check policies/ollama.yaml crates/exeat-cli/assets/policies/ollama.yaml
 check policies/grok.yaml crates/exeat-cli/assets/policies/grok.yaml
+check policies/agy.yaml crates/exeat-cli/assets/policies/agy.yaml
 
 echo "exeat: packaged assets match the originals"
