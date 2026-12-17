@@ -445,6 +445,58 @@ Removes an add-on's recipe and the policy exeat wrote for it (never a policy exe
 
 Start the daemon with its policy (`exeat daemon --policy ~/.exeat/policies/opencode.yaml`) and send `POST /v1/runs` with `"agent": "opencode"`. `model` is passed in the recipe's own form (`--model openrouter/...` for OpenCode). With `ollama_model` or `local_server`, the run goes to a model on this Mac, if the recipe has a local setting and the server answers chat completions.
 
+## Signing agents in (`/v1/sign-in/{agent}`)
+
+Host API only, for the app on this Mac. A sandbox has no route to it. Keys
+are written to the secrets file (mode 0600) and loaded at once, with no
+restart. No response contains a key or token.
+
+### `GET /v1/sign-in/{agent}`
+
+```json
+{"agent":"grok","signed_in":true,
+ "methods":[
+   {"id":"grok-account","kind":"account","title":"xAI account","help":"For a SuperGrok or X Premium plan. …","signed_in":true},
+   {"id":"xai","kind":"key","title":"xAI API key","help":"Create one at console.x.ai.","prefix":"xai-","signed_in":false}],
+ "account":{"state":"waiting","url":"https://accounts.x.ai/…","code":"ABCD-1234"}}
+```
+
+`kind` is `key` (an API key), `token` (a token the person makes on their
+account, pasted) or `account` (a sign-in the daemon starts). `account` is
+null until one is started; its `state` is `starting`, `waiting` (show `url`
+and `code`), `signed-in`, `failed` (with `error`) or `cancelled`.
+
+| Agent | Ways to sign in |
+| --- | --- |
+| `grok` | `grok-account` (account), `xai` |
+| `claude` | `claude-account` (token from `claude setup-token`), `anthropic` |
+| `codex` | `codex-account` (Codex access token, must start `at-`), `openai` |
+| `agy` | `gemini` |
+| an add-on | one key per provider in its recipe |
+
+Not offered, for the reasons in SECURITY.md: the ChatGPT browser login for
+Codex and agy's Google account sign-in. Both renew themselves, so the
+sandbox would hold a self-renewing sign-in.
+
+### `POST /v1/sign-in/{agent}`
+
+`{"method":"xai","value":"xai-…"}` saves a key or token: 200 with
+`{"agent","saved","warning","status"}`. A value with spaces inside, one for
+another agent's method, a Codex token without `at-`, or one the daemon would
+refuse at startup gets 400, and nothing is saved.
+
+`{"method":"grok-account"}` starts the xAI account sign-in: 202 with
+`{"agent","account"}`. The daemon runs `grok login --device-auth` on this
+Mac with its own Grok home, passes on only the xAI address and the code it
+prints, and loads the sign-in when it finishes. 409 when Grok Build isn't
+installed on this Mac. A second call while one is waiting returns that one.
+
+### `DELETE /v1/sign-in/{agent}/{method}`
+
+Removes a saved key or token, or the account sign-in (and stops one that is
+waiting). The key itself still works until it is revoked where it was made;
+`note` says so.
+
 ## `GET /v1/approvals`
 
 Pending approval requests only. When the wait elapses, the approval becomes `expired`, leaves this list, and is published on `GET /v1/events` with `"state":"expired"`. The wait is `approval_timeout_secs` in the policy (default 600) or `--approval-timeout`.

@@ -16,9 +16,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// Host variable for the Claude subscription token, as Claude Code reads it.
-pub const CLAUDE_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+pub const CLAUDE_TOKEN_ENV: &str = exeat_daemon::signin::CLAUDE_TOKEN_ENV;
 /// What `claude setup-token` tokens start with.
-pub const CLAUDE_TOKEN_PREFIX: &str = "sk-ant-oat";
+pub const CLAUDE_TOKEN_PREFIX: &str = exeat_daemon::signin::CLAUDE_TOKEN_PREFIX;
 
 /// Why exeat does not offer a ChatGPT login for Codex in V1.
 pub const CODEX_DECISION: &str = "\
@@ -131,99 +131,16 @@ pub fn check_token(raw: &str) -> std::result::Result<(String, Option<String>), S
     )
 }
 
-/// A pasted secret, trimmed and on one line. A warning when it does not
-/// start with `prefix`. The error never contains the input.
-pub fn check_secret(
-    raw: &str,
-    prefix: &str,
-    like: &str,
-) -> std::result::Result<(String, Option<String>), String> {
-    let token = raw.trim();
-    if token.is_empty() {
-        return Err("nothing was entered".into());
-    }
-    if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("it has spaces or line breaks inside it; paste it as one line".into());
-    }
-    let warning = (!token.starts_with(prefix))
-        .then(|| format!("this does not start with {prefix}, like {like}. Saved anyway."));
-    Ok((token.to_string(), warning))
-}
-
-/// `text` with `key` set to `value`: earlier lines for `key` are removed and
-/// the new one is appended. Other lines, comments included, are kept.
-pub fn upsert(text: &str, key: &str, value: &str) -> String {
-    let (mut kept, _) = remove(text, key);
-    if !kept.is_empty() && !kept.ends_with('\n') {
-        kept.push('\n');
-    }
-    kept.push_str(&format!("{key}={value}\n"));
-    kept
-}
-
-/// `text` without assignments to `key`, and whether there was one.
-pub fn remove(text: &str, key: &str) -> (String, bool) {
-    let mut out = String::new();
-    let mut found = false;
-    for line in text.lines() {
-        let assigns = line
-            .trim_start()
-            .split_once('=')
-            .map(|(name, _)| name.trim() == key)
-            .unwrap_or(false);
-        if assigns {
-            found = true;
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    (out, found)
-}
-
-/// Replace the secrets file with `text`, mode 0600 from the first byte:
-/// a new file in the same directory, then a rename over the old one.
-pub fn write_private(path: &Path, text: &str) -> Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let dir = path
-        .parent()
-        .ok_or_else(|| anyhow!("{} has no parent directory", path.display()))?;
-    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    let temp = dir.join(format!(
-        ".secrets.env.{}.{}",
-        std::process::id(),
-        exeat_core::policy::random_token(4).unwrap_or_else(|_| "tmp".into())
-    ));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)
-        .with_context(|| format!("create {}", temp.display()))?;
-    let written = file
-        .write_all(text.as_bytes())
-        .and_then(|_| file.sync_all());
-    drop(file);
-    if let Err(err) = written {
-        let _ = fs::remove_file(&temp);
-        return Err(err).with_context(|| format!("write {}", temp.display()));
-    }
-    fs::rename(&temp, path).with_context(|| format!("replace {}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
+#[cfg(test)]
+use exeat_daemon::signin::upsert;
+pub use exeat_daemon::signin::{check_secret, remove, write_private};
 
 /// Store the Claude token in `secrets`.
 pub fn save_claude_token(secrets: &Path, token: &str) -> Result<()> {
     save_secret(secrets, CLAUDE_TOKEN_ENV, token)
 }
 
-/// Set `key` in the secrets file, keeping everything else.
-pub fn save_secret(secrets: &Path, key: &str, value: &str) -> Result<()> {
-    let text = fs::read_to_string(secrets).unwrap_or_default();
-    write_private(secrets, &upsert(&text, key, value))
-}
+pub use exeat_daemon::signin::save_secret;
 
 /// Remove the Claude token from `secrets`. True when there was one.
 pub fn remove_claude_token(secrets: &Path) -> Result<bool> {
@@ -480,33 +397,9 @@ pub fn logout_claude(state: &Path, daemon_running: bool) -> Result<()> {
     Ok(())
 }
 
-/// Variables that would point `grok login` at something other than an
-/// xAI account sign-in, or let it pick up a key instead.
-const GROK_LOGIN_ENV_REMOVED: &[&str] = &[
-    "XAI_API_KEY",
-    "GROK_AUTH_PROVIDER_COMMAND",
-    "GROK_AUTH_PROVIDER_LABEL",
-    "GROK_AUTH_TOKEN_TTL",
-    "GROK_OIDC_ISSUER",
-    "GROK_OIDC_CLIENT_ID",
-    "GROK_OAUTH2_ISSUER",
-    "GROK_OAUTH2_CLIENT_ID",
-    "GROK_LOCAL_AUTH",
-    "GROK_CLI_CHAT_PROXY_BASE_URL",
-];
-
 /// The `grok login` command exeat runs: GROK_HOME is exeat's own.
 pub fn grok_login_command(grok_home: &Path, device_auth: bool) -> Command {
-    let mut command = Command::new("grok");
-    command.arg("login");
-    if device_auth {
-        command.arg("--device-auth");
-    }
-    command.env("GROK_HOME", grok_home);
-    for name in GROK_LOGIN_ENV_REMOVED {
-        command.env_remove(name);
-    }
-    command
+    exeat_daemon::signin::grok_login_command(Path::new("grok"), grok_home, device_auth)
 }
 
 /// Checks a finished `grok login` and tightens the file modes. The error

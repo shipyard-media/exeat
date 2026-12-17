@@ -213,6 +213,24 @@ fn route(
                 backend,
             )
         }
+        ("GET", path, Surface::Host)
+            if matches!(crate::signin::parse_path(path), Some((_, None))) =>
+        {
+            let (agent, _) = crate::signin::parse_path(path).unwrap_or_default();
+            crate::signin::status_response(ctx, agent)
+        }
+        ("POST", path, Surface::Host)
+            if matches!(crate::signin::parse_path(path), Some((_, None))) =>
+        {
+            let (agent, _) = crate::signin::parse_path(path).unwrap_or_default();
+            crate::signin::sign_in_response(ctx, request, agent)
+        }
+        ("DELETE", path, Surface::Host)
+            if matches!(crate::signin::parse_path(path), Some((_, Some(_)))) =>
+        {
+            let (agent, method) = crate::signin::parse_path(path).unwrap_or_default();
+            crate::signin::sign_out_response(ctx, agent, method.unwrap_or_default())
+        }
         ("GET", "/v1/ollama", Surface::Host) => json_response(
             200,
             &serde_json::to_string(&crate::ollama::status(&ctx.policy))

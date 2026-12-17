@@ -16,6 +16,17 @@
 - Add-on recipes: a short YAML file that says how to install an agent and point it at a model. exeat ships one, OpenCode (`recipes/opencode.yaml`). A recipe cannot name hosts, mounts, secrets, commands or privileges; exeat writes the add-on's policy itself, opening only the model providers it names, with keys swapped in by the proxy. Recipes exeat does not ship are refused unless added as unchecked. With a local model, OpenCode gets an OpenAI-compatible provider pointed at exeat's local server route, with no key.
 - Not yet: running more than one agent from one daemon (each still needs its own `--policy`), and checking an add-on's image build inside a sandbox.
 
+### Signing in from the Mac app
+
+- `GET/POST /v1/sign-in/{agent}` and `DELETE /v1/sign-in/{agent}/{method}`
+  on the host API: save an API key or account token, or start the xAI
+  account sign-in for Grok Build (a code to enter on xAI's site). Keys are
+  loaded at once; no daemon restart.
+- The daemon reads its secrets again after a sign-in, and keeps new keys out
+  of the audit log.
+- The same logins as `exeat login`. The ChatGPT browser login and agy's
+  Google account sign-in are still left out.
+
 ### Tools for another agent loop
 
 - `exeat mcp [--project DIR] [--profile tools]` is an MCP server on stdio with `read`, `write`, `edit`, `glob`, `grep`, `exec` and `web_fetch`. Every call is one command in one sandbox of the `tools` profile, started on the first call and stopped when the client disconnects, so the policy, proxy, approvals and audit log apply. Paths stay inside `/work`. The read tools declare `readOnlyHint: true`, `write` and `edit` declare `false`, and `exec` declares neither.

@@ -86,6 +86,20 @@ The other ways agy signs in are not offered:
 
 agy runs with `--dangerously-skip-permissions` in the sandbox, because nobody is there to answer its prompts; the sandbox, proxy, and approvals are the limits. The image downloads `agy` from Google's installer when it is built, and agy may try to update itself; the update host is not in the policy, so that is denied.
 
+## Signing in from the Mac app
+
+The app on this Mac can save keys and tokens through `/v1/sign-in/{agent}`,
+which only the host API serves (the Unix socket and the loopback port, with
+the browser checks every host route has). The daemon writes them to the
+secrets file with mode 0600 and loads them in place; the sandbox still gets
+only placeholders. No response, log line or audit event carries a key: new
+values are added to the audit log's suppression list when they are loaded.
+
+The xAI account sign-in runs `grok login --device-auth` on the host with
+exeat's Grok home, as `exeat login grok --subscription` does. Of what it
+prints, only an https address on x.ai, grok.com or x.com and a short
+capital-letter code are passed on; the rest is dropped unread.
+
 ## Local models
 
 A run with a local model (`exeat run --ollama <tag>`, or `--server http://127.0.0.1:<port>`) gets no credential at all: no placeholder for any key or sign-in. The OpenAI and xAI secrets in the shipped policies are optional, so the daemon starts with an empty `secrets.env`. A hosted Codex or Grok run without its key is refused before a container starts. The sandbox reaches the model server only through the proxy, at exactly one `127.0.0.1` port. While that run is active, every other host is dropped from the policy the proxy uses, including GitHub and package registries, and every other port on the host is refused. The allow and the deny are audited. The shipped policies include the local route. Prompts and code then go to that server on this Mac and nowhere else.
