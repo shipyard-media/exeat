@@ -378,14 +378,11 @@ pub fn env_name_allowed(name: &str) -> bool {
         "CREDENTIAL",
         "AUTH",
     ];
-    if EXACT.contains(&name)
+    let refused = EXACT.contains(&name)
         || PREFIXES.iter().any(|p| name.starts_with(p))
         || PARTS.iter().any(|p| name.contains(p))
-        || PROVIDERS.iter().any(|p| p.env == name)
-    {
-        return false;
-    }
-    true
+        || PROVIDERS.iter().any(|p| p.env == name);
+    !refused
 }
 
 /// Something shaped like a real key: a known key prefix, or a long run of
