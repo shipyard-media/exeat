@@ -1,5 +1,11 @@
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// The most time one `exec` command may spend waiting on approvals, on top
+/// of its own `timeout_secs`. Clients wait this much longer than the
+/// command's time before they give up on the daemon.
+pub const EXEC_WAIT_CAP: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
