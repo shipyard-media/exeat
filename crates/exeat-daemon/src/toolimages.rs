@@ -26,10 +26,6 @@ pub struct AgentImage {
     pub dockerfile: &'static str,
     /// Every file the Dockerfile copies, by its path in the build context.
     pub files: &'static [(&'static str, &'static str)],
-    /// Variables in secrets.env that sign it in, any one of them.
-    pub key_env: &'static [&'static str],
-    /// A sign-in exeat keeps itself, relative to the state directory.
-    pub sign_in_file: Option<&'static str>,
 }
 
 const ENTRYPOINT: (&str, &str) = (
@@ -60,8 +56,6 @@ pub const AGENTS: &[AgentImage] = &[
                 include_str!("../assets/agent-images/images/grok/exeat-grok-token"),
             ),
         ],
-        key_env: &["XAI_API_KEY"],
-        sign_in_file: Some("grok/auth.json"),
     },
     AgentImage {
         name: "claude",
@@ -76,8 +70,6 @@ pub const AGENTS: &[AgentImage] = &[
             ),
             ENTRYPOINT,
         ],
-        key_env: &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"],
-        sign_in_file: None,
     },
     AgentImage {
         name: "codex",
@@ -92,8 +84,6 @@ pub const AGENTS: &[AgentImage] = &[
             ),
             ENTRYPOINT,
         ],
-        key_env: &["CODEX_ACCESS_TOKEN", "OPENAI_API_KEY"],
-        sign_in_file: None,
     },
     AgentImage {
         name: "agy",
@@ -116,8 +106,6 @@ pub const AGENTS: &[AgentImage] = &[
                 include_str!("../assets/agent-images/images/agy/settings.json"),
             ),
         ],
-        key_env: &["GEMINI_API_KEY"],
-        sign_in_file: None,
     },
 ];
 
@@ -128,18 +116,6 @@ pub fn agent(name: &str) -> Option<&'static AgentImage> {
         other => other,
     };
     AGENTS.iter().find(|a| a.name == name)
-}
-
-impl AgentImage {
-    /// Whether this Mac has a sign-in or key for it. Only names are read.
-    pub fn signed_in(&self, state_dir: &Path) -> bool {
-        self.key_env
-            .iter()
-            .any(|env| crate::setup::configured_names_has(state_dir, env))
-            || self
-                .sign_in_file
-                .is_some_and(|file| state_dir.join(file).is_file())
-    }
 }
 
 fn builds() -> &'static Mutex<HashMap<String, BuildStatus>> {

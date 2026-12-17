@@ -323,6 +323,20 @@ fn saved_names(ctx: &Shared) -> Vec<String> {
     crate::setup::configured_names(&text)
 }
 
+/// A value for `env` is in the secrets file this daemon reads, in its
+/// environment, or loaded under a policy secret that uses `env`.
+pub fn env_saved(ctx: &Shared, env: &str) -> bool {
+    env_saved_in(ctx, &saved_names(ctx), env)
+}
+
+fn env_saved_in(ctx: &Shared, saved: &[String], env: &str) -> bool {
+    saved.iter().any(|n| n == env)
+        || std::env::var(env).is_ok_and(|v| !v.trim().is_empty())
+        || ctx.policy.secrets.iter().any(|s| {
+            (s.env == env || s.also_env.iter().any(|a| a == env)) && ctx.secrets.has(&s.id)
+        })
+}
+
 fn grok_account_saved(state_dir: &Path) -> bool {
     matches!(
         crate::grok_session::GrokSession::load(&crate::grok_session::auth_path(state_dir)),
@@ -337,7 +351,7 @@ fn methods_with_status(ctx: &Shared, agent: &str) -> Option<(String, Vec<Method>
     for method in &mut list {
         method.signed_in = match method.kind {
             "account" => grok_account_saved(&ctx.state_dir),
-            _ => saved.iter().any(|n| n == method.env) || std::env::var(method.env).is_ok(),
+            _ => env_saved_in(ctx, &saved, method.env),
         };
     }
     Some((name, list))
@@ -963,6 +977,20 @@ mod tests {
             || None,
         );
         assert_eq!(response.status, 404);
+    }
+
+    #[test]
+    fn a_key_in_a_secrets_file_elsewhere_counts_as_signed_in() {
+        let dir = temp_dir("elsewhere");
+        let other = dir.join("test-secrets.env");
+        fs::write(&other, "ANTHROPIC_API_KEY=sk-ant-api03-test\n").unwrap();
+        let policy = exeat_core::load_policy_str("version: 1\ndefault: deny\n").unwrap();
+        let secrets =
+            crate::secrets::SecretStore::load_with_state(&policy, Some(&other), Some(&dir))
+                .unwrap();
+        let ctx = crate::harness::assemble(policy, secrets, dir, Duration::from_secs(5)).unwrap();
+        assert!(signed_in(&ctx, "claude"));
+        assert!(!signed_in(&ctx, "agy"));
     }
 
     #[test]

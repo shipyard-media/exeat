@@ -271,11 +271,8 @@ pub fn statuses(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> Vec<AddonSt
     let installed = installed_all(&ctx.state_dir);
     let mut rows: Vec<AddonStatus> = Vec::new();
     let build_map = builds().lock().expect("builds").clone();
-    let has_key = |id: &str| {
-        recipe::provider(id).is_some_and(|p| {
-            ctx.secrets.has(id) || crate::setup::configured_names_has(&ctx.state_dir, p.env)
-        })
-    };
+    let has_key =
+        |id: &str| recipe::provider(id).is_some_and(|p| crate::signin::env_saved(ctx, p.env));
     let row = |recipe: &Recipe, checked: bool, is_installed: bool| {
         let image_present = backend
             .filter(|_| is_installed)
@@ -355,7 +352,7 @@ pub fn agent_statuses(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> Vec<A
             installed: backend.map(|b| crate::setup::image_present_pub(b.as_ref(), agent.image)),
             active: ctx.policy.agent(agent.name).is_some(),
             build: crate::toolimages::build_status(agent.name),
-            signed_in: agent.signed_in(&ctx.state_dir),
+            signed_in: crate::signin::signed_in(ctx, agent.name),
             default: agent.name == "grok",
         })
         .collect()
