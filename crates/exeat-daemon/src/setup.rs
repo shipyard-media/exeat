@@ -484,6 +484,18 @@ pub fn harness_statuses(
         .collect()
 }
 
+/// Whether `secrets.env` under `state_dir` has a value for `env`. Only the
+/// names are read; values are never looked at.
+pub fn configured_names_has(state_dir: &Path, env: &str) -> bool {
+    let text = std::fs::read_to_string(state_dir.join("secrets.env")).unwrap_or_default();
+    configured_names(&text).iter().any(|name| name == env)
+}
+
+/// [`image_present`] for the add-on list.
+pub fn image_present_pub(backend: &dyn Backend, image: &str) -> bool {
+    image_present(backend, image)
+}
+
 fn image_present(backend: &dyn Backend, image: &str) -> bool {
     let mut command = if backend.name() == "container" {
         Command::new(crate::backend::apple::container_bin())

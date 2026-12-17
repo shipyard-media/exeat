@@ -109,6 +109,21 @@ A hosted run without its key or sign-in is refused, and the error names it. A lo
 
 The harness images are separate from the `exeat` binary. Build `images/Dockerfile.claude` as `exeat-claude:local`, and the Codex, Grok, and Antigravity Dockerfiles the same way (`exeat-codex:local`, `exeat-grok:local`, `exeat-agy:local`). `images/Dockerfile.agy` downloads `agy` from Google's installer while the image builds. `./demo/demo.sh` runs the story against a mock API and a local git repo, with no real key.
 
+`exeat addon add grok` (or `claude`, `codex`, `agy`) builds just that image, from Dockerfiles packaged with exeat, and `exeat addon list` shows which are on this Mac and signed in. An app does the same through `/v1/addons`.
+
+### Other agents: add-on recipes
+
+An agent exeat does not ship can be added from a recipe: a short YAML file that says how to install it and how to point it at a model. exeat ships one for OpenCode:
+
+```sh
+exeat addon add opencode
+exeat daemon --policy ~/.exeat/policies/opencode.yaml
+exeat run --project . --model openrouter/MODEL opencode
+exeat run --project . --ollama qwen3-coder opencode
+```
+
+A recipe has no say over the sandbox. It cannot name hosts, mounts, secrets or commands; exeat writes the add-on's policy itself, opening only the model providers the recipe lists, and the proxy swaps their keys in as for any agent. A recipe exeat did not ship is refused unless you add it with `--unchecked`, because its image build runs outside the sandbox, as `docker build` does.
+
 ## Install
 
 Version 0.1.0. Install with Homebrew or the signed and notarized disk image. Building from source is below.

@@ -10,6 +10,12 @@
 - Codex can run with a Codex access token from a ChatGPT Business or Enterprise workspace: `exeat login codex --access-token` (or `--stdin`), `exeat logout codex`. A new credential kind, `codex-access-token`. The sandbox gets a placeholder that starts with `at-`; the proxy adds the real token only on `chatgpt.com/backend-api/codex/`, `GET /backend-api/wham/usage`, and Codex's token lookup on `auth.openai.com`. When an OpenAI key is also stored, the token wins; `--auth openai` picks the key. A hosted Codex run with neither is refused and names both. The ChatGPT browser sign-in is still not offered (see `SECURITY.md`).
 - An existing `~/.exeat/policies/grok.yaml` or `codex.yaml` is not rewritten. Remove it and run `exeat init` to get the new sign-in options.
 
+### Picking coding agents, and add-ons
+
+- `GET /v1/addons` lists exeat's own coding agents (Grok Build first, as the default, then Claude Code, Codex, and Antigravity) and add-on recipes, with whether each is on this Mac and signed in. `POST /v1/addons {"name": ...}` builds just that agent's image, `POST /v1/addons/{name}/update` rebuilds it from fresh packages, and `DELETE /v1/addons/{name}` removes it, so an app can offer a one-click pick at first launch. The Dockerfiles ship inside the daemon, so this needs no source tree. `exeat addon list|add|update|remove` does the same from a terminal.
+- Add-on recipes: a short YAML file that says how to install an agent and point it at a model. exeat ships one, OpenCode (`recipes/opencode.yaml`). A recipe cannot name hosts, mounts, secrets, commands or privileges; exeat writes the add-on's policy itself, opening only the model providers it names, with keys swapped in by the proxy. Recipes exeat does not ship are refused unless added as unchecked. With a local model, OpenCode gets an OpenAI-compatible provider pointed at exeat's local server route, with no key.
+- Not yet: running more than one agent from one daemon (each still needs its own `--policy`), and checking an add-on's image build inside a sandbox.
+
 ### Tools for another agent loop
 
 - `exeat mcp [--project DIR] [--profile tools]` is an MCP server on stdio with `read`, `write`, `edit`, `glob`, `grep`, `exec` and `web_fetch`. Every call is one command in one sandbox of the `tools` profile, started on the first call and stopped when the client disconnects, so the policy, proxy, approvals and audit log apply. Paths stay inside `/work`. The read tools declare `readOnlyHint: true`, `write` and `edit` declare `false`, and `exec` declares neither.

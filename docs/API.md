@@ -403,6 +403,48 @@ Whether this Mac can start an agent now. Key values are never returned, only pro
 
 `agent` is present when the session was started with `exeat run claude`. `exit_code` appears after the container exits.
 
+## Coding agents (`/v1/addons`)
+
+Which coding agents this Mac has, and adding or removing them one at a time. Host surfaces only (the Unix socket or the loopback port), never the sandbox. A run starts only the agent it names, so an app can download just the ones a person picks.
+
+### `GET /v1/addons`
+
+```json
+{
+  "agents": [
+    { "name": "grok", "title": "Grok Build", "description": "...", "image": "exeat-grok:local", "installed": true, "active": true, "signed_in": true, "default": true },
+    { "name": "claude", "title": "Claude Code", "description": "...", "image": "exeat-claude:local", "installed": false, "active": false, "signed_in": false, "default": false, "build": { "state": "building" } }
+  ],
+  "addons": [
+    { "name": "opencode", "title": "OpenCode", "description": "...", "homepage": "https://opencode.ai", "checked": true, "providers": ["anthropic", "openai", "openrouter", "xai", "groq", "gemini"], "local_models": true, "image": "exeat-addon-opencode:local", "installed": false, "active": false, "signed_in": ["openrouter"] }
+  ]
+}
+```
+
+- `agents` are exeat's own: Grok Build (the default), Claude Code, Codex, and Antigravity. `installed` is whether the image is on this Mac (left out with no container backend). `signed_in` is whether `secrets.env` has one of its keys or exeat holds its sign-in; only names are read.
+- `addons` are recipes: the ones exeat ships (`checked: true`) and any installed one. `signed_in` lists the recipe's providers with a key on this Mac. `active` is true when the daemon's loaded policy is the add-on's.
+- `build` appears while an image builds (`building`), after (`ready`), or when it failed (`failed`, with the last lines of the build's output in `error`).
+
+### `POST /v1/addons`
+
+`{"name": "grok"}` builds one of exeat's own agents. `{"name": "opencode"}` adds a shipped recipe and builds its image. `{"recipe": "<yaml>", "unchecked": true}` adds any other recipe; without `unchecked` it is refused, so an app has to show that exeat has not checked it. `"no_build": true` writes the recipe and policy and leaves the image for later. A build is `202` with `"building": true`; poll the list for its state.
+
+A recipe says only how to install and start an agent and which model providers it talks to. It has no fields for hosts, mounts, secrets, commands, or privileges, and unknown fields are refused. exeat writes the add-on's policy itself (`~/.exeat/policies/<name>.yaml`, starting with `# Written by exeat for the`), opening only the providers the recipe names, with their keys swapped in by the proxy as for any agent, plus the npm and PyPI registries for reads and GitHub with pushes needing approval. A recipe holding one of your real keys is refused. Environment variables a recipe sets cannot be named like a key, a proxy or certificate setting, `PATH`, `HOME`, or `NODE_OPTIONS`. Install steps are one line each and cannot add Dockerfile flags or heredocs. The image builds from a context holding only its Dockerfile and entrypoint.
+
+The image build itself runs outside the sandbox, with network access, like `docker build`: package install scripts run there. That is why recipes exeat has not checked need `unchecked`.
+
+### `POST /v1/addons/{name}/update`
+
+Rebuilds the image from fresh packages (`--pull --no-cache`), which is how an agent picks up a new release. `202`.
+
+### `DELETE /v1/addons/{name}`
+
+Removes an add-on's recipe and the policy exeat wrote for it (never a policy exeat did not write), or one of exeat's own agents' images. Keys and sign-ins stay. `409` while it is running.
+
+### Running an add-on
+
+Start the daemon with its policy (`exeat daemon --policy ~/.exeat/policies/opencode.yaml`) and send `POST /v1/runs` with `"agent": "opencode"`. `model` is passed in the recipe's own form (`--model openrouter/...` for OpenCode). With `ollama_model` or `local_server`, the run goes to a model on this Mac, if the recipe has a local setting and the server answers chat completions.
+
 ## `GET /v1/approvals`
 
 Pending approval requests only. When the wait elapses, the approval becomes `expired`, leaves this list, and is published on `GET /v1/events` with `"state":"expired"`. The wait is `approval_timeout_secs` in the policy (default 600) or `--approval-timeout`.

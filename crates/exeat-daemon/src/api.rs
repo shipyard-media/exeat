@@ -197,6 +197,22 @@ fn route(
         }
         ("GET", "/v1/stats", Surface::Host) => crate::stats::stats_response(ctx, request),
         ("GET", "/v1/setup", Surface::Host) => crate::setup::setup_response(ctx, backend),
+        ("GET", "/v1/addons", Surface::Host) => crate::addons::list_response(ctx, backend),
+        ("POST", "/v1/addons", Surface::Host) => crate::addons::add_response(ctx, request, backend),
+        ("POST", path, Surface::Host) if crate::addons::name_in_path(path, "/update").is_some() => {
+            crate::addons::update_response(
+                ctx,
+                crate::addons::name_in_path(path, "/update").unwrap_or_default(),
+                backend,
+            )
+        }
+        ("DELETE", path, Surface::Host) if crate::addons::name_in_path(path, "").is_some() => {
+            crate::addons::remove_response(
+                ctx,
+                crate::addons::name_in_path(path, "").unwrap_or_default(),
+                backend,
+            )
+        }
         ("GET", "/v1/ollama", Surface::Host) => json_response(
             200,
             &serde_json::to_string(&crate::ollama::status(&ctx.policy))
@@ -739,7 +755,13 @@ fn start_run(
     } else {
         crate::ollama::harness(&agent_name)
             .map(|h| prompt_args_for(ctx, h.name))
-            .unwrap_or_default()
+            .unwrap_or_else(|| {
+                if local_addon(ctx, &agent_name).is_some() {
+                    prompt_args_for(ctx, &agent_name)
+                } else {
+                    Vec::new()
+                }
+            })
     };
     // The command echoes the task, and a task refused for holding a real
     // key must not hand the key back in the error.
@@ -1229,6 +1251,31 @@ fn start_session(
     }
 }
 
+/// Who runs a local-model task: one of exeat's own coding agents, or an
+/// installed add-on whose recipe says how to point it at a local server.
+enum LocalRunner {
+    Builtin(&'static crate::ollama::LocalHarness),
+    Addon(Box<exeat_core::Recipe>),
+}
+
+impl LocalRunner {
+    fn name(&self) -> &str {
+        match self {
+            LocalRunner::Builtin(harness) => harness.name,
+            LocalRunner::Addon(recipe) => &recipe.name,
+        }
+    }
+}
+
+/// The installed add-on `name` when this daemon's policy is the one exeat
+/// wrote for it and its recipe has a local-model setting.
+fn local_addon(ctx: &Shared, name: &str) -> Option<exeat_core::Recipe> {
+    let item = crate::addons::installed(&ctx.state_dir, name)?;
+    let agent = ctx.policy.agent(name)?;
+    (agent.image == item.recipe.image() && item.recipe.models.local.is_some())
+        .then_some(item.recipe)
+}
+
 /// The error for an agent this daemon's policy does not define, naming the
 /// policy under the state directory that does, when there is one.
 fn unknown_agent(ctx: &Shared, agent: &str) -> String {
@@ -1341,11 +1388,17 @@ fn launch(
         } else {
             body.agent.as_str()
         };
-        let Some(harness) = crate::ollama::harness(name) else {
-            return Err((
-                400,
-                format!("local models run with codex, claude, or grok, not '{name}'"),
-            ));
+        let harness = match crate::ollama::harness(name) {
+            Some(harness) => LocalRunner::Builtin(harness),
+            None => match local_addon(ctx, name) {
+                Some(recipe) => LocalRunner::Addon(Box::new(recipe)),
+                None => {
+                    return Err((
+                        400,
+                        format!("local models run with codex, claude, grok, or an add-on that supports them, not '{name}'"),
+                    ))
+                }
+            },
         };
         if crate::ollama::policy_port(&ctx.policy).is_none() {
             return Err((
@@ -1448,7 +1501,15 @@ fn launch(
                     format!("could not check what {} serves ({err})", endpoint.url),
                 )
             })?;
-        if let Some(why) = crate::localserver::capability_error(harness.name, caps) {
+        let why = match &harness {
+            LocalRunner::Builtin(builtin) => crate::localserver::capability_error(builtin.name, caps),
+            LocalRunner::Addon(recipe) if !caps.chat => Some(format!(
+                "{} needs /v1/chat/completions. This server does not have it. LM Studio, Ollama and mlx_lm.server all serve it.",
+                recipe.title
+            )),
+            LocalRunner::Addon(_) => None,
+        };
+        if let Some(why) = why {
             return Err((400, why));
         }
         // A plain `--ollama` run uses Ollama for this run and leaves a saved
@@ -1467,7 +1528,8 @@ fn launch(
     // gets exactly one; a run without an agent gets each agent's default.
     let mut selected_auth: BTreeSet<String> = BTreeSet::new();
     let mut run_auth: Option<String> = None;
-    let (image, mut command) = if let Some((harness, tag, endpoint)) = &local {
+    let (image, mut command) = if let Some((LocalRunner::Builtin(harness), tag, endpoint)) = &local
+    {
         let plan = crate::ollama::plan_local_run(
             &ctx.policy,
             harness,
@@ -1479,6 +1541,28 @@ fn launch(
         .map_err(|err| (400, err))?;
         local_env = plan.env;
         (plan.image, plan.command)
+    } else if let Some((LocalRunner::Addon(recipe), tag, endpoint)) = &local {
+        let agent = ctx
+            .policy
+            .agent(&recipe.name)
+            .ok_or_else(|| (404, unknown_agent(ctx, &recipe.name)))?;
+        let (args, env) = recipe
+            .local_plan(tag, &format!("{}/v1", endpoint.url))
+            .ok_or_else(|| {
+                (
+                    400,
+                    format!("{} has no setting for a local model", recipe.title),
+                )
+            })?;
+        local_env = env;
+        let mut command = agent.command.clone();
+        command.extend(args);
+        command.extend(body.command.iter().cloned());
+        if !prompt.is_empty() {
+            command.extend(agent.effective_prompt_args(&recipe.name));
+            command.push(prompt.clone());
+        }
+        (agent.image.clone(), command)
     } else if !body.agent.is_empty() {
         let Some(agent) = ctx.policy.agent(&body.agent) else {
             return Err((404, unknown_agent(ctx, &body.agent)));
@@ -1525,9 +1609,30 @@ fn launch(
     let Some(backend) = backend else {
         return Err((503, "no container backend".into()));
     };
+    // An installed add-on names a hosted model its own way
+    // (`opencode run … --model openrouter/qwen/qwen3-coder`).
+    let addon = if local.is_none() && !body.agent.is_empty() {
+        crate::addons::installed(&ctx.state_dir, &body.agent)
+            .filter(|item| {
+                ctx.policy
+                    .agent(&body.agent)
+                    .is_some_and(|agent| agent.image == item.recipe.image())
+            })
+            .map(|item| item.recipe)
+    } else {
+        match &local {
+            Some((LocalRunner::Addon(recipe), _, _)) => Some((**recipe).clone()),
+            _ => None,
+        }
+    };
     if !body.model.is_empty() && local.is_none() {
-        command.push("--model".into());
-        command.push(body.model.clone());
+        match &addon {
+            Some(recipe) => command.extend(recipe.hosted_model_args(&body.model)),
+            None => {
+                command.push("--model".into());
+                command.push(body.model.clone());
+            }
+        }
     }
     let network = ctx.network.lock().expect("network").clone();
     let Some(network) = network else {
@@ -1580,7 +1685,25 @@ fn launch(
     env.push(("HOME".into(), "/tmp".into()));
     env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
     env.extend(local_env);
-    if !body.model.is_empty() && local.is_none() {
+    if let Some(recipe) = &addon {
+        let needles = ctx.secrets.needles();
+        for (key, value) in &recipe.run.env {
+            if needles
+                .iter()
+                .any(|n| !n.is_empty() && value.contains(n.as_str()))
+            {
+                return Err((
+                    400,
+                    format!(
+                        "{}'s setting {key} holds one of your real keys",
+                        recipe.title
+                    ),
+                ));
+            }
+            env.push((key.clone(), value.clone()));
+        }
+    }
+    if !body.model.is_empty() && local.is_none() && addon.is_none() {
         // The old `ollama` agent profile appends `--model` and these
         // variables. A local run sets its own, from the configured server.
         env.push(("OLLAMA_HOST".into(), "http://127.0.0.1:11434".into()));
@@ -1748,7 +1871,7 @@ fn launch(
         exit_code: None,
         log_path: log_path.display().to_string(),
         agent: match &local {
-            Some((harness, _, _)) => Some(harness.name.to_string()),
+            Some((harness, _, _)) => Some(harness.name().to_string()),
             None if body.agent.is_empty() => None,
             None => Some(body.agent.clone()),
         },

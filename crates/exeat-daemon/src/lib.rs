@@ -13,6 +13,7 @@
     clippy::type_complexity
 )]
 
+pub mod addons;
 pub mod api;
 pub mod auditlog;
 pub mod backend;
@@ -43,6 +44,7 @@ pub mod setup;
 pub mod source;
 pub mod state;
 pub mod stats;
+pub mod toolimages;
 
 pub use backend::select::{
     choose, current_facts, install_hint, Choice, ChosenBackend, Facts, APPLE_RELEASES,

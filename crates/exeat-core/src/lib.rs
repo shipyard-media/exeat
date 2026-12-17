@@ -20,6 +20,7 @@ pub mod egress;
 pub mod error;
 pub mod guest;
 pub mod policy;
+pub mod recipe;
 pub mod redact;
 
 pub use approval::{Approval, ApprovalState, Inbox, InboxError, PushCommit, PushDetails};
@@ -38,6 +39,7 @@ pub use policy::{
     default_prompt_args, load_policy_str, select_auth, Action, AgentProfile, Policy, SecretRule,
     Session, CREDENTIAL_KINDS,
 };
+pub use recipe::Recipe;
 pub use redact::redact;
 
 use std::fs;
