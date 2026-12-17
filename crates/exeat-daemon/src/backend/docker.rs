@@ -218,6 +218,10 @@ impl Backend for DockerBackend {
                 if let Some(pos) = args.iter().position(|arg| arg == "--sysctl") {
                     args.drain(pos..pos + 2);
                 }
+                // `docker run -d` creates the container before the runtime
+                // rejects the sysctl, so the name is still taken. Remove the
+                // leftover or the retry fails with a name conflict.
+                let _ = self.remove(&spec.name);
                 let output = self
                     .command()
                     .args(&args)
