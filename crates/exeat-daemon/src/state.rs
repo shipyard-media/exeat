@@ -47,6 +47,11 @@ pub struct SandboxRecord {
     /// True once someone asked the daemon to stop it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stop_requested: bool,
+    /// Set when the daemon stopped it on its own because it ran no command
+    /// for this many seconds (the profile's `idle_stop_secs`), so the exit
+    /// is not put down to a person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_stopped_after: Option<u64>,
     /// Things the human should know about this sandbox, such as a project
     /// whose `.git` is a worktree pointer or a `.git` the guard lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

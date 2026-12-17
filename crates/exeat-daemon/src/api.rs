@@ -800,7 +800,7 @@ fn stop_session(
     };
     let container = {
         let mut sandboxes = ctx.sandboxes.lock().expect("sandboxes");
-        match claim_stop(&mut sandboxes, id) {
+        match claim_stop(&mut sandboxes, id, None) {
             Ok(container) => container,
             Err((status, error)) => {
                 return json_response(status, &json!({ "error": error }).to_string())
@@ -817,9 +817,12 @@ fn stop_session(
 }
 
 /// Marks a running sandbox as stopping and returns its container id.
+/// `idle` is the idle limit in seconds when the idle reaper, not a person,
+/// stops it.
 fn claim_stop(
     sandboxes: &mut std::collections::BTreeMap<String, SandboxRecord>,
     id: &str,
+    idle: Option<u64>,
 ) -> Result<String, (u16, String)> {
     let Some(record) = sandboxes.get_mut(id) else {
         return Err((404, "no such session".into()));
@@ -831,6 +834,7 @@ fn claim_stop(
         return Err((409, format!("session {id} is already stopping")));
     }
     record.stop_requested = true;
+    record.idle_stopped_after = idle;
     Ok(record.container_id.clone())
 }
 
@@ -844,6 +848,7 @@ fn finish_stop(
     if let Err(err) = backend.remove(container) {
         if let Some(record) = ctx.sandboxes.lock().expect("sandboxes").get_mut(id) {
             record.stop_requested = false;
+            record.idle_stopped_after = None;
         }
         return Err(format!("{err:#}"));
     }
@@ -856,81 +861,152 @@ fn finish_stop(
     Ok(ctx.sandboxes.lock().expect("sandboxes").get(id).cloned())
 }
 
-/// How often the idle reaper looks.
+/// How often the idle reaper looks, at most.
 const REAP_EVERY: Duration = Duration::from_secs(15);
+
+/// How long one reaper pass waits for the container engine to remove the
+/// sandboxes it stops before it moves on and says which are still going.
+pub const IDLE_STOP_WAIT: Duration = Duration::from_secs(60);
+
+/// How often the reaper looks under `policy`: every 15 seconds, or a
+/// quarter of the shortest idle limit when that is sooner (at least every
+/// 250 ms), so a short limit is not overshot by much.
+pub fn reap_interval(policy: &exeat_core::Policy) -> Duration {
+    policy
+        .agents
+        .values()
+        .filter_map(|profile| profile.idle_stop())
+        .min()
+        .map_or(REAP_EVERY, |shortest| {
+            (shortest / 4).clamp(Duration::from_millis(250), REAP_EVERY)
+        })
+}
 
 /// Stops `exec: true` sandboxes that have gone their profile's
 /// `idle_stop_secs` with no command, until `shutdown`. `exeat mcp` stops
 /// its sandbox when its client hangs up; this catches a client that was
 /// killed before it could.
 pub fn idle_reaper_loop(ctx: Arc<Shared>, backend: Arc<dyn Backend>, shutdown: Arc<AtomicBool>) {
-    let mut next = Instant::now() + REAP_EVERY;
+    let every = reap_interval(&ctx.policy);
+    let mut next = Instant::now() + every;
     while !shutdown.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(250).min(every));
         if Instant::now() >= next {
             reap_idle(&ctx, &backend, Instant::now());
-            next = Instant::now() + REAP_EVERY;
+            next = Instant::now() + every;
         }
     }
 }
 
-/// One pass of the idle reaper at `now`. Returns the ids it stopped.
-pub fn reap_idle(ctx: &Shared, backend: &Arc<dyn Backend>, now: Instant) -> Vec<String> {
-    let mut claimed = Vec::new();
-    {
-        // Lock order: activity, then sandboxes. `exec_session` takes them
-        // one at a time and counts its command as running before it checks
-        // the record, so a command is either seen here or refused there.
-        let mut activity = ctx.exec_activity.lock().expect("exec activity");
-        let mut sandboxes = ctx.sandboxes.lock().expect("sandboxes");
-        activity.retain(|id, entry| {
-            entry.running > 0
-                || sandboxes
-                    .get(id)
-                    .is_some_and(|record| record.status == "running")
+/// One pass of the idle reaper at `now`, waiting up to [`IDLE_STOP_WAIT`]
+/// for the removals. Returns the ids it stopped.
+pub fn reap_idle(ctx: &Arc<Shared>, backend: &Arc<dyn Backend>, now: Instant) -> Vec<String> {
+    reap_idle_within(ctx, backend, now, IDLE_STOP_WAIT)
+}
+
+/// One pass of the idle reaper at `now`. Each idle sandbox is removed on
+/// its own thread, so one removal the engine stalls on does not hold the
+/// others in `stopping`. The pass waits up to `wait` in all, then writes
+/// a `warn` audit line for each sandbox still being removed and returns;
+/// that removal's own thread writes the outcome when the engine answers.
+/// Returns the ids it stopped within `wait`.
+pub fn reap_idle_within(
+    ctx: &Arc<Shared>,
+    backend: &Arc<dyn Backend>,
+    now: Instant,
+    wait: Duration,
+) -> Vec<String> {
+    let claimed = claim_idle(ctx, now);
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (id, container, limit) in claimed.iter().cloned() {
+        let ctx = Arc::clone(ctx);
+        let backend = Arc::clone(backend);
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let result = finish_stop(&ctx, &id, &container, &backend);
+            let mut event = exeat_core::AuditEvent::new(
+                &ctx.session.id,
+                if result.is_ok() { "allow" } else { "error" },
+                match &result {
+                    Ok(_) => format!("stopped after {}s with no command", limit.as_secs()),
+                    Err(err) => format!("idle stop failed: {err}"),
+                },
+                "exec",
+            );
+            event.sandbox = Some(id.clone());
+            ctx.publish_audit(&event);
+            let _ = tx.send((id, result.is_ok()));
         });
-        let candidates: Vec<(String, Duration)> = sandboxes
-            .values()
-            .filter(|record| record.status == "running" && !record.stop_requested)
-            .filter_map(|record| {
-                let profile = ctx.policy.agent(record.agent.as_deref()?)?;
-                Some((record.id.clone(), profile.idle_stop()?))
-            })
-            .collect();
-        for (id, limit) in candidates {
-            let entry = activity
-                .entry(id.clone())
-                .or_insert(crate::state::ExecActivity {
-                    last: now,
-                    running: 0,
-                });
-            if entry.running > 0 || now.saturating_duration_since(entry.last) < limit {
-                continue;
+    }
+    drop(tx);
+    let deadline = Instant::now() + wait;
+    let mut answered = BTreeSet::new();
+    let mut stopped = Vec::new();
+    while answered.len() < claimed.len() {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((id, ok)) => {
+                if ok {
+                    stopped.push(id.clone());
+                }
+                answered.insert(id);
             }
-            if let Ok(container) = claim_stop(&mut sandboxes, &id) {
-                claimed.push((id, container, limit));
-            }
+            Err(_) => break,
         }
     }
-    let mut stopped = Vec::new();
-    for (id, container, limit) in claimed {
-        let result = finish_stop(ctx, &id, &container, backend);
+    for (id, _, _) in claimed.iter().filter(|(id, _, _)| !answered.contains(id)) {
         let mut event = exeat_core::AuditEvent::new(
             &ctx.session.id,
-            if result.is_ok() { "allow" } else { "error" },
-            match &result {
-                Ok(_) => format!("stopped after {}s with no command", limit.as_secs()),
-                Err(err) => format!("idle stop failed: {err}"),
-            },
+            "warn",
+            format!(
+                "idle stop still waiting on the container engine after {}s",
+                wait.as_secs()
+            ),
             "exec",
         );
         event.sandbox = Some(id.clone());
         ctx.publish_audit(&event);
-        if result.is_ok() {
-            stopped.push(id);
-        }
     }
     stopped
+}
+
+/// Marks each sandbox that has gone its idle limit as stopping, and
+/// returns its id, container and limit.
+fn claim_idle(ctx: &Shared, now: Instant) -> Vec<(String, String, Duration)> {
+    let mut claimed = Vec::new();
+    // Lock order: activity, then sandboxes. `exec_session` takes them one
+    // at a time and counts its command as running before it checks the
+    // record, so a command is either seen here or refused there.
+    let mut activity = ctx.exec_activity.lock().expect("exec activity");
+    let mut sandboxes = ctx.sandboxes.lock().expect("sandboxes");
+    activity.retain(|id, entry| {
+        entry.running > 0
+            || sandboxes
+                .get(id)
+                .is_some_and(|record| record.status == "running")
+    });
+    let candidates: Vec<(String, Duration)> = sandboxes
+        .values()
+        .filter(|record| record.status == "running" && !record.stop_requested)
+        .filter_map(|record| {
+            let profile = ctx.policy.agent(record.agent.as_deref()?)?;
+            Some((record.id.clone(), profile.idle_stop()?))
+        })
+        .collect();
+    for (id, limit) in candidates {
+        let entry = activity
+            .entry(id.clone())
+            .or_insert(crate::state::ExecActivity {
+                last: now,
+                running: 0,
+            });
+        if entry.running > 0 || now.saturating_duration_since(entry.last) < limit {
+            continue;
+        }
+        if let Ok(container) = claim_stop(&mut sandboxes, &id, Some(limit.as_secs())) {
+            claimed.push((id, container, limit));
+        }
+    }
+    claimed
 }
 
 /// Counts one command as running in a sandbox until dropped.
@@ -1670,6 +1746,7 @@ fn launch(
         ollama: local.is_some(),
         backend: Some(ctx.backend_name.lock().expect("backend").clone()),
         stop_requested: false,
+        idle_stopped_after: None,
         warnings: {
             let mut all = warnings.clone();
             all.extend(tool_warnings.iter().cloned());
@@ -1778,6 +1855,12 @@ fn start_reason(record: &SandboxRecord) -> String {
 }
 
 pub fn exit_reason(record: &SandboxRecord) -> String {
+    if let Some(secs) = record.idle_stopped_after {
+        return format!(
+            "{} stopped by exeat after {secs}s with no command",
+            subject(record)
+        );
+    }
     if record.stop_requested {
         return format!("{} stopped by you", subject(record));
     }
@@ -2330,6 +2413,7 @@ mod tests {
             model: None,
             backend: None,
             stop_requested: false,
+            idle_stopped_after: None,
             warnings: Vec::new(),
             credential: None,
             auth: None,
@@ -2677,6 +2761,7 @@ mod tests {
                 model: None,
                 backend: None,
                 stop_requested: false,
+                idle_stopped_after: None,
                 warnings: Vec::new(),
                 credential: None,
                 auth: None,
@@ -2795,6 +2880,7 @@ mod tests {
                 model: None,
                 backend: Some("apple".into()),
                 stop_requested: false,
+                idle_stopped_after: None,
                 warnings: Vec::new(),
                 credential: None,
                 auth: None,

@@ -132,6 +132,9 @@ fn wait_id(api: std::net::SocketAddr) -> String {
 struct FakeBackend {
     stopped: std::sync::Mutex<bool>,
     wake: std::sync::Condvar,
+    /// A container whose `remove` blocks until this is cleared.
+    stall: std::sync::Mutex<Option<String>>,
+    unstall: std::sync::Condvar,
     specs: std::sync::Mutex<Vec<exeat_daemon::backend::SandboxSpec>>,
     execs: std::sync::Mutex<Vec<(String, exeat_daemon::backend::ExecRequest)>>,
 }
@@ -141,6 +144,8 @@ impl FakeBackend {
         std::sync::Arc::new(Self {
             stopped: std::sync::Mutex::new(false),
             wake: std::sync::Condvar::new(),
+            stall: std::sync::Mutex::new(None),
+            unstall: std::sync::Condvar::new(),
             specs: std::sync::Mutex::new(Vec::new()),
             execs: std::sync::Mutex::new(Vec::new()),
         })
@@ -186,7 +191,12 @@ impl exeat_daemon::backend::Backend for FakeBackend {
         }
         Ok(Some(137))
     }
-    fn remove(&self, _: &str) -> anyhow::Result<()> {
+    fn remove(&self, container: &str) -> anyhow::Result<()> {
+        let mut stall = self.stall.lock().unwrap();
+        while stall.as_deref() == Some(container) {
+            stall = self.unstall.wait(stall).unwrap();
+        }
+        drop(stall);
         *self.stopped.lock().unwrap() = true;
         self.wake.notify_all();
         Ok(())
@@ -1526,6 +1536,121 @@ fn an_idle_tools_sandbox_is_stopped() {
         "{audit}"
     );
     let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn the_daemon_stops_an_idle_tools_sandbox_on_its_own() {
+    let backend = FakeBackend::new();
+    let policy = TOOLS_POLICY.replace(
+        "    exec: true\n",
+        "    exec: true\n    idle_stop_secs: 1\n",
+    );
+    let harness = exeat_daemon::harness::start_with_backend(&policy, RUN_SECRETS, backend.clone())
+        .expect("harness");
+    let project = temp_project("idle-e2e");
+    let id = start_session(harness.api, "tools", &project);
+    let ran = post(
+        harness.api,
+        &format!("/v1/sessions/{id}/exec"),
+        r#"{"argv":["true"]}"#,
+    );
+    assert!(ran.starts_with("HTTP/1.1 200"), "{ran}");
+    let last_command = Instant::now();
+    let deadline = last_command + Duration::from_secs(15);
+    let status = loop {
+        let status = json_body(&get(harness.api, &format!("/v1/sessions/{id}")));
+        if status["status"] == "exited" {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the idle sandbox was not stopped: {status}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        last_command.elapsed() >= Duration::from_secs(1),
+        "stopped before its idle limit"
+    );
+    assert_eq!(status["idle_stopped_after"], 1, "{status}");
+    assert!(
+        *backend.stopped.lock().unwrap(),
+        "the container was removed"
+    );
+    let after = post(
+        harness.api,
+        &format!("/v1/sessions/{id}/exec"),
+        r#"{"argv":["true"]}"#,
+    );
+    assert!(after.starts_with("HTTP/1.1 409"), "{after}");
+    let decisions = body(&get(harness.api, "/v1/decisions?limit=50")).to_string();
+    assert!(
+        decisions.contains("stopped after 1s with no command"),
+        "{decisions}"
+    );
+    assert!(
+        decisions.contains("tools stopped by exeat after 1s with no command"),
+        "{decisions}"
+    );
+    assert!(!decisions.contains("stopped by you"), "{decisions}");
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn a_stalled_idle_stop_does_not_hold_the_other_sandboxes() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let dyn_backend: std::sync::Arc<dyn exeat_daemon::backend::Backend> = backend.clone();
+    let stuck_project = temp_project("idle-stuck");
+    let free_project = temp_project("idle-free");
+    let stuck = start_session(harness.api, "tools", &stuck_project);
+    let free = start_session(harness.api, "tools", &free_project);
+    let container = harness.ctx.sandboxes.lock().unwrap()[&stuck]
+        .container_id
+        .clone();
+    *backend.stall.lock().unwrap() = Some(container);
+    let reap = |after: Duration, wait: Duration| {
+        exeat_daemon::api::reap_idle_within(
+            &harness.ctx,
+            &dyn_backend,
+            Instant::now() + after,
+            wait,
+        )
+    };
+    assert!(
+        reap(Duration::ZERO, Duration::ZERO).is_empty(),
+        "first seen now"
+    );
+    let began = Instant::now();
+    let stopped = reap(Duration::from_secs(31 * 60), Duration::from_millis(500));
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "the pass waited on the stalled removal"
+    );
+    assert_eq!(stopped, vec![free.clone()]);
+    let audit_has = |id: &str, text: &str| {
+        std::fs::read_to_string(&harness.audit_path)
+            .unwrap()
+            .lines()
+            .any(|l| l.contains(text) && l.contains(id))
+    };
+    assert!(audit_has(&free, "stopped after 1800s with no command"));
+    assert!(audit_has(
+        &stuck,
+        "idle stop still waiting on the container engine"
+    ));
+
+    *backend.stall.lock().unwrap() = None;
+    backend.unstall.notify_all();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !audit_has(&stuck, "stopped after 1800s with no command") {
+        assert!(Instant::now() < deadline, "the stalled stop never finished");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_dir_all(&stuck_project);
+    let _ = std::fs::remove_dir_all(&free_project);
 }
 
 #[test]

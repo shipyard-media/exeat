@@ -230,6 +230,7 @@ mod tests {
                 model: None,
                 backend: None,
                 stop_requested: false,
+                idle_stopped_after: None,
                 warnings: Vec::new(),
                 credential: None,
                 auth: None,
