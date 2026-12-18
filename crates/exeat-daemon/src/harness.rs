@@ -258,6 +258,7 @@ pub fn assemble(
         network: Mutex::new(None),
         state_dir: state.clone(),
         session_allows: Mutex::new(BTreeSet::new()),
+        sites: crate::sites::Sites::load(&state),
         net_mode: Mutex::new("host-bridge".into()),
         backend_name: Mutex::new("docker".into()),
         active_sandbox: Mutex::new(None),

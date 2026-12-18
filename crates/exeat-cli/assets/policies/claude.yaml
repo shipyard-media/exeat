@@ -13,6 +13,10 @@
 # proxy swaps it for the real value only on requests to api.anthropic.com.
 version: 1
 default: deny
+# A host this file does not list: ask the person whether the sandbox may open
+# that site (ports 443 and 80), instead of refusing it. Refused at once when
+# no app is there to ask. "Always Allow" is kept in allowed-sites.json.
+unlisted_sites: ask
 agents:
   # Holds a sandbox open for `exeat mcp`, which runs one command at a time
   # in it for another agent loop (read, write, edit, glob, grep, exec,
@@ -62,6 +66,10 @@ hosts:
   # Only api.anthropic.com gets a credential. The token refresh host
   # (platform.claude.com) and claude.ai are not listed, so they stay denied;
   # a token from `claude setup-token` lasts a year and is not refreshed.
+  # Claude's token refresh host. Listed as deny so it is never offered as a
+  # site to open.
+  - host: platform.claude.com
+    action: deny
   - host: api.anthropic.com
     action: allow
     secrets: ["claude-subscription", "anthropic"]

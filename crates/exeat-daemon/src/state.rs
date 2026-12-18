@@ -130,6 +130,15 @@ impl Events {
         }
     }
 
+    /// True when a client is reading `/v1/events` and could show an ask to
+    /// a person. A reader that went away is noticed on its next keepalive,
+    /// so this can lag by up to 15 seconds.
+    pub fn watching(&self) -> bool {
+        let mut subs = self.subs.lock().expect("events");
+        subs.retain(|sender| sender.send(String::new()).is_ok());
+        !subs.is_empty()
+    }
+
     pub fn publish(&self, value: &impl Serialize) {
         let Ok(line) = serde_json::to_string(value) else {
             return;
@@ -171,6 +180,9 @@ pub struct Shared {
     pub state_dir: PathBuf,
     /// Hosts the human marked "always allow" for this daemon process.
     pub session_allows: Mutex<BTreeSet<String>>,
+    /// Sites the person allowed for hosts the policy does not list, kept in
+    /// `allowed-sites.json`, and their answers for the run that asked.
+    pub sites: crate::sites::Sites,
     pub net_mode: Mutex<String>,
     pub backend_name: Mutex<String>,
     /// `sbx_…` of the sandbox started most recently and not yet exited.
@@ -351,6 +363,13 @@ impl Shared {
 
     pub fn port_is_reserved(&self, port: u16) -> bool {
         self.daemon_ports.lock().expect("ports").contains(&port)
+    }
+
+    /// An audit line for a change to the allowed sites.
+    pub fn audit_site(&self, site: &str, reason: &str) {
+        let mut event = AuditEvent::new(&self.session.id, "site", reason, "approval");
+        event.host = Some(site.to_string());
+        self.publish_audit(&event);
     }
 
     pub fn audit_approval(&self, approval: &Approval, decision: &str, reason: &str) {

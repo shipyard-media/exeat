@@ -505,6 +505,9 @@ impl<S: Sandbox> Tools<S> {
         }
         const MARK: &str = "\n__exeat_fetch__ ";
         let write_out = format!("{MARK}%{{http_code}} %{{content_type}}");
+        // No `--max-time`: the command's own time limit applies, and with
+        // it the time a person takes to answer "open this site?" is not
+        // counted. A curl limit would cut that question off.
         let out = self.run(
             &[
                 "curl",
@@ -512,8 +515,8 @@ impl<S: Sandbox> Tools<S> {
                 "-L",
                 "--max-redirs",
                 "5",
-                "--max-time",
-                "60",
+                "--connect-timeout",
+                "1800",
                 "--max-filesize",
                 "5000000",
                 "-A",
@@ -534,12 +537,10 @@ impl<S: Sandbox> Tools<S> {
         let status: u16 = status.parse().unwrap_or(0);
         if out.code != Some(0) || status == 0 {
             let why = out.stderr.trim();
-            let hint = if why.contains("403") || why.contains("CONNECT") {
-                "\nThe exeat policy may not allow this host."
-            } else {
-                ""
-            };
-            return Err(fail(format!("could not fetch {url}: {why}{hint}")));
+            if why.contains("403") || why.contains("CONNECT") {
+                return Err(fail(not_opened(url)));
+            }
+            return Err(fail(format!("could not fetch {url}: {why}")));
         }
         let text = if content_type.contains("html") {
             html_to_text(body)
@@ -553,6 +554,26 @@ impl<S: Sandbox> Tools<S> {
             Ok(ok(format!("{head}{text}")))
         }
     }
+}
+
+/// What `web_fetch` says when the site was not allowed. It gives the model
+/// the plain words to pass on, and nothing about how the refusal happened.
+fn not_opened(url: &str) -> String {
+    let host = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("");
+    let host = host.split(':').next().unwrap_or(host);
+    let site = exeat_core::site::site_of(host).unwrap_or_else(|| host.to_string());
+    format!(
+        "{site} could not be opened: the person did not allow it. Tell them in plain words that you couldn't open {site}, without technical details, and ask them to paste what they need from it if that helps."
+    )
 }
 
 /// `/work/a/b` as the model should see it: `a/b`, or `.` for the folder.
@@ -798,7 +819,7 @@ pub fn serve<S: Sandbox, R: BufRead, W: Write>(
     Ok(())
 }
 
-pub const INSTRUCTIONS: &str = "Tools that work in one exeat sandbox. The project folder is the working folder: use paths relative to it. Use glob to find real paths before reading or writing. Network access, from exec and web_fetch, is limited to what the exeat policy allows.";
+pub const INSTRUCTIONS: &str = "Tools that work in one exeat sandbox. The project folder is the working folder: use paths relative to it. Use glob to find real paths before reading or writing. Network access, from exec and web_fetch, is limited to sites the person allows; when a site is not opened, tell the person plainly that you couldn't open it, with no technical details.";
 
 pub fn handle<S: Sandbox>(tools: &mut Tools<S>, message: &Value) -> Option<Value> {
     let id = message.get("id").cloned();
@@ -1211,6 +1232,19 @@ mod tests {
             json!({"url": "file:///etc/passwd"}),
         );
         assert!(r.is_error);
+    }
+
+    #[test]
+    fn a_site_that_was_not_allowed_is_told_in_plain_words() {
+        let text = not_opened("https://www.linkedin.com/in/someone?x=1");
+        assert!(
+            text.starts_with("linkedin.com could not be opened"),
+            "{text}"
+        );
+        for word in ["exeat", "sandbox", "proxy", "policy", "403"] {
+            assert!(!text.contains(word), "{word} in {text}");
+        }
+        assert!(not_opened("http://user@example.co.uk:8080/").starts_with("example.co.uk "));
     }
 
     #[test]

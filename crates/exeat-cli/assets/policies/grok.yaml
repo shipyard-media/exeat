@@ -10,6 +10,10 @@
 # needed: the image is built ahead of time and runs with --no-auto-update.
 version: 1
 default: deny
+# A host this file does not list: ask the person whether the sandbox may open
+# that site (ports 443 and 80), instead of refusing it. Refused at once when
+# no app is there to ask. "Always Allow" is kept in allowed-sites.json.
+unlisted_sites: ask
 agents:
   # Holds a sandbox open for `exeat mcp`, which runs one command at a time
   # in it for another agent loop (read, write, edit, glob, grep, exec,
@@ -45,6 +49,11 @@ hosts:
     action: allow
     upstream: ollama
     description: Local model server on this Mac. Only a local run may use it, and only this one port.
+  # Grok's sign-in and refresh host. Listed as deny so it is never offered
+  # as a site to open: a sign-in made inside the sandbox would keep a real
+  # token there.
+  - host: auth.x.ai
+    action: deny
   - host: api.x.ai
     action: allow
     secret: xai

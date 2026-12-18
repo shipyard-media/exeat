@@ -181,6 +181,10 @@ fn route(
             decide(ctx, request, path, false)
         }
         ("GET", "/v1/audit", Surface::Host) => audit_body(ctx),
+        ("GET", "/v1/sites", Surface::Host) => crate::sites::list_response(ctx),
+        ("DELETE", path, Surface::Host) if path.starts_with("/v1/sites/") => {
+            crate::sites::remove_response(ctx, path)
+        }
         ("GET", "/v1/decisions", Surface::Host) => recent_decisions(ctx, request),
         ("GET", "/v1/sessions", Surface::Host) => list_sessions(ctx),
         ("POST", "/v1/sessions", Surface::Host) => start_session(ctx, request, backend),
@@ -339,12 +343,27 @@ fn decide(
     };
     match ctx.broker.resolve(id, approve) {
         Ok(approval) => {
-            if approve && always {
+            let mut site_saved = None;
+            if let Some(site) = &approval.site {
+                // An ask about an unlisted site: the answer covers the rest
+                // of that run, and "always" adds the site to the list.
+                if let Some(sandbox) = &approval.sandbox_id {
+                    ctx.sites.remember(sandbox, site, approve);
+                }
+                if approve && always {
+                    site_saved = Some(ctx.sites.allow(site));
+                }
+            } else if approve && always {
                 if let Some(host) = &approval.host {
                     ctx.allow_host(host);
                 }
             }
-            let reason = if approve && always {
+            if let Some(Err(err)) = &site_saved {
+                ctx.warn(format!("could not save the allowed site: {err}"));
+            }
+            let reason = if matches!(site_saved, Some(Ok(()))) {
+                "human approved; site added to the allowed sites"
+            } else if approve && always && approval.site.is_none() {
                 "human approved; host allowed for this session"
             } else if approve {
                 "human approved"
@@ -459,6 +478,7 @@ fn sandbox_submit(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpResp
         host: None,
         expires: Some((chrono::Utc::now() + ctx.approval_timeout).to_rfc3339()),
         push: None,
+        site: None,
     };
     ctx.broker.submit(approval.clone());
     ctx.audit_approval(&approval, "ask", "sandbox asked for approval");
@@ -1995,6 +2015,10 @@ fn write_events<S: Write>(stream: &mut S, ctx: &Shared) -> std::io::Result<()> {
     loop {
         match rx.recv_timeout(Duration::from_secs(15)) {
             Ok(line) => {
+                if line.is_empty() {
+                    // `Events::watching` checks for readers with an empty line.
+                    continue;
+                }
                 stream.write_all(b"data: ")?;
                 stream.write_all(line.as_bytes())?;
                 stream.write_all(b"\n\n")?;
@@ -2361,6 +2385,7 @@ pub(crate) fn finish_session(
 
 pub fn mark_exited(ctx: &Shared, id: &str, code: Option<i32>) {
     ctx.stop_signals.lock().expect("stop signals").remove(id);
+    ctx.sites.forget_run(id);
     let exited = {
         let mut sandboxes = ctx.sandboxes.lock().expect("sandboxes");
         sandboxes.get_mut(id).map(|record| {

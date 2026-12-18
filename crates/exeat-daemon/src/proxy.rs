@@ -233,6 +233,20 @@ fn handle_connect<S: ProxyConn>(
             reason,
             mitm,
             upstream,
+            site: Some(site),
+        } => match ask_site(ctx, site, label, reason, &host, "", "CONNECT") {
+            Ok(id) => Some((id, *mitm, upstream.clone())),
+            Err(response) => {
+                write_response(&mut stream, &response)?;
+                return Ok(());
+            }
+        },
+        Decision::Ask {
+            label,
+            reason,
+            mitm,
+            upstream,
+            site: None,
         } => match wait_approval(ctx, label, reason, &host, "", "CONNECT", &[]) {
             Ok(id) => Some((id, *mitm, upstream.clone())),
             Err(response) => {
@@ -412,6 +426,30 @@ fn finish(
             record(ctx, "deny", host, path, method, &reason, None, None, None);
             response_bytes(&text_response(403, "Forbidden", &reason)).into()
         }
+        Decision::Ask {
+            label,
+            reason,
+            upstream,
+            site: Some(site),
+            ..
+        } => match ask_site(ctx, &site, &label, &reason, host, path, method) {
+            Ok(id) => forward_and_audit(
+                ctx,
+                host,
+                port,
+                path,
+                query,
+                https,
+                method,
+                headers,
+                body,
+                upstream,
+                None,
+                id,
+                Some(label),
+            ),
+            Err(response) => response_bytes(&response).into(),
+        },
         Decision::Ask {
             label,
             reason,
@@ -598,6 +636,7 @@ fn wait_approval(
         host: Some(host.to_string()),
         expires: Some((chrono::Utc::now() + ctx.approval_timeout).to_rfc3339()),
         push,
+        site: None,
     };
     ctx.broker.submit(approval.clone());
     record(
@@ -634,6 +673,143 @@ fn wait_approval(
             Err(rejection(path, body, "exeat: approval expired"))
         }
     }
+}
+
+/// A host the policy does not list, under `unlisted_sites: ask`. The person
+/// is asked once per site for each run: the answer to an earlier ask in the
+/// same run is reused, and a second request while the first ask is up waits
+/// on that same ask. Nobody is asked when the request cannot be tied to one
+/// sandbox, or when no app or agent loop is reading `/v1/events` to show the
+/// ask (a headless run): the site is refused at once.
+fn ask_site(
+    ctx: &Shared,
+    site: &str,
+    label: &str,
+    reason: &str,
+    host: &str,
+    path: &str,
+    method: &str,
+) -> std::result::Result<Option<String>, crate::httpx::HttpResponse> {
+    let refuse = |why: &str| {
+        record(
+            ctx,
+            "deny",
+            host,
+            path,
+            method,
+            why,
+            None,
+            None,
+            Some(label.to_string()),
+        );
+        Err(site_refusal(site))
+    };
+    let Some(sandbox) = crate::source::current() else {
+        return refuse("unlisted site from a connection that is not one sandbox");
+    };
+    match ctx.sites.answer(&sandbox, site) {
+        Some(true) => {
+            record(
+                ctx,
+                "allow",
+                host,
+                path,
+                method,
+                &format!("{site} allowed earlier in this run"),
+                None,
+                None,
+                Some(label.to_string()),
+            );
+            return Ok(None);
+        }
+        Some(false) => return refuse(&format!("{site} was not allowed earlier in this run")),
+        None => {}
+    }
+    if let Some(open) =
+        ctx.broker.pending().into_iter().find(|ap| {
+            ap.site.as_deref() == Some(site) && ap.sandbox_id.as_deref() == Some(&sandbox)
+        })
+    {
+        return match ctx.broker.wait(&open.id, ctx.approval_timeout) {
+            Ok(ApprovalState::Approved) => Ok(Some(open.id)),
+            _ => refuse(&format!("{site} was not allowed")),
+        };
+    }
+    if !ctx.events.watching() {
+        return refuse(&format!("{site} is not listed and nobody is there to ask"));
+    }
+    let id = rid("ap");
+    let approval = Approval {
+        id: id.clone(),
+        session_id: ctx.session.id.clone(),
+        sandbox_id: Some(sandbox.clone()),
+        label: label.to_string(),
+        detail: format!("{method} {path} host={host}"),
+        created: chrono::Utc::now().to_rfc3339(),
+        state: ApprovalState::Pending,
+        host: Some(host.to_string()),
+        expires: Some((chrono::Utc::now() + ctx.approval_timeout).to_rfc3339()),
+        push: None,
+        site: Some(site.to_string()),
+    };
+    ctx.broker.submit(approval.clone());
+    record(
+        ctx,
+        "ask",
+        host,
+        path,
+        method,
+        reason,
+        None,
+        Some(id.clone()),
+        Some(label.to_string()),
+    );
+    ctx.publish_approval(&approval);
+    eprintln!("{NAME}: approval {id} pending ({label})");
+    match ctx.broker.wait(&id, ctx.approval_timeout) {
+        Ok(ApprovalState::Approved) => Ok(Some(id)),
+        Ok(ApprovalState::Denied) => {
+            record(
+                ctx,
+                "deny",
+                host,
+                path,
+                method,
+                "human denied",
+                None,
+                Some(id),
+                Some(label.to_string()),
+            );
+            Err(site_refusal(site))
+        }
+        Ok(ApprovalState::Pending) | Ok(ApprovalState::Expired) | Err(_) => {
+            if let Some(expired) = ctx.broker.get(&id) {
+                ctx.publish_approval(&expired);
+            }
+            record(
+                ctx,
+                "deny",
+                host,
+                path,
+                method,
+                "exeat: approval expired",
+                None,
+                Some(id),
+                Some(label.to_string()),
+            );
+            Err(site_refusal(site))
+        }
+    }
+}
+
+/// What the sandbox reads when a site was not opened. The agent passes this
+/// on to a person, so it is plain words with no internals.
+fn site_refusal(site: &str) -> crate::httpx::HttpResponse {
+    text_response(
+        403,
+        "Forbidden",
+        &format!("{site} was not opened because the person did not allow it."),
+    )
 }
 
 fn rejection(path: &str, body: &[u8], reason: &str) -> crate::httpx::HttpResponse {

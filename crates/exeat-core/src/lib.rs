@@ -21,6 +21,7 @@ pub mod error;
 pub mod guest;
 pub mod policy;
 pub mod redact;
+pub mod site;
 
 pub use approval::{Approval, ApprovalState, Inbox, InboxError, PushCommit, PushDetails};
 pub use audit::AuditEvent;

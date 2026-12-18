@@ -305,6 +305,17 @@ pub struct Policy {
     /// when this elapses, so the push does not hang past it.
     #[serde(default = "default_approval_timeout")]
     pub approval_timeout_secs: u64,
+    /// What happens to a host the policy does not list when `default` is
+    /// `deny`: `deny` (the default) refuses it, `ask` asks the person
+    /// whether the sandbox may open that site, on ports 80 and 443 only.
+    /// IP literals, explicit deny rules and every other refusal are not
+    /// affected. `allow` is not accepted.
+    #[serde(default = "action_deny")]
+    pub unlisted_sites: Action,
+    /// Sites the person chose "Always Allow" for. Never read from the
+    /// policy file: the daemon fills it from its own state for hosted runs.
+    #[serde(skip)]
+    pub allowed_sites: BTreeSet<String>,
     #[serde(skip)]
     pub source: Option<String>,
 }
@@ -336,6 +347,11 @@ impl Policy {
                 "unsupported policy version {} (want 1)",
                 self.version
             )));
+        }
+        if self.unlisted_sites == Action::Allow {
+            return Err(Error::new(
+                "unlisted_sites may be deny or ask; list a host to allow it",
+            ));
         }
         let mut ids = BTreeSet::new();
         for secret in &mut self.secrets {

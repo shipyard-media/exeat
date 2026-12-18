@@ -444,7 +444,7 @@ The project's `.git` is writable by the agent, so the daemon never runs git insi
 
 ## `POST /v1/approvals/{id}/deny`
 
-Body is optional. `{}` or an empty body records the decision. `"always": true` on approve also lets that host through for the rest of this daemon process without another prompt. It does not edit the policy file.
+Body is optional. `{}` or an empty body records the decision. `"always": true` on approve also lets that host through for the rest of this daemon process without another prompt. It does not edit the policy file. On an ask about an unlisted site (one with `site`), `"always": true` keeps the site for good instead; see "Unlisted sites" below.
 
 ```json
 { "always": true }
@@ -464,6 +464,26 @@ Body is optional. `{}` or an empty body records the decision. `"always": true` o
 ```
 
 A second decision for the same id is `409`.
+
+### Unlisted sites
+
+With `unlisted_sites: ask` in the policy (the shipped agent policies set it), a host the policy does not list is asked about instead of refused, on ports 443 and 80 only. The approval carries `site`, the name a person knows (`linkedin.com` for `www.linkedin.com`), and the label `open <site>`:
+
+```json
+{ "id": "ap_9c1d", "sandbox": "sbx_7f3a", "label": "open linkedin.com", "site": "linkedin.com", "host": "www.linkedin.com", "state": "pending" }
+```
+
+- Approve is "Allow Once": the site is open for the rest of that sandbox's run. Approve with `"always": true` is "Always Allow": the site is added to `allowed-sites.json` in the state directory (mode 0600) and every later hosted run may open it and its subdomains without asking. The policy file is not edited. Deny is "Don't Allow": the site stays refused for the rest of that run without another ask.
+- Requests to the same site from the same run while the ask is up wait on that one ask.
+- Nobody is asked, and the site is refused at once, when no client is reading `/v1/events` (a headless run with no app or agent loop to show the ask), or when the request cannot be tied to one sandbox.
+- Still refused with no ask: IP literals, other ports, hosts with a `deny` rule, private and loopback answers, and every run on a local model.
+- A refused site gets `403` with the body `<site> was not opened because the person did not allow it.`, which an agent can pass on as is.
+
+## `GET /v1/sites`
+
+## `DELETE /v1/sites/{site}`
+
+Host surfaces only. `GET` lists the sites the person chose "Always Allow" for: `{"sites": ["linkedin.com"]}`. `DELETE` removes one and answers with the new list, or `404` when it was not on the list. There is no route to add a site: a site is added only by approving an ask with `"always": true`.
 
 `session_id` is the daemon's `ses_…` id and does not change. `sandbox` is the `sbx_…` the ask came from. It is present on `GET /v1/approvals`, on the approve and deny responses, and on the SSE `approval` event, and it is omitted when the caller cannot be tied to one sandbox. The proxy and the sandbox control port use the source address, and only when that address was recorded for exactly one running sandbox. The daemon does not fill it from "whichever sandbox started last".
 

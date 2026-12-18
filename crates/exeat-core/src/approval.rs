@@ -38,6 +38,11 @@ pub struct Approval {
     /// the push arrived. Absent for other asks or when it could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push: Option<PushDetails>,
+    /// For an ask about a site the policy does not list: the site as a
+    /// person knows it (`linkedin.com`). Approving with `always` adds it to
+    /// the allowed sites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
 }
 
 /// One commit in a push: full hash and first line of the message.
@@ -158,6 +163,7 @@ mod tests {
             host: Some("github.com".into()),
             expires: None,
             push: None,
+            site: None,
         });
         assert_eq!(inbox.pending().len(), 1);
         let json = serde_json::to_string(inbox.get("ap_1").unwrap()).unwrap();
@@ -184,6 +190,7 @@ mod tests {
             host: None,
             expires: Some("2026-12-09T00:10:00Z".into()),
             push: None,
+            site: None,
         });
         let json = serde_json::to_string(inbox.get("ap_2").unwrap()).unwrap();
         assert!(json.contains("\"sandbox\":\"sbx_1\""), "{json}");
