@@ -1,0 +1,16 @@
+{
+  "ComponentUpdatesEnabled": false,
+  "SafeBrowsingProtectionLevel": 0,
+  "MetricsReportingEnabled": false,
+  "UrlKeyedAnonymizedDataCollectionEnabled": false,
+  "TranslateEnabled": false,
+  "SpellcheckEnabled": false,
+  "SpellCheckServiceEnabled": false,
+  "SearchSuggestEnabled": false,
+  "PasswordLeakDetectionEnabled": false,
+  "NetworkPredictionOptions": 2,
+  "BackgroundModeEnabled": false,
+  "DnsOverHttpsMode": "off",
+  "PrivacySandboxPromptEnabled": false,
+  "GenAILocalFoundationalModelSettings": 1
+}

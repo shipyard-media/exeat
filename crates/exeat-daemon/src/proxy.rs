@@ -763,7 +763,7 @@ fn ask_site(
             None,
             Some(label.to_string()),
         );
-        Err(site_refusal(site))
+        Err(site_refusal(site, Refusal::NotAsked))
     };
     let Some(sandbox) = crate::source::current() else {
         return refuse("unlisted site from a connection that is not one sandbox");
@@ -783,7 +783,20 @@ fn ask_site(
             );
             return Ok(None);
         }
-        Some(false) => return refuse(&format!("{site} was not allowed earlier in this run")),
+        Some(false) => {
+            record(
+                ctx,
+                "deny",
+                host,
+                path,
+                method,
+                &format!("{site} was not allowed earlier in this run"),
+                None,
+                None,
+                Some(label.to_string()),
+            );
+            return Err(site_refusal(site, Refusal::Denied));
+        }
         None => {}
     }
     if let Some(open) =
@@ -791,10 +804,27 @@ fn ask_site(
             ap.site.as_deref() == Some(site) && ap.sandbox_id.as_deref() == Some(&sandbox)
         })
     {
-        return match ctx.broker.wait(&open.id, ctx.approval_timeout) {
-            Ok(ApprovalState::Approved) => Ok(Some(open.id)),
-            _ => refuse(&format!("{site} was not allowed")),
+        let answer = ctx.broker.wait(&open.id, ctx.approval_timeout);
+        if let Ok(ApprovalState::Approved) = answer {
+            return Ok(Some(open.id));
+        }
+        let why = if let Ok(ApprovalState::Denied) = answer {
+            Refusal::Denied
+        } else {
+            Refusal::Unanswered
         };
+        record(
+            ctx,
+            "deny",
+            host,
+            path,
+            method,
+            &format!("{site} was not allowed"),
+            None,
+            None,
+            Some(label.to_string()),
+        );
+        return Err(site_refusal(site, why));
     }
     if !ctx.events.watching() {
         return refuse(&format!("{site} is not listed and nobody is there to ask"));
@@ -842,7 +872,7 @@ fn ask_site(
                 Some(id),
                 Some(label.to_string()),
             );
-            Err(site_refusal(site))
+            Err(site_refusal(site, Refusal::Denied))
         }
         Ok(ApprovalState::Pending) | Ok(ApprovalState::Expired) | Err(_) => {
             if let Some(expired) = ctx.broker.get(&id) {
@@ -859,19 +889,46 @@ fn ask_site(
                 Some(id),
                 Some(label.to_string()),
             );
-            Err(site_refusal(site))
+            Err(site_refusal(site, Refusal::Unanswered))
         }
     }
 }
 
+/// Why an unlisted site was not opened.
+#[derive(Clone, Copy)]
+enum Refusal {
+    /// The person answered Don't Allow, now or earlier in the run.
+    Denied,
+    /// The person was asked and nobody answered in time.
+    Unanswered,
+    /// Nobody could be asked.
+    NotAsked,
+}
+
 /// What the sandbox reads when a site was not opened. The agent passes this
-/// on to a person, so it is plain words with no internals.
-fn site_refusal(site: &str) -> crate::httpx::HttpResponse {
-    text_response(
-        403,
-        "Forbidden",
-        &format!("{site} was not opened because the person did not allow it."),
-    )
+/// on to a person, so it is plain words with no internals. The
+/// `x-site-refusal` header says which, also on a refused `CONNECT`, whose
+/// body most clients never show.
+fn site_refusal(site: &str, why: Refusal) -> crate::httpx::HttpResponse {
+    let (kind, body) = match why {
+        Refusal::Denied => (
+            "denied",
+            format!("{site} was not opened because the person chose not to allow it."),
+        ),
+        Refusal::Unanswered => (
+            "unanswered",
+            format!("{site} was not opened because nobody answered in time."),
+        ),
+        Refusal::NotAsked => (
+            "not-asked",
+            format!("{site} was not opened: it is not one of the allowed sites, and nobody could be asked."),
+        ),
+    };
+    let mut response = text_response(403, "Forbidden", &body);
+    response
+        .headers
+        .push(("x-site-refusal".into(), kind.into()));
+    response
 }
 
 fn rejection(path: &str, body: &[u8], reason: &str) -> crate::httpx::HttpResponse {

@@ -380,6 +380,9 @@ fn decide(
     };
     match ctx.broker.resolve(id, approve) {
         Ok(approval) => {
+            // Tell whoever showed the card what was decided, so the agent loop
+            // can record it as approved or denied rather than as unanswered.
+            ctx.publish_approval(&approval);
             let mut site_saved = None;
             if let Some(site) = &approval.site {
                 // An ask about an unlisted site: the answer covers the rest
