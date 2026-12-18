@@ -30,6 +30,7 @@ pub mod github_gate;
 pub mod grok_session;
 pub mod harness;
 pub mod httpx;
+pub mod installs;
 pub mod localserver;
 pub mod logtail;
 pub mod mlx;

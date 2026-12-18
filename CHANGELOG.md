@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Installing software with the person's OK
+
+- The tools image (`images/Dockerfile.tools`) has Node.js 22 with npm and corepack, Python's venv and pip, and unzip.
+- `exeat mcp` has an `install` tool, and the daemon `POST /v1/sessions/{id}/install`: npm, pip, cargo and Go packages (or a project's own dependencies), Debian system packages, and the Rust and Go toolchains. Each install asks the person, with what and why on the card; "Always Allow" covers that kind from then on (`allowed-installs.json`, `GET` and `DELETE /v1/installs`). The registry sites the kind needs are opened for that one command.
+- Sandboxes that run commands for `exeat mcp` mount a persistent toolbox at `/toolbox`, where installs land; the root file system stays read-only and the user unprivileged.
+
 ### Daily token limit from an app
 
 - `GET /v1/usage` reads today's egress use and the daily token limit for each client, split by model. `PUT /v1/usage/limit` changes the limit for every day (or goes back to the policy's) and `POST /v1/usage/raise` adds tokens for today only. Both take effect on the next request with no restart, are kept in `egress-limits.json`, and are on the host API only. The policy's `daily_token_cap` stays the limit until someone changes it. An app can set 10,000 to 1,000,000,000 tokens and cannot remove the limit.

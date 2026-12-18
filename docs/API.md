@@ -295,6 +295,26 @@ stdout and stderr are each cut at 4 MiB (`truncated`), read as UTF-8 with bad by
 
 A profile with `exec: true` gets no credential placeholder, and `GET /v1/setup` does not list it as an agent. The daemon stops a sandbox of such a profile once it has gone `idle_stop_secs` (default 1800, `0` for never) with no command running, and writes an `exec` audit line saying so; a command that arrives after that gets `409`. Such a session shows `idle_stopped_after` (the limit in seconds), and its exit line says exeat stopped it, not you. Each idle sandbox is removed on its own, so one the container engine stalls on does not hold the others; after 60 seconds the daemon writes a `warn` line for it and logs the outcome when the engine answers.
 
+## `POST /v1/sessions/{id}/install`
+
+Installs software into the toolbox of a running sandbox whose profile sets `exec: true`, after the person allows it. Host surfaces only.
+
+```json
+{ "kind": "npm", "packages": ["vite", "three"], "project": "/work/site", "global": false, "why": "to build the page" }
+```
+
+`kind` is `npm`, `pip`, `cargo` or `go` (packages for those tools), `apt` (Debian system packages), `rust` (rustup's stable toolchain, or the one version in `packages`, plus gcc and libc6-dev when there is no C compiler) or `golang` (the latest Go, or the one version in `packages`, from proxy.golang.org). With no packages, `npm`, `pip`, `cargo` and `go` install the dependencies of `project` (default `/work`). `global` is npm only (`npm install -g`). Package names may carry a version and may not hold spaces, start with `-` or hold `:`; at most 30. A bad request is `400`, before anyone is asked.
+
+The sandbox's root file system stays read-only and its user unprivileged. Every `exec: true` sandbox mounts `~/.exeat/toolbox` (made on first use) at `/toolbox`, kept from run to run, and its environment points npm (`NPM_CONFIG_PREFIX`), pip (a virtual environment at `/toolbox/python`), cargo and rustup, and Go there. System packages are downloaded with apt as the sandbox user and unpacked under `/toolbox/root`; `PATH`, `LD_LIBRARY_PATH`, `LIBRARY_PATH`, `CPATH` and `PKG_CONFIG_PATH` find them. System folders come before the toolbox on `PATH`, apart from the Python environment.
+
+Unless the person chose "Always Allow" for that kind, the daemon raises an approval with `install: {kind, what, packages, project?, why}`, a label such as `install Node packages vite, three` and the command in `detail`, and waits for it. Nobody reading `/v1/events` is `409`. Don't Allow is `403` with `"denied": true`; nobody answering in time is `408`. Approving with `"always": true` keeps the kind in `allowed-installs.json`. Once allowed, the install runs as `exec` does, for up to 600 seconds, with the download sites of its kind opened for that sandbox for that command only (`npmjs.org` and `yarnpkg.com`, `pypi.org` and `pythonhosted.org`, `crates.io`, `golang.org`, `debian.org`, `rust-lang.org` and `debian.org`). Any other site it reaches is asked about as an unlisted site. The answer is the `exec` one plus `allowed` (`person` or `always`) and `label`. Each install writes an audit line on the `install` channel.
+
+## `GET /v1/installs`
+
+## `DELETE /v1/installs/{kind}`
+
+Host surfaces only. `GET` answers `{"allowed": [{"kind": "npm", "what": "Node packages"}], "kinds": [...every kind...]}`. `DELETE` takes a kind off the always-allowed list, so the next install of that kind asks again, and answers with the new list, or `404`.
+
 ## `GET /v1/stats?since=today`
 
 Counts read from the audit log (and its rotated `.1` file) at or after `since`: `today` (local midnight, the default) or an RFC3339 time. Approval states come from the live list.

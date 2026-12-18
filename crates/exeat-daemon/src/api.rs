@@ -185,6 +185,10 @@ fn route(
         ("DELETE", path, Surface::Host) if path.starts_with("/v1/sites/") => {
             crate::sites::remove_response(ctx, path)
         }
+        ("GET", "/v1/installs", Surface::Host) => crate::installs::list_response(ctx),
+        ("DELETE", path, Surface::Host) if path.starts_with("/v1/installs/") => {
+            crate::installs::remove_response(ctx, path)
+        }
         ("GET", "/v1/decisions", Surface::Host) => recent_decisions(ctx, request),
         ("GET", "/v1/sessions", Surface::Host) => list_sessions(ctx),
         ("POST", "/v1/sessions", Surface::Host) => start_session(ctx, request, backend),
@@ -198,6 +202,11 @@ fn route(
             if path.starts_with("/v1/sessions/") && path.ends_with("/exec") =>
         {
             exec_session(ctx, request, path, backend)
+        }
+        ("POST", path, Surface::Host)
+            if path.starts_with("/v1/sessions/") && path.ends_with("/install") =>
+        {
+            install_session(ctx, request, path, backend)
         }
         ("GET", "/v1/stats", Surface::Host) => crate::stats::stats_response(ctx, request),
         ("GET", "/v1/usage", Surface::Host) => crate::usage::usage_response(ctx),
@@ -393,6 +402,14 @@ fn decide(
                 if approve && always {
                     site_saved = Some(ctx.sites.allow(site));
                 }
+            } else if let Some(install) = &approval.install {
+                // "Always Allow" on an install: that kind goes ahead
+                // without asking from then on.
+                if approve && always {
+                    if let Err(err) = ctx.installs.allow(&install.kind) {
+                        ctx.warn(format!("could not save the allowed install: {err}"));
+                    }
+                }
             } else if approve && always {
                 if let Some(host) = &approval.host {
                     ctx.allow_host(host);
@@ -403,6 +420,8 @@ fn decide(
             }
             let reason = if matches!(site_saved, Some(Ok(()))) {
                 "human approved; site added to the allowed sites"
+            } else if approve && always && approval.install.is_some() {
+                "human approved; this kind of install is always allowed"
             } else if approve && always && approval.site.is_none() {
                 "human approved; host allowed for this session"
             } else if approve {
@@ -524,6 +543,7 @@ fn sandbox_submit(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpResp
         push: None,
         pull_request: None,
         site: None,
+        install: None,
     };
     ctx.broker.submit(approval.clone());
     ctx.audit_approval(&approval, "ask", "sandbox asked for approval");
@@ -1279,6 +1299,196 @@ fn exec_session(
     }
 }
 
+/// `POST /v1/sessions/{id}/install`: install software into the toolbox of a
+/// running sandbox whose profile has `exec: true`, once the person allows
+/// it (or always allows that kind). The download sites the kind needs are
+/// open for this one command; anything else it reaches is asked about as
+/// usual. Answers like `exec`, with `allowed`: `"person"` or `"always"`. A
+/// refusal is 403 with `denied: true`; nobody answering is 408.
+fn install_session(
+    ctx: &Arc<Shared>,
+    request: &HttpRequest,
+    path: &str,
+    backend: Option<&Arc<dyn Backend>>,
+) -> crate::httpx::HttpResponse {
+    let error = |status: u16, message: String| {
+        json_response(status, &json!({ "error": message }).to_string())
+    };
+    let id = path
+        .trim_start_matches("/v1/sessions/")
+        .trim_end_matches("/install")
+        .trim_matches('/');
+    let Some(backend) = backend else {
+        return error(503, "no container backend".into());
+    };
+    let body: crate::installs::InstallRequest = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(err) => return error(400, err.to_string()),
+    };
+    let plan = match crate::installs::plan(&body) {
+        Ok(plan) => plan,
+        Err(err) => return error(400, err),
+    };
+    let _running = ExecGuard::new(ctx, id);
+    let record = {
+        let sandboxes = ctx.sandboxes.lock().expect("sandboxes");
+        let Some(record) = sandboxes.get(id) else {
+            return error(404, "no such session".into());
+        };
+        if record.status != "running" || record.stop_requested {
+            return error(409, format!("session {id} is not running"));
+        }
+        record.clone()
+    };
+    let allowed = record
+        .agent
+        .as_deref()
+        .and_then(|agent| ctx.policy.agent(agent))
+        .is_some_and(|profile| profile.exec);
+    if !allowed {
+        return error(
+            403,
+            format!(
+                "session {id} runs agent '{}', whose profile does not set `exec: true`",
+                record.agent.as_deref().unwrap_or("")
+            ),
+        );
+    }
+    let allowed_by = if ctx.installs.is_allowed(plan.kind.name) {
+        let mut event = exeat_core::AuditEvent::new(
+            &ctx.session.id,
+            "allow",
+            format!("{} (always allowed)", plan.label),
+            "install",
+        );
+        event.sandbox = Some(record.id.clone());
+        event.command = Some(plan.detail.clone());
+        ctx.publish_audit(&event);
+        "always"
+    } else {
+        if !ctx.events.watching() {
+            return error(
+                409,
+                format!(
+                    "nobody is there to allow it: {} needs the person's OK",
+                    plan.label
+                ),
+            );
+        }
+        let approval_id = format!(
+            "ap_{}",
+            exeat_core::policy::random_token(6).unwrap_or_else(|_| "x".repeat(12))
+        );
+        let approval = exeat_core::Approval {
+            id: approval_id.clone(),
+            session_id: ctx.session.id.clone(),
+            sandbox_id: Some(record.id.clone()),
+            label: plan.label.clone(),
+            detail: plan.detail.clone(),
+            created: chrono::Utc::now().to_rfc3339(),
+            state: exeat_core::ApprovalState::Pending,
+            host: None,
+            expires: Some((chrono::Utc::now() + ctx.approval_timeout).to_rfc3339()),
+            push: None,
+            pull_request: None,
+            site: None,
+            install: Some(plan.details.clone()),
+        };
+        ctx.broker.submit(approval.clone());
+        ctx.audit_approval(&approval, "ask", "the agent asked to install software");
+        ctx.publish_approval(&approval);
+        match ctx.broker.wait(&approval_id, ctx.approval_timeout) {
+            Ok(exeat_core::ApprovalState::Approved) => "person",
+            Ok(exeat_core::ApprovalState::Denied) => {
+                return json_response(
+                    403,
+                    &json!({
+                        "error": format!("the person chose not to allow this: {}", plan.label),
+                        "denied": true,
+                    })
+                    .to_string(),
+                );
+            }
+            _ => {
+                if let Some(expired) = ctx.broker.get(&approval_id) {
+                    if expired.state == exeat_core::ApprovalState::Expired {
+                        ctx.audit_approval(&expired, "deny", "approval expired");
+                    }
+                    ctx.publish_approval(&expired);
+                }
+                return error(
+                    408,
+                    format!(
+                        "nobody answered in time, so nothing was installed: {}",
+                        plan.label
+                    ),
+                );
+            }
+        }
+    };
+    let opened = ctx.sites.open_for_install(&record.id, plan.kind.sites);
+    let sandbox = record.id.clone();
+    let waiting_ctx = ctx.clone();
+    let exec = crate::backend::ExecRequest {
+        argv: plan.argv.clone(),
+        stdin: Vec::new(),
+        timeout: Duration::from_secs(MAX_EXEC_SECS),
+        max_output: MAX_EXEC_OUTPUT,
+        wait_allowance: exec_wait_allowance(ctx.approval_timeout),
+        waiting: Some(std::sync::Arc::new(move || {
+            waiting_ctx
+                .broker
+                .pending()
+                .iter()
+                .any(|a| a.sandbox_id.as_deref() == Some(sandbox.as_str()))
+        })),
+    };
+    let result = backend.exec(&record.container_id, &exec);
+    ctx.sites.restore(&record.id, opened);
+    let needles = ctx.secrets.needles();
+    let mut event = exeat_core::AuditEvent::new(
+        &ctx.session.id,
+        if result.is_ok() { "allow" } else { "error" },
+        match &result {
+            Ok(out) => format!(
+                "{} ({})",
+                plan.label,
+                match (out.timed_out, out.code) {
+                    (true, _) => "timed out".to_string(),
+                    (false, Some(code)) => format!("exit {code}"),
+                    (false, None) => "no exit code".to_string(),
+                }
+            ),
+            Err(err) => format!("install failed: {err:#}"),
+        },
+        "install",
+    );
+    event.sandbox = Some(record.id.clone());
+    event.command = Some(plan.detail.clone());
+    ctx.publish_audit(&event);
+    match result {
+        Ok(out) => {
+            let text = |bytes: &[u8]| {
+                exeat_core::redact::redact(&String::from_utf8_lossy(bytes), &needles)
+            };
+            json_response(
+                200,
+                &json!({
+                    "exit_code": out.code,
+                    "stdout": text(&out.stdout),
+                    "stderr": text(&out.stderr),
+                    "timed_out": out.timed_out,
+                    "truncated": out.truncated,
+                    "allowed": allowed_by,
+                    "label": plan.label,
+                })
+                .to_string(),
+            )
+        }
+        Err(err) => error(500, format!("{err:#}")),
+    }
+}
+
 /// The command for the audit line: redacted, one line, at most 200
 /// characters.
 fn exec_summary(argv: &[String], needles: &[String]) -> String {
@@ -1764,6 +1974,22 @@ fn launch(
     }
     let mut env: Vec<(String, String)> = guest.into_iter().collect();
     env.push(("HOME".into(), "/tmp".into()));
+    // A sandbox that runs commands for `exeat mcp` keeps installed software
+    // in /toolbox, the one writable place for it.
+    let toolbox = if exec_only {
+        match crate::installs::prepare_toolbox(&ctx.state_dir) {
+            Ok(dir) => {
+                env.extend(crate::installs::environment());
+                Some(dir)
+            }
+            Err(err) => {
+                ctx.warn(format!("could not prepare the toolbox folder: {err}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
     env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
     env.extend(local_env);
     if let Some(recipe) = &addon {
@@ -1881,6 +2107,14 @@ fn launch(
         target: GUEST_STATUS_DIR.into(),
         readonly: false,
     });
+    if let Some(dir) = toolbox {
+        mounts.retain(|mount| mount.target != crate::installs::TOOLBOX);
+        mounts.push(Mount {
+            source: dir,
+            target: crate::installs::TOOLBOX.into(),
+            readonly: false,
+        });
+    }
     if let Some(hosts) = run_dir.hosts {
         mounts.push(Mount {
             source: hosts,

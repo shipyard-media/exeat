@@ -185,6 +185,8 @@ pub struct Shared {
     /// Sites the person allowed for hosts the policy does not list, kept in
     /// `allowed-sites.json`, and their answers for the run that asked.
     pub sites: crate::sites::Sites,
+    /// Kinds of install the person chose "Always Allow" for.
+    pub installs: crate::installs::Installs,
     pub net_mode: Mutex<String>,
     pub backend_name: Mutex<String>,
     /// `sbx_…` of the sandbox started most recently and not yet exited.

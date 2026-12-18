@@ -1,0 +1,279 @@
+#!/bin/sh
+# Installs one kind of software into /toolbox, the sandbox's one writable
+# place for software, kept from run to run. exeat runs this as the sandbox
+# user only after the person allowed the install, and opens the download
+# sites the kind needs for this command alone.
+#
+#   exeat-install KIND PROJECT GLOBAL [PACKAGE...]
+#
+# KIND     npm, pip, cargo, go, apt, rust or golang
+# PROJECT  the project folder for a project's own dependencies (/work/...)
+# GLOBAL   1 for npm packages that are commands (npm install -g)
+# PACKAGE  names exeat already checked: no spaces, no leading dash, no URL
+#
+# The root file system is read-only and the user has no privileges, so
+# system packages are downloaded with apt and unpacked into /toolbox/root,
+# not installed with dpkg. Their programs and libraries are on PATH,
+# LD_LIBRARY_PATH, CPATH and LIBRARY_PATH from the sandbox's environment.
+set -eu
+
+kind=$1
+project=${2:-/work}
+global=${3:-0}
+shift 3
+T=/toolbox
+[ -n "$project" ] || project=/work
+
+if [ ! -d "$T" ] || [ ! -w "$T" ]; then
+    echo "There is no writable /toolbox in this sandbox, so nothing can be installed." >&2
+    exit 70
+fi
+mkdir -p "$T/bin" "$T/cache"
+
+case "$(uname -m)" in
+    x86_64 | amd64) arch=x86_64 goarch=amd64 triple=x86_64-linux-gnu ;;
+    aarch64 | arm64) arch=aarch64 goarch=arm64 triple=aarch64-linux-gnu ;;
+    *)
+        echo "This machine type ($(uname -m)) isn't supported." >&2
+        exit 70
+        ;;
+esac
+
+# The same places the sandbox's environment names, in case it lacks them.
+: "${NPM_CONFIG_PREFIX:=$T/npm}" "${NPM_CONFIG_CACHE:=$T/cache/npm}"
+: "${COREPACK_HOME:=$T/corepack}" "${PIP_CACHE_DIR:=$T/cache/pip}"
+: "${CARGO_HOME:=$T/cargo}" "${RUSTUP_HOME:=$T/rustup}"
+: "${GOPATH:=$T/gopath}" "${GOCACHE:=$T/cache/go-build}"
+export NPM_CONFIG_PREFIX NPM_CONFIG_CACHE COREPACK_HOME PIP_CACHE_DIR \
+    CARGO_HOME RUSTUP_HOME GOPATH GOCACHE
+export COREPACK_ENABLE_DOWNLOAD_PROMPT=0 NPM_CONFIG_UPDATE_NOTIFIER=false
+case ":$PATH:" in
+    *":$T/bin:"*) ;;
+    *) PATH="$T/python/bin:$PATH:$T/bin:$T/npm/bin:$T/cargo/bin:$T/go/bin:$T/gopath/bin:$T/root/usr/bin:$T/root/bin" ;;
+esac
+export PATH
+
+in_project() {
+    if [ ! -d "$project" ]; then
+        echo "There is no folder $project." >&2
+        exit 66
+    fi
+    cd "$project"
+}
+
+need() {
+    if ! command -v "$1" >/dev/null 2>&1; then
+        echo "$2" >&2
+        exit 69
+    fi
+}
+
+# A linker script from a -dev package (libc.so) names files by absolute path.
+# Point the ones that only exist in /toolbox/root there.
+fix_linker_scripts() {
+    for dir in "$T/root/usr/lib/$triple" "$T/root/lib/$triple" "$T/root/usr/lib"; do
+        [ -d "$dir" ] || continue
+        for f in "$dir"/*.so; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            head -c 512 "$f" | grep -q "GNU ld script" || continue
+            for path in $(grep -o '/[^ ()]*' "$f" | sort -u); do
+                case "$path" in "$T"/*) continue ;; esac
+                if [ ! -e "$path" ] && [ -e "$T/root$path" ]; then
+                    sed -i "s| $path| $T/root$path|g; s|($path|($T/root$path|g" "$f"
+                fi
+            done
+        done
+    done
+}
+
+# Commands that a package's install script would have linked.
+link_commands() {
+    if [ -x "$T/root/usr/bin/gcc" ] && ! command -v cc >/dev/null 2>&1; then
+        ln -sf "$T/root/usr/bin/gcc" "$T/bin/cc"
+    fi
+    if [ -x "$T/root/usr/bin/g++" ] && ! command -v c++ >/dev/null 2>&1; then
+        ln -sf "$T/root/usr/bin/g++" "$T/bin/c++"
+    fi
+    if [ -x "$T/root/usr/bin/x86_64-linux-gnu-pkg-config" ] || [ -x "$T/root/usr/bin/aarch64-linux-gnu-pkg-config" ]; then
+        if ! command -v pkg-config >/dev/null 2>&1 && [ -x "$T/root/usr/bin/pkgconf" ]; then
+            ln -sf "$T/root/usr/bin/pkgconf" "$T/bin/pkg-config"
+        fi
+    fi
+}
+
+apt_install() {
+    A=$T/apt
+    mkdir -p "$A/state/lists/partial" "$A/cache/archives/partial" "$A/log" "$T/root"
+    codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
+    {
+        echo "deb https://deb.debian.org/debian $codename main"
+        echo "deb https://deb.debian.org/debian $codename-updates main"
+        echo "deb https://deb.debian.org/debian-security $codename-security main"
+    } >"$A/sources.list"
+    opts="-q -o Debug::NoLocking=1 -o Dir::State=$A/state -o Dir::State::status=/var/lib/dpkg/status"
+    opts="$opts -o Dir::Cache=$A/cache -o Dir::Etc::SourceList=$A/sources.list"
+    opts="$opts -o Dir::Etc::SourceParts=/nonexistent -o Dir::Log=$A/log -o APT::Sandbox::User=$(id -un)"
+    if [ -n "${SSL_CERT_FILE:-}" ] && [ -f "$SSL_CERT_FILE" ]; then
+        opts="$opts -o Acquire::https::CaInfo=$SSL_CERT_FILE"
+    fi
+    proxy=${HTTPS_PROXY:-${https_proxy:-}}
+    if [ -n "$proxy" ]; then
+        opts="$opts -o Acquire::https::Proxy=$proxy"
+    fi
+    # Each step checks itself: this also runs where `set -e` is off.
+    # shellcheck disable=SC2086
+    apt-get $opts --error-on=any update || return 1
+    rm -f "$A/cache/archives/"*.deb
+    # shellcheck disable=SC2086
+    apt-get $opts install -y --no-install-recommends --download-only "$@" || return 1
+    unpacked=0
+    for deb in "$A/cache/archives/"*.deb; do
+        [ -e "$deb" ] || continue
+        dpkg-deb -x "$deb" "$T/root" || return 1
+        unpacked=$((unpacked + 1))
+    done
+    rm -f "$A/cache/archives/"*.deb
+    fix_linker_scripts
+    link_commands
+    if [ "$unpacked" -eq 0 ]; then
+        echo "Already installed: $*"
+    else
+        echo "Installed $* ($unpacked packages unpacked into $T/root)."
+    fi
+}
+
+case "$kind" in
+npm)
+    need npm "npm isn't in this sandbox."
+    if [ $# -eq 0 ]; then
+        in_project
+        if [ -f pnpm-lock.yaml ]; then
+            corepack pnpm install
+        elif [ -f yarn.lock ]; then
+            corepack yarn install
+        elif [ -f package.json ]; then
+            npm install --no-audit --no-fund
+        else
+            echo "There is no package.json in $project." >&2
+            exit 66
+        fi
+    elif [ "$global" = 1 ]; then
+        npm install -g --no-audit --no-fund "$@"
+    else
+        in_project
+        npm install --no-audit --no-fund "$@"
+    fi
+    ;;
+pip)
+    need python3 "Python isn't in this sandbox."
+    if [ ! -x "$T/python/bin/pip" ]; then
+        python3 -m venv "$T/python"
+    fi
+    pip="$T/python/bin/pip"
+    if [ $# -eq 0 ]; then
+        in_project
+        if [ -f requirements.txt ]; then
+            "$pip" install --disable-pip-version-check -r requirements.txt
+        elif [ -f pyproject.toml ] || [ -f setup.py ]; then
+            "$pip" install --disable-pip-version-check -e .
+        else
+            echo "There is no requirements.txt or pyproject.toml in $project." >&2
+            exit 66
+        fi
+    else
+        "$pip" install --disable-pip-version-check "$@"
+    fi
+    ;;
+cargo)
+    need cargo "Rust isn't installed yet: install rust first."
+    if [ $# -eq 0 ]; then
+        in_project
+        cargo fetch
+    else
+        cargo install "$@"
+    fi
+    ;;
+go)
+    need go "Go isn't installed yet: install golang first."
+    if [ $# -eq 0 ]; then
+        in_project
+        go mod download
+    else
+        for package in "$@"; do
+            case "$package" in
+                *@*) ;;
+                *) package="$package@latest" ;;
+            esac
+            go install "$package"
+        done
+    fi
+    ;;
+apt)
+    [ $# -gt 0 ] || {
+        echo "Name the system packages to install." >&2
+        exit 64
+    }
+    apt_install "$@"
+    ;;
+rust)
+    toolchain=${1:-stable}
+    rustup_init="$T/cache/rustup-init"
+    if ! command -v rustup >/dev/null 2>&1; then
+        curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://static.rust-lang.org/rustup/dist/$arch-unknown-linux-gnu/rustup-init" -o "$rustup_init"
+        chmod 755 "$rustup_init"
+        "$rustup_init" -y --no-modify-path --profile minimal --default-toolchain "$toolchain"
+        rm -f "$rustup_init"
+    else
+        rustup toolchain install --profile minimal "$toolchain"
+        rustup default "$toolchain"
+    fi
+    # Rust links with the system's C compiler.
+    if ! command -v cc >/dev/null 2>&1; then
+        if ! (apt_install gcc libc6-dev); then
+            echo "Rust is installed, but the C compiler it links programs with couldn't be installed, so building may fail." >&2
+        fi
+    fi
+    rustc --version
+    cargo --version
+    ;;
+golang)
+    # Go's own toolchain downloads: the module proxy serves each release as
+    # golang.org/toolchain, so no site other than golang.org is opened.
+    need unzip "unzip isn't in this sandbox."
+    proxy_url=https://proxy.golang.org/golang.org/toolchain/@v
+    version=${1:-}
+    case "$version" in
+        "") ;;
+        go1.*) ;;
+        1.*) version="go$version" ;;
+        *)
+            echo "$version isn't a Go version, such as 1.23.4." >&2
+            exit 64
+            ;;
+    esac
+    if [ -z "$version" ]; then
+        version=$(curl -fsSL "$proxy_url/list" |
+            sed -n "s/^v0\.0\.1-\(go1\.[0-9]*\(\.[0-9]*\)\{0,1\}\)\.linux-$goarch\$/\1/p" |
+            sort -t. -k2,2n -k3,3n | tail -n 1)
+    fi
+    if [ -z "$version" ]; then
+        echo "Couldn't tell which Go version is the latest." >&2
+        exit 69
+    fi
+    module="v0.0.1-$version.linux-$goarch"
+    archive="$T/cache/$module.zip"
+    curl --proto '=https' -fsSL "$proxy_url/$module.zip" -o "$archive"
+    rm -rf "$T/go.new"
+    mkdir "$T/go.new"
+    unzip -q "$archive" -d "$T/go.new"
+    rm -rf "$T/go"
+    mv "$T/go.new/golang.org/toolchain@$module" "$T/go"
+    rm -rf "$T/go.new" "$archive"
+    go version
+    ;;
+*)
+    echo "exeat can't install $kind." >&2
+    exit 64
+    ;;
+esac

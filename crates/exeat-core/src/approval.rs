@@ -53,6 +53,30 @@ pub struct Approval {
     /// the allowed sites.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
+    /// For an ask to install software in the sandbox's toolbox: what kind,
+    /// which packages and why. Approving with `always` lets that kind of
+    /// install go ahead without asking from then on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<InstallDetails>,
+}
+
+/// Software the agent asked to install, for the approval card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct InstallDetails {
+    /// `npm`, `pip`, `cargo`, `go`, `apt`, `rust` or `golang`.
+    pub kind: String,
+    /// The kind in plain words: "Node packages", "Rust".
+    pub what: String,
+    /// The packages, as the agent named them. Empty for a toolchain or for
+    /// a project's own dependencies.
+    pub packages: Vec<String>,
+    /// The project folder whose dependencies are installed, relative to the
+    /// project (`.` for its top), when the install is for a project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Why the agent wants it, in its own words.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub why: String,
 }
 
 /// A pull request the agent asked to open, for the approval card. Text is
@@ -193,6 +217,7 @@ mod tests {
             push: None,
             pull_request: None,
             site: None,
+            install: None,
         });
         assert_eq!(inbox.pending().len(), 1);
         let json = serde_json::to_string(inbox.get("ap_1").unwrap()).unwrap();
@@ -221,6 +246,7 @@ mod tests {
             push: None,
             pull_request: None,
             site: None,
+            install: None,
         });
         let json = serde_json::to_string(inbox.get("ap_2").unwrap()).unwrap();
         assert!(json.contains("\"sandbox\":\"sbx_1\""), "{json}");

@@ -1789,3 +1789,176 @@ fn the_github_connection_is_host_only_and_waits_for_the_app() {
     let keys = setup["keys"].as_array().unwrap();
     assert!(keys.iter().all(|k| k["env"] != "GH_TOKEN"), "{setup}");
 }
+
+/// Holds `/v1/events` open, as an agent loop does, so the daemon knows
+/// someone is there to answer an ask.
+fn watch_events(api: std::net::SocketAddr) -> std::net::TcpStream {
+    let mut stream = std::net::TcpStream::connect(api).unwrap();
+    stream
+        .write_all(b"GET /v1/events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut first = [0u8; 12];
+    stream.read_exact(&mut first).unwrap();
+    assert!(first.starts_with(b"HTTP/1.1 200"));
+    stream
+}
+
+#[test]
+fn a_tools_sandbox_gets_a_toolbox_that_lasts_and_an_agent_sandbox_does_not() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("toolbox");
+    start_session(harness.api, "tools", &project);
+    start_session(harness.api, "claude", &project);
+    let specs = backend.specs.lock().unwrap();
+    let toolbox: Vec<_> = specs[0]
+        .mounts
+        .iter()
+        .filter(|m| m.target == "/toolbox")
+        .collect();
+    assert_eq!(toolbox.len(), 1);
+    assert!(!toolbox[0].readonly);
+    assert!(toolbox[0].source.ends_with("toolbox"));
+    assert!(toolbox[0].source.is_dir());
+    let env: std::collections::BTreeMap<_, _> = specs[0].env.iter().cloned().collect();
+    assert_eq!(env["NPM_CONFIG_PREFIX"], "/toolbox/npm");
+    assert!(env["PATH"].contains("/toolbox/cargo/bin"));
+    assert!(specs[1].mounts.iter().all(|m| m.target != "/toolbox"));
+    assert!(specs[1].env.iter().all(|(k, _)| k != "NPM_CONFIG_PREFIX"));
+    drop(specs);
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn an_install_waits_for_the_person_and_always_allow_covers_its_kind() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("install");
+    let id = start_session(harness.api, "tools", &project);
+    let path = format!("/v1/sessions/{id}/install");
+    let body = r#"{"kind":"npm","packages":["vite","three"],"global":true,"why":"to build the tugboat page"}"#;
+
+    // Nobody is there to ask: refused, nothing runs.
+    let reply = post(harness.api, &path, body);
+    assert!(reply.starts_with("HTTP/1.1 409"), "{reply}");
+    assert!(backend.execs.lock().unwrap().is_empty());
+
+    // Bad requests are refused before anyone is asked.
+    let reply = post(
+        harness.api,
+        &path,
+        r#"{"kind":"npm","packages":["--registry=http://x"]}"#,
+    );
+    assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+
+    let _watching = watch_events(harness.api);
+    let api = harness.api;
+    let ask = {
+        let path = path.clone();
+        thread::spawn(move || post(api, &path, body))
+    };
+    let approval = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let list = json_body(&get(api, "/v1/approvals"));
+            if let Some(first) = list["approvals"].as_array().and_then(|a| a.first()) {
+                break first.clone();
+            }
+            assert!(Instant::now() < deadline, "no approval showed up");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert_eq!(approval["label"], "install Node packages vite, three");
+    assert_eq!(approval["detail"], "npm install -g vite three");
+    assert_eq!(approval["install"]["kind"], "npm");
+    assert_eq!(approval["install"]["what"], "Node packages");
+    assert_eq!(approval["install"]["why"], "to build the tugboat page");
+    assert_eq!(approval["sandbox"], id.as_str());
+    assert!(
+        backend.execs.lock().unwrap().is_empty(),
+        "nothing runs before the OK"
+    );
+    let decided = post(
+        api,
+        &format!("/v1/approvals/{}/approve", approval["id"].as_str().unwrap()),
+        r#"{"always":true}"#,
+    );
+    assert!(decided.starts_with("HTTP/1.1 200"), "{decided}");
+    let reply = ask.join().unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let out = json_body(&reply);
+    assert_eq!(out["allowed"], "person");
+    assert_eq!(out["label"], "install Node packages vite, three");
+    {
+        let execs = backend.execs.lock().unwrap();
+        assert_eq!(execs.len(), 1);
+        let argv = &execs[0].1.argv;
+        assert_eq!(&argv[..2], &["sh", "-c"]);
+        assert!(argv[2].contains("exeat-install"));
+        assert_eq!(
+            &argv[3..],
+            &["exeat-install", "npm", "/work", "1", "vite", "three"]
+        );
+    }
+    // The registry was open for that command only.
+    assert_eq!(harness.ctx.sites.answer(&id, "npmjs.org"), None);
+    let saved =
+        std::fs::read_to_string(harness.ctx.state_dir.join("allowed-installs.json")).unwrap();
+    assert!(saved.contains("\"npm\""), "{saved}");
+    let listed = json_body(&get(api, "/v1/installs"));
+    assert_eq!(listed["allowed"][0]["kind"], "npm");
+    assert_eq!(listed["allowed"][0]["what"], "Node packages");
+
+    // Now npm installs go ahead without a card; other kinds still ask.
+    let reply = post(
+        api,
+        &path,
+        r#"{"kind":"npm","why":"the project's own packages"}"#,
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert_eq!(json_body(&reply)["allowed"], "always");
+    assert!(json_body(&get(api, "/v1/approvals"))["approvals"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Don't Allow: nothing runs.
+    let ask = {
+        let path = path.clone();
+        thread::spawn(move || post(api, &path, r#"{"kind":"rust","why":"to build the tool"}"#))
+    };
+    let approval = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let list = json_body(&get(api, "/v1/approvals"));
+            if let Some(first) = list["approvals"].as_array().and_then(|a| a.first()) {
+                break first.clone();
+            }
+            assert!(Instant::now() < deadline, "no approval showed up");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert_eq!(approval["label"], "install Rust");
+    post(
+        api,
+        &format!("/v1/approvals/{}/deny", approval["id"].as_str().unwrap()),
+        "",
+    );
+    let reply = ask.join().unwrap();
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+    assert_eq!(json_body(&reply)["denied"], true);
+    assert_eq!(backend.execs.lock().unwrap().len(), 2);
+
+    // Taking npm off the list asks again.
+    let reply = http(
+        api,
+        "DELETE /v1/installs/npm HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(!harness.ctx.installs.is_allowed("npm"));
+    let _ = std::fs::remove_dir_all(&project);
+}

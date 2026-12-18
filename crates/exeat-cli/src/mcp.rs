@@ -1,6 +1,6 @@
 //! `exeat mcp`: an MCP server on stdin and stdout that gives another agent
 //! loop (planloop, Claude Code, any MCP client) the usual agent tools:
-//! read, write, edit, glob, grep, exec, web_fetch and web_screenshot. Every call is one
+//! read, write, edit, glob, grep, exec, install, web_fetch and web_screenshot. Every call is one
 //! command in one exeat sandbox, started on the first call and stopped when
 //! the client goes away, so the policy, the proxy, the approvals and the
 //! audit log apply to the tools as they do to a sandboxed agent.
@@ -36,6 +36,11 @@ pub struct Exec {
 /// folder on the host.
 pub trait Sandbox {
     fn exec(&mut self, argv: &[String], stdin: &str, timeout_secs: u64) -> Result<Exec>;
+    /// Installs software into the sandbox's toolbox once the person allows
+    /// it (`POST /v1/sessions/{id}/install`). The reply is the daemon's.
+    fn install(&mut self, _body: &Value) -> Result<Value> {
+        Err(anyhow!("installing software isn't available here"))
+    }
     fn stop(&mut self) {}
 }
 
@@ -129,12 +134,25 @@ pub fn tool_specs() -> Value {
         },
         {
             "name": "exec",
-            "description": "Run a shell command in the sandbox, in the project folder. Use it to run programs, tests or scripts. Network access is limited to what the exeat policy allows, and some actions wait for the user's approval.",
+            "description": "Run a shell command in the sandbox, in the project folder. Use it to run programs, tests or scripts; to install software, use install. Network access is limited to what the exeat policy allows, and some actions wait for the user's approval.",
             "inputSchema": {"type": "object", "properties": {
                 "command": {"type": "string", "description": "The command, run with sh -c."},
                 "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Stop the command after this many seconds. Default 120. Time spent waiting on an approval does not count."}
             }, "required": ["command"], "additionalProperties": false},
             "annotations": {"destructiveHint": true, "idempotentHint": false, "openWorldHint": true}
+        },
+        {
+            "name": "install",
+            "description": "Install software the task needs, after the person allows it: Node packages (npm), Python packages (pip), Rust crates (cargo), Go packages (go), Debian system packages (apt), or the Rust (rust) or Go (golang) toolchain. With no packages, npm, pip, cargo and go install the dependencies of the project folder in path (its package.json, requirements.txt or pyproject.toml, Cargo.toml or go.mod). Node.js 22 with npm, and Python 3, are already there. Use this for every install: in exec only the project folder is writable and package registries are not open, so npm install -g, pip install, apt-get, curl | sh and the like fail there. The person sees what and why, and can say no; installed software stays for later conversations.",
+            "inputSchema": {"type": "object", "properties": {
+                "kind": {"type": "string", "enum": ["npm", "pip", "cargo", "go", "apt", "rust", "golang"], "description": "npm, pip, cargo, go: packages for those tools. apt: Debian system packages, such as ffmpeg or libssl-dev. rust: the Rust toolchain (rustc, cargo) with a C compiler to link with. golang: the Go toolchain."},
+                "packages": {"type": "array", "items": {"type": "string"}, "description": "Package names from the registry, with a version if needed (vite, three@0.170.0, requests==2.32.3, ripgrep, golang.org/x/tools/gopls@latest, ffmpeg). Leave empty to install a project's own dependencies. For rust or golang: nothing for the latest stable, or one version (1.83.0, nightly, 1.23.4)."},
+                "path": {"type": "string", "description": "The project folder, relative to the project: where its package.json, requirements.txt, Cargo.toml or go.mod is, and where npm adds packages. Default: the top of the project."},
+                "global": {"type": "boolean", "description": "npm only: install the packages as commands to run (npm install -g), not as the project's dependencies."},
+                "why": {"type": "string", "description": "What it is for, in a few plain words the person will read, such as \"to build the Ultra-Water page\"."}
+            }, "required": ["kind", "why"], "additionalProperties": false},
+            // Not idempotent for a caller's retries: each call asks the person again.
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true}
         },
         {
             "name": "web_fetch",
@@ -250,6 +268,7 @@ impl<S: Sandbox> Tools<S> {
             "glob" => self.glob(args),
             "grep" => self.grep(args),
             "exec" => self.exec(args),
+            "install" => self.install(args),
             "web_fetch" => self.web_fetch(args),
             "web_screenshot" => self.web_screenshot(args),
             other => Err(fail(format!("there is no tool named {other}"))),
@@ -507,6 +526,97 @@ impl<S: Sandbox> Tools<S> {
             Err(fail(text))
         } else {
             Ok(ok(text))
+        }
+    }
+
+    fn install(&mut self, args: &Value) -> Result<Outcome, Outcome> {
+        let kind = arg_str(args, "kind")?.trim().to_string();
+        let packages: Vec<String> = match args.get("packages") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| fail("packages must be a list of names"))
+                })
+                .collect::<Result<_, _>>()?,
+            Some(_) => return Err(fail("packages must be a list of names")),
+        };
+        let project = match opt_str(args, "path") {
+            Some(path) => self.resolve(path)?,
+            None => WORK.to_string(),
+        };
+        let body = json!({
+            "kind": kind,
+            "packages": packages,
+            "project": project,
+            "global": opt_bool(args, "global"),
+            "why": opt_str(args, "why").unwrap_or(""),
+        });
+        let reply = match self.sandbox.install(&body) {
+            Ok(reply) => reply,
+            Err(err) => {
+                let message = format!("{err:#}");
+                if message.contains("chose not to allow") {
+                    return Err(fail(format!(
+                        "The person chose not to allow this install. Go on without it if you can; otherwise tell them plainly what you couldn't do. ({message})"
+                    )));
+                }
+                if message.contains("nobody answered") || message.contains("nobody is there") {
+                    return Err(fail(format!("Nothing was installed: {message}")));
+                }
+                return Err(fail(format!("Nothing was installed: {message}")));
+            }
+        };
+        let label = reply
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("the install")
+            .to_string();
+        let code = reply.get("exit_code").and_then(Value::as_i64);
+        let timed_out = reply
+            .get("timed_out")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let tail = |text: &str| {
+            let count = text.chars().count();
+            if count > 6000 {
+                format!(
+                    "[…]\n{}",
+                    text.chars().skip(count - 6000).collect::<String>()
+                )
+            } else {
+                text.to_string()
+            }
+        };
+        let stdout = tail(reply.get("stdout").and_then(Value::as_str).unwrap_or(""));
+        let stderr = tail(reply.get("stderr").and_then(Value::as_str).unwrap_or(""));
+        let ok_run = !timed_out && code == Some(0);
+        let mut text = if ok_run {
+            format!("Done: {label}.\n")
+        } else if timed_out {
+            format!("{label} took too long and was stopped.\n")
+        } else {
+            format!(
+                "{label} failed (exit code {}).\n",
+                code.map(|c| c.to_string()).unwrap_or_else(|| "none".into())
+            )
+        };
+        if !stdout.trim().is_empty() {
+            text.push_str(&stdout);
+            if !stdout.ends_with('\n') {
+                text.push('\n');
+            }
+        }
+        if !stderr.trim().is_empty() {
+            text.push_str("[stderr]\n");
+            text.push_str(&stderr);
+        }
+        if ok_run {
+            Ok(ok(text))
+        } else {
+            Err(fail(text))
         }
     }
 
@@ -1002,7 +1112,7 @@ pub fn serve<S: Sandbox, R: BufRead, W: Write>(
     Ok(())
 }
 
-pub const INSTRUCTIONS: &str = "Tools that work in one exeat sandbox. The project folder is the working folder: use paths relative to it. Use glob to find real paths before reading or writing. Network access, from exec, web_fetch and web_screenshot, is limited to sites the person allows; when a site is not opened, tell the person plainly that you couldn't open it, with no technical details.";
+pub const INSTRUCTIONS: &str = "Tools that work in one exeat sandbox. The project folder is the working folder: use paths relative to it. Use glob to find real paths before reading or writing. Node.js 22 with npm, and Python 3, are there; install anything else a task needs, including a project's own dependencies, with the install tool, which asks the person first. Network access, from exec, web_fetch and web_screenshot, is limited to sites the person allows; when a site is not opened, tell the person plainly that you couldn't open it, with no technical details.";
 
 pub fn handle<S: Sandbox>(tools: &mut Tools<S>, message: &Value) -> Option<Value> {
     let id = message.get("id").cloned();
@@ -1140,6 +1250,24 @@ impl Sandbox for DaemonSandbox {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         })
+    }
+
+    fn install(&mut self, body: &Value) -> Result<Value> {
+        let id = self.session()?;
+        let reply = request(
+            &self.state,
+            "POST",
+            &format!("/v1/sessions/{id}/install"),
+            &body.to_string(),
+            // Waiting on the person, then up to the longest command.
+            Duration::from_secs(600 + 30) + exeat_core::approval::EXEC_WAIT_CAP * 2,
+        );
+        if let Err(err) = &reply {
+            if format!("{err:#}").contains("not running") {
+                self.session = None;
+            }
+        }
+        reply
     }
 
     fn stop(&mut self) {
@@ -1616,6 +1744,90 @@ mod tests {
         );
     }
 
+    /// A sandbox that records install requests and answers as told.
+    struct Installer {
+        reply: Result<Value, String>,
+        asked: Vec<Value>,
+    }
+
+    impl Sandbox for &mut Installer {
+        fn exec(&mut self, _: &[String], _: &str, _: u64) -> Result<Exec> {
+            Err(anyhow!("no commands here"))
+        }
+        fn install(&mut self, body: &Value) -> Result<Value> {
+            self.asked.push(body.clone());
+            self.reply.clone().map_err(|err| anyhow!(err))
+        }
+    }
+
+    #[test]
+    fn install_passes_the_request_on_with_the_project_folder_resolved() {
+        let mut installer = Installer {
+            reply: Ok(
+                json!({"exit_code": 0, "stdout": "added 14 packages\n", "stderr": "", "timed_out": false, "label": "install the project's Node packages", "allowed": "person"}),
+            ),
+            asked: Vec::new(),
+        };
+        let mut tools = Tools::new(&mut installer, Some(PathBuf::from("/Users/me/site")));
+        let out = tools.call(
+            "install",
+            &json!({"kind": "npm", "path": "/Users/me/site/Ultra-Water", "why": "to build the page"}),
+        );
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out
+            .text
+            .starts_with("Done: install the project's Node packages."));
+        assert!(out.text.contains("added 14 packages"));
+        let bad = tools.call(
+            "install",
+            &json!({"kind": "npm", "path": "../elsewhere", "why": "x"}),
+        );
+        assert!(bad.is_error);
+        let bad = tools.call(
+            "install",
+            &json!({"kind": "npm", "packages": "vite", "why": "x"}),
+        );
+        assert!(bad.is_error);
+        drop(tools);
+        assert_eq!(installer.asked.len(), 1);
+        assert_eq!(
+            installer.asked[0],
+            json!({"kind": "npm", "packages": [], "project": "/work/Ultra-Water", "global": false, "why": "to build the page"})
+        );
+    }
+
+    #[test]
+    fn a_refused_or_failed_install_says_so_plainly() {
+        let mut refused = Installer {
+            reply: Err("the person chose not to allow this: install Rust".into()),
+            asked: Vec::new(),
+        };
+        let mut tools = Tools::new(&mut refused, None);
+        let out = tools.call(
+            "install",
+            &json!({"kind": "rust", "why": "to build the tool"}),
+        );
+        assert!(out.is_error);
+        assert!(out
+            .text
+            .starts_with("The person chose not to allow this install."));
+
+        let mut failed = Installer {
+            reply: Ok(
+                json!({"exit_code": 1, "stdout": "", "stderr": "E: Unable to locate package nope\n", "timed_out": false, "label": "install System packages nope"}),
+            ),
+            asked: Vec::new(),
+        };
+        let mut tools = Tools::new(&mut failed, None);
+        let out = tools.call(
+            "install",
+            &json!({"kind": "apt", "packages": ["nope"], "why": "x"}),
+        );
+        assert!(out.is_error);
+        assert!(out.text.contains("failed (exit code 1)"));
+        assert!(out.text.contains("Unable to locate package"));
+    }
+
     #[test]
     fn html_becomes_readable_text() {
         let html = "<html><head><title>T</title><style>p{}</style></head><body><script>x()</script><h1>Teams</h1><p>Red &amp; Blue&nbsp;win</p><ul><li>one</li><li>two</li></ul></body></html>";
@@ -1673,6 +1885,7 @@ mod tests {
                 "glob",
                 "grep",
                 "exec",
+                "install",
                 "web_fetch",
                 "web_screenshot"
             ]

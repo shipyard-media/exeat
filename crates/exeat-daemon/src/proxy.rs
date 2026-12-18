@@ -698,6 +698,7 @@ fn wait_approval(
         push,
         pull_request: gate.pull_request.clone(),
         site: None,
+        install: None,
     };
     ctx.broker.submit(approval.clone());
     record(
@@ -843,6 +844,7 @@ fn ask_site(
         push: None,
         pull_request: None,
         site: Some(site.to_string()),
+        install: None,
     };
     ctx.broker.submit(approval.clone());
     record(

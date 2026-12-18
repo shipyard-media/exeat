@@ -104,6 +104,30 @@ impl Sites {
             .insert(key(sandbox, site), allowed);
     }
 
+    /// Opens sites for one run while an install the person allowed runs,
+    /// and returns what each was before, for [`Sites::restore`].
+    pub fn open_for_install(&self, sandbox: &str, sites: &[&str]) -> Vec<(String, Option<bool>)> {
+        let mut answers = self.answers.lock().expect("site answers");
+        sites
+            .iter()
+            .map(|site| {
+                let before = answers.insert(key(sandbox, site), true);
+                (site.to_string(), before)
+            })
+            .collect()
+    }
+
+    /// Puts back the answers [`Sites::open_for_install`] replaced.
+    pub fn restore(&self, sandbox: &str, before: Vec<(String, Option<bool>)>) {
+        let mut answers = self.answers.lock().expect("site answers");
+        for (site, answer) in before {
+            match answer {
+                Some(answer) => answers.insert(key(sandbox, &site), answer),
+                None => answers.remove(&key(sandbox, &site)),
+            };
+        }
+    }
+
     /// Drops every answer given for one run.
     pub fn forget_run(&self, sandbox: &str) {
         let prefix = format!("{sandbox}|");
@@ -234,6 +258,13 @@ mod tests {
         assert_eq!(sites.answer("sbx_a", "linkedin.com"), Some(true));
         assert_eq!(sites.answer("sbx_a", "example.com"), Some(false));
         assert_eq!(sites.answer("sbx_b", "linkedin.com"), Some(false));
+        let before = sites.open_for_install("sbx_a", &["example.com", "npmjs.org"]);
+        assert_eq!(sites.answer("sbx_a", "example.com"), Some(true));
+        assert_eq!(sites.answer("sbx_a", "npmjs.org"), Some(true));
+        assert_eq!(sites.answer("sbx_b", "npmjs.org"), None);
+        sites.restore("sbx_a", before);
+        assert_eq!(sites.answer("sbx_a", "example.com"), Some(false));
+        assert_eq!(sites.answer("sbx_a", "npmjs.org"), None);
         sites.forget_run("sbx_a");
         assert_eq!(sites.answer("sbx_a", "linkedin.com"), None);
         assert_eq!(sites.answer("sbx_b", "linkedin.com"), Some(false));

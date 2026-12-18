@@ -27,7 +27,8 @@ pub mod redact;
 pub mod site;
 
 pub use approval::{
-    Approval, ApprovalState, Inbox, InboxError, PullRequestDetails, PushCommit, PushDetails,
+    Approval, ApprovalState, Inbox, InboxError, InstallDetails, PullRequestDetails, PushCommit,
+    PushDetails,
 };
 pub use audit::AuditEvent;
 pub use brand::NAME;
