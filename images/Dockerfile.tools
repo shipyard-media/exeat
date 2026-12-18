@@ -10,6 +10,9 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates curl git python3 \
     chromium fonts-liberation fonts-noto-color-emoji libnss3-tools \
   && rm -rf /var/lib/apt/lists/*
+# Managed policy: Chromium makes no background calls to Google (updates,
+# safe browsing, metrics), which would each be a site to ask the person about.
+COPY images/chromium-policy.json /etc/chromium/policies/managed/exeat.json
 COPY demo/entrypoint.sh /entrypoint.sh
 RUN chmod 755 /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]

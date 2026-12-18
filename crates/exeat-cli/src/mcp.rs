@@ -608,9 +608,18 @@ fi
 proxy=${HTTPS_PROXY:-${https_proxy:-}}
 # A fresh profile each time, so nothing piles up in the small /tmp.
 rm -rf "$HOME/profile"
+# Chromium calls Google in the background (component and model updates, safe
+# browsing lists, field trials, translate, metrics). Each would be a site the
+# person is asked about, so all of it is switched off; only the page is fetched.
 set -- --headless=new --no-sandbox --disable-gpu --hide-scrollbars --no-first-run \
   --no-default-browser-check --disable-extensions --disable-background-networking \
-  --disable-component-update --disable-sync --disable-breakpad --mute-audio \
+  --disable-component-update --disable-component-extensions-with-background-pages \
+  --disable-default-apps --disable-sync --disable-breakpad --disable-crash-reporter \
+  --disable-client-side-phishing-detection --safebrowsing-disable-auto-update \
+  --disable-domain-reliability --disable-field-trial-config --no-pings \
+  --metrics-recording-only --no-service-autorun --disable-search-engine-choice-screen \
+  --password-store=basic --use-mock-keychain --mute-audio \
+  --disable-features=OptimizationHints,OptimizationHintsFetching,OptimizationGuideModelDownloading,OptimizationTargetPrediction,OnDeviceModelService,Translate,MediaRouter,DialMediaRouteProvider,CertificateTransparencyComponentUpdater,AutofillServerCommunication,InterestFeedContentSuggestions,LensOverlay,PrivacySandboxSettings4 \
   --renderer-process-limit=1 --user-data-dir="$HOME/profile" --window-size="$w,$h" \
   --virtual-time-budget=10000 --timeout=45000 --screenshot="$out"
 if [ -n "$proxy" ]; then set -- "$@" --proxy-server="$proxy"; fi
@@ -1426,6 +1435,30 @@ mod tests {
         );
         assert!(!r.is_error);
         assert_eq!(sb.argv[5], "/work/shots/home.png");
+    }
+
+    #[test]
+    fn screenshots_switch_off_chromiums_background_calls() {
+        // Each background call to Google would be a site the person is asked about.
+        for flag in [
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-client-side-phishing-detection",
+            "--safebrowsing-disable-auto-update",
+            "--disable-domain-reliability",
+            "--disable-field-trial-config",
+            "--no-pings",
+            "OptimizationGuideModelDownloading",
+            "Translate",
+        ] {
+            assert!(SCREENSHOT_SCRIPT.contains(flag), "{flag}");
+        }
+        let policy: serde_json::Value =
+            serde_json::from_str(include_str!("../../../images/chromium-policy.json")).unwrap();
+        assert_eq!(policy["ComponentUpdatesEnabled"], false);
+        assert_eq!(policy["SafeBrowsingProtectionLevel"], 0);
+        assert!(include_str!("../../../images/Dockerfile.tools")
+            .contains("/etc/chromium/policies/managed/"));
     }
 
     #[test]
