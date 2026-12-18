@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Daily token limit from an app
+
+- `GET /v1/usage` reads today's egress use and the daily token limit for each client, split by model. `PUT /v1/usage/limit` changes the limit for every day (or goes back to the policy's) and `POST /v1/usage/raise` adds tokens for today only. Both take effect on the next request with no restart, are kept in `egress-limits.json`, and are on the host API only. The policy's `daily_token_cap` stays the limit until someone changes it. An app can set 10,000 to 1,000,000,000 tokens and cannot remove the limit.
+- `egress-usage.json` keeps each client's tokens per model as well; older files still read.
+
 ### GitHub connection
 
 - Connect GitHub with a code from a GitHub App (`/v1/connections`). The token stays on the host and is refreshed there; a sandbox gets a placeholder in `GH_TOKEN`, and git uses it through a credential helper. Commits are made as the person's GitHub noreply address.
