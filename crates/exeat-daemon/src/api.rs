@@ -200,6 +200,9 @@ fn route(
             exec_session(ctx, request, path, backend)
         }
         ("GET", "/v1/stats", Surface::Host) => crate::stats::stats_response(ctx, request),
+        ("GET", "/v1/usage", Surface::Host) => crate::usage::usage_response(ctx),
+        ("PUT", "/v1/usage/limit", Surface::Host) => crate::usage::set_limit_response(ctx, request),
+        ("POST", "/v1/usage/raise", Surface::Host) => crate::usage::raise_response(ctx, request),
         ("GET", "/v1/setup", Surface::Host) => crate::setup::setup_response(ctx, backend),
         ("GET", "/v1/addons", Surface::Host) => crate::addons::list_response(ctx, backend),
         ("POST", "/v1/addons", Surface::Host) => crate::addons::add_response(ctx, request, backend),

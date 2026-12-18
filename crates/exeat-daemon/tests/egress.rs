@@ -1464,3 +1464,120 @@ fn a_keepalive_upstream_stops_draining_at_the_deadline() {
         "drain ran past the 30s deadline: {elapsed:?}\n{audit}"
     );
 }
+
+fn api(method: &str, path: &str, body: &str) -> String {
+    format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\ncontent-type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn json_of(response: &str) -> serde_json::Value {
+    serde_json::from_str(body_of(response)).unwrap_or(serde_json::Value::Null)
+}
+
+#[test]
+fn the_daily_limit_can_be_read_changed_and_raised_for_today_without_a_restart() {
+    let usage = r#"{"prompt_tokens":4,"completion_tokens":1}"#;
+    let mock = spawn_mock(json_ok(usage));
+    let dir = std::env::temp_dir().join(format!(
+        "exeat-egress-limit-{}-{}",
+        std::process::id(),
+        exeat_core::policy::random_token(4).unwrap()
+    ));
+    let first = start_in(&dir, policy(), &secrets(false, false)).unwrap();
+    arm(&first, &mock);
+    let call = post(
+        "/v1/egress/openai/v1/responses",
+        Some("tiny"),
+        &openai_auth(),
+        r#"{"model":"gpt-4o-mini"}"#,
+    );
+    assert_eq!(status_of(&unix(&first.socket, &call)), 200);
+    let limited = unix(&first.socket, &call);
+    assert_eq!(status_of(&limited), 429, "{limited}");
+
+    // Today's use, split by model, with the policy's limit.
+    let read = unix(&first.socket, &api("GET", "/v1/usage", ""));
+    assert_eq!(status_of(&read), 200, "{read}");
+    let v = json_of(&read);
+    let tiny = &v["clients"]["tiny"];
+    assert_eq!(tiny["tokens"], 5);
+    assert_eq!(tiny["limit"], 5);
+    assert_eq!(tiny["policy_limit"], 5);
+    assert_eq!(tiny["raised_today"], 0);
+    assert_eq!(tiny["models"]["gpt-4o-mini"]["input_tokens"], 4);
+    assert_eq!(tiny["models"]["gpt-4o-mini"]["output_tokens"], 1);
+    assert_eq!(v["clients"]["planloopd"]["limit"], 2_000_000);
+    assert!(v["resets_at"].as_str().unwrap().ends_with("T00:00:00Z"));
+
+    // Raised for today: the next call goes through at once.
+    let raised = unix(
+        &first.socket,
+        &api(
+            "POST",
+            "/v1/usage/raise",
+            r#"{"client":"tiny","tokens":10000}"#,
+        ),
+    );
+    assert_eq!(status_of(&raised), 200, "{raised}");
+    assert_eq!(json_of(&raised)["clients"]["tiny"]["limit"], 10_005);
+    assert_eq!(json_of(&raised)["clients"]["tiny"]["raised_today"], 10_000);
+    assert_eq!(status_of(&unix(&first.socket, &call)), 200);
+
+    // Out of range and unknown clients are refused and change nothing.
+    for (body, status) in [
+        (r#"{"client":"tiny","daily_tokens":5}"#, 400),
+        (r#"{"client":"tiny","daily_tokens":2000000000}"#, 400),
+        (r#"{"client":"nobody","daily_tokens":20000}"#, 404),
+        (r#"{"client":"tiny","daily_tokens":"lots"}"#, 400),
+    ] {
+        let r = unix(&first.socket, &api("PUT", "/v1/usage/limit", body));
+        assert_eq!(status_of(&r), status, "{body}: {r}");
+    }
+
+    // A limit for every day replaces the policy's and survives a restart.
+    let set = unix(
+        &first.socket,
+        &api(
+            "PUT",
+            "/v1/usage/limit",
+            r#"{"client":"tiny","daily_tokens":20000}"#,
+        ),
+    );
+    assert_eq!(status_of(&set), 200, "{set}");
+    assert_eq!(json_of(&set)["clients"]["tiny"]["daily_limit"], 20_000);
+    assert_eq!(json_of(&set)["clients"]["tiny"]["limit"], 30_000);
+    drop(first);
+    std::thread::sleep(Duration::from_millis(80));
+    let second = start_in(&dir, policy(), &secrets(false, false)).unwrap();
+    arm(&second, &mock);
+    let v = json_of(&unix(&second.socket, &api("GET", "/v1/usage", "")));
+    assert_eq!(v["clients"]["tiny"]["daily_limit"], 20_000);
+    assert_eq!(v["clients"]["tiny"]["tokens"], 10);
+    assert_eq!(status_of(&unix(&second.socket, &call)), 200);
+
+    // Back to the policy's limit (today's raise stays for today).
+    let back = unix(
+        &second.socket,
+        &api(
+            "PUT",
+            "/v1/usage/limit",
+            r#"{"client":"tiny","daily_tokens":null}"#,
+        ),
+    );
+    assert_eq!(json_of(&back)["clients"]["tiny"]["daily_limit"], 5);
+    assert_eq!(json_of(&back)["clients"]["tiny"]["limit"], 10_005);
+    let file = std::fs::read_to_string(dir.join("egress-limits.json")).unwrap();
+    assert!(!file.contains("daily_token_cap"), "{file}");
+}
+
+#[test]
+fn the_usage_routes_are_not_on_the_sandbox_control_api() {
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    let r = tcp(
+        harness.sandbox,
+        &api("POST", "/v1/usage/raise", r#"{"tokens":10000}"#),
+    );
+    assert_eq!(status_of(&r), 404, "{r}");
+}

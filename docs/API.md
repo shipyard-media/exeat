@@ -122,7 +122,7 @@ clients:
 {"error":{"type":"egress_denied","code":"subscription_token","message":"Anthropic does not accept a Claude subscription token on raw /v1/messages (HTTP 401, OAuth access token is invalid, including with anthropic-beta: oauth-2025-04-20). Use an API key: `exeat login claude --api-key`."}}
 ```
 
-Caps are per client, per UTC day, and are stored under the state directory in `egress-usage.json` (mode `0600`) so they survive a daemon restart. The check happens before the request is forwarded. When `used >= limit`, the response is `429` with `Retry-After` set to the seconds until the next UTC midnight:
+Caps are per client, per UTC day, and are stored under the state directory in `egress-usage.json` (mode `0600`) so they survive a daemon restart. An app can change the token limit, or raise it for today, with `PUT /v1/usage/limit` and `POST /v1/usage/raise`; that replaces `daily_token_cap` without editing the policy. The check happens before the request is forwarded. When `used >= limit`, the response is `429` with `Retry-After` set to the seconds until the next UTC midnight:
 
 ```json
 {"error":{"type":"egress_cap_exceeded","code":"daily_tokens","limit":2000000,"used":2000000,"resets_at":"2026-12-12T00:00:00Z"}}
@@ -639,6 +639,27 @@ Status:
 Which app: `EXEAT_GITHUB_CLIENT_ID` and `EXEAT_GITHUB_APP_SLUG`, else `~/.exeat/github-app.json` (`{"client_id": "Iv23…", "slug": "…"}`), else placeholders. The device flow and the refresh need no client secret, so none ships.
 
 What a sandbox may do once connected: fetch and read; push (asks, with the push card; a force push or a branch deletion is refused); open a pull request or comment (asks, with the pull request on the card); nothing else that changes GitHub. A repository not in `repositories` is refused when the token would be sent.
+
+## `GET /v1/usage`
+
+Today's egress use and the daily token limit for each client in the policy, on the host API only.
+
+```json
+{"day":"2026-12-18","resets_at":"2026-12-19T00:00:00Z","min_tokens":10000,"max_tokens":1000000000,
+ "clients":{"planloopd":{"input_tokens":1100000,"output_tokens":140000,"tokens":1240000,
+  "limit":2400000,"daily_limit":2000000,"policy_limit":400000,"raised_today":400000,
+  "models":{"claude-haiku-5-5":{"input_tokens":1100000,"output_tokens":140000}}}}}
+```
+
+`limit` is today's limit (`null` when there is none). `daily_limit` is the limit for every day, `policy_limit` the policy's `daily_token_cap`, and `raised_today` what `POST /v1/usage/raise` added for today. `models` splits the tokens by the request's `model` (up to 64 a day); tokens from a call with no model count only in the totals. `reported_cost_usd` is present when an upstream reported a cost.
+
+## `PUT /v1/usage/limit`
+
+`{"client":"planloopd","daily_tokens":2000000}` sets the limit for every day; `"daily_tokens": null` goes back to the policy's. `client` defaults to `planloopd`. The amount must be 10,000 to 1,000,000,000 (`400`); there is no "no limit" here, so an app can't remove a cap the policy sets. A client the policy doesn't list is `404`. The change applies to the next egress request without a restart and is kept in `egress-limits.json` (mode `0600`) under the state directory; the policy file is not rewritten. The answer is the same as `GET /v1/usage`.
+
+## `POST /v1/usage/raise`
+
+`{"client":"planloopd","tokens":1000000}` adds tokens to the limit for the current UTC day only. Two raises on one day add up. Same range, answer and errors as `PUT /v1/usage/limit`.
 
 ## `GET /v1/decisions?limit=50`
 

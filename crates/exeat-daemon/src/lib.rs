@@ -49,6 +49,7 @@ pub mod source;
 pub mod state;
 pub mod stats;
 pub mod toolimages;
+pub mod usage;
 
 pub use backend::select::{
     choose, current_facts, install_hint, Choice, ChosenBackend, Facts, APPLE_RELEASES,
