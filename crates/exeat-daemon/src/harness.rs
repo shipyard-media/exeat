@@ -203,7 +203,6 @@ pub fn assemble(
 ) -> Result<Arc<Shared>> {
     let cost_warnings = exeat_core::policy::cost_cap_warnings(&policy);
     let session = Session::materialize(&policy, format!("ses_{}", std::process::id()))?;
-    let mut secrets = secrets;
     let github = Arc::new(crate::github::GithubConnection::new(
         &state,
         Arc::new(crate::github::Tls),
@@ -273,6 +272,7 @@ pub fn assemble(
         network: Mutex::new(None),
         state_dir: state.clone(),
         session_allows: Mutex::new(BTreeSet::new()),
+        sites: crate::sites::Sites::load(&state),
         net_mode: Mutex::new("host-bridge".into()),
         backend_name: Mutex::new("docker".into()),
         active_sandbox: Mutex::new(None),

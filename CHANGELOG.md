@@ -9,9 +9,41 @@
 - Secrets can accept git's Basic auth (`basic_user`) and more than one prefix (`also_prefixes`). Host rules gain `credential_optional` and `inspect`. An ask on a credential host now carries its injection, so an approved push is sent with the token.
 - Until the GitHub App is registered, the connection reports `not_set_up` and sends nothing to GitHub.
 
+### Ask before opening an unlisted site
+
+- `unlisted_sites: ask` in a policy turns a refused, unlisted host into an approval with `site` (`linkedin.com`) and the label `open <site>`, on ports 443 and 80. Approve opens it for that run, approve with `always` keeps it in `allowed-sites.json`, deny refuses it for the rest of the run. Requests from the same run share one ask. With no event reader connected the site is refused at once. IP literals, other ports, `deny` rules, local-model runs and hosts on a site the policy already lists a host on are unchanged. The shipped `default`, `claude`, `codex` and `grok` policies set it.
+- `GET /v1/sites` and `DELETE /v1/sites/{site}` list and remove kept sites, on the host API only.
+- A refused site's `403` body and `exeat mcp`'s `web_fetch` error are plain words an agent can pass on: "linkedin.com could not be opened: the person did not allow it." They no longer mention the policy. `web_fetch` drops curl's 60 second `--max-time`, so a person's time to answer is not cut short; the command's own limit still applies.
+
+### Grok subscription and Antigravity
+
+- `exeat login grok --subscription` signs Grok Build in with a Grok subscription, in exeat's own Grok home (`~/.exeat/grok`). `--device-auth` works with no browser. `exeat logout grok` removes it. The daemon refreshes the session on the host; the sandbox gets a placeholder through Grok's auth-provider hook, and the proxy adds the real token only on `cli-chat-proxy.grok.com`. A new credential kind, `grok-subscription`. When an xAI key is also stored, the subscription wins; `--auth xai` picks the key.
+- Google's Antigravity CLI (`agy`) runs in the sandbox with a Gemini API key: `policies/agy.yaml`, `images/Dockerfile.agy` (`exeat-agy:local`), and `exeat login agy`. The key is injected only on `generativelanguage.googleapis.com`. `exeat init` writes the new policy. Google account sign-in, ADC, and SSO are not offered (see `SECURITY.md`).
+- Frontier egress can call Google Gemini: `/v1/egress/gemini/v1/chat/completions` and `v1/models`, sent to Gemini's OpenAI-compatible API with `GEMINI_API_KEY`. A client such as planloopd uses the placeholder `Bearer exeat-egress-gemini-placeholder` and never holds the key.
+- Codex can run with a Codex access token from a ChatGPT Business or Enterprise workspace: `exeat login codex --access-token` (or `--stdin`), `exeat logout codex`. A new credential kind, `codex-access-token`. The sandbox gets a placeholder that starts with `at-`; the proxy adds the real token only on `chatgpt.com/backend-api/codex/`, `GET /backend-api/wham/usage`, and Codex's token lookup on `auth.openai.com`. When an OpenAI key is also stored, the token wins; `--auth openai` picks the key. A hosted Codex run with neither is refused and names both. The ChatGPT browser sign-in is still not offered (see `SECURITY.md`).
+- An existing `~/.exeat/policies/grok.yaml` or `codex.yaml` is not rewritten. Remove it and run `exeat init` to get the new sign-in options.
+
+### Picking coding agents, and add-ons
+
+- `GET /v1/addons` lists exeat's own coding agents (Grok Build first, as the default, then Claude Code, Codex, and Antigravity) and add-on recipes, with whether each is on this Mac and signed in. `POST /v1/addons {"name": ...}` builds just that agent's image, `POST /v1/addons/{name}/update` rebuilds it from fresh packages, and `DELETE /v1/addons/{name}` removes it, so an app can offer a one-click pick at first launch. The Dockerfiles ship inside the daemon, so this needs no source tree. `exeat addon list|add|update|remove` does the same from a terminal.
+- Add-on recipes: a short YAML file that says how to install an agent and point it at a model. exeat ships one, OpenCode (`recipes/opencode.yaml`). A recipe cannot name hosts, mounts, secrets, commands or privileges; exeat writes the add-on's policy itself, opening only the model providers it names, with keys swapped in by the proxy. Recipes exeat does not ship are refused unless added as unchecked. With a local model, OpenCode gets an OpenAI-compatible provider pointed at exeat's local server route, with no key.
+- Not yet: running more than one agent from one daemon (each still needs its own `--policy`), and checking an add-on's image build inside a sandbox.
+
+### Signing in from the Mac app
+
+- `GET/POST /v1/sign-in/{agent}` and `DELETE /v1/sign-in/{agent}/{method}`
+  on the host API: save an API key or account token, or start the xAI
+  account sign-in for Grok Build (a code to enter on xAI's site). Keys are
+  loaded at once; no daemon restart.
+- The daemon reads its secrets again after a sign-in, and keeps new keys out
+  of the audit log.
+- The same logins as `exeat login`. The ChatGPT browser login and agy's
+  Google account sign-in are still left out.
+
 ### Tools for another agent loop
 
 - `exeat mcp [--project DIR] [--profile tools]` is an MCP server on stdio with `read`, `write`, `edit`, `glob`, `grep`, `exec` and `web_fetch`. Every call is one command in one sandbox of the `tools` profile, started on the first call and stopped when the client disconnects, so the policy, proxy, approvals and audit log apply. Paths stay inside `/work`. The read tools declare `readOnlyHint: true`, `write` and `edit` declare `false`, and `exec` declares neither.
+- `exeat mcp` has `web_screenshot {url, path?, width?, height?}`: headless Chromium in the tools sandbox saves a PNG of the page in the project folder (default `.screenshots/<host>-<time>.png`, with a `.gitignore` that keeps the folder out of git) and returns the path. It goes through the proxy like `web_fetch`, trusts exeat's certificate for inspected hosts, and takes the URL as an argument, never as part of the script. The tools image adds `chromium`, fonts and `libnss3-tools` (about 300 MB).
 - `POST /v1/sessions/{id}/exec` runs one command in a running sandbox whose profile sets `exec: true`. Host surfaces only, with a timeout inside the sandbox, capped output, secret checks on the way in, redaction on the way out, and an audit line per call.
 - The daemon stops an `exec: true` sandbox that has run no command for `idle_stop_secs` (default 1800, `0` for never), so one whose `exeat mcp` was killed does not run on.
 - The shipped policies have a `tools` profile (`exeat-tools:local`, built from `images/Dockerfile.tools`). A profile with `exec: true` gets no credential placeholder and is not listed as an agent in `/v1/setup`.

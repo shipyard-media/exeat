@@ -73,6 +73,7 @@ fn run() -> Result<()> {
         Some("mlx") => cmd_mlx(&state, &args[1..]),
         Some("local-server") => cmd_local_server(&state, &args[1..]),
         Some("egress") => cmd_egress(&state, &args[1..]),
+        Some("addon") | Some("addons") => cmd_addon(&state, &args[1..]),
         Some("policy") => cmd_policy(&state, &args[1..]),
         Some("mcp") => cmd_mcp(state, &args[1..]),
         Some("setup-firewall") => cmd_firewall(true, &args[1..]),
@@ -106,6 +107,10 @@ fn print_usage() {
   {NAME} mlx status
   {NAME} mlx start mlx-community/Llama-3.2-3B-Instruct-4bit   (stays up until mlx stop)
   {NAME} mlx stop
+  {NAME} addon list                               (coding agents you can add, and their state)
+  {NAME} addon add grok|claude|codex|agy|opencode (downloads and builds its image)
+  {NAME} addon add --file my-agent.yaml --unchecked   (a recipe exeat has not checked)
+  {NAME} addon update NAME | {NAME} addon remove NAME
   {NAME} egress status                            (today's tokens and reported upstream cost)
   {NAME} policy check [--policy FILE]             (print dollar-cap warnings)
   {NAME} mcp [--project ~/code/app] [--profile tools]   (agent tools over MCP on stdio, run in a sandbox)
@@ -115,7 +120,12 @@ fn print_usage() {
   {NAME} logout claude
   {NAME} login claude --api-key [--stdin]
   {NAME} login codex [--stdin]
+  {NAME} login codex --access-token [--stdin]     (a ChatGPT Business or Enterprise Codex token)
+  {NAME} logout codex
   {NAME} login grok [--stdin]
+  {NAME} login grok --subscription [--device-auth]   (your Grok subscription sign-in)
+  {NAME} logout grok
+  {NAME} login agy [--stdin]                     (a Gemini API key for the Antigravity CLI)
   {NAME} --version
   {NAME} inbox
   {NAME} setup-firewall [--iface bridge100] [--print | --print-conf]
@@ -335,17 +345,29 @@ fn cmd_login(state: &std::path::Path, args: &[String]) -> Result<()> {
         stdin: args.iter().any(|arg| arg == "--stdin"),
     };
     let api_key = args.iter().any(|arg| arg == "--api-key");
+    let subscription = args.iter().any(|arg| arg == "--subscription");
+    let device_auth = args.iter().any(|arg| arg == "--device-auth");
+    let access_token = args.iter().any(|arg| arg == "--access-token");
     let running = daemon_running(state);
     match args.first().map(String::as_str) {
         Some("claude") if api_key => {
             login::login_key(state, &login::ANTHROPIC_KEY, false, running).map(|_| ())
         }
         Some("claude") => login::login_claude(state, &options, running),
+        Some("codex") if access_token => {
+            if !options.stdin {
+                eprintln!("{}\n", login::CODEX_ACCESS_DECISION);
+            }
+            login::login_codex_access_token(state, options.stdin, running)
+        }
         Some("codex") => {
             if !options.stdin {
                 eprintln!("{}\n", login::CODEX_DECISION);
             }
             login::login_key(state, &login::OPENAI_KEY, true, running).map(|_| ())
+        }
+        Some("grok") if subscription => {
+            login::login_grok_subscription(state, device_auth, running)
         }
         Some("grok") => {
             if !options.stdin {
@@ -353,8 +375,14 @@ fn cmd_login(state: &std::path::Path, args: &[String]) -> Result<()> {
             }
             login::login_key(state, &login::XAI_KEY, false, running).map(|_| ())
         }
+        Some("agy") | Some("gemini") => {
+            if !options.stdin {
+                eprintln!("{}\n", login::AGY_DECISION);
+            }
+            login::login_key(state, &login::GEMINI_KEY, false, running).map(|_| ())
+        }
         _ => Err(anyhow!(
-            "usage: {NAME} login claude [--api-key] [--stdin] | {NAME} login codex [--stdin] | {NAME} login grok [--stdin]"
+            "usage: {NAME} login claude [--api-key] [--stdin] | {NAME} login codex [--stdin] | {NAME} login codex --access-token [--stdin] | {NAME} login grok [--stdin] | {NAME} login grok --subscription [--device-auth] | {NAME} login agy [--stdin]"
         )),
     }
 }
@@ -362,7 +390,11 @@ fn cmd_login(state: &std::path::Path, args: &[String]) -> Result<()> {
 fn cmd_logout(state: &std::path::Path, args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("claude") => login::logout_claude(state, daemon_running(state)),
-        _ => Err(anyhow!("usage: {NAME} logout claude")),
+        Some("grok") => login::logout_grok(state, daemon_running(state)),
+        Some("codex") => login::logout_codex(state, daemon_running(state)),
+        _ => Err(anyhow!(
+            "usage: {NAME} logout claude | {NAME} logout codex | {NAME} logout grok"
+        )),
     }
 }
 
@@ -1077,6 +1109,125 @@ impl LogTail {
                 self.path.clear();
             }
         }
+    }
+}
+
+/// `exeat addon list|add|update|remove`: the coding agents on this Mac.
+fn cmd_addon(state: &std::path::Path, args: &[String]) -> Result<()> {
+    let line = |row: &Value, kind: &str| {
+        let text = |key: &str| {
+            row.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let added = row
+            .get("installed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let building = row
+            .pointer("/build/state")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let signed_in = match row.get("signed_in") {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Array(a)) => !a.is_empty(),
+            _ => false,
+        };
+        let state = match building {
+            "building" => "building".to_string(),
+            "failed" => format!(
+                "build failed: {}",
+                row.pointer("/build/error")
+                    .and_then(Value::as_str)
+                    .and_then(|e| e.lines().last())
+                    .unwrap_or("")
+            ),
+            _ if added => "added".to_string(),
+            _ => "not added".to_string(),
+        };
+        let mut notes = vec![state];
+        if added {
+            notes.push(
+                if signed_in {
+                    "signed in"
+                } else {
+                    "not signed in"
+                }
+                .to_string(),
+            );
+        }
+        if row.get("checked").and_then(Value::as_bool) == Some(false) {
+            notes.push("not checked by exeat".to_string());
+        }
+        if row.get("default").and_then(Value::as_bool) == Some(true) {
+            notes.push("default".to_string());
+        }
+        outln!(
+            "  {:<10} {:<14} {:<8} {}",
+            text("name"),
+            text("title"),
+            kind,
+            notes.join(", ")
+        );
+    };
+    match args.first().map(String::as_str) {
+        None | Some("list") => {
+            let list: Value = serde_json::from_str(&api(state, "GET", "/v1/addons", None)?)?;
+            for row in list["agents"].as_array().into_iter().flatten() {
+                line(row, "built-in");
+            }
+            for row in list["addons"].as_array().into_iter().flatten() {
+                line(row, "add-on");
+            }
+            Ok(())
+        }
+        Some("add") => {
+            let rest = &args[1..];
+            let unchecked = rest.iter().any(|a| a == "--unchecked");
+            let body = if let Some(i) = rest.iter().position(|a| a == "--file") {
+                let path = rest
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow!("--file needs a path"))?;
+                let text = fs::read_to_string(path).with_context(|| format!("read {path}"))?;
+                serde_json::json!({"recipe": text, "unchecked": unchecked})
+            } else {
+                let name = rest.iter().find(|a| !a.starts_with("--")).ok_or_else(|| {
+                    anyhow!("usage: {NAME} addon add NAME, or --file FILE --unchecked")
+                })?;
+                serde_json::json!({"name": name})
+            };
+            let reply: Value =
+                serde_json::from_str(&api(state, "POST", "/v1/addons", Some(&body.to_string()))?)?;
+            if reply["building"].as_bool() == Some(true) {
+                outln!("Building its image. `{NAME} addon list` shows when it is ready.");
+            } else {
+                outln!("Added. Its image is not built yet.");
+            }
+            Ok(())
+        }
+        Some("update") => {
+            let name = args
+                .get(1)
+                .ok_or_else(|| anyhow!("usage: {NAME} addon update NAME"))?;
+            api(
+                state,
+                "POST",
+                &format!("/v1/addons/{name}/update"),
+                Some(""),
+            )?;
+            outln!("Rebuilding {name} from fresh packages.");
+            Ok(())
+        }
+        Some("remove") | Some("rm") => {
+            let name = args
+                .get(1)
+                .ok_or_else(|| anyhow!("usage: {NAME} addon remove NAME"))?;
+            api(state, "DELETE", &format!("/v1/addons/{name}"), None)?;
+            outln!("Removed {name}.");
+            Ok(())
+        }
+        Some(other) => Err(anyhow!("unknown addon command '{other}'")),
     }
 }
 

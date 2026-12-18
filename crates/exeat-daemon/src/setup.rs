@@ -49,7 +49,7 @@ pub struct KeyStatus {
     pub configured: bool,
     /// The loaded policy injects this key.
     pub in_policy: bool,
-    /// `api-key` or `claude-subscription`.
+    /// `api-key`, `claude-subscription` or `grok-subscription`.
     pub kind: String,
 }
 
@@ -156,6 +156,8 @@ pub fn provider_name(env: &str, fallback: &str) -> String {
     let upper = env.to_ascii_uppercase();
     let known = [
         ("CLAUDE_CODE_OAUTH", "Claude subscription"),
+        ("EXEAT_GROK_SESSION", "Grok subscription"),
+        ("CODEX_ACCESS_TOKEN", "Codex access token"),
         ("ANTHROPIC", "Anthropic"),
         ("OPENROUTER", "OpenRouter"),
         ("OPENAI", "OpenAI"),
@@ -268,6 +270,9 @@ pub fn policy_for_agent(state_dir: &Path, agent: &str) -> Option<PathBuf> {
 }
 
 fn display_name(agent: &str) -> String {
+    if agent == "agy" {
+        return "Antigravity".into();
+    }
     let mut chars = agent.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -291,8 +296,27 @@ pub fn agent_auth(
     };
     if !profile.auth.is_empty() {
         let selected = exeat_core::select_auth(profile, has, None).ok().flatten();
+        let subscription_login = if profile
+            .auth
+            .iter()
+            .any(|id| kind_of(id) == "grok-subscription")
+        {
+            format!("`{NAME} login {name} --subscription`")
+        } else if profile
+            .auth
+            .iter()
+            .any(|id| kind_of(id) == "codex-access-token")
+        {
+            format!("`{NAME} login {name} --access-token`")
+        } else {
+            format!("`{NAME} login {name}`")
+        };
+        let has_subscription_option = profile
+            .auth
+            .iter()
+            .any(|id| exeat_core::policy::is_subscription_kind(&kind_of(id)));
         return match selected {
-            Some(id) if kind_of(&id) == "claude-subscription" => {
+            Some(id) if exeat_core::policy::is_subscription_kind(&kind_of(&id)) => {
                 let key = profile
                     .auth
                     .iter()
@@ -305,9 +329,14 @@ pub fn agent_auth(
                 };
                 ("subscription".into(), detail)
             }
-            Some(_) => (
+            Some(_) if has_subscription_option => (
                 "api-key".into(),
-                format!("{who}: API key. `{NAME} login {name}` signs in with your subscription instead."),
+                format!("{who}: API key. {subscription_login} signs in with your subscription instead."),
+            ),
+            Some(_) => ("api-key".into(), format!("{who}: API key")),
+            None if has_subscription_option => (
+                "none".into(),
+                format!("{who}: not signed in. Run {subscription_login}, or add an API key to ~/.{NAME}/secrets.env."),
             ),
             None => (
                 "none".into(),
@@ -325,7 +354,7 @@ pub fn agent_auth(
     }
 }
 
-/// The three agents the app offers, plus any other the policy defines. A
+/// The agents the app offers, plus any other the policy defines. A
 /// profile with `exec: true` only holds a sandbox open for `exeat mcp`, so
 /// it is not an agent to start and is left out.
 pub fn agent_statuses(
@@ -333,7 +362,7 @@ pub fn agent_statuses(
     state_dir: &Path,
     has: &dyn Fn(&str) -> bool,
 ) -> Vec<AgentStatus> {
-    let mut names: Vec<String> = ["claude", "codex", "grok", "ollama"]
+    let mut names: Vec<String> = ["claude", "codex", "grok", "agy", "ollama"]
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -465,6 +494,18 @@ pub fn harness_statuses(
             }
         })
         .collect()
+}
+
+/// Whether `secrets.env` under `state_dir` has a value for `env`. Only the
+/// names are read; values are never looked at.
+pub fn configured_names_has(state_dir: &Path, env: &str) -> bool {
+    let text = std::fs::read_to_string(state_dir.join("secrets.env")).unwrap_or_default();
+    configured_names(&text).iter().any(|name| name == env)
+}
+
+/// [`image_present`] for the add-on list.
+pub fn image_present_pub(backend: &dyn Backend, image: &str) -> bool {
+    image_present(backend, image)
 }
 
 fn image_present(backend: &dyn Backend, image: &str) -> bool {

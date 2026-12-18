@@ -20,11 +20,11 @@ Responses are JSON unless noted. A non-2xx body is `{"error":"..."}`, except egr
 }
 ```
 
-`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`. `egress.providers` lists the frontier providers that have a credential egress can send (`anthropic`, `groq`, `openai`, `openrouter`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
+`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`. `egress.providers` lists the frontier providers that have a credential egress can send (`anthropic`, `gemini`, `groq`, `openai`, `openrouter`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
 
 ## Frontier egress (`/v1/egress`)
 
-A trusted local client such as planloopd calls Anthropic, Groq, OpenAI, OpenRouter, or xAI through the daemon without holding the real keys. These routes exist only on the daemon Unix socket `~/.exeat/exeat.sock`. The sandbox control port and every TCP listener, including `127.0.0.1`, answer `404` for `/v1/egress/*`. `api.groq.com` and `openrouter.ai` are not on any sandbox host list; only this egress path dials them.
+A trusted local client such as planloopd calls Anthropic, Google Gemini, Groq, OpenAI, OpenRouter, or xAI through the daemon without holding the real keys. These routes exist only on the daemon Unix socket `~/.exeat/exeat.sock`. The sandbox control port and every TCP listener, including `127.0.0.1`, answer `404` for `/v1/egress/*`. `api.groq.com` and `openrouter.ai` are not on any sandbox host list; only this egress path dials them.
 
 `x-exeat-client` names the caller (`planloopd`). `skipperd` is a deprecated alias for that same policy. A missing header is client `unknown`. The tag is advisory: the socket is mode `0600`, so only the same user can connect.
 
@@ -38,12 +38,13 @@ TODO: an optional per-client token file `~/.exeat/clients/<name>.token` would re
 | provider | upstream origin | allowed paths |
 | --- | --- | --- |
 | `anthropic` | `https://api.anthropic.com` | `v1/messages`, `v1/messages/count_tokens`, `v1/models` |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | `v1/chat/completions`, `v1/models` |
 | `groq` | `https://api.groq.com/openai/v1` | `v1/chat/completions`, `v1/models` |
 | `openrouter` | `https://openrouter.ai/api/v1` | `v1/chat/completions`, `v1/models` |
 | `openai` | `https://api.openai.com` | `v1/chat/completions`, `v1/responses`, `v1/models` |
 | `xai` | `https://api.x.ai` | `v1/chat/completions`, `v1/responses`, `v1/messages`, `v1/models` |
 
-Groq and OpenRouter use the same chat-completions request, response, and usage fields as OpenAI. For Groq the client path is `/v1/egress/groq/v1/chat/completions`. The daemon sends that as `POST /openai/v1/chat/completions` with `Host: api.groq.com`, which is `https://api.groq.com/openai/v1/chat/completions`. A client's OpenAI-compatible base URL on this socket is `http://exeat/v1/egress/groq/v1`. For OpenRouter the client path is `/v1/egress/openrouter/v1/chat/completions`. The daemon sends that as `POST /api/v1/chat/completions` with `Host: openrouter.ai`, which is `https://openrouter.ai/api/v1/chat/completions`. A client's OpenAI-compatible base URL on this socket is `http://exeat/v1/egress/openrouter/v1`.
+Groq and OpenRouter use the same chat-completions request, response, and usage fields as OpenAI. For Groq the client path is `/v1/egress/groq/v1/chat/completions`. The daemon sends that as `POST /openai/v1/chat/completions` with `Host: api.groq.com`, which is `https://api.groq.com/openai/v1/chat/completions`. A client's OpenAI-compatible base URL on this socket is `http://exeat/v1/egress/groq/v1`. For OpenRouter the client path is `/v1/egress/openrouter/v1/chat/completions`. The daemon sends that as `POST /api/v1/chat/completions` with `Host: openrouter.ai`, which is `https://openrouter.ai/api/v1/chat/completions`. A client's OpenAI-compatible base URL on this socket is `http://exeat/v1/egress/openrouter/v1`. Gemini's OpenAI-compatible API has no `v1` segment: the client path `/v1/egress/gemini/v1/chat/completions` is sent as `POST /v1beta/openai/chat/completions` with `Host: generativelanguage.googleapis.com`. A client's base URL on this socket is `http://exeat/v1/egress/gemini/v1`.
 
 `POST` is allowed on every path in that list. `GET` is allowed only for `v1/models`. The upstream host comes only from this table. The client's `Host` header is ignored. An absolute URL, a `..` segment, or percent-encoded traversal (`%2e`, `%2f`, `%5c`, `%00`) is `403 path_not_allowed`. Any other path is `403 path_not_allowed`.
 
@@ -56,12 +57,13 @@ A Claude subscription token is not sent. `exeat login claude` stores the value `
 | provider | header the client sends |
 | --- | --- |
 | `anthropic` | `x-api-key: exeat-egress-anthropic-placeholder` |
+| `gemini` | `Authorization: Bearer exeat-egress-gemini-placeholder` |
 | `groq` | `Authorization: Bearer exeat-egress-groq-placeholder` |
 | `openrouter` | `Authorization: Bearer exeat-egress-openrouter-placeholder` |
 | `openai` | `Authorization: Bearer exeat-egress-openai-placeholder` |
 | `xai` | `Authorization: Bearer exeat-egress-xai-placeholder` |
 
-The real Groq key is `GROQ_API_KEY` in `~/.exeat/secrets.env` (mode `0600`), one `KEY=value` line, the same file as `OPENAI_API_KEY`. The real OpenRouter key is `OPENROUTER_API_KEY` in that same file. The daemon policy also needs a secret that binds each variable to its host (`api.groq.com`, `openrouter.ai`). Without it the call is `403 no_upstream_key`. `exeat init` writes commented `GROQ_API_KEY=` and `OPENROUTER_API_KEY=` lines; it does not fill the values, and `exeat login grok` is the xAI key, not either of these.
+The real Groq key is `GROQ_API_KEY` in `~/.exeat/secrets.env` (mode `0600`), one `KEY=value` line, the same file as `OPENAI_API_KEY`. The real OpenRouter key is `OPENROUTER_API_KEY` in that same file, and the Gemini key is `GEMINI_API_KEY` (`exeat login agy` stores it). The daemon policy also needs a secret that binds each variable to its host (`api.groq.com`, `openrouter.ai`, `generativelanguage.googleapis.com`). Egress sends the key in the header that secret names. Google documents `Authorization: Bearer` for its OpenAI-compatible API, so bind the Gemini key that way for egress; `policies/agy.yaml` binds it as `x-goog-api-key` for agy in the sandbox. Without it the call is `403 no_upstream_key`. `exeat init` writes commented `GROQ_API_KEY=` and `OPENROUTER_API_KEY=` lines; it does not fill the values, and `exeat login grok` is the xAI key, not either of these.
 
 ```yaml
 secrets:
@@ -77,11 +79,18 @@ secrets:
     prefix: "Bearer "
     hosts: [openrouter.ai]
     optional: true
+  - id: gemini
+    env: GEMINI_API_KEY
+    header: authorization
+    prefix: "Bearer "
+    hosts: [generativelanguage.googleapis.com]
+    optional: true
 ```
 
 ```
 GROQ_API_KEY=gsk_...
 OPENROUTER_API_KEY=sk-or-...
+GEMINI_API_KEY=AIza...
 ```
 
 Anything else is `403 bad_credential`. `x-exeat-client` is stripped before the upstream request. These headers are forwarded: `anthropic-version`, `anthropic-beta`, `content-type`, `accept`, `openai-beta`.
@@ -198,7 +207,7 @@ Running and recently exited sandboxes started by this daemon.
 }
 ```
 
-`started`, `project` (the host folder mounted at `/work`), `model` (an Ollama run), and `backend` are present for sandboxes started by this version. `credential` is the kind of credential the agent got (`claude-subscription` or `api-key`) and `auth` the policy secret id behind it; both are absent when the run got none. Never a value.
+`started`, `project` (the host folder mounted at `/work`), `model` (an Ollama run), and `backend` are present for sandboxes started by this version. `credential` is the kind of credential the agent got (`claude-subscription`, `grok-subscription`, `codex-access-token`, or `api-key`) and `auth` the policy secret id behind it; both are absent when the run got none. Never a value.
 
 `warnings` lists things to know about this sandbox, for example "git inside this sandbox can't use this worktree; its git dir is outside the project" for a project whose `.git` is a pointer file, or that the git guard could not find a moved `.git`. It is absent when empty.
 
@@ -388,11 +397,105 @@ Whether this Mac can start an agent now. Key values are never returned, only pro
 
 - `backend.running` comes from `container system status` or `docker info`, with a 3 second limit. `fix` is `container system start` or `open -a Docker`.
 - `firewall.state` is `active`, `stale` (installed but not protecting the bridge in use: pf disabled, a different bridge, or a restart since setup), `missing` (no anchor), or `not_needed` when the backend is Docker. It is the same check every Apple sandbox start runs.
-- `keys` lists the policy's secrets (`configured` is false for an optional one the host does not have; `kind` is `api-key` or `claude-subscription`), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`, by provider and variable name, never a value. `also_env` lists the other names the sandbox sees the same placeholder under (`CODEX_API_KEY` for Codex); a `CODEX_API_KEY` line in `secrets.env` is not listed as a second key.
+- `keys` lists the policy's secrets (`configured` is false for an optional one the host does not have; `kind` is `api-key`, `claude-subscription`, `grok-subscription`, or `codex-access-token`), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`, by provider and variable name, never a value. `also_env` lists the other names the sandbox sees the same placeholder under (`CODEX_API_KEY` for Codex); a `CODEX_API_KEY` line in `secrets.env` is not listed as a second key.
 - Each agent the policy defines has `auth`: `subscription`, `api-key`, `none` (nothing configured), or `not-needed` (a local model), and `auth_detail`, the same as a sentence: "Claude: signed in with your subscription", "Claude: API key. `exeat login claude` signs in with your subscription instead.", "Claude: not signed in. Run `exeat login claude`, or add an API key to ~/.exeat/secrets.env." When both are configured, the subscription wins and the sentence says how to use the key instead.
 - `agents` always includes `claude`, `codex`, and `ollama`, plus any other profile in the policy.
 
 `agent` is present when the session was started with `exeat run claude`. `exit_code` appears after the container exits.
+
+## Coding agents (`/v1/addons`)
+
+Which coding agents this Mac has, and adding or removing them one at a time. Host surfaces only (the Unix socket or the loopback port), never the sandbox. A run starts only the agent it names, so an app can download just the ones a person picks.
+
+### `GET /v1/addons`
+
+```json
+{
+  "agents": [
+    { "name": "grok", "title": "Grok Build", "description": "...", "image": "exeat-grok:local", "installed": true, "active": true, "signed_in": true, "default": true },
+    { "name": "claude", "title": "Claude Code", "description": "...", "image": "exeat-claude:local", "installed": false, "active": false, "signed_in": false, "default": false, "build": { "state": "building" } }
+  ],
+  "addons": [
+    { "name": "opencode", "title": "OpenCode", "description": "...", "homepage": "https://opencode.ai", "checked": true, "providers": ["anthropic", "openai", "openrouter", "xai", "groq", "gemini"], "local_models": true, "image": "exeat-addon-opencode:local", "installed": false, "active": false, "signed_in": ["openrouter"] }
+  ]
+}
+```
+
+- `agents` are exeat's own: Grok Build (the default), Claude Code, Codex, and Antigravity. `installed` is whether the image is on this Mac (left out with no container backend). `signed_in` is whether `secrets.env` has one of its keys or exeat holds its sign-in; only names are read.
+- `addons` are recipes: the ones exeat ships (`checked: true`) and any installed one. `signed_in` lists the recipe's providers with a key on this Mac. `active` is true when the daemon's loaded policy is the add-on's.
+- `build` appears while an image builds (`building`), after (`ready`), or when it failed (`failed`, with the last lines of the build's output in `error`).
+
+### `POST /v1/addons`
+
+`{"name": "grok"}` builds one of exeat's own agents. `{"name": "opencode"}` adds a shipped recipe and builds its image. `{"recipe": "<yaml>", "unchecked": true}` adds any other recipe; without `unchecked` it is refused, so an app has to show that exeat has not checked it. `"no_build": true` writes the recipe and policy and leaves the image for later. A build is `202` with `"building": true`; poll the list for its state.
+
+A recipe says only how to install and start an agent and which model providers it talks to. It has no fields for hosts, mounts, secrets, commands, or privileges, and unknown fields are refused. exeat writes the add-on's policy itself (`~/.exeat/policies/<name>.yaml`, starting with `# Written by exeat for the`), opening only the providers the recipe names, with their keys swapped in by the proxy as for any agent, plus the npm and PyPI registries for reads and GitHub with pushes needing approval. A recipe holding one of your real keys is refused. Environment variables a recipe sets cannot be named like a key, a proxy or certificate setting, `PATH`, `HOME`, or `NODE_OPTIONS`. Install steps are one line each and cannot add Dockerfile flags or heredocs. The image builds from a context holding only its Dockerfile and entrypoint.
+
+The image build itself runs outside the sandbox, with network access, like `docker build`: package install scripts run there. That is why recipes exeat has not checked need `unchecked`.
+
+### `POST /v1/addons/{name}/update`
+
+Rebuilds the image from fresh packages (`--pull --no-cache`), which is how an agent picks up a new release. `202`.
+
+### `DELETE /v1/addons/{name}`
+
+Removes an add-on's recipe and the policy exeat wrote for it (never a policy exeat did not write), or one of exeat's own agents' images. Keys and sign-ins stay. `409` while it is running.
+
+### Running an add-on
+
+Start the daemon with its policy (`exeat daemon --policy ~/.exeat/policies/opencode.yaml`) and send `POST /v1/runs` with `"agent": "opencode"`. `model` is passed in the recipe's own form (`--model openrouter/...` for OpenCode). With `ollama_model` or `local_server`, the run goes to a model on this Mac, if the recipe has a local setting and the server answers chat completions.
+
+## Signing agents in (`/v1/sign-in/{agent}`)
+
+Host API only, for the app on this Mac. A sandbox has no route to it. Keys
+are written to the secrets file (mode 0600) and loaded at once, with no
+restart. No response contains a key or token.
+
+### `GET /v1/sign-in/{agent}`
+
+```json
+{"agent":"grok","signed_in":true,
+ "methods":[
+   {"id":"grok-account","kind":"account","title":"xAI account","help":"For a SuperGrok or X Premium plan. …","signed_in":true},
+   {"id":"xai","kind":"key","title":"xAI API key","help":"Create one at console.x.ai.","prefix":"xai-","signed_in":false}],
+ "account":{"state":"waiting","url":"https://accounts.x.ai/…","code":"ABCD-1234"}}
+```
+
+`kind` is `key` (an API key), `token` (a token the person makes on their
+account, pasted) or `account` (a sign-in the daemon starts). `account` is
+null until one is started; its `state` is `starting`, `waiting` (show `url`
+and `code`), `signed-in`, `failed` (with `error`) or `cancelled`.
+
+| Agent | Ways to sign in |
+| --- | --- |
+| `grok` | `grok-account` (account), `xai` |
+| `claude` | `claude-account` (token from `claude setup-token`), `anthropic` |
+| `codex` | `codex-account` (Codex access token, must start `at-`), `openai` |
+| `agy` | `gemini` |
+| an add-on | one key per provider in its recipe |
+
+Not offered, for the reasons in SECURITY.md: the ChatGPT browser login for
+Codex and agy's Google account sign-in. Both renew themselves, so the
+sandbox would hold a self-renewing sign-in.
+
+### `POST /v1/sign-in/{agent}`
+
+`{"method":"xai","value":"xai-…"}` saves a key or token: 200 with
+`{"agent","saved","warning","status"}`. A value with spaces inside, one for
+another agent's method, a Codex token without `at-`, or one the daemon would
+refuse at startup gets 400, and nothing is saved.
+
+`{"method":"grok-account"}` starts the xAI account sign-in: 202 with
+`{"agent","account"}`. The daemon runs `grok login --device-auth` on this
+Mac with its own Grok home, passes on only the xAI address and the code it
+prints, and loads the sign-in when it finishes. 409 when Grok Build isn't
+installed on this Mac. A second call while one is waiting returns that one.
+
+### `DELETE /v1/sign-in/{agent}/{method}`
+
+Removes a saved key or token, or the account sign-in (and stops one that is
+waiting). The key itself still works until it is revoked where it was made;
+`note` says so.
 
 ## `GET /v1/approvals`
 
@@ -459,7 +562,7 @@ A GitHub push, pull request or comment always shows a card, even after `"always"
 
 ## `POST /v1/approvals/{id}/deny`
 
-Body is optional. `{}` or an empty body records the decision. `"always": true` on approve also lets that host through for the rest of this daemon process without another prompt. It does not edit the policy file.
+Body is optional. `{}` or an empty body records the decision. `"always": true` on approve also lets that host through for the rest of this daemon process without another prompt. It does not edit the policy file. On an ask about an unlisted site (one with `site`), `"always": true` keeps the site for good instead; see "Unlisted sites" below.
 
 ```json
 { "always": true }
@@ -479,6 +582,26 @@ Body is optional. `{}` or an empty body records the decision. `"always": true` o
 ```
 
 A second decision for the same id is `409`.
+
+### Unlisted sites
+
+With `unlisted_sites: ask` in the policy (the shipped agent policies set it), a host the policy does not list is asked about instead of refused, on ports 443 and 80 only. The approval carries `site`, the name a person knows (`linkedin.com` for `www.linkedin.com`), and the label `open <site>`:
+
+```json
+{ "id": "ap_9c1d", "sandbox": "sbx_7f3a", "label": "open linkedin.com", "site": "linkedin.com", "host": "www.linkedin.com", "state": "pending" }
+```
+
+- Approve is "Allow Once": the site is open for the rest of that sandbox's run. Approve with `"always": true` is "Always Allow": the site is added to `allowed-sites.json` in the state directory (mode 0600) and every later hosted run may open it and its subdomains without asking. The policy file is not edited. Deny is "Don't Allow": the site stays refused for the rest of that run without another ask.
+- Requests to the same site from the same run while the ask is up wait on that one ask.
+- Nobody is asked, and the site is refused at once, when no client is reading `/v1/events` (a headless run with no app or agent loop to show the ask), or when the request cannot be tied to one sandbox.
+- Still refused with no ask: IP literals, other ports, hosts with a `deny` rule, private and loopback answers, every run on a local model, and hosts on a site the policy already lists a host on (`code.grok.com` when `cli-chat-proxy.grok.com` is listed). An allowed site never opens such a host either.
+- A refused site gets `403` with the body `<site> was not opened because the person did not allow it.`, which an agent can pass on as is.
+
+## `GET /v1/sites`
+
+## `DELETE /v1/sites/{site}`
+
+Host surfaces only. `GET` lists the sites the person chose "Always Allow" for: `{"sites": ["linkedin.com"]}`. `DELETE` removes one and answers with the new list, or `404` when it was not on the list. There is no route to add a site: a site is added only by approving an ask with `"always": true`.
 
 `session_id` is the daemon's `ses_…` id and does not change. `sandbox` is the `sbx_…` the ask came from. It is present on `GET /v1/approvals`, on the approve and deny responses, and on the SSE `approval` event, and it is omitted when the caller cannot be tied to one sandbox. The proxy and the sandbox control port use the source address, and only when that address was recorded for exactly one running sandbox. The daemon does not fill it from "whichever sandbox started last".
 

@@ -22,7 +22,9 @@ pub mod error;
 pub mod github;
 pub mod guest;
 pub mod policy;
+pub mod recipe;
 pub mod redact;
+pub mod site;
 
 pub use approval::{
     Approval, ApprovalState, Inbox, InboxError, PullRequestDetails, PushCommit, PushDetails,
@@ -42,6 +44,7 @@ pub use policy::{
     default_prompt_args, load_policy_str, select_auth, Action, AgentProfile, Policy, SecretRule,
     Session, CREDENTIAL_KINDS,
 };
+pub use recipe::Recipe;
 pub use redact::redact;
 
 use std::fs;

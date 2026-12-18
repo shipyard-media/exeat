@@ -791,3 +791,151 @@ fn the_agent_cannot_merge_or_delete_on_github() {
     let settings = call("PATCH", "https://api.github.com/repos/o/r");
     assert!(settings.ends_with("403"), "{settings}");
 }
+
+const SITES_POLICY: &str = "version: 1\ndefault: deny\nunlisted_sites: ask\nhosts:\n  - host: blocked.example.net\n    action: deny\n";
+
+/// Holds `/v1/events` open, as Kip's agent loop does, so the daemon knows
+/// someone is there to answer.
+fn watch_events(harness: &exeat_daemon::harness::Harness) -> std::net::TcpStream {
+    let mut stream = std::net::TcpStream::connect(harness.api).unwrap();
+    stream
+        .write_all(b"GET /v1/events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut first = [0u8; 12];
+    stream.read_exact(&mut first).unwrap();
+    assert!(first.starts_with(b"HTTP/1.1 200"));
+    stream
+}
+
+fn connect(harness: &exeat_daemon::harness::Harness, target: &str) -> String {
+    http(
+        harness.proxy,
+        &format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"),
+    )
+}
+
+#[test]
+fn an_unlisted_site_is_refused_at_once_when_nobody_is_there_to_ask() {
+    let harness = start(SITES_POLICY, "").unwrap();
+    let started = Instant::now();
+    let denied = connect(&harness, "www.linkedin.com:443");
+    assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+    assert!(
+        denied.contains("linkedin.com was not opened because the person did not allow it."),
+        "{denied}"
+    );
+    assert!(
+        !denied.contains("policy") && !denied.contains("exeat"),
+        "{denied}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn an_unlisted_site_asks_once_per_run_and_always_allow_is_kept() {
+    let harness = start(SITES_POLICY, "").unwrap();
+    let _watching = watch_events(&harness);
+
+    // Never asked: IP literals, other ports, explicit deny rules.
+    for target in [
+        "1.2.3.4:443",
+        "www.linkedin.com:8443",
+        "blocked.example.net:443",
+    ] {
+        let started = Instant::now();
+        let denied = connect(&harness, target);
+        assert!(denied.starts_with("HTTP/1.1 403"), "{target}: {denied}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{target} waited"
+        );
+    }
+    let body = http(
+        harness.api,
+        "GET /v1/approvals HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(!body.contains("\"id\":\"ap_"), "{body}");
+
+    // Don't Allow: refused, and not asked again in this run.
+    let proxy = harness.proxy;
+    let asked = thread::spawn(move || {
+        http(
+            proxy,
+            "CONNECT www.linkedin.com:443 HTTP/1.1\r\nHost: www.linkedin.com:443\r\n\r\n",
+        )
+    });
+    let id = wait_approval(&harness);
+    let body = http(
+        harness.api,
+        "GET /v1/approvals HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(body.contains("\"site\":\"linkedin.com\""), "{body}");
+    assert!(body.contains("\"label\":\"open linkedin.com\""), "{body}");
+    let deny = http(
+        harness.api,
+        &format!("POST /v1/approvals/{id}/deny HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{{}}"),
+    );
+    assert!(deny.starts_with("HTTP/1.1 200"), "{deny}");
+    let denied = asked.join().unwrap();
+    assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+    assert!(denied.contains("did not allow"), "{denied}");
+    let started = Instant::now();
+    let again = connect(&harness, "static.linkedin.com:443");
+    assert!(again.starts_with("HTTP/1.1 403"), "{again}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // Always Allow: opened, saved, and used without asking.
+    let asked = thread::spawn(move || {
+        http(
+            proxy,
+            "CONNECT kip-test.invalid:443 HTTP/1.1\r\nHost: kip-test.invalid:443\r\n\r\n",
+        )
+    });
+    let id = wait_approval(&harness);
+    let always = r#"{"always":true}"#;
+    let approve = http(
+        harness.api,
+        &format!(
+            "POST /v1/approvals/{id}/approve HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{always}",
+            always.len()
+        ),
+    );
+    assert!(approve.starts_with("HTTP/1.1 200"), "{approve}");
+    let opened = asked.join().unwrap();
+    assert!(opened.starts_with("HTTP/1.1 200"), "{opened}");
+    let sites = http(
+        harness.api,
+        "GET /v1/sites HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(
+        sites.contains("\"sites\":[\"kip-test.invalid\"]"),
+        "{sites}"
+    );
+    let saved = std::fs::read_to_string(harness.state.join("allowed-sites.json")).unwrap();
+    assert!(saved.contains("kip-test.invalid"), "{saved}");
+
+    harness.ctx.sites.forget_run("sbx_harness");
+    let started = Instant::now();
+    let listed = connect(&harness, "www.kip-test.invalid:443");
+    assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // The sandbox's own control port cannot see or change the list.
+    let from_sandbox = http(
+        harness.sandbox,
+        "GET /v1/sites HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(!from_sandbox.starts_with("HTTP/1.1 200"), "{from_sandbox}");
+
+    let removed = http(
+        harness.api,
+        "DELETE /v1/sites/kip-test.invalid HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(removed.starts_with("HTTP/1.1 200"), "{removed}");
+    assert!(removed.contains("\"sites\":[]"), "{removed}");
+    let missing = http(
+        harness.api,
+        "DELETE /v1/sites/kip-test.invalid HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+}

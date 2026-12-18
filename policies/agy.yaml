@@ -1,0 +1,85 @@
+# Policy for the Antigravity CLI (`agy`, Google's coding agent CLI; it runs
+# Gemini models such as Gemini 4 Neon). Your real key stays on the host.
+#
+# agy signs in to exeat with a Gemini API key (from aistudio.google.com),
+# GEMINI_API_KEY in ~/.exeat/secrets.env (`exeat login agy`). The image sets
+# `"modelProvider": "gemini"` in agy's settings, which is what makes agy use
+# that key instead of a Google account. Inside the sandbox GEMINI_API_KEY
+# holds a generated exeat placeholder; the proxy swaps it for the real key
+# only on requests to generativelanguage.googleapis.com.
+#
+# agy's Google account sign-in (OAuth, kept in the OS keyring and refreshed
+# by agy itself), Application Default Credentials (AGY_ADC_AUTH) and
+# Advanced SSO are not supported: each would put a refreshable Google
+# credential, or the means to mint one, inside the sandbox. Google's
+# sign-in hosts (accounts.google.com, oauth2.googleapis.com) are not
+# listed, so they are denied. agy updates itself in the background; its
+# update host is not listed either, so the image's version is the one
+# that runs. Rebuild the image to update agy.
+version: 1
+default: deny
+agents:
+  # Holds a sandbox open for `exeat mcp`, which runs one command at a time
+  # in it for another agent loop (read, write, edit, glob, grep, exec,
+  # web_fetch). It gets no credential. Not an agent to start by hand. Build:
+  #   docker build -f images/Dockerfile.tools -t exeat-tools:local .
+  tools:
+    image: exeat-tools:local
+    command: ["sleep", "infinity"]
+    prompt_args: []
+    exec: true
+    description: Sandbox for the exeat mcp tools
+  agy:
+    image: exeat-agy:local
+    command: ["agy", "--dangerously-skip-permissions"]
+    # A task runs as: agy --dangerously-skip-permissions -p "Fix the tests".
+    # The sandbox has no terminal to answer agy's tool prompts, so agy
+    # approves its own file edits and commands here. exeat still decides
+    # every network request, and `git push` waits for you.
+    prompt_args: ["-p"]
+    secrets: ["gemini"]
+    description: Antigravity CLI (Gemini)
+secrets:
+  - id: gemini
+    kind: api-key
+    env: GEMINI_API_KEY
+    # The Gemini API takes its key in `x-goog-api-key`. A key sent another
+    # way (a `?key=` query) carries no placeholder in this header, so the
+    # request is refused rather than sent with the placeholder.
+    header: x-goog-api-key
+    hosts: ["generativelanguage.googleapis.com"]
+    # The daemon starts without it; a hosted agy run without it is refused.
+    optional: true
+hosts:
+  - host: generativelanguage.googleapis.com
+    action: allow
+    secret: gemini
+    methods: ["GET", "POST", "HEAD"]
+  - host: registry.npmjs.org
+    action: allow
+    methods: ["GET", "HEAD"]
+  - host: pypi.org
+    action: allow
+    methods: ["GET", "HEAD"]
+  - host: files.pythonhosted.org
+    action: allow
+    methods: ["GET", "HEAD"]
+  - host: github.com
+    action: allow
+    mitm: true
+    routes:
+      - suffix: /git-receive-pack
+        action: ask
+        label: git push
+  - host: "*.githubusercontent.com"
+    action: allow
+    methods: ["GET", "HEAD"]
+commands:
+  - argv0: git
+    args_prefix: ["push"]
+    action: ask
+    label: git push
+  - argv0: git
+    args_prefix: ["push", "--force"]
+    action: deny
+    label: git push --force

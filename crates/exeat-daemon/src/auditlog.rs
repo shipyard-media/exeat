@@ -56,6 +56,17 @@ impl AuditLog {
         }
     }
 
+    /// Also suppress lines that contain these, for keys saved while the
+    /// daemon runs.
+    pub fn add_needles(&self, more: Vec<String>) {
+        let mut needles = self.needles.lock().expect("audit needles");
+        for needle in more {
+            if !needle.is_empty() && !needles.contains(&needle) {
+                needles.push(needle);
+            }
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

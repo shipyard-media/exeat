@@ -42,6 +42,11 @@ pub struct Approval {
     /// agent sent. Absent for other asks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<PullRequestDetails>,
+    /// For an ask about a site the policy does not list: the site as a
+    /// person knows it (`linkedin.com`). Approving with `always` adds it to
+    /// the allowed sites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
 }
 
 /// A pull request the agent asked to open, for the approval card. Text is
@@ -181,6 +186,7 @@ mod tests {
             expires: None,
             push: None,
             pull_request: None,
+            site: None,
         });
         assert_eq!(inbox.pending().len(), 1);
         let json = serde_json::to_string(inbox.get("ap_1").unwrap()).unwrap();
@@ -208,6 +214,7 @@ mod tests {
             expires: Some("2026-12-09T00:10:00Z".into()),
             push: None,
             pull_request: None,
+            site: None,
         });
         let json = serde_json::to_string(inbox.get("ap_2").unwrap()).unwrap();
         assert!(json.contains("\"sandbox\":\"sbx_1\""), "{json}");

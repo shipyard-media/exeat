@@ -91,6 +91,7 @@ pub fn gate(
         mitm,
         upstream: upstream.clone(),
         injections: injections.clone(),
+        site: None,
     };
     match classify(inspect, method, path, body) {
         GithubCall::Read => (decision, extra),
