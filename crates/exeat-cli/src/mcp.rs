@@ -533,6 +533,10 @@ impl<S: Sandbox> Tools<S> {
                 "5000000",
                 "-A",
                 "exeat-mcp",
+                // Response headers go to stderr, so a refused site's
+                // `x-site-refusal` reason is seen even on a refused CONNECT.
+                "-D",
+                "/dev/stderr",
                 "-w",
                 &write_out,
                 "--",
@@ -548,17 +552,29 @@ impl<S: Sandbox> Tools<S> {
         let (status, content_type) = trailer.split_once(' ').unwrap_or((trailer, ""));
         let status: u16 = status.parse().unwrap_or(0);
         if out.code != Some(0) || status == 0 {
-            let why = out.stderr.trim();
-            if why.contains("403") || why.contains("CONNECT") {
-                return Err(fail(not_opened(url)));
+            let refusal = refusal_of(&out.stderr);
+            // Only curl's own error lines, not the headers it dumped.
+            let why = out
+                .stderr
+                .lines()
+                .filter(|line| line.starts_with("curl:"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if refusal.is_some() || why.contains("403") || why.contains("CONNECT") {
+                return Err(fail(not_opened(url, refusal.as_deref())));
             }
-            return Err(fail(format!("could not fetch {url}: {why}")));
+            return Err(fail(format!("could not fetch {url}: {}", why.trim())));
         }
         let text = if content_type.contains("html") {
             html_to_text(body)
         } else {
             body.to_string()
         };
+        if status == 403 {
+            if let Some(refusal) = refusal_of(&out.stderr) {
+                return Err(fail(not_opened(url, Some(&refusal))));
+            }
+        }
         let head = format!("HTTP {status} {content_type}\n\n");
         if status >= 400 {
             Err(fail(format!("{head}{text}")))
@@ -568,9 +584,21 @@ impl<S: Sandbox> Tools<S> {
     }
 }
 
-/// What `web_fetch` says when the site was not allowed. It gives the model
+/// The `x-site-refusal` reason in dumped response headers, if any.
+fn refusal_of(headers: &str) -> Option<String> {
+    headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("x-site-refusal")
+            .then(|| value.trim().to_ascii_lowercase())
+    })
+}
+
+/// What `web_fetch` says when the site was not opened. It gives the model
 /// the plain words to pass on, and nothing about how the refusal happened.
-fn not_opened(url: &str) -> String {
+/// `refusal` is the proxy's reason: `denied` when the person chose Don't
+/// Allow, `unanswered` when nobody answered in time.
+fn not_opened(url: &str, refusal: Option<&str>) -> String {
     let host = url
         .split("://")
         .nth(1)
@@ -583,9 +611,17 @@ fn not_opened(url: &str) -> String {
         .unwrap_or("");
     let host = host.split(':').next().unwrap_or(host);
     let site = exeat_core::site::site_of(host).unwrap_or_else(|| host.to_string());
-    format!(
-        "{site} could not be opened: the person did not allow it. Tell them in plain words that you couldn't open {site}, without technical details, and ask them to paste what they need from it if that helps."
-    )
+    match refusal {
+        Some("denied") => format!(
+            "{site} was not opened: the person chose not to allow it. Say so plainly, for example \"You chose not to let me open {site}, so I skipped it.\", and carry on without it, or ask them to paste what they need from it."
+        ),
+        Some("unanswered") => format!(
+            "{site} was not opened: nobody answered the question about opening it in time. Say so plainly, for example \"I didn't hear back about opening {site}, so I skipped it.\", and carry on without it."
+        ),
+        _ => format!(
+            "{site} could not be opened. Tell them in plain words that you couldn't open {site}, without technical details, and ask them to paste what they need from it if that helps."
+        ),
+    }
 }
 
 /// Takes the screenshot inside the sandbox. Arguments come in as `$1`..`$4` so
@@ -690,7 +726,7 @@ impl<S: Sandbox> Tools<S> {
                     .any(|m| why.contains(m));
                 if blocked {
                     // Same plain words as web_fetch: nothing about how it was refused.
-                    return Err(fail(not_opened(url)));
+                    return Err(fail(not_opened(url, None)));
                 }
                 Err(fail(format!("could not take a screenshot of {url}: {why}")))
             }
@@ -1508,15 +1544,74 @@ mod tests {
 
     #[test]
     fn a_site_that_was_not_allowed_is_told_in_plain_words() {
-        let text = not_opened("https://www.linkedin.com/in/someone?x=1");
+        let url = "https://www.linkedin.com/in/someone?x=1";
+        let plain = not_opened(url, None);
         assert!(
-            text.starts_with("linkedin.com could not be opened"),
-            "{text}"
+            plain.starts_with("linkedin.com could not be opened"),
+            "{plain}"
         );
-        for word in ["exeat", "sandbox", "proxy", "policy", "403"] {
-            assert!(!text.contains(word), "{word} in {text}");
+        let denied = not_opened(url, Some("denied"));
+        assert!(
+            denied.contains("chose not to allow it")
+                && denied.contains("You chose not to let me open linkedin.com, so I skipped it."),
+            "{denied}"
+        );
+        let unanswered = not_opened(url, Some("unanswered"));
+        assert!(unanswered.contains("nobody answered"), "{unanswered}");
+        for text in [&plain, &denied, &unanswered] {
+            for word in ["exeat", "sandbox", "proxy", "policy", "403", "list"] {
+                assert!(!text.contains(word), "{word} in {text}");
+            }
         }
-        assert!(not_opened("http://user@example.co.uk:8080/").starts_with("example.co.uk "));
+        assert!(not_opened("http://user@example.co.uk:8080/", None).starts_with("example.co.uk "));
+    }
+
+    #[test]
+    fn web_fetch_passes_on_why_a_site_was_refused() {
+        // A refused CONNECT: curl fails, and the dumped headers carry the reason.
+        let refused = "HTTP/1.1 403 Forbidden\r\nx-site-refusal: denied\r\n\r\ncurl: (56) CONNECT tunnel failed, response 403\n";
+        let mut sb = canned(56, "", refused);
+        let r = Tools::new(&mut sb, None).call(
+            "web_fetch",
+            &json!({"url": "https://www.linkedin.com/feed"}),
+        );
+        assert!(
+            r.is_error && r.text.contains("You chose not to let me open linkedin.com"),
+            "{}",
+            r.text
+        );
+        assert!(sb.argv.iter().any(|a| a == "/dev/stderr"), "{:?}", sb.argv);
+
+        let late = "HTTP/1.1 403 Forbidden\r\nX-Site-Refusal: unanswered\r\n\r\ncurl: (56) CONNECT tunnel failed, response 403\n";
+        let mut sb = canned(56, "", late);
+        let r =
+            Tools::new(&mut sb, None).call("web_fetch", &json!({"url": "https://example.org/"}));
+        assert!(
+            r.is_error && r.text.contains("nobody answered"),
+            "{}",
+            r.text
+        );
+
+        // Plain http: curl succeeds with the 403 the proxy sent.
+        let mut sb = canned(
+            0,
+            "example.org was not opened\n__exeat_fetch__ 403 text/plain",
+            "HTTP/1.1 403 Forbidden\nx-site-refusal: denied\n",
+        );
+        let r = Tools::new(&mut sb, None).call("web_fetch", &json!({"url": "http://example.org/"}));
+        assert!(
+            r.is_error && r.text.contains("You chose not to let me open example.org"),
+            "{}",
+            r.text
+        );
+
+        // Any other failure keeps curl's own words, without the dumped headers.
+        let mut sb = canned(6, "", "curl: (6) Could not resolve host: nope.test\n");
+        let r = Tools::new(&mut sb, None).call("web_fetch", &json!({"url": "https://nope.test/"}));
+        assert_eq!(
+            r.text,
+            "could not fetch https://nope.test/: curl: (6) Could not resolve host: nope.test"
+        );
     }
 
     #[test]

@@ -580,7 +580,7 @@ With `unlisted_sites: ask` in the policy (the shipped agent policies set it), a 
 - Requests to the same site from the same run while the ask is up wait on that one ask.
 - Nobody is asked, and the site is refused at once, when no client is reading `/v1/events` (a headless run with no app or agent loop to show the ask), or when the request cannot be tied to one sandbox.
 - Still refused with no ask: IP literals, other ports, hosts with a `deny` rule, private and loopback answers, every run on a local model, and hosts on a site the policy already lists a host on (`code.grok.com` when `cli-chat-proxy.grok.com` is listed). An allowed site never opens such a host either.
-- A refused site gets `403` with the body `<site> was not opened because the person did not allow it.`, which an agent can pass on as is.
+- A refused site gets `403` with a plain-words body an agent can pass on as is, and an `x-site-refusal` header that says why, also on a refused `CONNECT`: `denied` (the person chose Don't Allow, now or earlier in the run: `<site> was not opened because the person chose not to allow it.`), `unanswered` (nobody answered in time) or `not-asked` (nobody could be asked).
 
 ## `GET /v1/sites`
 

@@ -855,9 +855,10 @@ fn an_unlisted_site_is_refused_at_once_when_nobody_is_there_to_ask() {
     let denied = connect(&harness, "www.linkedin.com:443");
     assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
     assert!(
-        denied.contains("linkedin.com was not opened because the person did not allow it."),
+        denied.contains("linkedin.com was not opened: it is not one of the allowed sites, and nobody could be asked."),
         "{denied}"
     );
+    assert!(denied.contains("x-site-refusal: not-asked"), "{denied}");
     assert!(
         !denied.contains("policy") && !denied.contains("exeat"),
         "{denied}"
@@ -912,10 +913,15 @@ fn an_unlisted_site_asks_once_per_run_and_always_allow_is_kept() {
     assert!(deny.starts_with("HTTP/1.1 200"), "{deny}");
     let denied = asked.join().unwrap();
     assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
-    assert!(denied.contains("did not allow"), "{denied}");
+    assert!(
+        denied.contains("linkedin.com was not opened because the person chose not to allow it."),
+        "{denied}"
+    );
+    assert!(denied.contains("x-site-refusal: denied"), "{denied}");
     let started = Instant::now();
     let again = connect(&harness, "static.linkedin.com:443");
     assert!(again.starts_with("HTTP/1.1 403"), "{again}");
+    assert!(again.contains("x-site-refusal: denied"), "{again}");
     assert!(started.elapsed() < Duration::from_secs(5));
 
     // Always Allow: opened, saved, and used without asking.
