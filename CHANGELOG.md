@@ -5,6 +5,7 @@
 ### Ask before opening an unlisted site
 
 - `unlisted_sites: ask` in a policy turns a refused, unlisted host into an approval with `site` (`linkedin.com`) and the label `open <site>`, on ports 443 and 80. Approve opens it for that run, approve with `always` keeps it in `allowed-sites.json`, deny refuses it for the rest of the run. Requests from the same run share one ask. With no event reader connected the site is refused at once. IP literals, other ports, `deny` rules, local-model runs and hosts on a site the policy already lists a host on are unchanged. The shipped `default`, `claude`, `codex` and `grok` policies set it.
+- Approving or denying an approval now sends the decided approval on `/v1/events`, as asking and expiring already did. Without it, an agent loop watching the stream saw no answer and recorded every decided approval as expired.
 - `GET /v1/sites` and `DELETE /v1/sites/{site}` list and remove kept sites, on the host API only.
 - A refused site's `403` body and `exeat mcp`'s `web_fetch` error are plain words an agent can pass on: "linkedin.com could not be opened: the person did not allow it." They no longer mention the policy. `web_fetch` drops curl's 60 second `--max-time`, so a person's time to answer is not cut short; the command's own limit still applies.
 
