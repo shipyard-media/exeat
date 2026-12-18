@@ -352,6 +352,9 @@ fn decide(
                 "human denied"
             };
             ctx.audit_approval(&approval, if approve { "approve" } else { "deny" }, reason);
+            // Every client sees the answer, so another device takes its card down and a
+            // client waiting on the approval can count the command's time again.
+            ctx.publish_approval(&approval);
             json_response(
                 200,
                 &serde_json::to_string(&approval).unwrap_or_else(|_| "{}".into()),

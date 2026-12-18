@@ -514,6 +514,8 @@ data: {"type":"audit","event":{"ts":"2026-12-09T23:23:40.100Z","session":"ses_12
 data: {"type":"approval","approval":{"id":"ap_1","session_id":"ses_123","sandbox":"sbx_7f3a","label":"git push","detail":"POST /repo.git/git-receive-pack host=github.com","created":"2026-12-09T23:23:49Z","state":"pending","host":"github.com"}}
 ```
 
+An approval is sent when it is asked (`pending`), when a person answers it (`approved` or `denied`), and when it runs out of time (`expired`).
+
 ## `GET /v1/audit`
 
 The raw JSONL file as `application/x-ndjson`.
