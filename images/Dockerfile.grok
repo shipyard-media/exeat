@@ -10,6 +10,10 @@ RUN apt-get update \
 # https://www.npmjs.com/package/@xai-official/grok
 RUN npm install -g @xai-official/grok
 COPY demo/entrypoint.sh /entrypoint.sh
-RUN chmod 755 /entrypoint.sh
-ENTRYPOINT ["/entrypoint.sh"]
+# The subscription sign-in (`exeat login grok --subscription`): Grok Build
+# asks exeat-grok-token for its token, which prints only a placeholder.
+COPY images/grok/exeat-grok-token /usr/local/bin/exeat-grok-token
+COPY images/grok/entrypoint.sh /grok-entrypoint.sh
+RUN chmod 755 /entrypoint.sh /grok-entrypoint.sh /usr/local/bin/exeat-grok-token
+ENTRYPOINT ["/grok-entrypoint.sh"]
 CMD ["grok", "--no-auto-update"]

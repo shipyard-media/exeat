@@ -1,0 +1,9 @@
+#!/bin/sh
+# Grok Build's auth_provider_command in an exeat sandbox. It prints the
+# sign-in placeholder exeat put in EXEAT_GROK_SESSION_TOKEN; the real access
+# token stays on the host, and the proxy adds it only on requests to
+# cli-chat-proxy.grok.com. The xAI issuer marks the sign-in as an xAI
+# account, as `grok login` would. Without a placeholder it fails, so Grok
+# Build falls back to what else it has.
+[ -n "$EXEAT_GROK_SESSION_TOKEN" ] || exit 1
+printf '{"access_token":"%s","issuer":"https://auth.x.ai"}\n' "$EXEAT_GROK_SESSION_TOKEN"

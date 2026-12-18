@@ -304,7 +304,10 @@ fn prepare(
 /// A non-stream body and every other provider or path are returned unchanged.
 fn with_stream_usage(provider: &str, path: &str, body: &[u8]) -> Vec<u8> {
     if path != "v1/chat/completions"
-        || !matches!(provider, "openai" | "groq" | "openrouter" | "xai")
+        || !matches!(
+            provider,
+            "openai" | "gemini" | "groq" | "openrouter" | "xai"
+        )
     {
         return body.to_vec();
     }
@@ -1130,10 +1133,12 @@ fn line_has_secret(ctx: &Shared, line: &str) -> bool {
 fn secret_needles(ctx: &Shared) -> Vec<String> {
     let mut needles = ctx.secrets.needles();
     needles.push(egress::ANTHROPIC_PLACEHOLDER.into());
+    needles.push(egress::GEMINI_PLACEHOLDER.into());
     needles.push(egress::GROQ_PLACEHOLDER.into());
     needles.push(egress::OPENAI_PLACEHOLDER.into());
     needles.push(egress::OPENROUTER_PLACEHOLDER.into());
     needles.push(egress::XAI_PLACEHOLDER.into());
+    needles.push("Bearer exeat-egress-gemini-placeholder".into());
     needles.push("Bearer exeat-egress-groq-placeholder".into());
     needles.push("Bearer exeat-egress-openai-placeholder".into());
     needles.push("Bearer exeat-egress-openrouter-placeholder".into());

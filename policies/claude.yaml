@@ -64,11 +64,14 @@ hosts:
     upstream: ollama
     description: Local model server on this Mac. Only a local run may use it, and only this one port.
   # Only api.anthropic.com gets a credential. The token refresh host
-  # (platform.claude.com) and claude.ai are not listed, so they stay denied;
-  # a token from `claude setup-token` lasts a year and is not refreshed.
-  # Claude's token refresh host. Listed as deny so it is never offered as a
-  # site to open.
+  # (platform.claude.com) and claude.ai stay denied; a token from
+  # `claude setup-token` lasts a year and is not refreshed. They are listed
+  # as deny so neither is offered as a site to open (other hosts on
+  # claude.com, claude.ai and anthropic.com are refused the same way, because
+  # the policy lists a host on each).
   - host: platform.claude.com
+    action: deny
+  - host: claude.ai
     action: deny
   - host: api.anthropic.com
     action: allow

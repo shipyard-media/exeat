@@ -452,8 +452,22 @@ pub fn decide_command(policy: &Policy, req: &CommandRequest<'_>) -> Decision {
     }
 }
 
+/// Whether the policy already lists a host on the same site as `host`
+/// (`auth.x.ai` and `foo.x.ai` are both on `x.ai`). Such a site is the
+/// policy's to decide: an unlisted host on it is refused, never asked about
+/// or opened as an allowed site, so a sign-in or account host next to a
+/// credential host can't be opened by a click.
+fn site_is_listed(policy: &Policy, site: &str) -> bool {
+    policy.hosts.iter().any(|rule| {
+        let listed = rule.host.strip_prefix("*.").unwrap_or(&rule.host);
+        crate::site::site_of(listed).is_some_and(|other| other == site)
+    })
+}
+
 fn fallback_decision(policy: &Policy, host: &str, port: u16) -> Decision {
-    if policy.fallback == Action::Deny {
+    if policy.fallback == Action::Deny
+        && !crate::site::site_of(host).is_some_and(|site| site_is_listed(policy, &site))
+    {
         if let Some(site) = policy
             .allowed_sites
             .iter()
@@ -735,18 +749,29 @@ hosts:
             other => panic!("{other:?}"),
         }
         // The sign-in host is denied outright, so it is never offered as a
-        // site to open. The other signed-in hosts are not listed: they are
-        // never allowed, only asked about as unlisted sites.
+        // site to open. The daemon refreshes the subscription itself,
+        // outside the sandbox. Other grok hosts that aren't listed are never
+        // allowed, only asked about as unlisted sites.
         assert!(matches!(
             ask(&policy, &session, "auth.x.ai", &[]),
             Decision::Deny { .. }
         ));
-        for host in ["cli-chat-proxy.grok.com", "code.grok.com", "x.ai"] {
+        for host in ["code.grok.com", "x.ai"] {
             assert!(
                 !matches!(ask(&policy, &session, host, &[]), Decision::Allow { .. }),
                 "{host}"
             );
         }
+        // The key never goes to the subscription host.
+        assert!(matches!(
+            ask(
+                &policy,
+                &session,
+                "cli-chat-proxy.grok.com",
+                &[("authorization", format!("Bearer {key}"))]
+            ),
+            Decision::Deny { .. }
+        ));
         // The key placeholder in the wrong header, or without Bearer: refused.
         assert!(matches!(
             ask(&policy, &session, "api.x.ai", &[("x-api-key", key.clone())]),
@@ -754,6 +779,187 @@ hosts:
         ));
         assert!(matches!(
             ask(&policy, &session, "api.x.ai", &[("authorization", key)]),
+            Decision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn a_grok_subscription_goes_to_grok_s_session_host_and_nowhere_else() {
+        let policy = load_policy_str(include_str!("../../../policies/grok.yaml")).unwrap();
+        let session = Session::materialize(&policy, "ses_t").unwrap();
+        let token = session
+            .placeholder("grok-subscription")
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            policy
+                .secret("grok-subscription")
+                .unwrap()
+                .credential_kind(),
+            "grok-subscription"
+        );
+        assert_eq!(
+            policy.agent("grok").unwrap().auth,
+            vec!["grok-subscription".to_string(), "xai".to_string()]
+        );
+        match ask(
+            &policy,
+            &session,
+            "cli-chat-proxy.grok.com",
+            &[("authorization", format!("Bearer {token}"))],
+        ) {
+            Decision::Allow { injections, .. } => {
+                assert_eq!(injections.len(), 1);
+                assert_eq!(injections[0].secret_id, "grok-subscription");
+                assert_eq!(injections[0].header, "authorization");
+                assert_eq!(injections[0].prefix, "Bearer ");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Not to the API host, not to the sign-in host, not in another header.
+        for host in ["api.x.ai", "auth.x.ai", "code.grok.com"] {
+            assert!(
+                matches!(
+                    ask(
+                        &policy,
+                        &session,
+                        host,
+                        &[("authorization", format!("Bearer {token}"))]
+                    ),
+                    Decision::Deny { .. }
+                ),
+                "{host}"
+            );
+        }
+        assert!(matches!(
+            ask(
+                &policy,
+                &session,
+                "cli-chat-proxy.grok.com",
+                &[("x-api-key", token)]
+            ),
+            Decision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn agy_gets_its_gemini_key_on_google_s_api_and_nowhere_else() {
+        let policy = load_policy_str(include_str!("../../../policies/agy.yaml")).unwrap();
+        let session = Session::materialize(&policy, "ses_t").unwrap();
+        let key = session.placeholder("gemini").unwrap().to_string();
+        assert_eq!(
+            policy.agent("agy").unwrap().effective_prompt_args("agy"),
+            vec!["-p"]
+        );
+        assert_eq!(
+            policy.agent("agy").unwrap().command,
+            vec!["agy", "--dangerously-skip-permissions"]
+        );
+        match ask(
+            &policy,
+            &session,
+            "generativelanguage.googleapis.com",
+            &[("x-goog-api-key", key.clone())],
+        ) {
+            Decision::Allow { injections, .. } => {
+                assert_eq!(injections[0].secret_id, "gemini");
+                assert_eq!(injections[0].header, "x-goog-api-key");
+            }
+            other => panic!("{other:?}"),
+        }
+        for host in ["oauth2.googleapis.com", "accounts.google.com", "api.x.ai"] {
+            assert!(
+                matches!(
+                    ask(&policy, &session, host, &[("x-goog-api-key", key.clone())]),
+                    Decision::Deny { .. }
+                ),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_codex_access_token_reaches_only_codex_routes() {
+        let policy = load_policy_str(include_str!("../../../policies/codex.yaml")).unwrap();
+        let session = Session::materialize(&policy, "ses_t").unwrap();
+        let token = session
+            .placeholder("codex-access-token")
+            .unwrap()
+            .to_string();
+        // Codex reads CODEX_ACCESS_TOKEN as a workspace token only with `at-`.
+        assert!(token.starts_with("at-"), "{token}");
+        assert!(!session.placeholder("openai").unwrap().starts_with("at-"));
+        assert_eq!(
+            policy.agent("codex").unwrap().auth,
+            vec!["codex-access-token".to_string(), "openai".to_string()]
+        );
+        let bearer = format!("Bearer {token}");
+        let at = |host: &str, method: &str, path: &str, auth: &str| {
+            let headers = vec![("authorization".to_string(), auth.to_string())];
+            decide_network(
+                &policy,
+                &session,
+                &NetworkRequest {
+                    destination_host: host,
+                    destination_port: 443,
+                    method,
+                    path,
+                    host_header: Some(host),
+                    headers: &headers,
+                },
+            )
+        };
+        for (host, method, path) in [
+            ("chatgpt.com", "POST", "/backend-api/codex/responses"),
+            (
+                "chatgpt.com",
+                "GET",
+                "/backend-api/codex/models?client_version=1",
+            ),
+            ("chatgpt.com", "GET", "/backend-api/wham/usage"),
+            (
+                "auth.openai.com",
+                "GET",
+                "/api/accounts/v1/user-auth-credential/whoami",
+            ),
+        ] {
+            match at(host, method, path, &bearer) {
+                Decision::Allow { injections, .. } => {
+                    assert_eq!(injections.len(), 1, "{host}{path}");
+                    assert_eq!(injections[0].secret_id, "codex-access-token");
+                    assert_eq!(injections[0].prefix, "Bearer ");
+                }
+                other => panic!("{host}{path}: {other:?}"),
+            }
+        }
+        for (host, method, path) in [
+            ("chatgpt.com", "POST", "/backend-api/conversation"),
+            ("chatgpt.com", "GET", "/backend-api/me"),
+            (
+                "chatgpt.com",
+                "POST",
+                "/backend-api/wham/remote/control/server",
+            ),
+            ("chatgpt.com", "DELETE", "/backend-api/codex/responses"),
+            ("auth.openai.com", "POST", "/oauth/token"),
+            ("auth.openai.com", "GET", "/api/accounts/me"),
+            ("api.openai.com", "POST", "/v1/responses"),
+        ] {
+            assert!(
+                matches!(at(host, method, path, &bearer), Decision::Deny { .. }),
+                "{method} {host}{path}"
+            );
+        }
+        // A site the codex policy doesn't list at all may be asked about, but
+        // is never allowed with the token: nothing is injected there.
+        assert!(!matches!(
+            at("api.x.ai", "POST", "/v1/responses", &bearer),
+            Decision::Allow { .. }
+        ));
+        // The API key never goes to chatgpt.com.
+        let key = format!("Bearer {}", session.placeholder("openai").unwrap());
+        assert!(matches!(
+            at("chatgpt.com", "POST", "/backend-api/codex/responses", &key),
             Decision::Deny { .. }
         ));
     }
@@ -1308,8 +1514,20 @@ hosts:
             connect(&ask, "github.com", 443),
             Decision::Allow { .. }
         ));
+        // A site the policy already lists a host on is the policy's to decide.
+        for host in ["other.example.com", "api.github.com", "gist.github.com"] {
+            assert!(
+                matches!(connect(&ask, host, 443), Decision::Deny { .. }),
+                "{host}"
+            );
+        }
 
         ask.allowed_sites.insert("linkedin.com".into());
+        ask.allowed_sites.insert("github.com".into());
+        assert!(matches!(
+            connect(&ask, "api.github.com", 443),
+            Decision::Deny { .. }
+        ));
         assert!(matches!(
             connect(&ask, "static.linkedin.com", 443),
             Decision::Allow { mitm: false, .. }

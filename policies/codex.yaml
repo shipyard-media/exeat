@@ -1,7 +1,15 @@
-# Policy for Codex CLI. The real OPENAI_API_KEY stays on the host.
-# Inside the sandbox OPENAI_API_KEY and CODEX_API_KEY hold the same generated
-# placeholder; `codex exec` reads CODEX_API_KEY. The proxy swaps the
-# placeholder for the real key only on requests to api.openai.com.
+# Policy for Codex CLI. Two ways in, and the real value stays on the host:
+#
+# - A Codex access token from a ChatGPT Business or Enterprise workspace
+#   (`exeat login codex --access-token`, CODEX_ACCESS_TOKEN). It does not
+#   refresh. The proxy adds it only on chatgpt.com's Codex routes and on
+#   auth.openai.com's token check. Preferred when both are set.
+# - An OpenAI API key (`exeat login codex`, OPENAI_API_KEY). Inside the
+#   sandbox OPENAI_API_KEY and CODEX_API_KEY hold the same generated
+#   placeholder; `codex exec` reads CODEX_API_KEY. The proxy swaps the
+#   placeholder for the real key only on requests to api.openai.com.
+#
+# Codex's ChatGPT browser login is not offered; SECURITY.md says why.
 version: 1
 default: deny
 # A host this file does not list: ask the person whether the sandbox may open
@@ -24,9 +32,17 @@ agents:
     command: ["codex"]
     # A task runs as: codex exec "Fix the failing tests".
     prompt_args: ["exec"]
-    secrets: ["openai"]
+    # First configured wins; `exeat run --auth openai codex` picks the key.
+    auth: ["codex-access-token", "openai"]
     description: Codex CLI
 secrets:
+  - id: codex-access-token
+    kind: codex-access-token
+    env: CODEX_ACCESS_TOKEN
+    header: authorization
+    prefix: "Bearer "
+    hosts: ["chatgpt.com", "auth.openai.com"]
+    optional: true
   - id: openai
     env: OPENAI_API_KEY
     also_env: [CODEX_API_KEY]
@@ -48,6 +64,31 @@ hosts:
     action: allow
     secret: openai
     methods: ["GET", "POST", "HEAD"]
+  # Model calls for a Codex access token. Only the Codex routes take it;
+  # the rest of chatgpt.com, the ChatGPT web app's backend included, is denied.
+  - host: chatgpt.com
+    action: allow
+    secret: codex-access-token
+    methods: ["GET", "POST", "HEAD"]
+    routes:
+      - prefix_path: /
+        action: deny
+      - prefix_path: /backend-api/codex/
+        action: allow
+      - prefix_path: /backend-api/wham/usage
+        action: allow
+        methods: ["GET"]
+  # Codex checks a Codex access token here when it starts. Sign-in, token
+  # refresh, and every other account route stay denied.
+  - host: auth.openai.com
+    action: allow
+    secret: codex-access-token
+    methods: ["GET"]
+    routes:
+      - prefix_path: /
+        action: deny
+      - prefix_path: /api/accounts/v1/user-auth-credential/whoami
+        action: allow
   - host: registry.npmjs.org
     action: allow
     methods: ["GET", "HEAD"]

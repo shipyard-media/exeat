@@ -4,7 +4,7 @@ exeat is a sandbox for a coding agent, not a claim that the host is safe from a 
 
 ## What is enforced
 
-- **Default deny.** A destination that is not listed in the policy is refused at the proxy and written to the JSONL log as `deny`. With `unlisted_sites: ask` (set in the shipped agent policies), the person is asked instead, on ports 443 and 80 only, and only when an app or agent loop is reading the event stream to show the ask; a headless run is still refused at once. "Always Allow" adds the site (`linkedin.com`, covering its subdomains) to `allowed-sites.json` in the state directory, never to the policy file; only the host API can list or remove entries, and the sandbox has no route to add one. An allowed site is tunnelled without interception and gets no credential. IP literals, other ports, explicit `deny` rules, private and loopback answers, and local-model runs are never asked about. The site name comes from a built-in heuristic, not the full public suffix list, and it errs toward a longer name, so a wrong guess asks again rather than allowing more.
+- **Default deny.** A destination that is not listed in the policy is refused at the proxy and written to the JSONL log as `deny`. With `unlisted_sites: ask` (set in the shipped agent policies), the person is asked instead, on ports 443 and 80 only, and only when an app or agent loop is reading the event stream to show the ask; a headless run is still refused at once. "Always Allow" adds the site (`linkedin.com`, covering its subdomains) to `allowed-sites.json` in the state directory, never to the policy file; only the host API can list or remove entries, and the sandbox has no route to add one. An allowed site is tunnelled without interception and gets no credential. IP literals, other ports, explicit `deny` rules, private and loopback answers, local-model runs, and any host on a site the policy already lists a host on (so `code.grok.com` next to `cli-chat-proxy.grok.com`, or `console.anthropic.com` next to `api.anthropic.com`) are never asked about or opened as an allowed site. The site name comes from a built-in heuristic, not the full public suffix list, and it errs toward a longer name, so a wrong guess asks again rather than allowing more.
 - **No raw IP egress.** Connecting to an IP literal is denied unless that exact address is an allow rule. Resolved public addresses are dialed only after the hostname is allowed. Private, loopback, link-local, and CGNAT answers are refused, which blocks the usual cloud metadata address and DNS rebinding onto the host network. `upstream: ollama` is the one loopback exception: the proxy dials exactly one port on `127.0.0.1` and writes the call to the audit log. The policy's `ollama` means port 11434. `ollama://127.0.0.1:<port>` pins that port in the file. `exeat local-server set` or `exeat run --server` moves the allowance to one other loopback port for the life of the setting (MLX on 8080, LM Studio on 1234). Every other port on that host stays denied. The URL must be `http://127.0.0.1` or `http://localhost`. The response is streamed with the same long idle timeout as Ollama, so a model load can sit quiet.
 - **Credential hosts are port 443 only.** Sending the placeholder to that host on any other port is denied, so the real key is not offered to a lookalike port.
 - **Injection is exact and host-scoped.** The proxy inserts the real secret only when the request host is the one bound to that secret and the header value is exactly `prefix + placeholder`. The same placeholder on any other header or host is a deny. The real value is not an input to the guest environment builder.
@@ -43,22 +43,62 @@ These are real gaps. They are not blocked by the current code.
 - Frontier egress does not attach this token. `/v1/egress/anthropic/...` is a raw Messages call from another local client, not from Claude Code. Anthropic limits subscription OAuth and `claude setup-token` tokens to Claude Code and its other native apps ([Authentication and credential use](https://code.claude.com/docs/en/legal-and-compliance)). The Messages API rejects them with HTTP 401 `OAuth access token is invalid`, including when `anthropic-beta: oauth-2025-04-20` is present. exeat does not imitate Claude Code's headers or system prompt to get around that. Egress sends an API key (`exeat login claude --api-key`) as `x-api-key`. With only the sign-in stored, the daemon returns 403 `subscription_token` and does not open a connection to `api.anthropic.com`. The token is not refreshed: `claude setup-token` prints a one-year bearer string and no refresh token, and `platform.claude.com` stays off the policy.
 - To revoke it: `exeat logout claude` removes it from this Mac (restart the daemon); the token itself stays valid until it expires unless you also sign out or revoke it in your Claude account settings on claude.ai.
 
-## Codex: API keys only, for now
+## Codex: an API key or a Codex access token
 
-Codex can sign in with a ChatGPT account, but exeat V1 does not offer that; Codex uses an API key (`OPENAI_API_KEY`, also handed to Codex as `CODEX_API_KEY`). The reasons:
+Codex runs with an OpenAI API key (`OPENAI_API_KEY`, also handed to Codex as `CODEX_API_KEY`) or a Codex access token (`CODEX_ACCESS_TOKEN`, `exeat login codex --access-token`). When both are stored, the access token wins; `exeat run --auth openai codex` uses the key for one run.
 
-- Codex keeps a ChatGPT login in `~/.codex/auth.json` (or the OS keyring) as an `id_token` and an `access_token` (both JWTs), a `refresh_token`, and an `account_id`. It sends `Authorization: Bearer <access_token>` and `chatgpt-account-id` to `https://chatgpt.com/backend-api/codex`, and refreshes itself against `https://auth.openai.com/oauth/token` when the access token is within five minutes of expiry or the last refresh is more than eight days old.
+A Codex access token is made by an admin of a ChatGPT Business or Enterprise workspace, on its Access tokens page, with an expiry. It starts with `at-` and has no refresh token. How exeat holds it:
+
+- It lives on this Mac only, in `~/.exeat/secrets.env`, mode 0600. `exeat login` refuses anything that does not start with `at-` and never prints the token.
+- The sandbox gets a per-session placeholder that also starts with `at-`, so Codex treats it as an access token. The proxy swaps `Authorization: Bearer <placeholder>` for the real token only on `chatgpt.com` under `/backend-api/codex/` (and `GET /backend-api/wham/usage`), and on `auth.openai.com` only for `GET /api/accounts/v1/user-auth-credential/whoami`, the call Codex makes to look the token up. Every other path on those hosts is denied, so the token cannot reach the rest of ChatGPT.
+- `exeat logout codex` removes it from this Mac. The token stays valid until it expires unless an admin revokes it.
+
+Agent Identity tokens, which Codex also reads from `CODEX_ACCESS_TOKEN`, are not accepted.
+
+The ChatGPT browser sign-in (`codex login`) is not offered, because it would put a refreshable account login in reach of the sandbox:
+
+- Codex keeps that login in `~/.codex/auth.json` (or the OS keyring) as an `id_token` and an `access_token` (both JWTs), a `refresh_token`, and an `account_id`. It refreshes itself against `https://auth.openai.com/oauth/token` when the access token is near expiry.
 - A placeholder `auth.json` would need a forged, unsigned JWT that Codex parses for expiry, plan, and account (an internal format that changes often), and the host would have to run the refresh itself against an undocumented endpoint with Codex's client id.
-- OpenAI refresh tokens are single-use, so if exeat refreshed a copy of your login, your own Codex on this Mac would be signed out ("refresh token was already used"). exeat would need its own, separate login.
-- That bearer reaches the whole `chatgpt.com` backend API, not only model calls, so injecting it would need path scoping on a host that also serves the ChatGPT web app.
+- OpenAI refresh tokens are single-use, so if exeat refreshed a copy of your login, your own Codex on this Mac would be signed out ("refresh token was already used").
 
-The plan is to revisit after V1 with a separate exeat-owned Codex login, host-side refresh, and path-scoped injection. ChatGPT Enterprise "Codex access tokens" (`CODEX_ACCESS_TOKEN`) may be a cleaner route, but only for Enterprise.
+ChatGPT Plus and Pro accounts have no access tokens, so on those plans Codex in the sandbox needs an API key.
 
-## Grok Build: API keys only, for now
+## Grok Build: a subscription or an API key
 
-Grok Build (`grok`, https://docs.grok.com/build/overview) runs with an xAI API key in V1. `exeat login grok` stores it as `XAI_API_KEY` in `~/.exeat/secrets.env` (0600) without printing it; the sandbox gets a placeholder, and the proxy adds `Authorization: Bearer <key>` only on requests to `api.x.ai`, Grok's API-key path. `policies/grok.yaml` does not list the hosts a signed-in Grok uses: `auth.x.ai` (OAuth), `cli-chat-proxy.grok.com` (inference for signed-in sessions), and `code.grok.com`, so they are denied (https://docs.grok.com/build/enterprise#network-requirements). The image runs Grok with `--no-auto-update`, so it needs no install or update hosts.
+Grok Build (`grok`, https://docs.grok.com/build/overview) can use a Grok subscription or an xAI API key.
 
-`grok login` is not supported yet. Its session is an OIDC token from `auth.x.ai` that Grok refreshes itself; keeping that refresh on the host, outside the sandbox, needs an exeat-owned login and host-side refresh. Grok's `auth_provider_command` hook (enterprise docs) is a promising route for later: the sandboxed Grok could get a placeholder from it while the proxy injects the real bearer only for `cli-chat-proxy.grok.com`.
+`exeat login grok --subscription` runs `grok login` with `GROK_HOME` set to `~/.exeat/grok`, and with xAI keys and Grok's own auth-provider variables removed from its environment. That sign-in belongs to exeat, apart from the Grok on your Mac. xAI refresh tokens are single-use, so sharing one login would sign one of them out. exeat checks the result and makes `~/.exeat/grok` 0700 and `auth.json` 0600.
+
+The daemon reads `auth.json` and refreshes the access token on the host, five minutes before it expires. It finds the token endpoint from `https://auth.x.ai/.well-known/openid-configuration`, accepts only an `https://*.x.ai` endpoint with no port, and writes the rotated tokens back atomically, 0600. If a refresh fails, the token still in date is used until it expires; then the run fails and says to sign in again. The refresh token never leaves the host.
+
+The sandbox never sees the token. Its image sets `GROK_AUTH_PROVIDER_COMMAND` to a small script that prints the session placeholder as Grok's external token, issuer `https://auth.x.ai`. The proxy swaps the placeholder for the real token only in `Authorization: Bearer` on `cli-chat-proxy.grok.com`, where a signed-in Grok sends its model calls. `auth.x.ai` and `code.grok.com` stay denied, so the sandbox cannot refresh or reach the account pages. The redactor knows the current token and the last few, so none appears in output or the audit log.
+
+`exeat login grok` stores an xAI API key as `XAI_API_KEY` in `~/.exeat/secrets.env` (0600) without printing it; the proxy adds it only on `api.x.ai`. The image runs Grok with `--no-auto-update`, so it needs no install or update hosts.
+
+## Antigravity (agy): a Gemini API key only
+
+Google's Antigravity CLI (`agy`) runs with a Gemini API key. `exeat login agy` stores it as `GEMINI_API_KEY`. The image sets `"modelProvider": "gemini"` in agy's settings, which Google's documentation says makes agy use `GEMINI_API_KEY` (https://antigravity.google/docs/install). The proxy adds the key as `x-goog-api-key` only on `generativelanguage.googleapis.com`.
+
+The other ways agy signs in are not offered:
+
+- Google account sign-in keeps an OAuth refresh token in the OS keyring, and agy refreshes it itself. In a sandbox that refresh token would have to sit inside the container, which is what exeat exists to prevent. agy is closed source, so the endpoints and headers a host-side refresh would need cannot be checked.
+- Application Default Credentials (`AGY_ADC_AUTH=true`) and Advanced SSO have the same problem: a refreshable Google credential inside the sandbox.
+
+agy runs with `--dangerously-skip-permissions` in the sandbox, because nobody is there to answer its prompts; the sandbox, proxy, and approvals are the limits. The image downloads `agy` from Google's installer when it is built, and agy may try to update itself; the update host is not in the policy, so that is denied.
+
+## Signing in from the Mac app
+
+The app on this Mac can save keys and tokens through `/v1/sign-in/{agent}`,
+which only the host API serves (the Unix socket and the loopback port, with
+the browser checks every host route has). The daemon writes them to the
+secrets file with mode 0600 and loads them in place; the sandbox still gets
+only placeholders. No response, log line or audit event carries a key: new
+values are added to the audit log's suppression list when they are loaded.
+
+The xAI account sign-in runs `grok login --device-auth` on the host with
+exeat's Grok home, as `exeat login grok --subscription` does. Of what it
+prints, only an https address on x.ai, grok.com or x.com and a short
+capital-letter code are passed on; the rest is dropped unread.
 
 ## Local models
 

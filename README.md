@@ -18,7 +18,7 @@ On Linux, iptables drops forwarded traffic from the sandbox subnet except the pr
 
 A local-model run gets no placeholder and no key. The proxy dials exactly one port on `127.0.0.1` and denies every other port on the host. The default is Ollama at 11434. `exeat local-server set` or `exeat run --server` moves that single allowance. The allow and the deny are audited. Model traffic stays on this machine.
 
-`git push` over HTTPS waits for you (`exeat inbox`, or the Mac app). The Claude, Codex, and Grok policies deny `git push --force`. The default and Ollama policies ask on `git push` and have no separate force rule. The project folder is mounted writable at `/work`. `.git/hooks` is an empty read-only mount and `.git/config` is read-only, so a commit still works. A host-side guard puts back a hook or config key that still changes. What it removes goes to `~/.exeat/quarantine/`.
+`git push` over HTTPS waits for you (`exeat inbox`, or the Mac app). The Claude, Codex, Grok, and Antigravity policies deny `git push --force`. The default and Ollama policies ask on `git push` and have no separate force rule. The project folder is mounted writable at `/work`. `.git/hooks` is an empty read-only mount and `.git/config` is read-only, so a commit still works. A host-side guard puts back a hook or config key that still changes. What it removes goes to `~/.exeat/quarantine/`.
 
 ### Policy files
 
@@ -30,7 +30,8 @@ Policies are YAML with `default: deny`. `exeat init` writes these under `~/.exea
 | `ollama.yaml` | `127.0.0.1` through the proxy, one port, for a local model. |
 | `claude.yaml` | That local port, `api.anthropic.com`, package registries, and GitHub. A push to GitHub asks. |
 | `codex.yaml` | The same shape, with `api.openai.com`. |
-| `grok.yaml` | The same shape, with `api.x.ai`. |
+| `grok.yaml` | The same shape, with `api.x.ai`, and `cli-chat-proxy.grok.com` for a Grok subscription. |
+| `agy.yaml` | Google's Antigravity CLI (`agy`), with `generativelanguage.googleapis.com`, package registries, and GitHub. No local model. |
 
 `policies/demo.yaml` is for `./demo/demo.sh`. Init does not copy it. `exeat daemon` loads the copy under `~/.exeat/policies/`. A later `exeat init` leaves a file that is already there.
 
@@ -41,12 +42,13 @@ Frontier egress is a second door, only on the Unix socket `~/.exeat/exeat.sock`.
 | Provider | Placeholder the client sends | Upstream |
 | --- | --- | --- |
 | Anthropic | `x-api-key: exeat-egress-anthropic-placeholder` | `https://api.anthropic.com` |
+| Google Gemini | `Authorization: Bearer exeat-egress-gemini-placeholder` | `https://generativelanguage.googleapis.com/v1beta/openai` |
 | Groq | `Authorization: Bearer exeat-egress-groq-placeholder` | `https://api.groq.com/openai/v1` |
 | OpenAI | `Authorization: Bearer exeat-egress-openai-placeholder` | `https://api.openai.com` |
 | OpenRouter | `Authorization: Bearer exeat-egress-openrouter-placeholder` | `https://openrouter.ai/api/v1` |
 | xAI | `Authorization: Bearer exeat-egress-xai-placeholder` | `https://api.x.ai` |
 
-Groq and OpenRouter use the OpenAI chat-completions paths. The client calls `/v1/egress/groq/v1/chat/completions` or `/v1/egress/openrouter/v1/chat/completions`. The daemon sends `/openai/v1/...` to `api.groq.com`, or `/api/v1/...` to `openrouter.ai`. Those two hosts are egress-only. The shipped sandbox policies allow Anthropic, OpenAI, and xAI as hosted APIs, for Claude Code, Codex, and Grok Build.
+Groq and OpenRouter use the OpenAI chat-completions paths. The client calls `/v1/egress/groq/v1/chat/completions` or `/v1/egress/openrouter/v1/chat/completions`. The daemon sends `/openai/v1/...` to `api.groq.com`, or `/api/v1/...` to `openrouter.ai`. Gemini uses its OpenAI-compatible API: the client calls `/v1/egress/gemini/v1/chat/completions`, and the daemon sends `/v1beta/openai/chat/completions` to `generativelanguage.googleapis.com`. Groq and OpenRouter are egress-only hosts. The shipped sandbox policies allow Anthropic, OpenAI, and xAI as hosted APIs, for Claude Code, Codex, and Grok Build.
 
 Egress stays denied until the policy you pass to `exeat daemon` has a `clients` entry. Caps, allowed paths, and the audit line are in `docs/API.md`. `exeat egress status` prints today's totals. With none recorded it prints the UTC date and `no egress usage recorded`.
 
@@ -84,21 +86,43 @@ The URL has to be `http://127.0.0.1:<port>` or `http://localhost:<port>`. LM Stu
 
 ## Also works with
 
-Claude Code, Codex, and Grok Build run in the same sandbox, against Ollama or against a hosted API.
+Claude Code, Codex, and Grok Build run in the same sandbox, against Ollama or against a hosted API. Google's Antigravity CLI (`agy`, Gemini models) runs there against Google's Gemini API.
 
 ```sh
 exeat run --project . --ollama llama3.2 codex
 exeat run --project . --ollama llama3.2 grok
 exeat run --project . claude
+exeat run --project . agy -p 'fix the failing test'
 ```
 
 Codex on Ollama is `codex --oss --local-provider ollama`. A hosted Claude run uses a sign-in or an API key, and gets the placeholder for exactly one of them. `exeat login claude` runs `claude setup-token` and stores `CLAUDE_CODE_OAUTH_TOKEN`. The proxy adds that token only on `api.anthropic.com`. An API key is `ANTHROPIC_API_KEY` in the same file. When both are set, the sign-in wins. `exeat run --auth anthropic claude` uses the key for one run.
 
 That sign-in is for Claude Code in the sandbox. Frontier egress to Anthropic needs an API key: `exeat login claude --api-key`. Egress with only the sign-in returns 403 `subscription_token`.
 
-Codex and Grok Build take an API key (`exeat login codex`, `exeat login grok`). Codex reads `CODEX_API_KEY`. `policies/codex.yaml` puts the same placeholder in `OPENAI_API_KEY` and `CODEX_API_KEY` (`also_env`). The proxy swaps it only on `api.openai.com`. Grok Build's key is injected only on `api.x.ai`. A hosted run without its key is refused, and the error names the variable. A local run needs no key. `SECURITY.md` covers why Codex uses an API key in this version, and why `grok login` is not offered yet.
+Codex takes an API key (`exeat login codex`) or a Codex access token from a ChatGPT Business or Enterprise workspace (`exeat login codex --access-token`). Codex reads `CODEX_API_KEY`; `policies/codex.yaml` puts the same placeholder in `OPENAI_API_KEY` and `CODEX_API_KEY` (`also_env`), and the proxy swaps it only on `api.openai.com`. The access token is injected only on the Codex paths of `chatgpt.com` and the one lookup Codex makes on `auth.openai.com`. When both are stored, the access token wins; `exeat run --auth openai codex` uses the key. `exeat logout codex` removes the token. The ChatGPT browser sign-in is not offered; `SECURITY.md` says why.
 
-The harness images are separate from the `exeat` binary. Build `images/Dockerfile.claude` as `exeat-claude:local`, and the Codex and Grok Dockerfiles the same way (`exeat-codex:local`, `exeat-grok:local`). `./demo/demo.sh` runs the story against a mock API and a local git repo, with no real key.
+Grok Build takes a Grok subscription or an xAI API key. `exeat login grok --subscription` runs `grok login` in exeat's own Grok home, `~/.exeat/grok` (add `--device-auth` on a machine with no browser). It is a separate sign-in from the Grok on your Mac, so neither signs the other out. The daemon keeps that session fresh on the host. The sandbox gets a placeholder through Grok's auth-provider hook, and the proxy adds the real token only on `cli-chat-proxy.grok.com`. `exeat logout grok` removes it. `exeat login grok` stores an API key, injected only on `api.x.ai`. When both are there, the subscription wins; `exeat run --auth xai grok` uses the key for one run.
+
+Antigravity takes a Gemini API key (`exeat login agy`), stored as `GEMINI_API_KEY` and injected only on `generativelanguage.googleapis.com` as `x-goog-api-key`. The image sets `"modelProvider": "gemini"` so `agy` uses the key. Signing in with a Google account is not offered; `SECURITY.md` says why.
+
+A hosted run without its key or sign-in is refused, and the error names it. A local run needs no key. `SECURITY.md` covers why the ChatGPT browser sign-in is left out.
+
+The harness images are separate from the `exeat` binary. Build `images/Dockerfile.claude` as `exeat-claude:local`, and the Codex, Grok, and Antigravity Dockerfiles the same way (`exeat-codex:local`, `exeat-grok:local`, `exeat-agy:local`). `images/Dockerfile.agy` downloads `agy` from Google's installer while the image builds. `./demo/demo.sh` runs the story against a mock API and a local git repo, with no real key.
+
+`exeat addon add grok` (or `claude`, `codex`, `agy`) builds just that image, from Dockerfiles packaged with exeat, and `exeat addon list` shows which are on this Mac and signed in. An app does the same through `/v1/addons`.
+
+### Other agents: add-on recipes
+
+An agent exeat does not ship can be added from a recipe: a short YAML file that says how to install it and how to point it at a model. exeat ships one for OpenCode:
+
+```sh
+exeat addon add opencode
+exeat daemon --policy ~/.exeat/policies/opencode.yaml
+exeat run --project . --model openrouter/MODEL opencode
+exeat run --project . --ollama qwen3-coder opencode
+```
+
+A recipe has no say over the sandbox. It cannot name hosts, mounts, secrets or commands; exeat writes the add-on's policy itself, opening only the model providers the recipe lists, and the proxy swaps their keys in as for any agent. A recipe exeat did not ship is refused unless you add it with `--unchecked`, because its image build runs outside the sandbox, as `docker build` does.
 
 ## Install
 
@@ -144,7 +168,7 @@ exeat init
 exeat doctor
 ```
 
-`exeat init` creates `~/.exeat` (mode 0700) and writes `policies/claude.yaml`, `policies/codex.yaml`, `policies/default.yaml`, `policies/ollama.yaml`, `policies/grok.yaml`, and `secrets.env` (mode 0600). A local Ollama run can leave that file with no keys set. `exeat doctor` checks the engine, the state directory, and the daemon. On Linux with no Docker it exits 1. The engine line says no container engine is usable. That is the check, not a broken binary.
+`exeat init` creates `~/.exeat` (mode 0700) and writes `policies/claude.yaml`, `policies/codex.yaml`, `policies/default.yaml`, `policies/ollama.yaml`, `policies/grok.yaml`, `policies/agy.yaml`, and `secrets.env` (mode 0600). A local Ollama run can leave that file with no keys set. `exeat doctor` checks the engine, the state directory, and the daemon. On Linux with no Docker it exits 1. The engine line says no container engine is usable. That is the check, not a broken binary.
 
 ```sh
 exeat daemon

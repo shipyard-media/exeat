@@ -38,8 +38,10 @@ pub struct SecretRule {
     pub placeholder: String,
     pub hosts: Vec<String>,
     /// What the credential is, for the audit log and the setup check:
-    /// `api-key` (the default) or `claude-subscription` (the one-year
-    /// OAuth token from `claude setup-token`).
+    /// `api-key` (the default), `claude-subscription` (the one-year OAuth
+    /// token from `claude setup-token`) or `grok-subscription` (an
+    /// exeat-owned Grok sign-in whose access token the daemon refreshes on
+    /// the host; see `exeat login grok --subscription`).
     #[serde(default)]
     pub kind: String,
     /// The daemon starts without it. A missing optional secret gets no
@@ -49,7 +51,30 @@ pub struct SecretRule {
 }
 
 /// Credential kinds a secret may declare.
-pub const CREDENTIAL_KINDS: &[&str] = &["api-key", "claude-subscription"];
+pub const CREDENTIAL_KINDS: &[&str] = &[
+    "api-key",
+    "claude-subscription",
+    "grok-subscription",
+    "codex-access-token",
+];
+
+/// A sign-in with a subscription account rather than an API key.
+pub fn is_subscription_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "claude-subscription" | "grok-subscription" | "codex-access-token"
+    )
+}
+
+/// What a kind's placeholder must start with for the agent to accept it.
+/// Codex reads `CODEX_ACCESS_TOKEN` as a workspace access token only when it
+/// starts with `at-`; anything else it parses as a JWT and refuses.
+pub fn placeholder_start(kind: &str) -> &'static str {
+    match kind {
+        "codex-access-token" => "at-",
+        _ => "",
+    }
+}
 
 impl SecretRule {
     /// `api-key` unless the policy says otherwise.
@@ -233,6 +258,7 @@ pub fn default_prompt_args(program_or_agent: &str) -> Vec<String> {
         "claude" | "claude-code" => vec!["-p".into()],
         "codex" | "codex-cli" | "ollama" => vec!["exec".into()],
         "grok" => vec!["-p".into()],
+        "agy" => vec!["-p".into()],
         _ => Vec::new(),
     }
 }
@@ -242,7 +268,7 @@ pub fn default_prompt_args(program_or_agent: &str) -> Vec<String> {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientRule {
-    /// Provider names: `anthropic`, `groq`, `openai`, `openrouter`, `xai`.
+    /// Provider names: `anthropic`, `gemini`, `groq`, `openai`, `openrouter`, `xai`.
     #[serde(default)]
     pub providers: Vec<String>,
     /// Globs matched against the JSON body's `model` (`claude-*`).
@@ -613,7 +639,12 @@ impl Session {
         let mut placeholders = BTreeMap::new();
         for secret in &policy.secrets {
             let placeholder = if secret.placeholder.is_empty() {
-                format!("{}{}", placeholder_prefix(), random_token(16)?)
+                format!(
+                    "{}{}{}",
+                    placeholder_start(secret.credential_kind()),
+                    placeholder_prefix(),
+                    random_token(16)?
+                )
             } else {
                 secret.placeholder.clone()
             };

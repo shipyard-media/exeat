@@ -14,18 +14,20 @@ use chrono::{DateTime, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const KNOWN_PROVIDERS: &[&str] = &["anthropic", "groq", "openai", "openrouter", "xai"];
+pub const KNOWN_PROVIDERS: &[&str] =
+    &["anthropic", "gemini", "groq", "openai", "openrouter", "xai"];
 
 /// OpenRouter includes `usage.cost` (USD) on every chat completion, in the
 /// JSON body and in the final SSE chunk. The usage-accounting docs, checked
 /// 2026-12-12, say that needs no request flag: `usage: {include: true}` is
-/// deprecated and ignored. Anthropic, Groq, OpenAI, and xAI do not report a
+/// deprecated and ignored. Anthropic, Gemini, Groq, OpenAI, and xAI do not report a
 /// dollar cost, so a dollar cap does not move for them.
 pub fn provider_reports_cost(provider: &str) -> bool {
     provider == "openrouter"
 }
 
 pub const ANTHROPIC_PLACEHOLDER: &str = "exeat-egress-anthropic-placeholder";
+pub const GEMINI_PLACEHOLDER: &str = "exeat-egress-gemini-placeholder";
 pub const GROQ_PLACEHOLDER: &str = "exeat-egress-groq-placeholder";
 pub const OPENAI_PLACEHOLDER: &str = "exeat-egress-openai-placeholder";
 pub const OPENROUTER_PLACEHOLDER: &str = "exeat-egress-openrouter-placeholder";
@@ -35,6 +37,7 @@ pub const XAI_PLACEHOLDER: &str = "exeat-egress-xai-placeholder";
 pub fn placeholder_header(provider: &str) -> Option<(&'static str, &'static str)> {
     match provider {
         "anthropic" => Some(("x-api-key", ANTHROPIC_PLACEHOLDER)),
+        "gemini" => Some(("authorization", "Bearer exeat-egress-gemini-placeholder")),
         "groq" => Some(("authorization", "Bearer exeat-egress-groq-placeholder")),
         "openai" => Some(("authorization", "Bearer exeat-egress-openai-placeholder")),
         "openrouter" => Some((
@@ -49,11 +52,13 @@ pub fn placeholder_header(provider: &str) -> Option<(&'static str, &'static str)
 /// Upstream origin. The request cannot choose this.
 ///
 /// Groq's OpenAI-compatible API is `https://api.groq.com/openai/v1`.
-/// OpenRouter's is `https://openrouter.ai/api/v1`. The origin here is only
-/// the host; [`upstream_request_target`] adds `/openai` or `/api`.
+/// OpenRouter's is `https://openrouter.ai/api/v1`. Gemini's is
+/// `https://generativelanguage.googleapis.com/v1beta/openai`. The origin here
+/// is only the host; [`upstream_request_target`] adds the rest.
 pub fn upstream_origin(provider: &str) -> Option<&'static str> {
     match provider {
         "anthropic" => Some("https://api.anthropic.com"),
+        "gemini" => Some("https://generativelanguage.googleapis.com"),
         "groq" => Some("https://api.groq.com"),
         "openai" => Some("https://api.openai.com"),
         "openrouter" => Some("https://openrouter.ai"),
@@ -62,9 +67,11 @@ pub fn upstream_origin(provider: &str) -> Option<&'static str> {
     }
 }
 
-/// Extra path on the origin. Empty except Groq (`/openai`) and OpenRouter (`/api`).
+/// Extra path on the origin. Empty except Gemini (`/v1beta/openai`), Groq
+/// (`/openai`), and OpenRouter (`/api`).
 pub fn upstream_path_prefix(provider: &str) -> &'static str {
     match provider {
+        "gemini" => "/v1beta/openai",
         "groq" => "/openai",
         "openrouter" => "/api",
         _ => "",
@@ -74,8 +81,15 @@ pub fn upstream_path_prefix(provider: &str) -> &'static str {
 /// Request target sent upstream. The client's path is unchanged (`v1/chat/completions`).
 /// Groq is prefixed so the wire path is `/openai/v1/chat/completions`.
 /// OpenRouter is prefixed so the wire path is `/api/v1/chat/completions`.
+/// Gemini's compatible API has no `v1` segment, so `v1/chat/completions` is
+/// sent as `/v1beta/openai/chat/completions`.
 pub fn upstream_request_target(provider: &str, path: &str, query: &str) -> String {
     let prefix = upstream_path_prefix(provider);
+    let path = if provider == "gemini" {
+        path.strip_prefix("v1/").unwrap_or(path)
+    } else {
+        path
+    };
     if query.is_empty() {
         format!("{prefix}/{path}")
     } else {
@@ -94,7 +108,7 @@ const OPENAI_CHAT_PATHS: &[&str] = &["v1/chat/completions", "v1/models"];
 fn allowed_paths(provider: &str) -> &'static [&'static str] {
     match provider {
         "anthropic" => &["v1/messages", "v1/messages/count_tokens", "v1/models"],
-        "groq" | "openrouter" => OPENAI_CHAT_PATHS,
+        "gemini" | "groq" | "openrouter" => OPENAI_CHAT_PATHS,
         "openai" => &["v1/chat/completions", "v1/responses", "v1/models"],
         "xai" => &[
             "v1/chat/completions",
@@ -858,6 +872,30 @@ clients:
         let usage = usage_from_json(r#"{"usage":{"prompt_tokens":11,"completion_tokens":4}}"#);
         assert_eq!(usage.input_tokens, 11);
         assert_eq!(usage.output_tokens, 4);
+    }
+
+    #[test]
+    fn gemini_reuses_openai_chat_paths_on_google_s_compatible_api() {
+        let route = parse_route("/v1/egress/gemini/v1/chat/completions?x=1").unwrap();
+        assert_eq!(route.provider, "gemini");
+        assert_eq!(
+            upstream_host("gemini"),
+            Some("generativelanguage.googleapis.com")
+        );
+        assert_eq!(
+            upstream_request_target("gemini", &route.path, &route.query),
+            "/v1beta/openai/chat/completions?x=1"
+        );
+        assert_eq!(
+            upstream_request_target("gemini", "v1/models", ""),
+            "/v1beta/openai/models"
+        );
+        assert_eq!(
+            placeholder_header("gemini"),
+            Some(("authorization", "Bearer exeat-egress-gemini-placeholder"))
+        );
+        assert!(parse_route("/v1/egress/gemini/v1/responses").is_err());
+        assert!(!provider_reports_cost("gemini"));
     }
 
     #[test]

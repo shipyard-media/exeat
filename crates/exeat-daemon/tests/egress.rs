@@ -4,8 +4,8 @@
 //! test hook on the daemon, never taken from the request.
 
 use exeat_core::egress::{
-    ANTHROPIC_PLACEHOLDER, GROQ_PLACEHOLDER, OPENAI_PLACEHOLDER, OPENROUTER_PLACEHOLDER,
-    XAI_PLACEHOLDER,
+    ANTHROPIC_PLACEHOLDER, GEMINI_PLACEHOLDER, GROQ_PLACEHOLDER, OPENAI_PLACEHOLDER,
+    OPENROUTER_PLACEHOLDER, XAI_PLACEHOLDER,
 };
 use exeat_daemon::egress::{log_text, set_upstream_for_tests};
 use exeat_daemon::harness::{start, start_in, Harness};
@@ -21,6 +21,7 @@ const OAUTH: &str = "oat-egress-test-REAL-9f3a";
 const XAI_KEY: &str = "xai-egress-test-REAL-9f3a";
 const GROQ_KEY: &str = "gsk-egress-test-REAL-9f3a";
 const OPENROUTER_KEY: &str = "sk-or-egress-test-REAL-9f3a";
+const GEMINI_KEY: &str = "AIza-egress-test-REAL-9f3a";
 
 fn policy() -> &'static str {
     r#"
@@ -35,6 +36,10 @@ clients:
   groq-tiny:
     providers: [groq]
     models: ["qwen/*"]
+    daily_token_cap: 5
+  gemini-tiny:
+    providers: [gemini]
+    models: ["gemini-*"]
     daily_token_cap: 5
   openrouter-tiny:
     providers: [openrouter]
@@ -100,18 +105,24 @@ secrets:
     prefix: "Bearer "
     hosts: [openrouter.ai]
     optional: true
+  - id: gemini
+    env: GEMINI_API_KEY
+    header: authorization
+    prefix: "Bearer "
+    hosts: [generativelanguage.googleapis.com]
+    optional: true
 "#
 }
 
 fn secrets_subscription_only() -> String {
     format!(
-        "CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\nANTHROPIC_API_KEY=\nOPENAI_API_KEY=\nXAI_API_KEY=\nGROQ_API_KEY=\nOPENROUTER_API_KEY=\n"
+        "CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\nANTHROPIC_API_KEY=\nOPENAI_API_KEY=\nXAI_API_KEY=\nGROQ_API_KEY=\nOPENROUTER_API_KEY=\nGEMINI_API_KEY=\n"
     )
 }
 
 fn secrets(oauth: bool, xai: bool) -> String {
     let mut text = format!(
-        "OPENAI_API_KEY={OPENAI_KEY}\nANTHROPIC_API_KEY={ANTHROPIC_KEY}\nGROQ_API_KEY={GROQ_KEY}\nOPENROUTER_API_KEY={OPENROUTER_KEY}\n"
+        "OPENAI_API_KEY={OPENAI_KEY}\nANTHROPIC_API_KEY={ANTHROPIC_KEY}\nGROQ_API_KEY={GROQ_KEY}\nOPENROUTER_API_KEY={OPENROUTER_KEY}\nGEMINI_API_KEY={GEMINI_KEY}\n"
     );
     if oauth {
         text.push_str(&format!("CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\n"));
@@ -286,7 +297,9 @@ fn no_secret(text: &str) {
             && !text.contains(GROQ_KEY)
             && !text.contains(GROQ_PLACEHOLDER)
             && !text.contains(OPENROUTER_KEY)
-            && !text.contains(OPENROUTER_PLACEHOLDER),
+            && !text.contains(OPENROUTER_PLACEHOLDER)
+            && !text.contains(GEMINI_KEY)
+            && !text.contains(GEMINI_PLACEHOLDER),
         "a credential leaked into audit or logs"
     );
 }
@@ -1009,6 +1022,56 @@ fn groq_injects_the_key_on_the_openai_chat_path() {
     assert_eq!(status_of(&limited), 429, "{limited}");
     assert_eq!(error_code(&limited), "daily_tokens");
     no_secret(&limited);
+}
+
+#[test]
+fn gemini_injects_the_key_on_google_s_openai_compatible_path() {
+    let mock = spawn_mock(json_ok(r#"{"prompt_tokens":3,"completion_tokens":2}"#));
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    arm(&harness, &mock);
+    let body = r#"{"model":"gemini-4-neon"}"#;
+    let request = post(
+        "/v1/egress/gemini/v1/chat/completions",
+        Some("gemini-tiny"),
+        &format!("Authorization: Bearer {GEMINI_PLACEHOLDER}"),
+        body,
+    );
+    let response = unix(&harness.socket, &request);
+    assert_eq!(status_of(&response), 200, "{response}");
+    let hit = mock.hits.lock().unwrap().pop().unwrap();
+    assert!(
+        hit.contains("POST /v1beta/openai/chat/completions HTTP/1.1"),
+        "{hit}"
+    );
+    assert!(
+        hit.to_ascii_lowercase()
+            .contains("host: generativelanguage.googleapis.com"),
+        "{hit}"
+    );
+    assert!(has_header(
+        &hit,
+        "authorization",
+        &format!("Bearer {GEMINI_KEY}")
+    ));
+    assert!(!hit.contains(GEMINI_PLACEHOLDER));
+    assert!(!hit.contains("x-exeat-client"));
+    drop(hit);
+
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    no_secret(&audit);
+    assert!(audit.contains("\"provider\":\"gemini\""));
+    assert!(audit.contains("\"input_tokens\":3"));
+
+    // Another provider's placeholder does not open the Gemini route.
+    let wrong = post(
+        "/v1/egress/gemini/v1/chat/completions",
+        Some("gemini-tiny"),
+        &format!("Authorization: Bearer {GROQ_PLACEHOLDER}"),
+        body,
+    );
+    let refused = unix(&harness.socket, &wrong);
+    assert_eq!(error_code(&refused), "bad_credential", "{refused}");
+    no_secret(&refused);
 }
 
 #[test]

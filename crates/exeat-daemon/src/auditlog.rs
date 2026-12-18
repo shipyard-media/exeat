@@ -11,7 +11,7 @@ pub const ROTATE_BYTES: u64 = 16 * 1024 * 1024;
 pub struct AuditLog {
     path: PathBuf,
     lock: Mutex<()>,
-    needles: Vec<String>,
+    needles: Mutex<Vec<String>>,
     rotate_bytes: u64,
 }
 
@@ -31,7 +31,7 @@ impl AuditLog {
         let log = Self {
             path,
             lock: Mutex::new(()),
-            needles,
+            needles: Mutex::new(needles),
             rotate_bytes,
         };
         restrict(&log.path);
@@ -56,6 +56,17 @@ impl AuditLog {
         }
     }
 
+    /// Also suppress lines that contain these, for keys saved while the
+    /// daemon runs.
+    pub fn add_needles(&self, more: Vec<String>) {
+        let mut needles = self.needles.lock().expect("audit needles");
+        for needle in more {
+            if !needle.is_empty() && !needles.contains(&needle) {
+                needles.push(needle);
+            }
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -67,6 +78,8 @@ impl AuditLog {
         };
         let line = if self
             .needles
+            .lock()
+            .expect("audit needles")
             .iter()
             .any(|needle| !needle.is_empty() && line.contains(needle))
         {
