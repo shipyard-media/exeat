@@ -383,9 +383,6 @@ fn decide(
     };
     match ctx.broker.resolve(id, approve) {
         Ok(approval) => {
-            // Tell whoever showed the card what was decided, so the agent loop
-            // can record it as approved or denied rather than as unanswered.
-            ctx.publish_approval(&approval);
             let mut site_saved = None;
             if let Some(site) = &approval.site {
                 // An ask about an unlisted site: the answer covers the rest
@@ -414,7 +411,8 @@ fn decide(
                 "human denied"
             };
             ctx.audit_approval(&approval, if approve { "approve" } else { "deny" }, reason);
-            // Every client sees the answer, so another device takes its card down and a
+            // Every client sees the answer once: another device takes its card down, the
+            // agent loop records it as approved or denied rather than as unanswered, and a
             // client waiting on the approval can count the command's time again.
             ctx.publish_approval(&approval);
             json_response(
