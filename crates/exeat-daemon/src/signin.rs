@@ -331,7 +331,7 @@ pub fn env_saved(ctx: &Shared, env: &str) -> bool {
 
 fn env_saved_in(ctx: &Shared, saved: &[String], env: &str) -> bool {
     saved.iter().any(|n| n == env)
-        || std::env::var(env).is_ok_and(|v| !v.trim().is_empty())
+        || crate::secrets::process_env(env).is_some_and(|v| !v.trim().is_empty())
         || ctx.policy.secrets.iter().any(|s| {
             (s.env == env || s.also_env.iter().any(|a| a == env)) && ctx.secrets.has(&s.id)
         })

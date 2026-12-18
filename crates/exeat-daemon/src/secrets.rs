@@ -300,7 +300,7 @@ fn read_all(policy: &Policy, file: Option<&Path>, state_dir: Option<&Path>) -> R
         let found = env_values
             .get(&secret.env)
             .cloned()
-            .or_else(|| std::env::var(&secret.env).ok())
+            .or_else(|| process_env(&secret.env))
             .filter(|value| !(secret.optional && value.trim().is_empty()));
         if found.is_none() && secret.optional {
             // Optional: the daemon runs without it; no sandbox gets its
@@ -347,4 +347,14 @@ fn warn_if_secrets_are_loose(path: &Path) {
             );
         }
     }
+}
+
+/// A key in the daemon's own environment, the fallback after the secrets file. Tests and the
+/// test harness never read it: an API key exported in the shell that runs them would otherwise
+/// change what they see, and could reach a test's mock upstream.
+pub(crate) fn process_env(name: &str) -> Option<String> {
+    if cfg!(any(test, feature = "test-harness")) {
+        return None;
+    }
+    std::env::var(name).ok()
 }
