@@ -1,6 +1,6 @@
 //! `exeat mcp`: an MCP server on stdin and stdout that gives another agent
 //! loop (planloop, Claude Code, any MCP client) the usual agent tools:
-//! read, write, edit, glob, grep, exec and web_fetch. Every call is one
+//! read, write, edit, glob, grep, exec, web_fetch and web_screenshot. Every call is one
 //! command in one exeat sandbox, started on the first call and stopped when
 //! the client goes away, so the policy, the proxy, the approvals and the
 //! audit log apply to the tools as they do to a sandboxed agent.
@@ -138,11 +138,22 @@ pub fn tool_specs() -> Value {
         },
         {
             "name": "web_fetch",
-            "description": "Fetch a web page or file over http(s) and return its text. HTML is reduced to plain text. Only hosts the exeat policy allows can be reached.",
+            "description": "Fetch a web page or file over http(s) and return its text. HTML is reduced to plain text. Only sites the person allows can be reached.",
             "inputSchema": {"type": "object", "properties": {
                 "url": {"type": "string", "description": "An http or https URL."}
             }, "required": ["url"], "additionalProperties": false},
             "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true}
+        },
+        {
+            "name": "web_screenshot",
+            "description": "Open a web page in a headless browser and save a PNG screenshot of it in the project folder. Returns the saved path. Only sites the person allows can be reached, so parts of a page from other hosts may be missing.",
+            "inputSchema": {"type": "object", "properties": {
+                "url": {"type": "string", "description": "An http or https URL."},
+                "path": {"type": "string", "description": "Where to save it, relative to the project folder, ending in .png. Default: .screenshots/<host>-<time>.png, kept out of git."},
+                "width": {"type": "integer", "minimum": 320, "maximum": 1920, "description": "Window width in pixels. Default 1280."},
+                "height": {"type": "integer", "minimum": 240, "maximum": 4000, "description": "Window height in pixels; a taller window shows more of the page. Default 800."}
+            }, "required": ["url"], "additionalProperties": false},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true}
         }
     ])
 }
@@ -240,6 +251,7 @@ impl<S: Sandbox> Tools<S> {
             "grep" => self.grep(args),
             "exec" => self.exec(args),
             "web_fetch" => self.web_fetch(args),
+            "web_screenshot" => self.web_screenshot(args),
             other => Err(fail(format!("there is no tool named {other}"))),
         };
         result.unwrap_or_else(|outcome| outcome)
@@ -576,6 +588,132 @@ fn not_opened(url: &str) -> String {
     )
 }
 
+/// Takes the screenshot inside the sandbox. Arguments come in as `$1`..`$4` so
+/// nothing the model wrote is ever part of the script. Exit 3: no browser.
+const SCREENSHOT_SCRIPT: &str = r#"url=$1 out=$2 w=$3 h=$4
+browser=$(command -v chromium || command -v chromium-browser || command -v google-chrome || true)
+[ -n "$browser" ] || exit 3
+dir=$(dirname "$out")
+mkdir -p "$dir" || exit 4
+case "$dir" in */.screenshots) [ -e "$dir/.gitignore" ] || printf '*\n' > "$dir/.gitignore" ;; esac
+export HOME=/tmp/exeat-browser
+mkdir -p "$HOME" || exit 4
+# Hosts the proxy inspects are signed by exeat's own certificate; Chromium
+# reads trust from its NSS database, not from SSL_CERT_FILE.
+if [ -n "${SSL_CERT_FILE:-}" ] && [ -r "$SSL_CERT_FILE" ] && command -v certutil >/dev/null 2>&1 && [ ! -d "$HOME/.pki/nssdb" ]; then
+  mkdir -p "$HOME/.pki/nssdb" \
+    && certutil -d "sql:$HOME/.pki/nssdb" -N --empty-password >/dev/null 2>&1 \
+    && certutil -d "sql:$HOME/.pki/nssdb" -A -t C,, -n exeat -i "$SSL_CERT_FILE" >/dev/null 2>&1
+fi
+proxy=${HTTPS_PROXY:-${https_proxy:-}}
+# A fresh profile each time, so nothing piles up in the small /tmp.
+rm -rf "$HOME/profile"
+set -- --headless=new --no-sandbox --disable-gpu --hide-scrollbars --no-first-run \
+  --no-default-browser-check --disable-extensions --disable-background-networking \
+  --disable-component-update --disable-sync --disable-breakpad --mute-audio \
+  --renderer-process-limit=1 --user-data-dir="$HOME/profile" --window-size="$w,$h" \
+  --virtual-time-budget=10000 --timeout=45000 --screenshot="$out"
+if [ -n "$proxy" ]; then set -- "$@" --proxy-server="$proxy"; fi
+# Shared memory goes to /dev/shm when there is one, else to /tmp.
+[ -w /dev/shm ] || set -- "$@" --disable-dev-shm-usage
+rm -f "$out"
+"$browser" "$@" "$url" >"$HOME/out.log" 2>&1
+if [ ! -s "$out" ]; then tail -n 20 "$HOME/out.log" >&2; exit 5; fi
+wc -c < "$out"
+"#;
+
+impl<S: Sandbox> Tools<S> {
+    fn web_screenshot(&mut self, args: &Value) -> Result<Outcome, Outcome> {
+        let url = arg_str(args, "url")?.trim();
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err(fail("url must start with https:// or http://"));
+        }
+        if url.len() > 4096 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(fail("url has spaces or control characters in it"));
+        }
+        let width = opt_usize(args, "width").unwrap_or(1280).clamp(320, 1920);
+        let height = opt_usize(args, "height").unwrap_or(800).clamp(240, 4000);
+        let path = match opt_str(args, "path") {
+            Some(raw) => self.resolve(raw)?,
+            None => format!("{WORK}/.screenshots/{}", screenshot_name(url)),
+        };
+        if !path.to_ascii_lowercase().ends_with(".png") || path == WORK {
+            return Err(fail("path must name a file ending in .png"));
+        }
+        let (w, h) = (width.to_string(), height.to_string());
+        let out = self.run(
+            &[
+                "sh",
+                "-c",
+                SCREENSHOT_SCRIPT,
+                "exeat-screenshot",
+                url,
+                &path,
+                &w,
+                &h,
+            ],
+            "",
+            90,
+        )?;
+        if out.timed_out {
+            return Err(fail(format!("{url} took too long to load")));
+        }
+        match out.code {
+            Some(0) => {
+                let bytes: u64 = out.stdout.trim().parse().unwrap_or(0);
+                Ok(ok(format!(
+                    "Saved a {width}x{height} screenshot of {url} to {} ({} KB).",
+                    shown(&path),
+                    bytes.div_ceil(1024)
+                )))
+            }
+            Some(3) => Err(fail(
+                "no web browser is installed in this sandbox, so screenshots can't be taken here",
+            )),
+            Some(4) => Err(fail(format!(
+                "could not make the folder for {}",
+                shown(&path)
+            ))),
+            _ => {
+                let why = out.stderr.trim();
+                let blocked = ["ERR_TUNNEL_CONNECTION_FAILED", "ERR_PROXY", "403"]
+                    .iter()
+                    .any(|m| why.contains(m));
+                if blocked {
+                    // Same plain words as web_fetch: nothing about how it was refused.
+                    return Err(fail(not_opened(url)));
+                }
+                Err(fail(format!("could not take a screenshot of {url}: {why}")))
+            }
+        }
+    }
+}
+
+/// `<host>-<unix seconds>.png`, with only letters, digits, `.` and `-`.
+fn screenshot_name(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    let host: String = host
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+        .take(80)
+        .collect();
+    let host = host.trim_matches('.');
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    format!("{}-{secs}.png", if host.is_empty() { "page" } else { host })
+}
+
 /// `/work/a/b` as the model should see it: `a/b`, or `.` for the folder.
 fn shown(path: &str) -> String {
     match path.strip_prefix(WORK) {
@@ -819,7 +957,7 @@ pub fn serve<S: Sandbox, R: BufRead, W: Write>(
     Ok(())
 }
 
-pub const INSTRUCTIONS: &str = "Tools that work in one exeat sandbox. The project folder is the working folder: use paths relative to it. Use glob to find real paths before reading or writing. Network access, from exec and web_fetch, is limited to sites the person allows; when a site is not opened, tell the person plainly that you couldn't open it, with no technical details.";
+pub const INSTRUCTIONS: &str = "Tools that work in one exeat sandbox. The project folder is the working folder: use paths relative to it. Use glob to find real paths before reading or writing. Network access, from exec, web_fetch and web_screenshot, is limited to sites the person allows; when a site is not opened, tell the person plainly that you couldn't open it, with no technical details.";
 
 pub fn handle<S: Sandbox>(tools: &mut Tools<S>, message: &Value) -> Option<Value> {
     let id = message.get("id").cloned();
@@ -1234,6 +1372,107 @@ mod tests {
         assert!(r.is_error);
     }
 
+    /// Gives back one canned reply and keeps the command it was asked to run.
+    struct Canned {
+        reply: Exec,
+        argv: Vec<String>,
+    }
+
+    impl Sandbox for &mut Canned {
+        fn exec(&mut self, argv: &[String], _: &str, _: u64) -> Result<Exec> {
+            self.argv = argv.to_vec();
+            Ok(self.reply.clone())
+        }
+    }
+
+    fn canned(code: i32, stdout: &str, stderr: &str) -> Canned {
+        Canned {
+            reply: Exec {
+                code: Some(code),
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+                ..Exec::default()
+            },
+            argv: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn screenshots_pass_the_url_as_an_argument_and_report_the_path() {
+        let mut sb = canned(0, "48213\n", "");
+        let r = Tools::new(&mut sb, None).call(
+            "web_screenshot",
+            &json!({"url": "https://example.com/a?b=1", "width": 5000}),
+        );
+        assert!(!r.is_error, "{}", r.text);
+        // The URL is never part of the script; it arrives as $1.
+        assert_eq!(&sb.argv[..2], ["sh", "-c"]);
+        assert!(!sb.argv[2].contains("example.com"));
+        assert_eq!(sb.argv[4], "https://example.com/a?b=1");
+        assert!(
+            sb.argv[5].starts_with("/work/.screenshots/example.com-")
+                && sb.argv[5].ends_with(".png"),
+            "{}",
+            sb.argv[5]
+        );
+        assert_eq!((sb.argv[6].as_str(), sb.argv[7].as_str()), ("1920", "800"));
+        assert!(r.text.starts_with("Saved a 1920x800 screenshot of https://example.com/a?b=1 to .screenshots/example.com-"), "{}", r.text);
+        assert!(r.text.ends_with("(48 KB)."), "{}", r.text);
+
+        let mut sb = canned(0, "10\n", "");
+        let r = Tools::new(&mut sb, None).call(
+            "web_screenshot",
+            &json!({"url": "http://x.test", "path": "/work/shots/home.png"}),
+        );
+        assert!(!r.is_error);
+        assert_eq!(sb.argv[5], "/work/shots/home.png");
+    }
+
+    #[test]
+    fn screenshots_refuse_bad_input_and_say_why_they_failed() {
+        for args in [
+            json!({"url": "file:///etc/passwd"}),
+            json!({"url": "https://a.test/x y"}),
+            json!({"url": "https://a.test", "path": "../out.png"}),
+            json!({"url": "https://a.test", "path": "/etc/out.png"}),
+            json!({"url": "https://a.test", "path": "notes.txt"}),
+        ] {
+            let mut sb = canned(0, "1", "");
+            let r = Tools::new(&mut sb, None).call("web_screenshot", &args);
+            assert!(r.is_error, "{args}");
+            assert!(sb.argv.is_empty(), "nothing ran for {args}");
+        }
+        let mut sb = canned(3, "", "");
+        let r = Tools::new(&mut sb, None).call("web_screenshot", &json!({"url": "https://a.test"}));
+        assert!(
+            r.is_error && r.text.contains("no web browser"),
+            "{}",
+            r.text
+        );
+        let mut sb = canned(5, "", "net::ERR_TUNNEL_CONNECTION_FAILED");
+        let r = Tools::new(&mut sb, None).call(
+            "web_screenshot",
+            &json!({"url": "https://www.linkedin.com/feed"}),
+        );
+        assert!(
+            r.is_error && r.text.starts_with("linkedin.com could not be opened"),
+            "{}",
+            r.text
+        );
+        assert!(
+            !r.text.contains("policy") && !r.text.contains("ERR_"),
+            "{}",
+            r.text
+        );
+    }
+
+    #[test]
+    fn screenshot_names_come_from_the_host() {
+        assert!(screenshot_name("https://user:pw@Example.com:8443/p").starts_with("Example.com-"));
+        assert!(screenshot_name("https://../../etc").starts_with("page-"));
+        assert!(!screenshot_name("https://a/b").contains('/'));
+    }
+
     #[test]
     fn a_site_that_was_not_allowed_is_told_in_plain_words() {
         let text = not_opened("https://www.linkedin.com/in/someone?x=1");
@@ -1297,7 +1536,16 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["read", "write", "edit", "glob", "grep", "exec", "web_fetch"]
+            [
+                "read",
+                "write",
+                "edit",
+                "glob",
+                "grep",
+                "exec",
+                "web_fetch",
+                "web_screenshot"
+            ]
         );
         assert_eq!(replies[2]["result"]["isError"], false);
         assert_eq!(
@@ -1323,7 +1571,7 @@ mod tests {
         for name in ["read", "glob", "grep", "web_fetch"] {
             assert_eq!(hint(name), Some(json!(true)), "{name}");
         }
-        for name in ["write", "edit"] {
+        for name in ["write", "edit", "web_screenshot"] {
             assert_eq!(hint(name), Some(json!(false)), "{name}");
         }
         assert_eq!(hint("exec"), None, "exec can read or write");

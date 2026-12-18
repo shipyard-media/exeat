@@ -206,13 +206,14 @@ swift run ExeatApp
 | `grep` | Search file contents |
 | `exec` | Run a shell command |
 | `web_fetch` | Fetch a URL as text |
+| `web_screenshot` | Save a PNG of a web page in the project folder (headless Chromium in the tools image; `.screenshots/` by default, kept out of git) |
 
 ```sh
 docker build -f images/Dockerfile.tools -t exeat-tools:local .
 exeat mcp --project ~/code/app
 ```
 
-The sandbox starts on the first call and stops when the client disconnects. If the client is killed before it can stop it, the daemon stops a tools sandbox that has run no command for 30 minutes (`idle_stop_secs` in the profile; `0` turns this off). It uses the `tools` profile from the daemon's policy (`--profile` picks another one with `exec: true`). The project folder is `/work`, and paths outside it are refused. The policy, the proxy, approvals such as `git push`, and the audit log apply to these calls as they do to a sandboxed agent: `exec` and `web_fetch` reach only the hosts the policy allows, and each command is an `exec` line in `audit.jsonl`. The tools sandbox gets no credential placeholder. `read`, `glob`, `grep` and `web_fetch` say they only read (`readOnlyHint`). `write` and `edit` say they change things. `exec` says neither, because a command can do either.
+The sandbox starts on the first call and stops when the client disconnects. If the client is killed before it can stop it, the daemon stops a tools sandbox that has run no command for 30 minutes (`idle_stop_secs` in the profile; `0` turns this off). It uses the `tools` profile from the daemon's policy (`--profile` picks another one with `exec: true`). The project folder is `/work`, and paths outside it are refused. The policy, the proxy, approvals such as `git push`, and the audit log apply to these calls as they do to a sandboxed agent: `exec`, `web_fetch` and `web_screenshot` reach only the hosts the policy allows (a page's pictures and scripts from other hosts are left out), and each command is an `exec` line in `audit.jsonl`. The tools sandbox gets no credential placeholder. `read`, `glob`, `grep` and `web_fetch` say they only read (`readOnlyHint`). `write`, `edit` and `web_screenshot` say they change things. `exec` says neither, because a command can do either.
 
 The shipped policies have the `tools` profile. A policy that `exeat init` copied earlier does not, so add it from `policies/default.yaml`.
 
