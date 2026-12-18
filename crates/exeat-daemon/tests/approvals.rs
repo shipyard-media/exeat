@@ -62,6 +62,7 @@ fn decisions(lines: &[serde_json::Value], decision: &str) -> usize {
 #[test]
 fn an_approval_is_granted_exactly_once() {
     let harness = start(POLICY, "").unwrap();
+    let events = harness.ctx.events.subscribe();
     let id = ask(&harness, "git push");
     let sandbox = harness.sandbox;
     let wait_path = format!("/v1/sandbox/approvals/{id}/wait");
@@ -88,6 +89,15 @@ fn an_approval_is_granted_exactly_once() {
     let (status, body) = waiter.join().unwrap();
     assert_eq!(status, 200);
     assert!(body.contains("\"state\":\"approved\""), "{body}");
+
+    // The answer goes out on /v1/events too, once, after the ask.
+    let states: Vec<String> = events
+        .try_iter()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+        .filter(|v| v["type"] == "approval" && v["approval"]["id"] == id.as_str())
+        .map(|v| v["approval"]["state"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(states, ["pending", "approved"], "{states:?}");
 
     let lines = audit_lines(&harness, &id);
     assert_eq!(decisions(&lines, "ask"), 1, "{lines:?}");

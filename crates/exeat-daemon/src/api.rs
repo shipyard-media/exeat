@@ -411,6 +411,9 @@ fn decide(
                 "human denied"
             };
             ctx.audit_approval(&approval, if approve { "approve" } else { "deny" }, reason);
+            // Every client sees the answer, so another device takes its card down and a
+            // client waiting on the approval can count the command's time again.
+            ctx.publish_approval(&approval);
             json_response(
                 200,
                 &serde_json::to_string(&approval).unwrap_or_else(|_| "{}".into()),
@@ -1118,6 +1121,14 @@ impl Drop for ExecGuard<'_> {
 
 /// The longest a single exec may run.
 pub const MAX_EXEC_SECS: u64 = 600;
+
+/// How long one command may wait on approvals, on top of its own time:
+/// two approval windows, at most `exeat_core::approval::EXEC_WAIT_CAP`.
+pub fn exec_wait_allowance(approval_window: Duration) -> Duration {
+    approval_window
+        .saturating_mul(2)
+        .min(exeat_core::approval::EXEC_WAIT_CAP)
+}
 /// The most stdin an exec takes, and the most it returns from each of
 /// stdout and stderr.
 pub const MAX_EXEC_STDIN: usize = 8 * 1024 * 1024;
@@ -1137,7 +1148,7 @@ struct ExecBody {
 /// whose agent profile has `exec: true`. The command runs as the sandbox
 /// user, in `/work`, behind the same proxy and policy as the agents.
 fn exec_session(
-    ctx: &Shared,
+    ctx: &Arc<Shared>,
     request: &HttpRequest,
     path: &str,
     backend: Option<&Arc<dyn Backend>>,
@@ -1207,11 +1218,23 @@ fn exec_session(
             ),
         );
     }
+    // Time the command spends waiting on a person's approval does not
+    // count toward `timeout_secs`; it gets up to two approval windows of it.
+    let sandbox = record.id.clone();
+    let waiting_ctx = ctx.clone();
     let exec = crate::backend::ExecRequest {
         argv: body.argv.clone(),
         stdin: body.stdin.into_bytes(),
         timeout: Duration::from_secs(secs),
         max_output: MAX_EXEC_OUTPUT,
+        wait_allowance: exec_wait_allowance(ctx.approval_timeout),
+        waiting: Some(std::sync::Arc::new(move || {
+            waiting_ctx
+                .broker
+                .pending()
+                .iter()
+                .any(|a| a.sandbox_id.as_deref() == Some(sandbox.as_str()))
+        })),
     };
     let result = backend.exec(&record.container_id, &exec);
     let mut event = exeat_core::AuditEvent::new(
@@ -2582,6 +2605,19 @@ pub fn mark_exited(ctx: &Shared, id: &str, code: Option<i32>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_command_may_wait_two_approval_windows_at_most_half_an_hour() {
+        use std::time::Duration;
+        assert_eq!(
+            super::exec_wait_allowance(Duration::from_secs(600)),
+            Duration::from_secs(1200)
+        );
+        assert_eq!(
+            super::exec_wait_allowance(Duration::from_secs(3600)),
+            exeat_core::approval::EXEC_WAIT_CAP
+        );
+    }
+
     use super::*;
     use crate::backend::NetworkInfo;
     use std::sync::Mutex;

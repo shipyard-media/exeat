@@ -132,7 +132,7 @@ pub fn tool_specs() -> Value {
             "description": "Run a shell command in the sandbox, in the project folder. Use it to run programs, tests or scripts. Network access is limited to what the exeat policy allows, and some actions wait for the user's approval.",
             "inputSchema": {"type": "object", "properties": {
                 "command": {"type": "string", "description": "The command, run with sh -c."},
-                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Stop the command after this many seconds. Default 120."}
+                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Stop the command after this many seconds. Default 120. Time spent waiting on an approval does not count."}
             }, "required": ["command"], "additionalProperties": false},
             "annotations": {"destructiveHint": true, "idempotentHint": false, "openWorldHint": true}
         },
@@ -1103,7 +1103,9 @@ impl Sandbox for DaemonSandbox {
             "POST",
             &format!("/v1/sessions/{id}/exec"),
             &body.to_string(),
-            Duration::from_secs(timeout_secs + 30),
+            // Time spent waiting on approvals does not count toward the
+            // command's own time, so wait for that too.
+            Duration::from_secs(timeout_secs + 30) + exeat_core::approval::EXEC_WAIT_CAP,
         );
         let reply = match reply {
             Ok(reply) => reply,

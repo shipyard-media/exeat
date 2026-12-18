@@ -1484,6 +1484,12 @@ fn the_host_runs_a_command_in_a_tools_sandbox() {
     let execs = backend.execs.lock().unwrap();
     assert_eq!(execs.len(), 1);
     assert_eq!(execs[0].1.timeout, Duration::from_secs(5));
+    // Time spent on an approval is not counted, so the command gets room for it.
+    assert!(execs[0].1.wait_allowance > Duration::ZERO);
+    assert!(
+        !(execs[0].1.waiting.as_ref().expect("a waiting check"))(),
+        "nothing is waiting on a person"
+    );
     drop(execs);
     let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
     assert!(

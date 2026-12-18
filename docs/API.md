@@ -285,7 +285,7 @@ Runs one command in a running sandbox whose agent profile sets `exec: true` (the
 { "argv": ["cat", "--", "/work/README.md"], "stdin": "", "timeout_secs": 60 }
 ```
 
-The command runs as the sandbox user, in `/work`, under `timeout` inside the sandbox. `timeout_secs` is 1 to 600 (default 60). `stdin` is at most 8 MiB. An argv or stdin that holds a real secret from `secrets.env` is refused with `400`, and the error does not repeat it. Unknown fields are `400`.
+The command runs as the sandbox user, in `/work`, under `timeout` inside the sandbox. `timeout_secs` is 1 to 600 (default 60). Time the command spends waiting on an approval for its sandbox (a host the policy marks `ask`, or a `git push`) does not count toward `timeout_secs`. It may wait up to twice the approval window in all (at most 30 minutes) on top of its own time. When its own time runs out, the daemon stops it inside the sandbox and answers `"timed_out": true`. `stdin` is at most 8 MiB. An argv or stdin that holds a real secret from `secrets.env` is refused with `400`, and the error does not repeat it. Unknown fields are `400`.
 
 ```json
 { "exit_code": 0, "stdout": "...", "stderr": "", "timed_out": false, "truncated": false }
@@ -686,6 +686,8 @@ data: {"type":"audit","event":{"ts":"2026-12-09T23:23:40.100Z","session":"ses_12
 
 data: {"type":"approval","approval":{"id":"ap_1","session_id":"ses_123","sandbox":"sbx_7f3a","label":"git push","detail":"POST /repo.git/git-receive-pack host=github.com","created":"2026-12-09T23:23:49Z","state":"pending","host":"github.com"}}
 ```
+
+An approval is sent when it is asked (`pending`), when a person answers it (`approved` or `denied`), and when it runs out of time (`expired`).
 
 ## `GET /v1/audit`
 
