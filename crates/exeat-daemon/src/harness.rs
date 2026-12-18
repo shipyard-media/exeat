@@ -203,11 +203,25 @@ pub fn assemble(
 ) -> Result<Arc<Shared>> {
     let cost_warnings = exeat_core::policy::cost_cap_warnings(&policy);
     let session = Session::materialize(&policy, format!("ses_{}", std::process::id()))?;
+    let mut secrets = secrets;
+    let github = Arc::new(crate::github::GithubConnection::new(
+        &state,
+        Arc::new(crate::github::Tls),
+    ));
+    for secret in &policy.secrets {
+        if secret.kind == "github-app" {
+            secrets.attach(&secret.id, github.clone());
+        }
+    }
     secrets.ensure_session_placeholders(&policy, &session)?;
     let audit = Arc::new(AuditLog::open(
         state.join("audit.jsonl"),
         secrets.needles(),
     )?);
+    {
+        let audit = Arc::clone(&audit);
+        github.set_token_listener(Box::new(move |token| audit.add_needle(token)));
+    }
     let ca = CertificateAuthority::generate()?;
     ca.write_files(&state)?;
     let local_server = crate::localserver::LocalServerState::load(&state);
@@ -247,6 +261,7 @@ pub fn assemble(
         policy,
         session,
         secrets,
+        github,
         broker: Broker::new(),
         audit,
         ca,

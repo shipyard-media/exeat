@@ -759,3 +759,35 @@ fn the_proxy_denies_model_changes_and_a_hosted_run_cannot_reach_the_local_port()
     );
     assert!(hosted.starts_with("HTTP/1.1 403"), "hosted run: {hosted}");
 }
+
+#[test]
+fn the_agent_cannot_merge_or_delete_on_github() {
+    let harness = start(include_str!("../../../policies/grok.yaml"), "").unwrap();
+    let call = |method: &str, url: &str| {
+        let output = Command::new("curl")
+            .args([
+                "-sS",
+                "--max-time",
+                "20",
+                "-X",
+                method,
+                "--proxy",
+                &format!("http://{}", harness.proxy),
+                "--cacert",
+                harness.ca_cert.to_str().unwrap(),
+                "-w",
+                "\n%{http_code}",
+                url,
+            ])
+            .output()
+            .expect("curl");
+        String::from_utf8_lossy(&output.stdout).to_string()
+    };
+    let merge = call("PUT", "https://api.github.com/repos/o/r/pulls/1/merge");
+    assert!(merge.ends_with("403"), "{merge}");
+    assert!(merge.contains("Merge in Kip"), "{merge}");
+    let delete = call("DELETE", "https://api.github.com/repos/o/r");
+    assert!(delete.ends_with("403"), "{delete}");
+    let settings = call("PATCH", "https://api.github.com/repos/o/r");
+    assert!(settings.ends_with("403"), "{settings}");
+}

@@ -14,24 +14,28 @@
 
 pub mod approval;
 pub mod audit;
+pub mod b64;
 pub mod brand;
 pub mod decide;
 pub mod egress;
 pub mod error;
+pub mod github;
 pub mod guest;
 pub mod policy;
 pub mod redact;
 
-pub use approval::{Approval, ApprovalState, Inbox, InboxError, PushCommit, PushDetails};
+pub use approval::{
+    Approval, ApprovalState, Inbox, InboxError, PullRequestDetails, PushCommit, PushDetails,
+};
 pub use audit::AuditEvent;
 pub use brand::NAME;
 pub use decide::{
-    decide_command, decide_network, expected_presented, outgoing_credential, rewrite_headers,
-    CommandRequest, Decision, NetworkRequest, PlannedInjection,
+    basic_credential, decide_command, decide_network, expected_presented, outgoing_credential,
+    presented_forms, rewrite_headers, CommandRequest, Decision, NetworkRequest, PlannedInjection,
 };
 pub use error::{Error, Result};
 pub use guest::{
-    add_git_safe_directory, environment_contains_secret, guest_environment,
+    add_git_config, add_git_safe_directory, environment_contains_secret, guest_environment,
     guest_environment_excluding, GuestEndpoints,
 };
 pub use policy::{

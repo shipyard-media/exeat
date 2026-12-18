@@ -33,6 +33,16 @@ pub struct SecretRule {
     /// Use `"Bearer "` for Authorization bearer tokens.
     #[serde(default)]
     pub prefix: String,
+    /// More prefixes accepted with the same placeholder in the same header.
+    /// The outgoing value keeps the prefix the request used. `gh` sends
+    /// `token <value>` and other GitHub clients send `Bearer <value>`.
+    #[serde(default)]
+    pub also_prefixes: Vec<String>,
+    /// Also accept HTTP Basic auth whose user is this name and whose
+    /// password is exactly the placeholder (git over HTTPS). The outgoing
+    /// header is Basic auth with the same user and the real secret.
+    #[serde(default)]
+    pub basic_user: String,
     /// When empty, a per-session placeholder is generated.
     #[serde(default)]
     pub placeholder: String,
@@ -49,7 +59,12 @@ pub struct SecretRule {
 }
 
 /// Credential kinds a secret may declare.
-pub const CREDENTIAL_KINDS: &[&str] = &["api-key", "claude-subscription"];
+/// `github-app` is the user token of the GitHub connection: the daemon reads
+/// it from the connection it keeps on this Mac, never from `secrets.env`.
+pub const CREDENTIAL_KINDS: &[&str] = &["api-key", "claude-subscription", "github-app"];
+
+/// Request inspectors a host rule may name.
+pub const INSPECTORS: &[&str] = &["github-git", "github-api"];
 
 impl SecretRule {
     /// `api-key` unless the policy says otherwise.
@@ -97,6 +112,16 @@ pub struct HostRule {
     pub methods: Vec<String>,
     #[serde(default)]
     pub routes: Vec<RouteRule>,
+    /// The host's credential is used only when a request presents its
+    /// placeholder. A request with no credential header at all passes
+    /// without one (public GitHub reads before a connection exists). A
+    /// request with any other credential is still denied.
+    #[serde(default)]
+    pub credential_optional: bool,
+    /// Named request inspector the daemon runs on the decrypted request
+    /// (`github-git`, `github-api`). It can only make a decision stricter.
+    #[serde(default)]
+    pub inspect: String,
     /// Daemon-interpreted upstream hint: `mock`, `git`, or `http://127.0.0.1:port`.
     #[serde(default)]
     pub upstream: Option<String>,
@@ -373,6 +398,21 @@ impl Policy {
                     CREDENTIAL_KINDS.join(" or ")
                 )));
             }
+            if !secret.basic_user.is_empty()
+                && (secret.basic_user.contains(':')
+                    || !secret.header.eq_ignore_ascii_case("authorization"))
+            {
+                return Err(Error::new(format!(
+                    "secret '{}' basic_user needs header authorization and a name without ':'",
+                    secret.id
+                )));
+            }
+            if secret.kind == "github-app" && !secret.placeholder.is_empty() {
+                return Err(Error::new(format!(
+                    "secret '{}' is the GitHub connection and gets a per-session placeholder",
+                    secret.id
+                )));
+            }
             secret.header = secret.header.to_ascii_lowercase();
             for host in &mut secret.hosts {
                 *host = normalize_host(host)?;
@@ -411,6 +451,20 @@ impl Policy {
                         host.host
                     )));
                 }
+            }
+            if host.credential_optional && host.secrets.is_empty() {
+                return Err(Error::new(format!(
+                    "host '{}' has credential_optional but no secret",
+                    host.host
+                )));
+            }
+            if !host.inspect.is_empty() && !INSPECTORS.contains(&host.inspect.as_str()) {
+                return Err(Error::new(format!(
+                    "host '{}' has unknown inspect '{}' (expected {})",
+                    host.host,
+                    host.inspect,
+                    INSPECTORS.join(" or ")
+                )));
             }
             for method in &mut host.methods {
                 *method = method.to_ascii_uppercase();

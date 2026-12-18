@@ -11,7 +11,7 @@ pub const ROTATE_BYTES: u64 = 16 * 1024 * 1024;
 pub struct AuditLog {
     path: PathBuf,
     lock: Mutex<()>,
-    needles: Vec<String>,
+    needles: Mutex<Vec<String>>,
     rotate_bytes: u64,
 }
 
@@ -31,7 +31,7 @@ impl AuditLog {
         let log = Self {
             path,
             lock: Mutex::new(()),
-            needles,
+            needles: Mutex::new(needles),
             rotate_bytes,
         };
         restrict(&log.path);
@@ -60,6 +60,18 @@ impl AuditLog {
         &self.path
     }
 
+    /// Suppress lines holding `needle` from now on, for a credential the
+    /// daemon got after it started, such as a refreshed GitHub token.
+    pub fn add_needle(&self, needle: &str) {
+        if needle.is_empty() {
+            return;
+        }
+        let mut needles = self.needles.lock().expect("audit needles");
+        if !needles.iter().any(|n| n == needle) {
+            needles.push(needle.to_string());
+        }
+    }
+
     pub fn record(&self, event: &AuditEvent) {
         let _guard = self.lock.lock().expect("audit lock");
         let Ok(line) = serde_json::to_string(event) else {
@@ -67,6 +79,8 @@ impl AuditLog {
         };
         let line = if self
             .needles
+            .lock()
+            .expect("audit needles")
             .iter()
             .any(|needle| !needle.is_empty() && line.contains(needle))
         {

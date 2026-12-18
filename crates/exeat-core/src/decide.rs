@@ -29,6 +29,9 @@ pub enum Decision {
         mitm: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         upstream: Option<String>,
+        /// Credentials to add once the human approves, on a credential host.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        injections: Vec<PlannedInjection>,
     },
 }
 
@@ -47,6 +50,57 @@ pub struct PlannedInjection {
     pub secret_id: String,
     pub header: String,
     pub prefix: String,
+    /// Set for HTTP Basic auth: the outgoing header is
+    /// `Basic base64(basic_user:secret)` and `prefix` is unused.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub basic_user: String,
+}
+
+impl PlannedInjection {
+    /// The outgoing header value for this injection.
+    pub fn outgoing(&self, secret: &str) -> String {
+        if self.basic_user.is_empty() {
+            outgoing_credential(&self.prefix, secret)
+        } else {
+            basic_credential(&self.basic_user, secret)
+        }
+    }
+}
+
+/// `Basic base64(user:password)`.
+pub fn basic_credential(user: &str, password: &str) -> String {
+    format!(
+        "Basic {}",
+        crate::b64::encode(format!("{user}:{password}").as_bytes())
+    )
+}
+
+/// Every header value a request may present for `secret` with this
+/// session's placeholder, with the prefix and Basic user each one maps to.
+pub fn presented_forms(
+    secret: &crate::policy::SecretRule,
+    placeholder: &str,
+) -> Vec<(String, String, String)> {
+    let mut forms = vec![(
+        expected_presented(&secret.prefix, placeholder),
+        secret.prefix.clone(),
+        String::new(),
+    )];
+    for prefix in &secret.also_prefixes {
+        forms.push((
+            expected_presented(prefix, placeholder),
+            prefix.clone(),
+            String::new(),
+        ));
+    }
+    if !secret.basic_user.is_empty() {
+        forms.push((
+            basic_credential(&secret.basic_user, placeholder),
+            String::new(),
+            secret.basic_user.clone(),
+        ));
+    }
+    forms
 }
 
 #[derive(Debug, Clone)]
@@ -96,10 +150,7 @@ pub fn rewrite_headers(
                     plan.secret_id
                 ))
             })?;
-            out.push((
-                plan.header.clone(),
-                outgoing_credential(&plan.prefix, &real),
-            ));
+            out.push((plan.header.clone(), plan.outgoing(&real)));
             applied[idx] = true;
             let _ = value;
         } else {
@@ -116,10 +167,7 @@ pub fn rewrite_headers(
                 plan.secret_id
             ))
         })?;
-        out.push((
-            plan.header.clone(),
-            outgoing_credential(&plan.prefix, &real),
-        ));
+        out.push((plan.header.clone(), plan.outgoing(&real)));
     }
     Ok(out)
 }
@@ -245,6 +293,7 @@ pub fn decide_network(policy: &Policy, session: &Session, req: &NetworkRequest<'
                 reason: "ip literal requires approval".into(),
                 mitm: rule.mitm,
                 upstream: rule.upstream.clone(),
+                injections: Vec::new(),
             },
             _ => Decision::Deny {
                 reason: format!("ip literal '{host}' is not allow-listed"),
@@ -300,6 +349,7 @@ pub fn decide_network(policy: &Policy, session: &Session, req: &NetworkRequest<'
                 reason: format!("policy asks before contacting {host}"),
                 mitm: rule.mitm || !rule.secrets.is_empty(),
                 upstream: rule.upstream.clone(),
+                injections: Vec::new(),
             },
             Action::Allow => Decision::Allow {
                 mitm: rule.mitm || !rule.secrets.is_empty(),
@@ -315,16 +365,30 @@ pub fn decide_network(policy: &Policy, session: &Session, req: &NetworkRequest<'
         Action::Deny => Decision::Deny {
             reason: format!("{host} is denied by policy"),
         },
-        Action::Ask => Decision::Ask {
-            label: if label.is_empty() {
-                format!("connect {host}")
+        Action::Ask => {
+            // On a credential host the approved request still needs its
+            // credential, checked now so a wrong one is refused before
+            // anyone is asked.
+            let injections = if rule.secrets.is_empty() {
+                Vec::new()
             } else {
-                label
-            },
-            reason: format!("policy asks before contacting {host}"),
-            mitm: rule.mitm || !rule.secrets.is_empty(),
-            upstream: rule.upstream.clone(),
-        },
+                match credential_decision(policy, session, rule, &host, req.headers) {
+                    Decision::Allow { injections, .. } => injections,
+                    deny => return deny,
+                }
+            };
+            Decision::Ask {
+                label: if label.is_empty() {
+                    format!("connect {host}")
+                } else {
+                    label
+                },
+                reason: format!("policy asks before contacting {host}"),
+                mitm: rule.mitm || !rule.secrets.is_empty(),
+                upstream: rule.upstream.clone(),
+                injections,
+            }
+        }
         Action::Allow => {
             if !rule.secrets.is_empty() {
                 credential_decision(policy, session, rule, &host, req.headers)
@@ -352,35 +416,50 @@ fn credential_decision(
     headers: &[(String, String)],
 ) -> Decision {
     let mut mismatch: Option<String> = None;
+    let mut any_credential_header = false;
     for secret_id in &rule.secrets {
         let Some(secret) = policy.secret(secret_id) else {
             return Decision::Deny {
                 reason: format!("unknown secret '{secret_id}'"),
             };
         };
+        let presented = header_value(headers, &secret.header);
+        any_credential_header |= presented.is_some();
         let Some(placeholder) = session.placeholder(secret_id) else {
             continue;
         };
-        let expected = expected_presented(&secret.prefix, placeholder);
-        match header_value(headers, &secret.header) {
-            Some(value) if value == expected => {
-                return Decision::Allow {
-                    mitm: true,
-                    injections: vec![PlannedInjection {
-                        secret_id: secret_id.clone(),
-                        header: secret.header.clone(),
-                        prefix: secret.prefix.clone(),
-                    }],
-                    upstream: rule.upstream.clone(),
-                    reason: format!("allow {host} with credential injection"),
-                    label: None,
-                };
-            }
-            Some(_) if mismatch.is_none() => {
-                mismatch = Some(secret_id.clone());
-            }
-            _ => {}
+        let Some(value) = presented else {
+            continue;
+        };
+        if let Some((_, prefix, basic_user)) = presented_forms(secret, placeholder)
+            .into_iter()
+            .find(|(form, _, _)| form == value)
+        {
+            return Decision::Allow {
+                mitm: true,
+                injections: vec![PlannedInjection {
+                    secret_id: secret_id.clone(),
+                    header: secret.header.clone(),
+                    prefix,
+                    basic_user,
+                }],
+                upstream: rule.upstream.clone(),
+                reason: format!("allow {host} with credential injection"),
+                label: None,
+            };
         }
+        if mismatch.is_none() {
+            mismatch = Some(secret_id.clone());
+        }
+    }
+    if rule.credential_optional && !any_credential_header {
+        return Decision::Allow {
+            mitm: true,
+            injections: Vec::new(),
+            upstream: rule.upstream.clone(),
+            reason: format!("allow {host} without a credential"),
+            label: None,
+        };
     }
     let ids = rule.secrets.join("' or '");
     match mismatch {
@@ -439,6 +518,7 @@ pub fn decide_command(policy: &Policy, req: &CommandRequest<'_>) -> Decision {
                 reason: format!("policy asks before {}", rule.label),
                 mitm: false,
                 upstream: None,
+                injections: Vec::new(),
             },
         },
     }
@@ -458,6 +538,7 @@ fn fallback_decision(policy: &Policy, host: &str) -> Decision {
             reason: format!("default ask for {host}"),
             mitm: false,
             upstream: None,
+            injections: Vec::new(),
         },
         Action::Deny => Decision::Deny {
             reason: format!("{host} is not on the allow list"),
@@ -530,17 +611,20 @@ fn placeholder_misuse(
         if placeholder.is_empty() {
             continue;
         }
-        let expected = expected_presented(&secret.prefix, placeholder);
+        let forms = presented_forms(secret, placeholder);
         let bound = bound_secrets.iter().any(|id| id == &secret.id)
             && secret
                 .hosts
                 .iter()
                 .any(|pattern| host_matches(pattern, host));
         for (name, value) in headers {
-            if !value_carries_placeholder(value, placeholder, &expected) {
+            if !value_carries_placeholder(value, placeholder, &forms) {
                 continue;
             }
-            if bound && name.eq_ignore_ascii_case(&secret.header) && value == &expected {
+            if bound
+                && name.eq_ignore_ascii_case(&secret.header)
+                && forms.iter().any(|(form, _, _)| form == value)
+            {
                 continue;
             }
             return Some(format!(
@@ -552,8 +636,21 @@ fn placeholder_misuse(
     None
 }
 
-fn value_carries_placeholder(value: &str, placeholder: &str, expected: &str) -> bool {
-    value == expected || value == placeholder || value.contains(placeholder)
+fn value_carries_placeholder(
+    value: &str,
+    placeholder: &str,
+    forms: &[(String, String, String)],
+) -> bool {
+    if forms.iter().any(|(form, _, _)| form == value) || value.contains(placeholder) {
+        return true;
+    }
+    // A placeholder hidden in Basic auth is still a placeholder.
+    let trimmed = value.trim();
+    trimmed.len() > 6
+        && trimmed[..6].eq_ignore_ascii_case("basic ")
+        && crate::b64::decode(trimmed[6..].trim())
+            .map(|raw| String::from_utf8_lossy(&raw).contains(placeholder))
+            .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -1088,6 +1185,7 @@ hosts:
             secret_id: "demo".into(),
             header: "authorization".into(),
             prefix: "Bearer ".into(),
+            basic_user: String::new(),
         }];
         let lookup = |id: &str| (id == "demo").then(|| "demo-real-key".to_string());
         let out = rewrite_headers(&headers, &plan, &lookup).unwrap();

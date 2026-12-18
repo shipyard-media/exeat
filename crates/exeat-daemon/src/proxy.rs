@@ -233,7 +233,17 @@ fn handle_connect<S: ProxyConn>(
             reason,
             mitm,
             upstream,
-        } => match wait_approval(ctx, label, reason, &host, "", "CONNECT", &[]) {
+            ..
+        } => match wait_approval(
+            ctx,
+            label,
+            reason,
+            &host,
+            "",
+            "CONNECT",
+            &[],
+            &crate::github_gate::Gate::default(),
+        ) {
             Ok(id) => Some((id, *mitm, upstream.clone())),
             Err(response) => {
                 write_response(&mut stream, &response)?;
@@ -407,6 +417,7 @@ fn finish(
     headers: Vec<(String, String)>,
     body: &[u8],
 ) -> Reply {
+    let (decision, gate) = crate::github_gate::apply(ctx, host, method, path, body, decision);
     match decision {
         Decision::Deny { reason } => {
             record(ctx, "deny", host, path, method, &reason, None, None, None);
@@ -416,9 +427,40 @@ fn finish(
             label,
             reason,
             upstream,
+            injections,
             ..
         } => {
-            if ctx.allows_host(host) {
+            // A credential host's ask carries the injection to make once
+            // the human says yes, such as the GitHub token on a push.
+            let injected = injections.first().map(|plan| plan.secret_id.clone());
+            let headers = if injections.is_empty() {
+                headers
+            } else {
+                let lookup = |id: &str| ctx.secrets.get(id);
+                match rewrite_headers(&headers, &injections, &lookup) {
+                    Ok(headers) => headers,
+                    Err(err) => {
+                        record(
+                            ctx,
+                            "deny",
+                            host,
+                            path,
+                            method,
+                            &err.to_string(),
+                            None,
+                            None,
+                            Some(label.clone()),
+                        );
+                        return response_bytes(&text_response(
+                            502,
+                            "Bad Gateway",
+                            "credential injection failed",
+                        ))
+                        .into();
+                    }
+                }
+            };
+            if ctx.allows_host(host) && !gate.always_ask {
                 return forward_and_audit(
                     ctx,
                     host,
@@ -430,12 +472,12 @@ fn finish(
                     headers,
                     body,
                     upstream,
-                    None,
+                    injected,
                     None,
                     Some(label),
                 );
             }
-            match wait_approval(ctx, &label, &reason, host, path, method, body) {
+            match wait_approval(ctx, &label, &reason, host, path, method, body, &gate) {
                 Ok(id) => forward_and_audit(
                     ctx,
                     host,
@@ -447,7 +489,7 @@ fn finish(
                     headers,
                     body,
                     upstream,
-                    None,
+                    injected,
                     id,
                     Some(label),
                 ),
@@ -580,6 +622,7 @@ fn wait_approval(
     path: &str,
     method: &str,
     body: &[u8],
+    gate: &crate::github_gate::Gate,
 ) -> std::result::Result<Option<String>, crate::httpx::HttpResponse> {
     let id = rid("ap");
     let push = if path.ends_with("/git-receive-pack") {
@@ -587,6 +630,22 @@ fn wait_approval(
     } else {
         None
     };
+    if gate.refuse_rewrites {
+        if let Some(reason) = push.as_ref().and_then(crate::github_gate::rewrite_reason) {
+            record(
+                ctx,
+                "deny",
+                host,
+                path,
+                method,
+                reason,
+                None,
+                None,
+                Some(label.to_string()),
+            );
+            return Err(rejection(path, body, reason));
+        }
+    }
     let approval = Approval {
         id: id.clone(),
         session_id: ctx.session.id.clone(),
@@ -598,6 +657,7 @@ fn wait_approval(
         host: Some(host.to_string()),
         expires: Some((chrono::Utc::now() + ctx.approval_timeout).to_rfc3339()),
         push,
+        pull_request: gate.pull_request.clone(),
     };
     ctx.broker.submit(approval.clone());
     record(

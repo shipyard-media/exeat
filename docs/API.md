@@ -440,6 +440,21 @@ A `git push` through the proxy also carries `push`, read from the project folder
 
 The project's `.git` is writable by the agent, so the daemon never runs git inside it. Git runs against a scratch bare repository in the state directory with the project's object directory as an alternate, `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ALLOW_PROTOCOL=none`, and a 4 second limit per call. The project's config, hooks, and attributes are not loaded; the remote name comes from reading the config text.
 
+A request to open a pull request on GitHub (REST `POST /repos/{owner}/{repo}/pulls`, or the `createPullRequest` mutation that `gh pr create` sends) carries `pull_request`, read from the request body. `body` is cut at 2000 characters.
+
+```json
+"pull_request": {
+  "repo": "me/app",
+  "title": "Add retry to the upload client",
+  "body": "Retries a failed upload three times…",
+  "head": "agent/upload-retry",
+  "base": "main",
+  "draft": false
+}
+```
+
+A GitHub push, pull request or comment always shows a card, even after `"always": true` for the host.
+
 ## `POST /v1/approvals/{id}/approve`
 
 ## `POST /v1/approvals/{id}/deny`
@@ -466,6 +481,41 @@ Body is optional. `{}` or an empty body records the decision. `"always": true` o
 A second decision for the same id is `409`.
 
 `session_id` is the daemon's `ses_…` id and does not change. `sandbox` is the `sbx_…` the ask came from. It is present on `GET /v1/approvals`, on the approve and deny responses, and on the SSE `approval` event, and it is omitted when the caller cannot be tied to one sandbox. The proxy and the sandbox control port use the source address, and only when that address was recorded for exactly one running sandbox. The daemon does not fill it from "whichever sandbox started last".
+
+## GitHub connection (`/v1/connections`)
+
+Host surfaces only. The connection is a GitHub App user token kept on this Mac in `~/.exeat/connections/github.json` (mode 0600, folder 0700). It is never in `secrets.env` and never in a sandbox.
+
+- `GET /v1/connections`: `{"connections": [<status>]}`. `GET /v1/connections/github` returns the one status.
+- `POST /v1/connections/github/sign-in`: asks GitHub for a device code. The status then has `"state": "signing_in"` and `sign_in: {code, url, expires}`. Show the code and open the URL; the daemon waits for GitHub in the background. `409` while the app is not set up.
+- `DELETE /v1/connections/github/sign-in`: stop waiting.
+- `DELETE /v1/connections/github`: forget the sign-in on this Mac. The app stays installed on GitHub.
+- `POST /v1/connections/github/repos/refresh`: re-read the repositories the app is installed on for this person.
+- `GET /v1/connections/github/pulls/{owner}/{repo}/{number}`: `title`, `state`, `merged`, `draft`, `mergeable`, `mergeable_state`, `url`, `head`, `base`, and `checks: {total, passed, failed, running}`.
+- `POST /v1/connections/github/pulls/{owner}/{repo}/{number}/merge`: `{"method": "merge" | "squash" | "rebase"}`. The app calls this only when the person taps Merge. A sandbox cannot merge: the proxy refuses the merge route.
+- `POST /v1/connections/github/clone`: `{"repo": "me/app", "path": "/Users/me/Code/app"}` clones into a new folder on the host. The token goes to git through its environment, never its config.
+
+Status:
+
+```json
+{
+  "provider": "github",
+  "name": "GitHub",
+  "configured": true,
+  "state": "connected",
+  "account": "octocat",
+  "account_name": "The Octocat",
+  "repositories": ["octocat/hello-world"],
+  "repositories_checked": "2026-12-18T04:10:00Z",
+  "install_url": "https://github.com/apps/<slug>/installations/new"
+}
+```
+
+`state` is `not_set_up` (this build has no GitHub App yet), `not_connected`, `signing_in`, `connected`, or `needs_sign_in` (GitHub refused the refresh token). `error` says why the last sign-in ended without a token.
+
+Which app: `EXEAT_GITHUB_CLIENT_ID` and `EXEAT_GITHUB_APP_SLUG`, else `~/.exeat/github-app.json` (`{"client_id": "Iv23…", "slug": "…"}`), else placeholders. The device flow and the refresh need no client secret, so none ships.
+
+What a sandbox may do once connected: fetch and read; push (asks, with the push card; a force push or a branch deletion is refused); open a pull request or comment (asks, with the pull request on the card); nothing else that changes GitHub. A repository not in `repositories` is refused when the token would be sent.
 
 ## `GET /v1/decisions?limit=50`
 
@@ -534,8 +584,12 @@ The sandbox control port accepts `POST /v1/sandbox/approvals` and `GET /v1/sandb
 
 A secret in the policy is `id`, `env` (the host variable with the real value, also the sandbox variable that gets the placeholder), `header`, optional `prefix` (`"Bearer "` for a bearer token), `hosts`, and:
 
-- `kind`: `api-key` (the default) or `claude-subscription`, for the audit log and the setup check.
+- `kind`: `api-key` (the default), `claude-subscription`, or `github-app` (the GitHub connection's token, never read from `secrets.env`).
+- `also_prefixes`: other prefixes the sandbox may send the placeholder with (`gh` sends `token `, others `Bearer `).
+- `basic_user`: also accept `Authorization: Basic base64(<user>:<placeholder>)`, as git sends; the real value goes out the same way.
 - `optional: true`: the daemon starts without it; a missing optional secret gets no placeholder and is never injected.
 - `also_env`: more sandbox variable names for the same placeholder.
 
 A host rule names its credential with `secret: <id>`, or several with `secrets: [<id>, …]`; the proxy injects the one whose exact placeholder the request presents in that secret's header (`Authorization: Bearer <placeholder>` for the Claude sign-in, `x-api-key: <placeholder>` for the key) and refuses a request that presents none. Other headers, such as `anthropic-beta`, pass through unchanged.
+
+`credential_optional: true` on a host rule lets a request with no credential header through without one (public reads from GitHub before a connection exists). Any other credential is still refused. `inspect: github-git` or `inspect: github-api` runs the GitHub rules above on each decrypted request; an inspector only ever makes a decision stricter.

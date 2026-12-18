@@ -368,6 +368,7 @@ fn injected_headers(
         secret_id: secret.id.clone(),
         header: secret.header.clone(),
         prefix: secret.prefix.clone(),
+        basic_user: String::new(),
     };
     let lookup = |id: &str| ctx.secrets.get(id);
     rewrite_headers(&headers, &[plan], &lookup).map_err(|_| ())

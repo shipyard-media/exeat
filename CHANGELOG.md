@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### GitHub connection
+
+- Connect GitHub with a code from a GitHub App (`/v1/connections`). The token stays on the host and is refreshed there; a sandbox gets a placeholder in `GH_TOKEN`, and git uses it through a credential helper. Commits are made as the person's GitHub noreply address.
+- The proxy reads each GitHub request: reads pass, a push asks, a new pull request or a comment asks with its details on the card. Merge, force push, deletes, review approvals and settings are refused. Merge is a host action (`POST /v1/connections/github/pulls/…/merge`).
+- Secrets can accept git's Basic auth (`basic_user`) and more than one prefix (`also_prefixes`). Host rules gain `credential_optional` and `inspect`. An ask on a credential host now carries its injection, so an approved push is sent with the token.
+- Until the GitHub App is registered, the connection reports `not_set_up` and sends nothing to GitHub.
+
 ### Tools for another agent loop
 
 - `exeat mcp [--project DIR] [--profile tools]` is an MCP server on stdio with `read`, `write`, `edit`, `glob`, `grep`, `exec` and `web_fetch`. Every call is one command in one sandbox of the `tools` profile, started on the first call and stopped when the client disconnects, so the policy, proxy, approvals and audit log apply. Paths stay inside `/work`. The read tools declare `readOnlyHint: true`, `write` and `edit` declare `false`, and `exec` declares neither.

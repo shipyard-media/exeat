@@ -159,6 +159,8 @@ pub struct Shared {
     pub policy: Policy,
     pub session: Session,
     pub secrets: SecretStore,
+    /// The GitHub connection on this Mac, signed in or not.
+    pub github: Arc<crate::github::GithubConnection>,
     pub broker: Broker,
     pub audit: Arc<AuditLog>,
     pub ca: CertificateAuthority,

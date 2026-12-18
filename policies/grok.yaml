@@ -38,6 +38,21 @@ secrets:
     # A local model needs no key, so the daemon starts without this.
     # A hosted Grok run without it is refused.
     optional: true
+  # The GitHub connection's user token. It comes from the sign-in kept on
+  # this Mac (Kip's Settings, or POST /v1/connections/github/sign-in), never
+  # from secrets.env. A sandbox gets GH_TOKEN only once GitHub is connected,
+  # and only a placeholder: git (through a credential helper) and gh send
+  # it, and the proxy swaps in the real token on GitHub's hosts.
+  - id: github
+    kind: github-app
+    env: GH_TOKEN
+    also_env: ["GITHUB_TOKEN"]
+    header: authorization
+    prefix: "token "
+    also_prefixes: ["Bearer "]
+    basic_user: x-access-token
+    hosts: ["github.com", "api.github.com"]
+    optional: true
 hosts:
   # Ollama on this Mac, for runs with a local model (`exeat run --ollama
   # <tag> grok`). The proxy dials only 127.0.0.1:11434.
@@ -58,13 +73,25 @@ hosts:
   - host: files.pythonhosted.org
     action: allow
     methods: ["GET", "HEAD"]
+  # Fetching and reading pass; with GitHub connected they carry the token.
+  # A push asks. Opening a pull request or commenting asks with its own
+  # card. Merging, deleting, force pushing and settings are refused: the
+  # inspectors look at each decrypted request and only ever tighten this.
   - host: github.com
     action: allow
     mitm: true
+    secret: github
+    credential_optional: true
+    inspect: github-git
     routes:
       - suffix: /git-receive-pack
         action: ask
         label: git push
+  - host: api.github.com
+    action: allow
+    secret: github
+    credential_optional: true
+    inspect: github-api
   - host: "*.githubusercontent.com"
     action: allow
     methods: ["GET", "HEAD"]

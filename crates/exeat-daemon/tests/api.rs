@@ -1750,3 +1750,31 @@ fn the_tools_profile_is_not_offered_as_an_agent() {
     assert!(names.contains(&"claude"));
     assert!(!names.contains(&"tools"), "{names:?}");
 }
+
+#[test]
+fn the_github_connection_is_host_only_and_waits_for_the_app() {
+    let policy = include_str!("../../../policies/grok.yaml");
+    let harness =
+        exeat_daemon::harness::start_with_backend(policy, "", FakeBackend::new()).expect("harness");
+    let response = get(harness.api, "/v1/connections");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let status = json_body(&response);
+    assert_eq!(status["connections"][0]["provider"], "github");
+    // Until Shipyard's GitHub App is registered, the build has placeholders.
+    assert_eq!(status["connections"][0]["state"], "not_set_up");
+    let sign_in = post(harness.api, "/v1/connections/github/sign-in", "");
+    assert!(sign_in.starts_with("HTTP/1.1 409"), "{sign_in}");
+    // A sandbox can't see or change the connection.
+    let from_sandbox = get(harness.sandbox, "/v1/connections");
+    assert!(from_sandbox.starts_with("HTTP/1.1 404"), "{from_sandbox}");
+    let merge = post(
+        harness.sandbox,
+        "/v1/connections/github/pulls/o/r/1/merge",
+        "{}",
+    );
+    assert!(merge.starts_with("HTTP/1.1 404"), "{merge}");
+    // Not connected: setup lists no GitHub key to paste.
+    let setup = json_body(&get(harness.api, "/v1/setup"));
+    let keys = setup["keys"].as_array().unwrap();
+    assert!(keys.iter().all(|k| k["env"] != "GH_TOKEN"), "{setup}");
+}

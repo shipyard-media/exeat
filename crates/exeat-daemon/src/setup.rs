@@ -201,9 +201,18 @@ pub fn key_statuses(
     secrets_file: &str,
     has: &dyn Fn(&str) -> bool,
 ) -> Vec<KeyStatus> {
+    // The GitHub connection is a sign-in, not a key to paste: it shows in
+    // `/v1/connections`, and a GH_TOKEN line in secrets.env is not read.
+    let connection_env: Vec<&String> = policy
+        .secrets
+        .iter()
+        .filter(|secret| secret.kind == "github-app")
+        .flat_map(|secret| std::iter::once(&secret.env).chain(secret.also_env.iter()))
+        .collect();
     let mut keys: Vec<KeyStatus> = policy
         .secrets
         .iter()
+        .filter(|secret| secret.kind != "github-app")
         .map(|secret| KeyStatus {
             provider: provider_name(&secret.env, &secret.id),
             env: secret.env.clone(),
@@ -217,6 +226,9 @@ pub fn key_statuses(
         .collect();
     for name in configured_names(secrets_file) {
         if !name.ends_with("_KEY") && !name.ends_with("_TOKEN") {
+            continue;
+        }
+        if connection_env.contains(&&name) {
             continue;
         }
         if keys

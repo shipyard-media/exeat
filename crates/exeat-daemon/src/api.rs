@@ -220,6 +220,9 @@ fn route(
         ("GET", path, Surface::Host) if path.starts_with("/v1/sessions/") => {
             session_status(ctx, path)
         }
+        (method, path, Surface::Host) if path.starts_with("/v1/connections") => {
+            crate::github::connections_route(ctx, method, path, &request.body)
+        }
         ("POST", "/v1/sandbox/approvals", Surface::Sandbox) => sandbox_submit(ctx, request),
         ("GET", path, Surface::Sandbox)
             if path.starts_with("/v1/sandbox/approvals/") && path.ends_with("/wait") =>
@@ -459,6 +462,7 @@ fn sandbox_submit(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpResp
         host: None,
         expires: Some((chrono::Utc::now() + ctx.approval_timeout).to_rfc3339()),
         push: None,
+        pull_request: None,
     };
     ctx.broker.submit(approval.clone());
     ctx.audit_approval(&approval, "ask", "sandbox asked for approval");
@@ -1559,6 +1563,18 @@ fn launch(
         // The mount keeps the host owner on Docker; git as 65534 would refuse
         // it as dubious ownership. Trust /work only.
         exeat_core::add_git_safe_directory(&mut guest, PROJECT_TARGET);
+    }
+    if guest.contains_key("GH_TOKEN") {
+        // GitHub is connected: git and gh use the placeholder, and the proxy
+        // swaps in the real token on github.com only.
+        exeat_core::add_git_config(
+            &mut guest,
+            "credential.https://github.com.helper",
+            crate::github::GIT_CREDENTIAL_HELPER,
+        );
+        for (key, value) in crate::github::sandbox_git_env(ctx) {
+            guest.entry(key).or_insert(value);
+        }
     }
     let mut env: Vec<(String, String)> = guest.into_iter().collect();
     env.push(("HOME".into(), "/tmp".into()));
