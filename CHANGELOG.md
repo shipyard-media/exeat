@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### A browser the agent can click through
+
+- `exeat mcp` has `browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_select`, `browser_scroll`, `browser_back` and `browser_screenshot`: one headless Chromium that stays open in the tools sandbox between calls, for using a site the way a person does. Answers are the page as text with refs to click and type in.
+- Files a page loads from other sites are left out unless the site is the page's own, always allowed, or named in `also_load`, so they don't each raise a question.
+- The browser never types passwords or card details and won't press buttons that place an order, pay or sign in.
+- `browser_handoff` (not offered to models) gives an agent loop the current page and that site's cookies, to hand a cart to the person.
+
 ### Installing software with the person's OK
 
 - The tools image (`images/Dockerfile.tools`) has Node.js 22 with npm and corepack, Python's venv and pip, and unzip.
