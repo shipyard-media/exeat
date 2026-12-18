@@ -13,7 +13,7 @@ default: deny
 agents:
   # Holds a sandbox open for `exeat mcp`, which runs one command at a time
   # in it for another agent loop (read, write, edit, glob, grep, exec,
-  # web_fetch). It gets no credential. Not an agent to start by hand. Build:
+  # web_fetch, web_screenshot). It gets no credential. Not an agent to start by hand. Build:
   #   docker build -f images/Dockerfile.tools -t exeat-tools:local .
   tools:
     image: exeat-tools:local

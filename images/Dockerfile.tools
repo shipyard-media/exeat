@@ -1,11 +1,14 @@
 # The sandbox behind `exeat mcp`: a shell and the plain tools its read,
-# write, edit, glob, grep, exec and web_fetch calls run. No agent runs here.
+# write, edit, glob, grep, exec, web_fetch and web_screenshot calls run. No
+# agent runs here. Chromium (about 300 MB) takes the screenshots; certutil
+# lets it trust exeat's proxy certificate.
 # Build from the repo root:
 #   docker build -f images/Dockerfile.tools -t exeat-tools:local .
 #   container build -f images/Dockerfile.tools -t exeat-tools:local .   (Apple container)
 FROM debian:bookworm-slim
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates curl git python3 \
+    chromium fonts-liberation fonts-noto-color-emoji libnss3-tools \
   && rm -rf /var/lib/apt/lists/*
 COPY demo/entrypoint.sh /entrypoint.sh
 RUN chmod 755 /entrypoint.sh
