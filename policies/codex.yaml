@@ -53,7 +53,7 @@ secrets:
     # A hosted Codex run without it is refused.
     optional: true
   # The GitHub connection's user token. It comes from the sign-in kept on
-  # this Mac (Kip's Settings, or POST /v1/connections/github/sign-in), never
+  # this Mac (Settings, or POST /v1/connections/github/sign-in), never
   # from secrets.env. A sandbox gets GH_TOKEN only once GitHub is connected,
   # and only a placeholder: git (through a credential helper) and gh send
   # it, and the proxy swaps in the real token on GitHub's hosts.

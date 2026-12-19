@@ -271,17 +271,27 @@ pub fn effective_policy(ctx: &Shared, source: Option<&str>) -> Policy {
     let Some(id) = ctx.sandbox_for_ip(ip) else {
         return deny_all();
     };
-    match ctx.egress_of(&id) {
+    let policy = match ctx.egress_of(&id) {
         Some(crate::state::RunEgress::Local { port }) => local_only_policy(&ctx.policy, port),
         Some(crate::state::RunEgress::Hosted) => with_sites(ctx, hosted_policy(&ctx.policy)),
         Some(crate::state::RunEgress::Inherit) => with_sites(ctx, inherit_policy(ctx)),
-        None => deny_all(),
-    }
+        None => return deny_all(),
+    };
+    with_install_sites(ctx, &id, policy)
 }
 
 /// The person's allowed sites, for a hosted run.
 fn with_sites(ctx: &Shared, mut policy: Policy) -> Policy {
     policy.allowed_sites = ctx.sites.allowed();
+    policy
+}
+
+/// The registry sites an install the person allowed has open for sandbox
+/// `id` right now, added to its allowed sites. They apply under
+/// `unlisted_sites: deny` and in a local run too, since the person said yes
+/// to that install, and only to this sandbox, only until the install ends.
+fn with_install_sites(ctx: &Shared, id: &str, mut policy: Policy) -> Policy {
+    policy.allowed_sites.extend(ctx.sites.install_sites(id));
     policy
 }
 
@@ -1127,6 +1137,77 @@ hosts:
         ctx.reserve_port(17331);
         let own = LocalEndpoint::new(17331, ServerKind::Openai);
         assert!(save(&ctx, &own).unwrap_err().contains("exeat"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_install_grant_opens_its_registry_for_that_sandbox_only_even_under_deny() {
+        let dir = std::env::temp_dir().join(format!(
+            "exeat-install-grant-{}-{}",
+            std::process::id(),
+            exeat_core::policy::random_token(4).unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy = exeat_core::load_policy_str(
+            "version: 1\ndefault: deny\nunlisted_sites: deny\nhosts:\n  - host: 127.0.0.1\n    action: allow\n    upstream: ollama\n  - host: github.com\n    action: allow\n",
+        )
+        .unwrap();
+        assert_eq!(policy.unlisted_sites, exeat_core::Action::Deny);
+        let secrets = crate::secrets::SecretStore::load(&policy, None).unwrap();
+        let ctx = crate::harness::assemble(
+            policy,
+            secrets,
+            dir.clone(),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        ctx.bind_run("sbx_tools", crate::state::RunEgress::Hosted);
+        ctx.bind_run_ip("sbx_tools", "10.0.0.20");
+        ctx.bind_run("sbx_other", crate::state::RunEgress::Hosted);
+        ctx.bind_run_ip("sbx_other", "10.0.0.21");
+        ctx.bind_run("sbx_local", crate::state::RunEgress::Local { port: 8080 });
+        ctx.bind_run_ip("sbx_local", "10.0.0.22");
+        let opens = |ip: &str| {
+            let policy = effective_policy(&ctx, Some(ip));
+            let headers = Vec::new();
+            let decision = exeat_core::decide::decide_network(
+                &policy,
+                &ctx.session,
+                &exeat_core::decide::NetworkRequest {
+                    destination_host: "registry.npmjs.org",
+                    destination_port: 443,
+                    method: "CONNECT",
+                    path: "/",
+                    host_header: None,
+                    headers: &headers,
+                },
+            );
+            matches!(decision, exeat_core::decide::Decision::Allow { .. })
+        };
+        assert!(!opens("10.0.0.20"), "closed before the install");
+        let grant = ctx
+            .sites
+            .open_for_install("sbx_tools", &["npmjs.org", "yarnpkg.com"]);
+        assert!(opens("10.0.0.20"), "open during the install, under deny");
+        assert!(!opens("10.0.0.21"), "not for another sandbox");
+        assert!(!opens("10.0.0.22"), "not for a local run without a grant");
+        assert!(
+            effective_policy(&ctx, Some("10.0.0.99"))
+                .allowed_sites
+                .is_empty(),
+            "an unknown source gets nothing"
+        );
+        let local = ctx.sites.grant("sbx_local", &["npmjs.org"]);
+        assert!(opens("10.0.0.22"), "a local run's own install");
+        assert_eq!(effective_policy(&ctx, Some("10.0.0.22")).hosts.len(), 1);
+        drop(local);
+        drop(grant);
+        assert!(
+            !opens("10.0.0.20"),
+            "closed again when the grant is dropped"
+        );
+        assert!(!opens("10.0.0.22"));
+        assert_eq!(ctx.sites.answer("sbx_tools", "npmjs.org"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

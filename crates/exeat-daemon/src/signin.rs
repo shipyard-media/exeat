@@ -136,24 +136,77 @@ pub fn write_private(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Set `key` in the secrets file, keeping everything else.
-pub fn save_secret(secrets: &Path, key: &str, value: &str) -> Result<()> {
-    let text = Zeroizing::new(fs::read_to_string(secrets).unwrap_or_default());
+/// An exclusive advisory lock (`flock`) on the directory that holds a
+/// secrets file. Every read-modify-write of the file, by the daemon or by
+/// an `exeat login`/`logout` command, takes it, so one cannot clobber what
+/// another just saved. Locking the directory, rather than a lock file
+/// beside the secrets, leaves nothing behind in the state directory. The
+/// lock is released when this is dropped.
+pub struct SecretsLock {
+    _dir: fs::File,
+}
+
+/// Wait for the lock on the directory holding `secrets`, creating the
+/// directory (mode 0700) when it doesn't exist yet.
+pub fn lock_secrets(secrets: &Path) -> Result<SecretsLock> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = secrets
+        .parent()
+        .ok_or_else(|| anyhow!("{} has no parent directory", secrets.display()))?;
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    let handle = fs::File::open(dir).with_context(|| format!("open {}", dir.display()))?;
+    handle
+        .lock()
+        .with_context(|| format!("lock {}", dir.display()))?;
+    Ok(SecretsLock { _dir: handle })
+}
+
+/// The secrets file's text; None when there is no file. Any other read
+/// error is returned rather than taken for an empty file.
+fn read_secrets(secrets: &Path) -> Result<Option<Zeroizing<String>>> {
+    match fs::read_to_string(secrets) {
+        Ok(text) => Ok(Some(Zeroizing::new(text))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("read {}", secrets.display())),
+    }
+}
+
+/// [`save_secret`] for a caller that already holds the lock.
+fn save_secret_locked(_lock: &SecretsLock, secrets: &Path, key: &str, value: &str) -> Result<()> {
+    let text = read_secrets(secrets)?.unwrap_or_default();
     write_private(secrets, &Zeroizing::new(upsert(&text, key, value)))
 }
 
-/// Remove `key` from the secrets file. True when there was one.
-pub fn remove_secret(secrets: &Path, key: &str) -> Result<bool> {
-    let Ok(text) = fs::read_to_string(secrets) else {
+/// [`remove_secret`] for a caller that already holds the lock.
+fn remove_secret_locked(_lock: &SecretsLock, secrets: &Path, key: &str) -> Result<bool> {
+    let Some(text) = read_secrets(secrets)? else {
         return Ok(false);
     };
-    let text = Zeroizing::new(text);
     let (kept, found) = remove(&text, key);
     let kept = Zeroizing::new(kept);
     if found {
         write_private(secrets, &kept)?;
     }
     Ok(found)
+}
+
+/// Set `key` in the secrets file, keeping everything else.
+pub fn save_secret(secrets: &Path, key: &str, value: &str) -> Result<()> {
+    let lock = lock_secrets(secrets)?;
+    save_secret_locked(&lock, secrets, key, value)
+}
+
+/// Remove `key` from the secrets file. True when there was one; false when
+/// there was no such line or no file. Other read errors are returned.
+pub fn remove_secret(secrets: &Path, key: &str) -> Result<bool> {
+    let lock = lock_secrets(secrets)?;
+    remove_secret_locked(&lock, secrets, key)
 }
 
 /// Variables that would point `grok login` at something other than an
@@ -459,18 +512,52 @@ pub fn sign_in_url(line: &str) -> Option<String> {
         .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '<' | '>' | ')' | ']'))
         .collect();
     let url = url.trim_end_matches(['.', ',', ';']).to_string();
-    let host = url["https://".len()..]
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if host.contains('@') || host.contains(':') || url.len() > 512 {
+    if url.len() > 512 || url.contains('\\') {
+        return None;
+    }
+    let after_scheme = &url["https://".len()..];
+    let boundary = after_scheme
+        .find(['/', '\\', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..boundary];
+    let rest = &after_scheme[boundary..];
+    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+        return None;
+    }
+    // What follows the host is passed on as it is, so it must already be
+    // plain printable ASCII: nothing a browser would rewrite.
+    if !rest.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    let host = authority.to_ascii_lowercase();
+    let valid_host = !host.starts_with('.')
+        && !host.ends_with('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+    if !valid_host {
         return None;
     }
     let allowed = ["x.ai", "grok.com", "x.com"]
         .iter()
         .any(|site| host == *site || host.ends_with(&format!(".{site}")));
-    allowed.then_some(url)
+    if !allowed {
+        return None;
+    }
+    let canonical = if rest.is_empty() {
+        format!("https://{host}/")
+    } else if rest.starts_with('/') {
+        format!("https://{host}{rest}")
+    } else {
+        format!("https://{host}/{rest}")
+    };
+    Some(canonical)
 }
 
 /// A device code in `line`: capitals and digits, with a hyphen or on a
@@ -800,17 +887,28 @@ fn sign_in_with(
         return error(500, "this daemon has no secrets file to save to");
     };
     let _guard = file_lock().lock().expect("secrets file");
-    let before = fs::read_to_string(&file).ok().map(Zeroizing::new);
-    if save_secret(&file, method.env, &value).is_err() {
+    // Held across save, reload and any restore, so an `exeat login` or
+    // `logout` running meanwhile can't slip a change in between.
+    let Ok(lock) = lock_secrets(&file) else {
+        return error(500, "the key couldn't be saved on this Mac");
+    };
+    let Ok(before) = read_secrets(&file) else {
+        return error(500, "the secrets file on this Mac couldn't be read");
+    };
+    if save_secret_locked(&lock, &file, method.env, &value).is_err() {
         return error(500, "the key couldn't be saved on this Mac");
     }
     if reload(ctx).is_err() {
-        let restored = match &before {
+        let restored: Result<()> = match &before {
             Some(text) => write_private(&file, text),
             None => fs::remove_file(&file).map_err(Into::into),
         };
-        let _ = restored;
-        let _ = reload(ctx);
+        if restored.is_err() || reload(ctx).is_err() {
+            return error(
+                500,
+                "the key was refused, and the secrets file couldn't be put back; check it and restart the daemon",
+            );
+        }
         return error(
             400,
             "That doesn't look like a real key, so it wasn't saved.",
@@ -850,14 +948,21 @@ pub fn sign_out_response(ctx: &Arc<Shared>, agent: &str, method_id: &str) -> Htt
         let Some(file) = ctx.secrets.file_for_saving() else {
             return error(500, "this daemon has no secrets file");
         };
-        match remove_secret(&file, method.env) {
+        let removed =
+            lock_secrets(&file).and_then(|lock| remove_secret_locked(&lock, &file, method.env));
+        match removed {
             Ok(found) => found,
             Err(_) => return error(500, "the key couldn't be removed"),
         }
     };
-    let _ = reload(ctx);
+    if reload(ctx).is_err() {
+        return error(
+            500,
+            "the sign-in was removed from disk, but the daemon could not reload its secrets; restart the daemon",
+        );
+    }
     let note = match method.kind {
-        "account" => "Signed out. Grok on this Mac outside Kip keeps its own sign-in.",
+        "account" => "Signed out. Grok on this Mac outside exeat keeps its own sign-in.",
         "token" => {
             "Removed. The token keeps working until it expires or you revoke it where you made it."
         }
@@ -1021,6 +1126,151 @@ mod tests {
         assert_eq!(sign_in_url("visit https://evil.example/x.ai"), None);
         assert_eq!(sign_in_url("visit https://x.ai.evil.example/"), None);
         assert_eq!(sign_in_url("visit https://user@accounts.x.ai/"), None);
+        assert_eq!(
+            sign_in_url("Open https://ACCOUNTS.X.AI to continue").as_deref(),
+            Some("https://accounts.x.ai/"),
+            "the host is lowercased and the path made explicit"
+        );
+        assert_eq!(
+            sign_in_url("https://x.ai?code=1").as_deref(),
+            Some("https://x.ai/?code=1")
+        );
+    }
+
+    #[test]
+    fn sign_in_addresses_that_a_browser_reads_differently_are_refused() {
+        for line in [
+            // A browser takes `\` for `/`: the host would be evil.com.
+            "https://evil.com\\.x.ai",
+            "https://evil.com\\.x.ai/device",
+            "https://accounts.x.ai\\@evil.com/",
+            "https://accounts.x.ai/\\evil.com",
+            // User info, in every spelling.
+            "https://accounts.x.ai@evil.com/",
+            "https://evil.com@accounts.x.ai/",
+            "https://:pw@accounts.x.ai/",
+            "https://evil.com%40accounts.x.ai/",
+            // Ports.
+            "https://accounts.x.ai:443/",
+            "https://accounts.x.ai:8443/device",
+            "https://accounts.x.ai:/",
+            // Hosts that aren't plain DNS names.
+            "https://evil.com%2F.x.ai/",
+            "https://evil.com%2e.x.ai/",
+            "https://.x.ai/",
+            "https://x.ai./",
+            "https://accounts..x.ai/",
+            "https://-a.x.ai/",
+            "https://xn--x-.x.ai/",
+            "https://[::1].x.ai/",
+            "https://ac\u{0441}ounts.x.ai/",
+            "https://evilx.ai/",
+            "https://x.ai.evil.com/",
+            "https:///x.ai/",
+            "https://",
+            // Nothing past the host that a browser would rewrite.
+            "https://accounts.x.ai/\u{00e9}",
+        ] {
+            assert_eq!(sign_in_url(line), None, "{line}");
+        }
+        let long = format!("https://accounts.x.ai/{}", "a".repeat(600));
+        assert_eq!(sign_in_url(&long), None, "too long");
+        for (line, want) in [
+            (
+                "https://accounts.x.ai/device",
+                "https://accounts.x.ai/device",
+            ),
+            ("https://grok.com/sign-in#x", "https://grok.com/sign-in#x"),
+            ("(https://x.com/i/flow).", "https://x.com/i/flow"),
+            ("https://auth.x.ai/a?b=c&d=e", "https://auth.x.ai/a?b=c&d=e"),
+        ] {
+            assert_eq!(sign_in_url(line).as_deref(), Some(want), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_sign_out_that_cannot_reload_is_an_error() {
+        let (ctx, dir) = ctx("reload");
+        let key = "xai-test-key-Reload123456";
+        let response = sign_in_with(
+            &ctx,
+            &post(json!({"method": "xai", "value": key})),
+            "grok",
+            || None,
+        );
+        assert_eq!(response.status, 200);
+        assert!(ctx.secrets.has("xai"));
+        // Something else spoils the file: the next reload fails.
+        let file = dir.join("secrets.env");
+        let mut text = fs::read_to_string(&file).unwrap();
+        text.push_str("this line has no equals sign\n");
+        fs::write(&file, text).unwrap();
+        let response = sign_out_response(&ctx, "grok", "xai");
+        let body = String::from_utf8(response.body).unwrap();
+        assert_eq!(response.status, 500, "{body}");
+        assert!(body.contains("restart the daemon"), "{body}");
+        assert!(!body.contains(key), "{body}");
+        assert!(!fs::read_to_string(&file).unwrap().contains(key));
+    }
+
+    #[test]
+    fn the_secrets_lock_leaves_nothing_behind_and_excludes_other_writers() {
+        let dir = temp_dir("lock");
+        let file = dir.join("secrets.env");
+        save_secret(&file, "A", "1").unwrap();
+        save_secret(&file, "B", "2").unwrap();
+        assert!(remove_secret(&file, "A").unwrap());
+        assert!(!remove_secret(&file, "A").unwrap());
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["secrets.env"], "no lock or temp files");
+        // Another process's lock: a second open of the directory, as the
+        // CLI would make, waits until it is let go.
+        let held = lock_secrets(&file).unwrap();
+        let other = fs::File::open(&dir).unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        let writer = {
+            let file = file.clone();
+            std::thread::spawn(move || save_secret(&file, "C", "3"))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!fs::read_to_string(&file).unwrap().contains("C=3"));
+        drop(held);
+        writer.join().unwrap().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "B=2\nC=3\n");
+        // Concurrent writers each keep their own line.
+        let writers: Vec<_> = (0..8)
+            .map(|n| {
+                let file = file.clone();
+                std::thread::spawn(move || save_secret(&file, &format!("K{n}"), "v"))
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap().unwrap();
+        }
+        let text = fs::read_to_string(&file).unwrap();
+        for n in 0..8 {
+            assert!(text.contains(&format!("K{n}=v\n")), "{text}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_secrets_file_is_an_error_not_an_empty_one() {
+        let dir = temp_dir("unreadable");
+        // A directory where the file should be: reading it fails, but not
+        // with NotFound.
+        let file = dir.join("secrets.env");
+        fs::create_dir_all(&file).unwrap();
+        assert!(remove_secret(&file, "A").is_err());
+        assert!(save_secret(&file, "A", "1").is_err());
+        assert!(!remove_secret(&dir.join("missing.env"), "A").unwrap());
+        let _ = fs::remove_dir_all(&dir);
         assert_eq!(
             sign_in_code("Enter the code: WXYZ-5678").as_deref(),
             Some("WXYZ-5678")

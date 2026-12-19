@@ -625,44 +625,17 @@ impl<S: Sandbox> Tools<S> {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return Err(fail("url must start with https:// or http://"));
         }
-        const MARK: &str = "\n__exeat_fetch__ ";
-        let write_out = format!("{MARK}%{{http_code}} %{{content_type}}");
+        let write_out = fetch_write_out();
         // No `--max-time`: the command's own time limit applies, and with
         // it the time a person takes to answer "open this site?" is not
         // counted. A curl limit would cut that question off.
-        let out = self.run(
-            &[
-                "curl",
-                "-sS",
-                "-L",
-                "--max-redirs",
-                "5",
-                "--connect-timeout",
-                "1800",
-                "--max-filesize",
-                "5000000",
-                "-A",
-                "exeat-mcp",
-                // Response headers go to stderr, so a refused site's
-                // `x-site-refusal` reason is seen even on a refused CONNECT.
-                "-D",
-                "/dev/stderr",
-                "-w",
-                &write_out,
-                "--",
-                url,
-            ],
-            "",
-            75,
-        )?;
-        let (body, trailer) = match out.stdout.rsplit_once(MARK) {
-            Some((body, trailer)) => (body, trailer.trim()),
-            None => (out.stdout.as_str(), ""),
-        };
-        let (status, content_type) = trailer.split_once(' ').unwrap_or((trailer, ""));
-        let status: u16 = status.parse().unwrap_or(0);
+        let mut argv = curl_args(&write_out);
+        argv.extend(["--", url]);
+        let out = self.run(&argv, "", 75)?;
+        let fetched = Fetched::parse(&out.stdout);
+        let (body, status, content_type) = (fetched.body, fetched.status, fetched.content_type);
         if out.code != Some(0) || status == 0 {
-            let refusal = refusal_of(&out.stderr);
+            let refusal = refusal_of(&out.stderr, &fetched);
             // Only curl's own error lines, not the headers it dumped.
             let why = out
                 .stderr
@@ -670,7 +643,11 @@ impl<S: Sandbox> Tools<S> {
                 .filter(|line| line.starts_with("curl:"))
                 .collect::<Vec<_>>()
                 .join(" ");
-            if refusal.is_some() || why.contains("403") || why.contains("CONNECT") {
+            if refusal.is_some()
+                || fetched.connect_refused()
+                || why.contains("403")
+                || why.contains("CONNECT")
+            {
                 return Err(fail(not_opened(url, refusal.as_deref())));
             }
             return Err(fail(format!("could not fetch {url}: {}", why.trim())));
@@ -681,7 +658,7 @@ impl<S: Sandbox> Tools<S> {
             body.to_string()
         };
         if status == 403 {
-            if let Some(refusal) = refusal_of(&out.stderr) {
+            if let Some(refusal) = refusal_of(&out.stderr, &fetched) {
                 return Err(fail(not_opened(url, Some(&refusal))));
             }
         }
@@ -694,14 +671,151 @@ impl<S: Sandbox> Tools<S> {
     }
 }
 
-/// The `x-site-refusal` reason in dumped response headers, if any.
-fn refusal_of(headers: &str) -> Option<String> {
-    headers.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim()
-            .eq_ignore_ascii_case("x-site-refusal")
-            .then(|| value.trim().to_ascii_lowercase())
-    })
+/// Marks the end of a fetched body and the start of curl's `-w` report.
+const FETCH_MARK: &str = "\n__exeat_fetch__ ";
+
+/// curl's `-w` report after the body: the final status, the last proxy
+/// `CONNECT` status, the final URL's scheme and the content type (last,
+/// since it may hold spaces).
+fn fetch_write_out() -> String {
+    format!("{FETCH_MARK}%{{http_code}} %{{http_connect}} %{{scheme}} %{{content_type}}")
+}
+
+/// The curl options `web_fetch` and the screenshot's check share. Response
+/// headers go to stderr, so a refused site's `x-site-refusal` reason is
+/// seen even on a refused CONNECT. The URL goes after them, behind `--`.
+fn curl_args(write_out: &str) -> Vec<&str> {
+    vec![
+        "curl",
+        "-sS",
+        "-L",
+        "--max-redirs",
+        "5",
+        "--connect-timeout",
+        "1800",
+        "--max-filesize",
+        "5000000",
+        "-A",
+        "exeat-mcp",
+        "-D",
+        "/dev/stderr",
+        "-w",
+        write_out,
+    ]
+}
+
+/// A curl run's body and `-w` report (see [`fetch_write_out`]).
+#[derive(Debug, Default, PartialEq)]
+struct Fetched<'a> {
+    body: &'a str,
+    /// The final response's status; 0 when there was none.
+    status: u16,
+    /// The last proxy `CONNECT` reply's status; 0 when there was none.
+    connect: u16,
+    /// The final URL's scheme, lowercased: `http` or `https`.
+    scheme: String,
+    content_type: &'a str,
+}
+
+impl<'a> Fetched<'a> {
+    fn parse(stdout: &'a str) -> Self {
+        let (body, trailer) = match stdout.rsplit_once(FETCH_MARK) {
+            Some((body, trailer)) => (body, trailer.trim()),
+            None => (stdout, ""),
+        };
+        let mut fields = trailer.splitn(4, ' ');
+        let mut number = || fields.next().and_then(|f| f.parse().ok()).unwrap_or(0);
+        let status = number();
+        let connect = number();
+        let scheme = fields.next().unwrap_or("").to_ascii_lowercase();
+        let content_type = fields.next().unwrap_or("").trim();
+        Fetched {
+            body,
+            status,
+            connect,
+            scheme,
+            content_type,
+        }
+    }
+
+    /// The proxy refused to open a tunnel to the site.
+    fn connect_refused(&self) -> bool {
+        self.connect >= 400
+    }
+}
+
+/// One response's status line and headers in curl's `-D` dump.
+#[derive(Debug, PartialEq)]
+struct HeaderBlock {
+    status: u16,
+    /// Names lowercased, values trimmed.
+    headers: Vec<(String, String)>,
+}
+
+/// curl's `-D` dump split into one block per response: each starts at an
+/// `HTTP/` status line and ends at a blank line. curl's own error lines,
+/// outside any block, are left out.
+fn header_blocks(dump: &str) -> Vec<HeaderBlock> {
+    let mut blocks = Vec::new();
+    let mut current: Option<HeaderBlock> = None;
+    for line in dump.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with("HTTP/") {
+            blocks.extend(current.take());
+            let status = line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or(0);
+            current = Some(HeaderBlock {
+                status,
+                headers: Vec::new(),
+            });
+        } else if line.trim().is_empty() {
+            blocks.extend(current.take());
+        } else if let Some(block) = current.as_mut() {
+            if let Some((name, value)) = line.split_once(':') {
+                block
+                    .headers
+                    .push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+            }
+        }
+    }
+    blocks.extend(current);
+    blocks
+}
+
+/// The proxy's `x-site-refusal` reason, if the response curl ended on is
+/// the proxy's own refusal of the site. Only the final block counts, and
+/// only when it can have come from the proxy: the reply to a `CONNECT` the
+/// proxy refused, or a plain-HTTP response (the proxy takes the header off
+/// every upstream response). A redirect's headers on the way, or a site's
+/// own 403 through a tunnel (after `200 Connection established`), are
+/// never taken for the person's answer.
+fn refusal_of(dump: &str, fetched: &Fetched) -> Option<String> {
+    let blocks: Vec<HeaderBlock> = header_blocks(dump)
+        .into_iter()
+        .filter(|block| !(100..200).contains(&block.status))
+        .collect();
+    let (last, earlier) = blocks.split_last()?;
+    if last.status != 403 {
+        return None;
+    }
+    // Straight after an established tunnel: the site's answer, not ours.
+    if earlier
+        .last()
+        .is_some_and(|block| (200..300).contains(&block.status))
+    {
+        return None;
+    }
+    let from_proxy = fetched.connect_refused() || fetched.scheme == "http";
+    if !from_proxy {
+        return None;
+    }
+    last.headers
+        .iter()
+        .find(|(name, _)| name == "x-site-refusal")
+        .map(|(_, value)| value.to_ascii_lowercase())
 }
 
 /// What `web_fetch` says when the site was not opened. It gives the model
@@ -734,26 +848,49 @@ fn not_opened(url: &str, refusal: Option<&str>) -> String {
     }
 }
 
+/// Runs before the screenshot: exit 3 when there is no browser, else
+/// fetches the page with curl as `web_fetch` does (headers to stderr, the
+/// `-w` report `$2` to stdout, the body thrown away), so a site the proxy
+/// refused is told apart from a page that loaded. Without curl it says
+/// nothing and the screenshot goes ahead.
+const SCREENSHOT_CHECK_SCRIPT: &str = r#"url=$1 report=$2
+command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1 || command -v google-chrome >/dev/null 2>&1 || exit 3
+command -v curl >/dev/null 2>&1 || exit 0
+exec curl -sS -L --max-redirs 5 --connect-timeout 1800 --max-filesize 5000000 -A exeat-mcp -o /dev/null -D /dev/stderr -w "$report" -- "$url"
+"#;
+
 /// Takes the screenshot inside the sandbox. Arguments come in as `$1`..`$4` so
 /// nothing the model wrote is ever part of the script. Exit 3: no browser.
+/// Exit 4: the folder or file can't be written. Exit 5: no screenshot. The
+/// file at `$out` is replaced only by a capture that worked.
 const SCREENSHOT_SCRIPT: &str = r#"url=$1 out=$2 w=$3 h=$4
 browser=$(command -v chromium || command -v chromium-browser || command -v google-chrome || true)
 [ -n "$browser" ] || exit 3
 dir=$(dirname "$out")
 mkdir -p "$dir" || exit 4
+[ ! -d "$out" ] || exit 4
 case "$dir" in */.screenshots) [ -e "$dir/.gitignore" ] || printf '*\n' > "$dir/.gitignore" ;; esac
 export HOME=/tmp/exeat-browser
 mkdir -p "$HOME" || exit 4
 # Hosts the proxy inspects are signed by exeat's own certificate; Chromium
-# reads trust from its NSS database, not from SSL_CERT_FILE.
-if [ -n "${SSL_CERT_FILE:-}" ] && [ -r "$SSL_CERT_FILE" ] && command -v certutil >/dev/null 2>&1 && [ ! -d "$HOME/.pki/nssdb" ]; then
-  mkdir -p "$HOME/.pki/nssdb" \
-    && certutil -d "sql:$HOME/.pki/nssdb" -N --empty-password >/dev/null 2>&1 \
-    && certutil -d "sql:$HOME/.pki/nssdb" -A -t C,, -n exeat -i "$SSL_CERT_FILE" >/dev/null 2>&1
+# reads trust from its NSS database, not from SSL_CERT_FILE. exeat's own CA
+# file comes first: SSL_CERT_FILE is a bundle, and certutil would take only
+# its first certificate, a system CA.
+ca=/run/exeat/ca.crt
+[ -r "$ca" ] || ca=${SSL_CERT_FILE:-}
+if [ -n "$ca" ] && [ -r "$ca" ] && command -v certutil >/dev/null 2>&1; then
+  nss="sql:$HOME/.pki/nssdb"
+  if [ ! -d "$HOME/.pki/nssdb" ]; then
+    mkdir -p "$HOME/.pki/nssdb" && certutil -d "$nss" -N --empty-password >/dev/null 2>&1
+  fi
+  certutil -d "$nss" -D -n exeat >/dev/null 2>&1
+  certutil -d "$nss" -A -t C,, -n exeat -i "$ca" >/dev/null 2>&1
 fi
 proxy=${HTTPS_PROXY:-${https_proxy:-}}
 # A fresh profile each time, so nothing piles up in the small /tmp.
 rm -rf "$HOME/profile"
+capture="$HOME/capture.png"
+rm -f "$capture"
 # Chromium calls Google in the background (component and model updates, safe
 # browsing lists, field trials, translate, metrics). Each would be a site the
 # person is asked about, so all of it is switched off; only the page is fetched.
@@ -767,13 +904,27 @@ set -- --headless=new --no-sandbox --disable-gpu --hide-scrollbars --no-first-ru
   --password-store=basic --use-mock-keychain --mute-audio \
   --disable-features=OptimizationHints,OptimizationHintsFetching,OptimizationGuideModelDownloading,OptimizationTargetPrediction,OnDeviceModelService,Translate,MediaRouter,DialMediaRouteProvider,CertificateTransparencyComponentUpdater,AutofillServerCommunication,InterestFeedContentSuggestions,LensOverlay,PrivacySandboxSettings4 \
   --renderer-process-limit=1 --user-data-dir="$HOME/profile" --window-size="$w,$h" \
-  --virtual-time-budget=10000 --timeout=45000 --screenshot="$out"
-if [ -n "$proxy" ]; then set -- "$@" --proxy-server="$proxy"; fi
+  --virtual-time-budget=10000 --timeout=45000 --screenshot="$capture"
+# Chromium sends localhost and other loopback addresses around a proxy on
+# its own; `<-loopback>` takes that out, so every request meets the proxy.
+if [ -n "$proxy" ]; then set -- "$@" --proxy-server="$proxy" --proxy-bypass-list='<-loopback>'; fi
 # Shared memory goes to /dev/shm when there is one, else to /tmp.
 [ -w /dev/shm ] || set -- "$@" --disable-dev-shm-usage
-rm -f "$out"
 "$browser" "$@" "$url" >"$HOME/out.log" 2>&1
-if [ ! -s "$out" ]; then tail -n 20 "$HOME/out.log" >&2; exit 5; fi
+status=$?
+# A page the proxy refused still renders, as an error page: the exit
+# status and Chromium's own (not the page's console) errors tell.
+failed=0
+[ "$status" -eq 0 ] || failed=1
+grep -v CONSOLE "$HOME/out.log" | grep -Eq 'ERR_(TUNNEL_CONNECTION_FAILED|PROXY_CONNECTION_FAILED|NO_SUPPORTED_PROXIES|PROXY_AUTH_UNSUPPORTED|HTTP_RESPONSE_CODE_FAILURE)' && failed=1
+[ -s "$capture" ] || failed=1
+[ "$(head -c 8 "$capture" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = 89504e470d0a1a0a ] || failed=1
+if [ "$failed" -ne 0 ]; then tail -n 20 "$HOME/out.log" >&2; rm -f "$capture"; exit 5; fi
+# Into place in one rename, from beside it: an old file at $out stays until
+# the new one is whole.
+staged="$dir/.$(basename "$out").$$.tmp"
+if ! cp "$capture" "$staged" || ! mv -f "$staged" "$out"; then rm -f "$staged" "$capture"; exit 4; fi
+rm -f "$capture"
 wc -c < "$out"
 "#;
 
@@ -794,6 +945,33 @@ impl<S: Sandbox> Tools<S> {
         };
         if !path.to_ascii_lowercase().ends_with(".png") || path == WORK {
             return Err(fail("path must name a file ending in .png"));
+        }
+        // First the page through the proxy as `web_fetch` sees it: a site
+        // that was not opened would still render, as the proxy's refusal
+        // page, and be saved over `path` as if it were the site.
+        let report = fetch_write_out();
+        let check = self.run(
+            &[
+                "sh",
+                "-c",
+                SCREENSHOT_CHECK_SCRIPT,
+                "exeat-screenshot-check",
+                url,
+                &report,
+            ],
+            "",
+            75,
+        )?;
+        if check.timed_out {
+            return Err(fail(format!("{url} took too long to load")));
+        }
+        if check.code == Some(3) {
+            return Err(fail(NO_BROWSER));
+        }
+        let fetched = Fetched::parse(&check.stdout);
+        let refusal = refusal_of(&check.stderr, &fetched);
+        if refusal.is_some() || fetched.connect_refused() {
+            return Err(fail(not_opened(url, refusal.as_deref())));
         }
         let (w, h) = (width.to_string(), height.to_string());
         let out = self.run(
@@ -822,9 +1000,7 @@ impl<S: Sandbox> Tools<S> {
                     bytes.div_ceil(1024)
                 )))
             }
-            Some(3) => Err(fail(
-                "no web browser is installed in this sandbox, so screenshots can't be taken here",
-            )),
+            Some(3) => Err(fail(NO_BROWSER)),
             Some(4) => Err(fail(format!(
                 "could not make the folder for {}",
                 shown(&path)
@@ -843,6 +1019,9 @@ impl<S: Sandbox> Tools<S> {
         }
     }
 }
+
+const NO_BROWSER: &str =
+    "no web browser is installed in this sandbox, so screenshots can't be taken here";
 
 /// `<host>-<unix seconds>.png`, with only letters, digits, `.` and `-`.
 fn screenshot_name(url: &str) -> String {
@@ -1700,7 +1879,7 @@ mod tests {
     fn web_fetch_passes_on_why_a_site_was_refused() {
         // A refused CONNECT: curl fails, and the dumped headers carry the reason.
         let refused = "HTTP/1.1 403 Forbidden\r\nx-site-refusal: denied\r\n\r\ncurl: (56) CONNECT tunnel failed, response 403\n";
-        let mut sb = canned(56, "", refused);
+        let mut sb = canned(56, "\n__exeat_fetch__ 000 403 https ", refused);
         let r = Tools::new(&mut sb, None).call(
             "web_fetch",
             &json!({"url": "https://www.linkedin.com/feed"}),
@@ -1713,7 +1892,7 @@ mod tests {
         assert!(sb.argv.iter().any(|a| a == "/dev/stderr"), "{:?}", sb.argv);
 
         let late = "HTTP/1.1 403 Forbidden\r\nX-Site-Refusal: unanswered\r\n\r\ncurl: (56) CONNECT tunnel failed, response 403\n";
-        let mut sb = canned(56, "", late);
+        let mut sb = canned(56, "\n__exeat_fetch__ 000 403 https ", late);
         let r =
             Tools::new(&mut sb, None).call("web_fetch", &json!({"url": "https://example.org/"}));
         assert!(
@@ -1725,7 +1904,7 @@ mod tests {
         // Plain http: curl succeeds with the 403 the proxy sent.
         let mut sb = canned(
             0,
-            "example.org was not opened\n__exeat_fetch__ 403 text/plain",
+            "example.org was not opened\n__exeat_fetch__ 403 000 http text/plain",
             "HTTP/1.1 403 Forbidden\nx-site-refusal: denied\n",
         );
         let r = Tools::new(&mut sb, None).call("web_fetch", &json!({"url": "http://example.org/"}));
@@ -1741,6 +1920,457 @@ mod tests {
         assert_eq!(
             r.text,
             "could not fetch https://nope.test/: curl: (6) Could not resolve host: nope.test"
+        );
+    }
+
+    #[test]
+    fn the_fetch_report_is_read_from_the_end_of_the_output() {
+        let f = Fetched::parse("<p>a</p>\n__exeat_fetch__ 200 000 https text/html; charset=utf-8");
+        assert_eq!(f.body, "<p>a</p>");
+        assert_eq!((f.status, f.connect), (200, 0));
+        assert_eq!(f.scheme, "https");
+        assert_eq!(f.content_type, "text/html; charset=utf-8");
+        assert!(!f.connect_refused());
+        // A body that itself holds the mark: the last one counts.
+        let f = Fetched::parse("x\n__exeat_fetch__ 1 2 http a\n__exeat_fetch__ 000 403 HTTPS ");
+        assert_eq!((f.status, f.connect, f.scheme.as_str()), (0, 403, "https"));
+        assert!(f.connect_refused());
+        assert_eq!(Fetched::parse("no report").status, 0);
+        assert!(fetch_write_out().contains("%{http_connect}"));
+        assert!(fetch_write_out().contains("%{scheme}"));
+    }
+
+    #[test]
+    fn header_dumps_split_into_one_block_per_response() {
+        let dump = "HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 301\r\nlocation: https://b.test/\r\nX-Site-Refusal: denied\r\n\r\nHTTP/1.1 403 Forbidden\r\nx-site-refusal: unanswered\r\n\r\ncurl: (56) CONNECT tunnel failed, response 403\n";
+        let blocks = header_blocks(dump);
+        assert_eq!(
+            blocks.iter().map(|b| b.status).collect::<Vec<_>>(),
+            [200, 301, 403]
+        );
+        assert!(blocks[0].headers.is_empty());
+        assert_eq!(
+            blocks[1].headers[1],
+            ("x-site-refusal".into(), "denied".into())
+        );
+        assert_eq!(
+            blocks[2].headers,
+            [("x-site-refusal".into(), "unanswered".into())]
+        );
+        // Back-to-back status lines with no blank line between still split.
+        assert_eq!(
+            header_blocks("HTTP/1.1 100 Continue\nHTTP/1.1 403 X\n").len(),
+            2
+        );
+        assert!(header_blocks("curl: (6) Could not resolve host: x\n").is_empty());
+    }
+
+    fn report(status: u16, connect: u16, scheme: &str) -> String {
+        format!("\n__exeat_fetch__ {status:03} {connect:03} {scheme} text/plain")
+    }
+
+    #[test]
+    fn only_the_proxys_own_final_refusal_counts() {
+        let refused = |dump: &str, status: u16, connect: u16, scheme: &str| {
+            let stdout = report(status, connect, scheme);
+            refusal_of(dump, &Fetched::parse(&stdout))
+        };
+        // The proxy refused the CONNECT.
+        let connect = "HTTP/1.1 403 Forbidden\r\nx-site-refusal: Denied\r\n\r\n";
+        assert_eq!(refused(connect, 0, 403, "https").as_deref(), Some("denied"));
+        // ... after a redirect from another site, whose headers don't count.
+        let redirected = "HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 302\r\nx-site-refusal: denied\r\nlocation: https://b.test/\r\n\r\nHTTP/1.1 403 Forbidden\r\nx-site-refusal: unanswered\r\n\r\n";
+        assert_eq!(
+            refused(redirected, 0, 403, "https").as_deref(),
+            Some("unanswered")
+        );
+        // Plain http: the proxy's 403 is the response itself.
+        let plain = "HTTP/1.1 403 Forbidden\nx-site-refusal: denied\n";
+        assert_eq!(refused(plain, 403, 0, "http").as_deref(), Some("denied"));
+        // A site's own 403 through a tunnel, dressed up as ours.
+        let forged = "HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 403\r\nx-site-refusal: denied\r\n\r\n";
+        assert_eq!(refused(forged, 403, 200, "https"), None);
+        // ... with an early-hints response in between.
+        let hinted = "HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 103\r\nlink: </a.css>\r\n\r\nHTTP/2 403\r\nx-site-refusal: denied\r\n\r\n";
+        assert_eq!(refused(hinted, 403, 200, "https"), None);
+        // ... after a redirect on the same site, which reuses the tunnel.
+        let same_site = "HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 301\r\nlocation: /b\r\n\r\nHTTP/2 403\r\nx-site-refusal: denied\r\n\r\n";
+        assert_eq!(refused(same_site, 403, 200, "https"), None);
+        // An earlier redirect's header, with a final answer that isn't a refusal.
+        let earlier = "HTTP/1.1 301 Moved\r\nx-site-refusal: denied\r\nlocation: http://b.test/\r\n\r\nHTTP/1.1 200 OK\r\n\r\n";
+        assert_eq!(refused(earlier, 200, 0, "http"), None);
+        let earlier_403 = "HTTP/1.1 301 Moved\r\nx-site-refusal: denied\r\nlocation: http://b.test/\r\n\r\nHTTP/1.1 403 Forbidden\r\n\r\n";
+        assert_eq!(refused(earlier_403, 403, 0, "http"), None);
+        // An https page's own 403 with no report of a refused CONNECT.
+        assert_eq!(refused(connect, 403, 200, "https"), None);
+        assert_eq!(refused(connect, 403, 0, ""), None);
+        // Nothing to go on.
+        assert_eq!(refused("", 0, 0, ""), None);
+    }
+
+    #[test]
+    fn web_fetch_does_not_believe_a_sites_own_refusal_header() {
+        let forged = "HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 403\r\nx-site-refusal: denied\r\n\r\n";
+        let mut sb = canned(
+            0,
+            "Access denied by the site\n__exeat_fetch__ 403 200 https text/plain",
+            forged,
+        );
+        let r =
+            Tools::new(&mut sb, None).call("web_fetch", &json!({"url": "https://example.org/"}));
+        assert!(r.is_error);
+        assert!(r.text.starts_with("HTTP 403 text/plain"), "{}", r.text);
+        assert!(r.text.contains("Access denied by the site"), "{}", r.text);
+        assert!(!r.text.contains("chose not to"), "{}", r.text);
+        // A refused CONNECT without the header is still "not opened".
+        let mut sb = canned(
+            56,
+            "\n__exeat_fetch__ 000 403 https ",
+            "HTTP/1.1 403 Forbidden\r\n\r\ncurl: (56) CONNECT tunnel failed, response 403\n",
+        );
+        let r =
+            Tools::new(&mut sb, None).call("web_fetch", &json!({"url": "https://example.org/"}));
+        assert!(
+            r.is_error && r.text.starts_with("example.org could not be opened"),
+            "{}",
+            r.text
+        );
+        assert!(sb.argv.iter().any(|a| a.contains("%{http_connect}")));
+        assert_eq!(sb.argv.last().unwrap(), "https://example.org/");
+        assert_eq!(sb.argv[sb.argv.len() - 2], "--");
+    }
+
+    /// A sandbox that answers each command in turn and records them all.
+    struct Scripted {
+        replies: std::collections::VecDeque<Exec>,
+        calls: Vec<Vec<String>>,
+    }
+
+    impl Scripted {
+        fn new(replies: Vec<(i32, &str, &str)>) -> Self {
+            Scripted {
+                replies: replies
+                    .into_iter()
+                    .map(|(code, stdout, stderr)| Exec {
+                        code: Some(code),
+                        stdout: stdout.into(),
+                        stderr: stderr.into(),
+                        ..Exec::default()
+                    })
+                    .collect(),
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl Sandbox for &mut Scripted {
+        fn exec(&mut self, argv: &[String], _: &str, _: u64) -> Result<Exec> {
+            self.calls.push(argv.to_vec());
+            self.replies
+                .pop_front()
+                .ok_or_else(|| anyhow!("no more replies"))
+        }
+    }
+
+    #[test]
+    fn a_screenshot_of_a_refused_site_is_not_taken() {
+        // The proxy refused the CONNECT: no browser runs, nothing is saved.
+        let connect = "HTTP/1.1 403 Forbidden\r\nx-site-refusal: denied\r\n\r\ncurl: (56) CONNECT tunnel failed, response 403\n";
+        let refused_check = report(0, 403, "https");
+        let mut sb = Scripted::new(vec![(56, &refused_check, connect)]);
+        let r = Tools::new(&mut sb, None).call(
+            "web_screenshot",
+            &json!({"url": "https://www.linkedin.com/feed", "path": "/work/shot.png"}),
+        );
+        assert!(
+            r.is_error && r.text.contains("You chose not to let me open linkedin.com"),
+            "{}",
+            r.text
+        );
+        assert_eq!(sb.calls.len(), 1, "the browser never ran");
+        assert_eq!(sb.calls[0][2], SCREENSHOT_CHECK_SCRIPT);
+        assert_eq!(sb.calls[0][4], "https://www.linkedin.com/feed");
+
+        // Plain http: the proxy's refusal page would render as a PNG.
+        let plain_check = report(403, 0, "http");
+        let mut sb = Scripted::new(vec![(
+            0,
+            &plain_check,
+            "HTTP/1.1 403 Forbidden\r\nx-site-refusal: unanswered\r\n\r\n",
+        )]);
+        let r = Tools::new(&mut sb, None)
+            .call("web_screenshot", &json!({"url": "http://example.org/"}));
+        assert!(
+            r.is_error && r.text.contains("nobody answered"),
+            "{}",
+            r.text
+        );
+        assert_eq!(sb.calls.len(), 1);
+
+        // A refused CONNECT without the header.
+        let mut sb = Scripted::new(vec![(56, &refused_check, "HTTP/1.1 403 Forbidden\r\n\r\n")]);
+        let r = Tools::new(&mut sb, None)
+            .call("web_screenshot", &json!({"url": "https://example.org/"}));
+        assert!(
+            r.is_error && r.text.starts_with("example.org could not be opened"),
+            "{}",
+            r.text
+        );
+        assert_eq!(sb.calls.len(), 1);
+
+        // No browser: said before anything is fetched.
+        let mut sb = Scripted::new(vec![(3, "", "")]);
+        let r = Tools::new(&mut sb, None)
+            .call("web_screenshot", &json!({"url": "https://example.org/"}));
+        assert!(
+            r.is_error && r.text.contains("no web browser"),
+            "{}",
+            r.text
+        );
+        assert_eq!(sb.calls.len(), 1);
+    }
+
+    #[test]
+    fn a_site_s_own_403_or_a_page_that_loaded_is_screenshotted() {
+        let forged = "HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 403\r\nx-site-refusal: denied\r\n\r\n";
+        let own_403 = report(403, 200, "https");
+        let loaded = report(200, 200, "https");
+        for (check, dump) in [(&own_403, forged), (&loaded, "HTTP/2 200\r\n\r\n")] {
+            let mut sb = Scripted::new(vec![(0, check, dump), (0, "2048\n", "")]);
+            let r = Tools::new(&mut sb, None).call(
+                "web_screenshot",
+                &json!({"url": "https://example.org/", "path": "/work/a.png"}),
+            );
+            assert!(!r.is_error, "{}", r.text);
+            assert_eq!(sb.calls.len(), 2);
+            assert_eq!(sb.calls[1][2], SCREENSHOT_SCRIPT);
+            assert_eq!(sb.calls[1][5], "/work/a.png");
+        }
+        // No curl in the sandbox: the check says nothing and the browser runs.
+        let mut sb = Scripted::new(vec![(0, "", ""), (0, "10\n", "")]);
+        let r =
+            Tools::new(&mut sb, None).call("web_screenshot", &json!({"url": "https://x.test/"}));
+        assert!(!r.is_error, "{}", r.text);
+        assert_eq!(sb.calls.len(), 2);
+    }
+
+    #[test]
+    fn the_screenshot_check_fetches_like_web_fetch() {
+        let script = SCREENSHOT_CHECK_SCRIPT;
+        assert!(script.contains("exit 3"));
+        assert!(script.contains("-D /dev/stderr"));
+        assert!(script.contains("-o /dev/null"));
+        assert!(script.contains("-w \"$report\""));
+        assert!(script.contains("-- \"$url\""));
+        let fetch = curl_args("");
+        for flag in [
+            "-L",
+            "--max-redirs 5",
+            "--connect-timeout 1800",
+            "-A exeat-mcp",
+        ] {
+            assert!(script.contains(flag), "{flag}");
+            let first = flag.split(' ').next().unwrap();
+            assert!(fetch.contains(&first), "{flag}");
+        }
+    }
+
+    /// Runs the real screenshot script under `sh`, with a fake Chromium and
+    /// certutil on `PATH`.
+    struct ScriptRun {
+        root: PathBuf,
+        log: PathBuf,
+    }
+
+    impl ScriptRun {
+        fn new(tag: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let root = std::env::temp_dir().join(format!(
+                "exeat-shot-{tag}-{}-{}",
+                std::process::id(),
+                exeat_core::policy::random_token(4).unwrap()
+            ));
+            let bin = root.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(root.join("work")).unwrap();
+            let log = root.join("calls.log");
+            let chromium = r#"#!/bin/sh
+echo "chromium $*" >> "$FAKE_LOG"
+shot=
+for arg in "$@"; do case "$arg" in --screenshot=*) shot=${arg#--screenshot=} ;; esac; done
+case "$FAKE_MODE" in
+  ok) printf '\211PNG\r\n\032\nNEWIMAGE' > "$shot" ;;
+  refused) printf '\211PNG\r\n\032\nERRORPAGE' > "$shot"; echo '[1:2:ERROR:navigation] net::ERR_TUNNEL_CONNECTION_FAILED' ;;
+  console) printf '\211PNG\r\n\032\nPAGE' > "$shot"; echo '[1:2:INFO:CONSOLE(0)] "Failed to load resource: net::ERR_TUNNEL_CONNECTION_FAILED", source: https://ads.test/' ;;
+  crash) printf '\211PNG\r\n\032\nHALF' > "$shot"; exit 1 ;;
+  html) printf '<html>403</html>' > "$shot" ;;
+  empty) : ;;
+esac
+exit 0
+"#;
+            let certutil = "#!/bin/sh\necho \"certutil $*\" >> \"$FAKE_LOG\"\nexit 0\n";
+            for (name, text) in [("chromium", chromium), ("certutil", certutil)] {
+                let path = bin.join(name);
+                std::fs::write(&path, text).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            ScriptRun { root, log }
+        }
+
+        /// The script with its fixed paths moved under this run's folder.
+        fn script(&self, with_ca: bool) -> String {
+            let ca = self.root.join("run-ca.crt");
+            if with_ca {
+                std::fs::write(&ca, "EXEAT CA").unwrap();
+            }
+            SCREENSHOT_SCRIPT
+                .replace(
+                    "/tmp/exeat-browser",
+                    self.root.join("home").to_str().unwrap(),
+                )
+                .replace("/run/exeat/ca.crt", ca.to_str().unwrap())
+        }
+
+        fn run(
+            &self,
+            mode: &str,
+            out: &Path,
+            with_ca: bool,
+            proxy: Option<&str>,
+        ) -> std::process::Output {
+            let bundle = self.root.join("bundle.pem");
+            std::fs::write(&bundle, "SYSTEM BUNDLE").unwrap();
+            let path = format!(
+                "{}:{}",
+                self.root.join("bin").display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let mut command = std::process::Command::new("sh");
+            command
+                .args(["-c", &self.script(with_ca), "exeat-screenshot"])
+                .arg("https://example.org/")
+                .arg(out)
+                .args(["800", "600"])
+                .env("PATH", path)
+                .env("FAKE_LOG", &self.log)
+                .env("FAKE_MODE", mode)
+                .env("SSL_CERT_FILE", &bundle)
+                .env_remove("HTTPS_PROXY")
+                .env_remove("https_proxy");
+            if let Some(proxy) = proxy {
+                command.env("HTTPS_PROXY", proxy);
+            }
+            command.output().unwrap()
+        }
+
+        fn calls(&self) -> String {
+            std::fs::read_to_string(&self.log).unwrap_or_default()
+        }
+    }
+
+    impl Drop for ScriptRun {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn the_screenshot_script_replaces_the_file_only_with_a_good_capture() {
+        let run = ScriptRun::new("replace");
+        let out = run.root.join("work/shots/home.png");
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        for mode in ["refused", "crash", "html", "empty"] {
+            std::fs::write(&out, "OLD").unwrap();
+            let result = run.run(mode, &out, true, Some("http://10.0.0.1:3128"));
+            assert_eq!(result.status.code(), Some(5), "{mode}");
+            assert_eq!(
+                std::fs::read(&out).unwrap(),
+                b"OLD",
+                "{mode} kept the old file"
+            );
+        }
+        // Errors in the page's own console are the page's, not a refusal.
+        let result = run.run("console", &out, true, Some("http://10.0.0.1:3128"));
+        assert_eq!(result.status.code(), Some(0), "{result:?}");
+        assert!(std::fs::read(&out).unwrap().ends_with(b"PAGE"));
+
+        std::fs::write(&out, "OLD").unwrap();
+        let result = run.run("ok", &out, true, Some("http://10.0.0.1:3128"));
+        assert_eq!(result.status.code(), Some(0), "{result:?}");
+        assert!(std::fs::read(&out).unwrap().ends_with(b"NEWIMAGE"));
+        let size: usize = String::from_utf8_lossy(&result.stdout)
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(size, std::fs::metadata(&out).unwrap().len() as usize);
+        // Nothing staged is left beside it, and the capture is gone.
+        let left: Vec<_> = std::fs::read_dir(out.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left, ["home.png"]);
+        assert!(!run.root.join("home/capture.png").exists());
+        // Chromium wrote its capture elsewhere, never straight to the file.
+        let calls = run.calls();
+        assert!(
+            !calls.contains(&format!("--screenshot={}", out.display())),
+            "{calls}"
+        );
+        let capture = format!(
+            "--screenshot={}",
+            run.root.join("home/capture.png").display()
+        );
+        assert!(calls.contains(&capture), "{calls}");
+        // A folder where the file should be is refused.
+        let folder = run.root.join("work/folder.png");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(run.run("ok", &folder, true, None).status.code(), Some(4));
+    }
+
+    #[test]
+    fn the_screenshot_script_trusts_exeats_ca_and_keeps_loopback_behind_the_proxy() {
+        let run = ScriptRun::new("ca");
+        let out = run.root.join("work/a.png");
+        assert_eq!(
+            run.run("ok", &out, true, Some("http://10.0.0.1:3128"))
+                .status
+                .code(),
+            Some(0)
+        );
+        let calls = run.calls();
+        let ca = run.root.join("run-ca.crt");
+        let import = calls
+            .lines()
+            .find(|line| line.starts_with("certutil") && line.contains(" -A "))
+            .unwrap_or_else(|| panic!("no import in {calls}"));
+        assert!(
+            import.ends_with(&format!("-i {}", ca.display())),
+            "{import}"
+        );
+        assert!(!calls.contains("bundle.pem"), "{calls}");
+        let browser = calls.lines().find(|l| l.starts_with("chromium")).unwrap();
+        assert!(
+            browser.contains("--proxy-server=http://10.0.0.1:3128"),
+            "{browser}"
+        );
+        assert!(
+            browser.contains("--proxy-bypass-list=<-loopback>"),
+            "{browser}"
+        );
+        // Without a proxy, no proxy flags.
+        std::fs::remove_file(&run.log).unwrap();
+        assert_eq!(run.run("ok", &out, true, None).status.code(), Some(0));
+        assert!(!run.calls().contains("--proxy"), "{}", run.calls());
+        // No exeat CA file: the bundle in SSL_CERT_FILE is the fallback.
+        std::fs::remove_file(&run.log).unwrap();
+        let none = ScriptRun::new("ca-none");
+        let out = none.root.join("work/a.png");
+        assert_eq!(none.run("ok", &out, false, None).status.code(), Some(0));
+        assert!(
+            none.calls()
+                .contains(&format!("-i {}", none.root.join("bundle.pem").display())),
+            "{}",
+            none.calls()
         );
     }
 

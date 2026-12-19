@@ -131,27 +131,21 @@ pub fn check_token(raw: &str) -> std::result::Result<(String, Option<String>), S
     )
 }
 
+pub use exeat_daemon::signin::{check_secret, remove_secret, save_secret};
 #[cfg(test)]
-use exeat_daemon::signin::upsert;
-pub use exeat_daemon::signin::{check_secret, remove, write_private};
+use exeat_daemon::signin::{remove, upsert};
 
 /// Store the Claude token in `secrets`.
 pub fn save_claude_token(secrets: &Path, token: &str) -> Result<()> {
     save_secret(secrets, CLAUDE_TOKEN_ENV, token)
 }
 
-pub use exeat_daemon::signin::save_secret;
-
-/// Remove the Claude token from `secrets`. True when there was one.
+/// Remove the Claude token from `secrets`. True when there was one. Like
+/// every change to the file it holds the secrets lock, so it can't undo a
+/// sign-in the daemon saves meanwhile, and a file that can't be read is an
+/// error, not "no token".
 pub fn remove_claude_token(secrets: &Path) -> Result<bool> {
-    let Ok(text) = fs::read_to_string(secrets) else {
-        return Ok(false);
-    };
-    let (kept, found) = remove(&text, CLAUDE_TOKEN_ENV);
-    if found {
-        write_private(secrets, &kept)?;
-    }
-    Ok(found)
+    remove_secret(secrets, CLAUDE_TOKEN_ENV)
 }
 
 /// Turns terminal echo back on when dropped.
@@ -356,16 +350,7 @@ pub fn codex_access_token(line: &str) -> std::result::Result<String, String> {
 /// `exeat logout codex`: removes the Codex access token, not the API key.
 pub fn logout_codex(state: &Path, daemon_running: bool) -> Result<()> {
     let secrets = state.join("secrets.env");
-    let found = match fs::read_to_string(&secrets) {
-        Ok(text) => {
-            let (kept, found) = remove(&text, CODEX_ACCESS_TOKEN.env);
-            if found {
-                write_private(&secrets, &kept)?;
-            }
-            found
-        }
-        Err(_) => false,
-    };
+    let found = remove_secret(&secrets, CODEX_ACCESS_TOKEN.env)?;
     if found {
         println!(
             "Removed your Codex access token from {}. It stays valid until it expires or you revoke it on your ChatGPT workspace's Access tokens page.",
@@ -592,6 +577,35 @@ mod tests {
             0o600
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logout_reports_a_file_it_cannot_read_and_keeps_other_lines() {
+        let state = std::env::temp_dir().join(format!(
+            "exeat-logout-{}-{}",
+            std::process::id(),
+            exeat_core::policy::random_token(4).unwrap()
+        ));
+        let secrets = state.join("secrets.env");
+        // No file at all: nothing to remove, not an error.
+        logout_codex(&state, false).unwrap();
+        logout_claude(&state, false).unwrap();
+        // A file that can't be read is an error, not "no token saved".
+        fs::create_dir_all(&secrets).unwrap();
+        let err = logout_codex(&state, false).unwrap_err();
+        assert!(format!("{err:#}").contains("secrets.env"), "{err:#}");
+        assert!(logout_claude(&state, false).is_err());
+        fs::remove_dir(&secrets).unwrap();
+        // Only the Codex token goes; a key the daemon saved stays.
+        save_secret(&secrets, CODEX_ACCESS_TOKEN.env, "at-placeholder").unwrap();
+        save_secret(&secrets, OPENAI_KEY.env, "sk-placeholder").unwrap();
+        logout_codex(&state, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(&secrets).unwrap(),
+            format!("{}=sk-placeholder\n", OPENAI_KEY.env)
+        );
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&state);
     }
 
     #[test]

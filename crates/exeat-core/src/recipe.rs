@@ -317,6 +317,23 @@ pub fn valid_npm_spec(spec: &str) -> bool {
         })
 }
 
+/// `word` as one POSIX shell word: single-quoted, so `<`, `>`, `*`, `$`
+/// and the rest mean nothing to the shell. A single quote inside is closed,
+/// escaped and reopened. The npm and pip checks already refuse quotes; this
+/// keeps the Dockerfile safe even if they ever let one through.
+pub fn shell_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+/// `words`, each quoted with [`shell_quote`], joined by spaces.
+fn shell_words(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|w| shell_quote(w))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn npm_part(part: &str) -> bool {
     !part.is_empty()
         && !part.starts_with('.')
@@ -646,14 +663,13 @@ impl Recipe {
         if !self.install.npm.is_empty() {
             out.push_str(&format!(
                 "RUN npm install -g {} && npm cache clean --force\n",
-                self.install.npm.join(" ")
+                shell_words(&self.install.npm)
             ));
         }
         if !self.install.pip.is_empty() {
-            let quoted: Vec<String> = self.install.pip.iter().map(|s| format!("'{s}'")).collect();
             out.push_str(&format!(
                 "RUN pip install --no-cache-dir {}\n",
-                quoted.join(" ")
+                shell_words(&self.install.pip)
             ));
         }
         for step in &self.install.steps {
@@ -1055,7 +1071,7 @@ mod tests {
     fn the_dockerfile_has_only_what_the_recipe_installs() {
         let file = opencode().dockerfile();
         assert!(file.contains("FROM node:22-bookworm-slim\n"));
-        assert!(file.contains("RUN npm install -g opencode-ai@1 "));
+        assert!(file.contains("RUN npm install -g 'opencode-ai@1' "));
         assert!(file.contains("RUN [\"opencode\",\"--version\"]\n"));
         assert!(file.contains("CMD [\"opencode\"]\n"));
         assert!(file.contains("COPY entrypoint.sh /entrypoint.sh\n"));
@@ -1071,6 +1087,64 @@ mod tests {
             );
         }
         assert_eq!(file.matches("COPY ").count(), 1);
+    }
+
+    #[test]
+    fn npm_version_ranges_are_single_quoted_in_the_dockerfile() {
+        let text = MINIMAL.replace(
+            "npm: [thing-cli]",
+            "npm: [\"thing-cli@>=1.2.0\", \"@scope/other@<2\", \"third@*\", \"fourth@>3\", \"fifth@~1.0\"]",
+        );
+        let file = parse(&text).unwrap().dockerfile();
+        assert!(
+            file.contains(
+                "RUN npm install -g 'thing-cli@>=1.2.0' '@scope/other@<2' 'third@*' 'fourth@>3' 'fifth@~1.0' && npm cache clean --force\n"
+            ),
+            "{file}"
+        );
+        // No range character is left outside quotes, where the shell would
+        // take `>` and `<` for redirections and `*` for a glob.
+        let line = file
+            .lines()
+            .find(|l| l.starts_with("RUN npm install"))
+            .unwrap();
+        let mut quoted = false;
+        for c in line.chars() {
+            match c {
+                '\'' => quoted = !quoted,
+                '<' | '>' | '*' => assert!(quoted, "unquoted {c} in {line}"),
+                _ => {}
+            }
+        }
+        assert!(!quoted, "unbalanced quotes in {line}");
+    }
+
+    #[test]
+    fn shell_quoting_survives_quotes_and_metacharacters() {
+        assert_eq!(shell_quote("a"), "'a'");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("x@>1 <2"), "'x@>1 <2'");
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        assert_eq!(shell_quote("'; rm -rf / #"), r"''\''; rm -rf / #'");
+        // The specs that could break out of single quotes never get this far.
+        for spec in [
+            "x@'1'",
+            "x'",
+            "x@1';evil;'",
+            "x@$(evil)",
+            "x@`evil`",
+            "x@1|evil",
+            "x@1&evil",
+            "x@\\1",
+            "x@\"1\"",
+            "x@1 2",
+            "x@1\n",
+        ] {
+            assert!(!valid_npm_spec(spec), "npm accepted {spec:?}");
+        }
+        for spec in ["x'", "x==1';evil", "x$(y)", "x`y`"] {
+            assert!(!valid_pip_spec(spec), "pip accepted {spec:?}");
+        }
     }
 
     #[test]

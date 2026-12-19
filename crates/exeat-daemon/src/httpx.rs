@@ -234,6 +234,30 @@ pub fn hop_by_hop(name: &str) -> bool {
     )
 }
 
+/// The header exeat's proxy puts on its own refusal of a site. Only the
+/// proxy may send it: it is taken off every upstream response, so a site
+/// can't pass its own 403 off as the person's refusal.
+pub const SITE_REFUSAL_HEADER: &str = "x-site-refusal";
+
+/// A header only exeat's proxy may set, never forwarded from upstream.
+pub fn proxy_only(name: &str) -> bool {
+    name.eq_ignore_ascii_case(SITE_REFUSAL_HEADER)
+}
+
+/// Whether the head of `raw` (up to the first blank line) names a header
+/// only the proxy may set. For a response too odd to parse and rebuild.
+fn head_names_proxy_only_header(raw: &[u8]) -> bool {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
+        .unwrap_or(raw.len());
+    let needle = SITE_REFUSAL_HEADER.as_bytes();
+    raw[..end]
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 pub fn read_http_response(stream: &mut impl Read, limit: usize) -> Result<Vec<u8>> {
     let mut acc = Vec::new();
     let mut tmp = [0u8; 8192];
@@ -258,7 +282,8 @@ pub fn redact_http_response(raw: &[u8], needles: &[String]) -> Vec<u8> {
         !needle.is_empty() && raw.windows(needle.len()).any(|w| w == needle.as_bytes())
     });
     let Some((head_len, status, reason, headers)) = parse_response_head(raw) else {
-        if contains {
+        // Passed on as it is, so it must carry nothing only the proxy may say.
+        if contains || head_names_proxy_only_header(raw) {
             return response_bytes(&text_response(
                 502,
                 "Bad Gateway",
@@ -269,7 +294,7 @@ pub fn redact_http_response(raw: &[u8], needles: &[String]) -> Vec<u8> {
     };
     let mut clean_headers = Vec::new();
     for (name, value) in headers {
-        if hop_by_hop(&name) || name.eq_ignore_ascii_case("content-length") {
+        if hop_by_hop(&name) || proxy_only(&name) || name.eq_ignore_ascii_case("content-length") {
             continue;
         }
         clean_headers.push((name, exeat_core::redact(&value, needles)));

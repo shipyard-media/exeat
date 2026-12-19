@@ -9,12 +9,18 @@
 //! "Allow Once" and "Don't Allow" are remembered for the rest of that one
 //! sandbox's run, so the person is not asked again for every request a page
 //! makes to the same site. They are forgotten when the run ends.
+//!
+//! An install the person allowed opens its registry sites for one sandbox
+//! while it runs, through an [`InstallGrant`]. Grants are counted apart
+//! from the run's answers, never written into them, and go away when the
+//! grant is dropped, so an install can neither leave a site open nor undo
+//! an answer the person gave. Installs in one sandbox take turns.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use exeat_core::site::normalize_site;
 use serde::{Deserialize, Serialize};
@@ -36,6 +42,65 @@ pub struct Sites {
     allowed: Mutex<BTreeSet<String>>,
     /// `sbx_…|site` to the person's answer for that run.
     answers: Mutex<BTreeMap<String, bool>>,
+    /// `sbx_…|site` to how many live [`SiteGrant`]s open it.
+    install_grants: Mutex<BTreeMap<String, usize>>,
+    /// Sandboxes with an install running, and the wait for one to end.
+    installing: Mutex<BTreeSet<String>>,
+    install_done: Condvar,
+}
+
+/// Sites opened for one sandbox while it holds this. Dropping it closes
+/// them again, unless another grant still holds the same site open.
+#[must_use = "the sites close again as soon as the grant is dropped"]
+pub struct SiteGrant<'a> {
+    sites: &'a Sites,
+    keys: Vec<String>,
+}
+
+impl Drop for SiteGrant<'_> {
+    fn drop(&mut self) {
+        let mut grants = self
+            .sites
+            .install_grants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for key in &self.keys {
+            if let Some(count) = grants.get_mut(key) {
+                *count -= 1;
+                if *count == 0 {
+                    grants.remove(key);
+                }
+            }
+        }
+    }
+}
+
+/// One sandbox's turn to install. Another install in the same sandbox
+/// waits until this is dropped.
+#[must_use = "the next install starts as soon as the turn is dropped"]
+pub struct InstallTurn<'a> {
+    sites: &'a Sites,
+    sandbox: String,
+}
+
+impl Drop for InstallTurn<'_> {
+    fn drop(&mut self) {
+        self.sites
+            .installing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.sandbox);
+        self.sites.install_done.notify_all();
+    }
+}
+
+/// An install's turn in its sandbox and the sites it opens. The sites
+/// close before the next install's turn starts.
+#[must_use = "the install's sites close as soon as the grant is dropped"]
+pub struct InstallGrant<'a> {
+    // Fields drop in order: the sites close, then the turn passes on.
+    _sites: SiteGrant<'a>,
+    _turn: InstallTurn<'a>,
 }
 
 impl Sites {
@@ -57,6 +122,9 @@ impl Sites {
             path,
             allowed: Mutex::new(allowed),
             answers: Mutex::new(BTreeMap::new()),
+            install_grants: Mutex::new(BTreeMap::new()),
+            installing: Mutex::new(BTreeSet::new()),
+            install_done: Condvar::new(),
         }
     }
 
@@ -104,28 +172,60 @@ impl Sites {
             .insert(key(sandbox, site), allowed);
     }
 
-    /// Opens sites for one run while an install the person allowed runs,
-    /// and returns what each was before, for [`Sites::restore`].
-    pub fn open_for_install(&self, sandbox: &str, sites: &[&str]) -> Vec<(String, Option<bool>)> {
-        let mut answers = self.answers.lock().expect("site answers");
-        sites
-            .iter()
-            .map(|site| {
-                let before = answers.insert(key(sandbox, site), true);
-                (site.to_string(), before)
-            })
-            .collect()
+    /// Waits for any other install in `sandbox` to finish, then opens
+    /// `sites` for that one sandbox until the grant is dropped. The run's
+    /// answers are left as they are.
+    pub fn open_for_install(&self, sandbox: &str, sites: &[&str]) -> InstallGrant<'_> {
+        let turn = self.install_turn(sandbox);
+        InstallGrant {
+            _sites: self.grant(sandbox, sites),
+            _turn: turn,
+        }
     }
 
-    /// Puts back the answers [`Sites::open_for_install`] replaced.
-    pub fn restore(&self, sandbox: &str, before: Vec<(String, Option<bool>)>) {
-        let mut answers = self.answers.lock().expect("site answers");
-        for (site, answer) in before {
-            match answer {
-                Some(answer) => answers.insert(key(sandbox, &site), answer),
-                None => answers.remove(&key(sandbox, &site)),
-            };
+    /// Waits until no other install runs in `sandbox`, then takes the turn.
+    pub fn install_turn(&self, sandbox: &str) -> InstallTurn<'_> {
+        let mut installing = self.installing.lock().expect("installs running");
+        while installing.contains(sandbox) {
+            installing = self
+                .install_done
+                .wait(installing)
+                .expect("installs running");
         }
+        installing.insert(sandbox.to_string());
+        InstallTurn {
+            sites: self,
+            sandbox: sandbox.to_string(),
+        }
+    }
+
+    /// Opens `sites` for `sandbox` until the grant is dropped. Grants
+    /// overlap: a site stays open while any grant for it is held.
+    pub fn grant(&self, sandbox: &str, sites: &[&str]) -> SiteGrant<'_> {
+        let keys: Vec<String> = sites
+            .iter()
+            .filter_map(|site| normalize_site(site))
+            .map(|site| key(sandbox, &site))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut grants = self.install_grants.lock().expect("install grants");
+        for key in &keys {
+            *grants.entry(key.clone()).or_insert(0) += 1;
+        }
+        SiteGrant { sites: self, keys }
+    }
+
+    /// The sites an install has open for `sandbox` right now.
+    pub fn install_sites(&self, sandbox: &str) -> BTreeSet<String> {
+        let prefix = format!("{sandbox}|");
+        self.install_grants
+            .lock()
+            .expect("install grants")
+            .keys()
+            .filter_map(|key| key.strip_prefix(&prefix))
+            .map(str::to_string)
+            .collect()
     }
 
     /// Drops every answer given for one run.
@@ -258,16 +358,98 @@ mod tests {
         assert_eq!(sites.answer("sbx_a", "linkedin.com"), Some(true));
         assert_eq!(sites.answer("sbx_a", "example.com"), Some(false));
         assert_eq!(sites.answer("sbx_b", "linkedin.com"), Some(false));
-        let before = sites.open_for_install("sbx_a", &["example.com", "npmjs.org"]);
-        assert_eq!(sites.answer("sbx_a", "example.com"), Some(true));
-        assert_eq!(sites.answer("sbx_a", "npmjs.org"), Some(true));
-        assert_eq!(sites.answer("sbx_b", "npmjs.org"), None);
-        sites.restore("sbx_a", before);
-        assert_eq!(sites.answer("sbx_a", "example.com"), Some(false));
-        assert_eq!(sites.answer("sbx_a", "npmjs.org"), None);
         sites.forget_run("sbx_a");
         assert_eq!(sites.answer("sbx_a", "linkedin.com"), None);
         assert_eq!(sites.answer("sbx_b", "linkedin.com"), Some(false));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_install_grant_opens_sites_for_one_sandbox_and_never_touches_answers() {
+        let dir = temp_dir("grant");
+        let sites = Sites::load(&dir);
+        sites.remember("sbx_a", "example.com", false);
+        let grant = sites.open_for_install("sbx_a", &["example.com", "npmjs.org"]);
+        assert_eq!(
+            sites.install_sites("sbx_a").into_iter().collect::<Vec<_>>(),
+            ["example.com", "npmjs.org"]
+        );
+        assert!(sites.install_sites("sbx_b").is_empty(), "one sandbox only");
+        assert!(
+            sites.install_sites("sbx").is_empty(),
+            "a sandbox id that is a prefix of another gets nothing"
+        );
+        // The person's answers are not rewritten, in this run or another.
+        assert_eq!(sites.answer("sbx_a", "example.com"), Some(false));
+        assert_eq!(sites.answer("sbx_a", "npmjs.org"), None);
+        assert_eq!(sites.answer("sbx_b", "npmjs.org"), None);
+        drop(grant);
+        assert!(sites.install_sites("sbx_a").is_empty(), "closed on drop");
+        assert_eq!(sites.answer("sbx_a", "example.com"), Some(false));
+        assert_eq!(sites.answer("sbx_a", "npmjs.org"), None);
+        // Names that are not a site are not opened.
+        let grant = sites.grant("sbx_a", &["10.0.0.1", "co.uk", ""]);
+        assert!(sites.install_sites("sbx_a").is_empty());
+        drop(grant);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn overlapping_grants_are_counted_and_none_leaks_a_permanent_answer() {
+        let dir = temp_dir("overlap");
+        let sites = Sites::load(&dir);
+        let first = sites.grant("sbx_a", &["npmjs.org", "yarnpkg.com"]);
+        let second = sites.grant("sbx_a", &["npmjs.org", "npmjs.org"]);
+        drop(first);
+        // The second grant still holds npmjs.org; yarnpkg.com is closed.
+        assert_eq!(
+            sites.install_sites("sbx_a").into_iter().collect::<Vec<_>>(),
+            ["npmjs.org"]
+        );
+        let nested = sites.grant("sbx_a", &["npmjs.org"]);
+        drop(second);
+        assert!(sites.install_sites("sbx_a").contains("npmjs.org"));
+        drop(nested);
+        assert!(sites.install_sites("sbx_a").is_empty());
+        assert!(sites.install_grants.lock().unwrap().is_empty());
+        assert_eq!(sites.answer("sbx_a", "npmjs.org"), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn installs_in_one_sandbox_take_turns_and_other_sandboxes_do_not_wait() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+        let dir = temp_dir("turns");
+        let sites = Arc::new(Sites::load(&dir));
+        let first = sites.open_for_install("sbx_a", &["npmjs.org"]);
+        // Another sandbox goes ahead at once.
+        drop(sites.open_for_install("sbx_b", &["pypi.org"]));
+        let started = Arc::new(AtomicBool::new(false));
+        let second = {
+            let sites = sites.clone();
+            let started = started.clone();
+            std::thread::spawn(move || {
+                let grant = sites.open_for_install("sbx_a", &["pypi.org"]);
+                started.store(true, Ordering::SeqCst);
+                let open = sites.install_sites("sbx_a");
+                drop(grant);
+                open
+            })
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!started.load(Ordering::SeqCst), "the second install waits");
+        drop(first);
+        let open = second.join().unwrap();
+        assert_eq!(
+            open.into_iter().collect::<Vec<_>>(),
+            ["pypi.org"],
+            "the first install's sites closed before the second began"
+        );
+        assert!(sites.install_sites("sbx_a").is_empty());
+        assert_eq!(sites.answer("sbx_a", "npmjs.org"), None);
+        assert_eq!(sites.answer("sbx_a", "pypi.org"), None);
         let _ = fs::remove_dir_all(dir);
     }
 }
