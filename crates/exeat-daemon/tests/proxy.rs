@@ -1080,6 +1080,12 @@ fn compressed_mitm_responses_stay_decodable_and_redact_secrets() {
         "/v1/gzip-echo",
         "/v1/br-echo",
         "/v1/chunked-gzip-echo",
+        "/v1/deflate-echo",
+        "/v1/zstd-echo",
+        "/v1/multi-ce-echo",
+        "/v1/many-headers-echo",
+        "/v1/multi-gzip-echo",
+        "/v1/continue-echo",
     ] {
         let body = curl_https(&harness, &format!("https://api.demo.exeat.test{path}"));
         assert!(body.contains("[redacted]"), "{path}: {body}");
@@ -1192,4 +1198,93 @@ fn truncated_tls_upstream_response_fails_safely() {
         "truncated body must not look like a complete success: {stdout} {stderr}"
     );
     assert!(!stdout.contains("short\nextra"), "{stdout}");
+}
+
+#[test]
+fn review_edge_cases_fail_closed_or_keep_head_length() {
+    let harness = start(include_str!("../../../policies/demo.yaml"), &demo_secrets()).unwrap();
+
+    let compress = curl_https(&harness, "https://api.demo.exeat.test/v1/compress-echo");
+    assert!(
+        compress.contains("upstream response suppressed") || compress.contains("Bad Gateway"),
+        "{compress}"
+    );
+    assert!(!compress.contains(REAL_KEY), "{compress}");
+
+    let bad_chunk = Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "20",
+            "--proxy",
+            &format!("http://{}", harness.proxy),
+            "--cacert",
+            harness.ca_cert.to_str().unwrap(),
+            "https://api.demo.exeat.test/v1/bad-chunk",
+            "-H",
+            "Authorization: Bearer exeat-placeholder-demo",
+        ])
+        .output()
+        .expect("curl");
+    let bad_out = String::from_utf8_lossy(&bad_chunk.stdout);
+    assert!(
+        bad_out.contains("upstream request failed")
+            || bad_out.contains("upstream response suppressed")
+            || !bad_chunk.status.success(),
+        "{bad_out}"
+    );
+
+    let empty = curl_https(&harness, "https://api.demo.exeat.test/v1/empty-gzip");
+    assert!(!empty.contains("upstream response suppressed"), "{empty}");
+
+    let accept = Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "20",
+            "--proxy",
+            &format!("http://{}", harness.proxy),
+            "--cacert",
+            harness.ca_cert.to_str().unwrap(),
+            "https://api.demo.exeat.test/v1/accept-echo",
+            "-H",
+            "Authorization: Bearer exeat-placeholder-demo",
+            "-H",
+            "Accept-Encoding: compress, gzip",
+        ])
+        .output()
+        .expect("curl");
+    let accept_body = String::from_utf8_lossy(&accept.stdout);
+    assert!(
+        accept_body.to_ascii_lowercase().contains("gzip"),
+        "{accept_body}"
+    );
+    assert!(
+        !accept_body.to_ascii_lowercase().contains("compress"),
+        "{accept_body}"
+    );
+
+    let head = Command::new("curl")
+        .args([
+            "-sSI",
+            "--max-time",
+            "20",
+            "--proxy",
+            &format!("http://{}", harness.proxy),
+            "--cacert",
+            harness.ca_cert.to_str().unwrap(),
+            "https://api.demo.exeat.test/v1/echo",
+            "-H",
+            "Authorization: Bearer exeat-placeholder-demo",
+        ])
+        .output()
+        .expect("curl");
+    let headers = String::from_utf8_lossy(&head.stdout);
+    let expected = format!("echo:Bearer {REAL_KEY}").len();
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains(&format!("content-length: {expected}")),
+        "{headers}"
+    );
 }
