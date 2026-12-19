@@ -20,6 +20,7 @@ pub mod backend;
 pub mod broker;
 pub mod ca;
 pub mod containment;
+pub mod credhealth;
 pub mod dns;
 pub mod egress;
 pub mod firewall;

@@ -1593,7 +1593,7 @@ fn hosted_credential_error(ctx: &Shared, agent_name: &str) -> Option<String> {
     }) {
         return None;
     }
-    if ids.iter().any(|id| ctx.secrets.has(id)) {
+    if ids.iter().any(|id| crate::credhealth::usable(ctx, id)) {
         return None;
     }
     let names: Vec<&str> = ids
@@ -1856,7 +1856,15 @@ fn launch(
             return Err((400, err));
         }
         let forced = (!body.auth.is_empty()).then_some(body.auth.as_str());
-        run_auth = exeat_core::select_auth(agent, |id| ctx.secrets.has(id), forced)
+        if let Some(id) = forced {
+            if ctx.secrets.has(id) && !crate::credhealth::usable(ctx, id) {
+                let reason = crate::credhealth::unusable_reason(ctx, id).unwrap_or_else(|| {
+                    format!("the credential '{id}' needs to be signed in again")
+                });
+                return Err((400, reason));
+            }
+        }
+        run_auth = exeat_core::select_auth(agent, |id| crate::credhealth::usable(ctx, id), forced)
             .map_err(|err| (400, err))?;
         selected_auth.extend(run_auth.clone());
         let mut command = agent.command.clone();
@@ -1875,7 +1883,9 @@ fn launch(
             ));
         }
         for agent in ctx.policy.agents.values() {
-            if let Ok(Some(id)) = exeat_core::select_auth(agent, |id| ctx.secrets.has(id), None) {
+            if let Ok(Some(id)) =
+                exeat_core::select_auth(agent, |id| crate::credhealth::usable(ctx, id), None)
+            {
                 selected_auth.insert(id);
             }
         }

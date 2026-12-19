@@ -47,6 +47,12 @@ pub struct KeyStatus {
     pub secret: Option<String>,
     pub hosts: Vec<String>,
     pub configured: bool,
+    /// The stored credential is present and not known to be expired or
+    /// rejected. False when `configured` is false.
+    pub usable: bool,
+    /// Why a configured credential is not usable. Left out when it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// The loaded policy injects this key.
     pub in_policy: bool,
     /// `api-key`, `claude-subscription` or `grok-subscription`.
@@ -222,6 +228,8 @@ pub fn key_statuses(
             secret: Some(secret.id.clone()),
             hosts: secret.hosts.clone(),
             configured: has(&secret.id),
+            usable: has(&secret.id),
+            detail: None,
             in_policy: true,
             kind: secret.credential_kind().to_string(),
         })
@@ -246,6 +254,8 @@ pub fn key_statuses(
             secret: None,
             hosts: Vec::new(),
             configured: true,
+            usable: true,
+            detail: None,
             in_policy: false,
             kind: "api-key".into(),
         });
@@ -532,10 +542,39 @@ pub fn report(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> SetupReport {
     };
     let secrets_file =
         std::fs::read_to_string(ctx.state_dir.join("secrets.env")).unwrap_or_default();
-    let has = |id: &str| ctx.secrets.has(id);
-    let keys = key_statuses(&ctx.policy, &secrets_file, &has);
+    let stored = |id: &str| ctx.secrets.has(id);
+    let usable = |id: &str| crate::credhealth::usable(ctx, id);
+    let mut keys = key_statuses(&ctx.policy, &secrets_file, &stored);
     drop(secrets_file);
-    let agents = agent_statuses(&ctx.policy, &ctx.state_dir, &has);
+    for key in &mut keys {
+        if let Some(id) = key.secret.clone() {
+            key.usable = usable(&id);
+            key.detail = crate::credhealth::unusable_reason(ctx, &id);
+        } else {
+            key.usable = key.configured;
+        }
+    }
+    let mut agents = agent_statuses(&ctx.policy, &ctx.state_dir, &usable);
+    for agent in &mut agents {
+        if agent.auth.as_deref() != Some("none") {
+            continue;
+        }
+        let Some(profile) = ctx.policy.agent(&agent.name) else {
+            continue;
+        };
+        let ids = if profile.auth.is_empty() {
+            &profile.secrets
+        } else {
+            &profile.auth
+        };
+        if let Some(reason) = ids
+            .iter()
+            .find_map(|id| crate::credhealth::unusable_reason(ctx, id))
+        {
+            let who = display_name(&agent.name);
+            agent.auth_detail = Some(format!("{who}: {reason}"));
+        }
+    }
     let ready = backend_status.running
         && (!firewall.applies || firewall.state == "active")
         && agents.iter().any(|agent| agent.available);

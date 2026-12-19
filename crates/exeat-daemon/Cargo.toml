@@ -56,3 +56,7 @@ required-features = ["test-harness"]
 [[test]]
 name = "planloop_e2e"
 required-features = ["test-harness"]
+
+[[test]]
+name = "credentials"
+required-features = ["test-harness"]

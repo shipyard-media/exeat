@@ -271,8 +271,11 @@ pub fn statuses(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> Vec<AddonSt
     let installed = installed_all(&ctx.state_dir);
     let mut rows: Vec<AddonStatus> = Vec::new();
     let build_map = builds().lock().expect("builds").clone();
-    let has_key =
-        |id: &str| recipe::provider(id).is_some_and(|p| crate::signin::env_saved(ctx, p.env));
+    let has_key = |id: &str| {
+        recipe::provider(id).is_some_and(|p| {
+            crate::signin::env_saved(ctx, p.env) && crate::credhealth::env_usable(ctx, p.env)
+        })
+    };
     let row = |recipe: &Recipe, checked: bool, is_installed: bool| {
         let image_present = backend
             .filter(|_| is_installed)
@@ -335,8 +338,13 @@ pub struct AgentStatus {
     pub active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build: Option<BuildStatus>,
-    /// A key or sign-in for it is on this Mac. Only names are read.
+    /// A key or sign-in for it is on this Mac and is not known to be
+    /// expired or rejected. Only names are read.
     pub signed_in: bool,
+    /// Why a stored credential needs a new sign-in. Left out when signed in
+    /// or when nothing is stored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// Grok Build, the agent a run uses when nobody picked one.
     pub default: bool,
 }
@@ -353,9 +361,43 @@ pub fn agent_statuses(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> Vec<A
             active: ctx.policy.agent(agent.name).is_some(),
             build: crate::toolimages::build_status(agent.name),
             signed_in: crate::signin::signed_in(ctx, agent.name),
+            detail: agent_detail(ctx, agent.name),
             default: agent.name == "grok",
         })
         .collect()
+}
+
+fn agent_detail(ctx: &Shared, agent: &str) -> Option<String> {
+    if crate::signin::signed_in(ctx, agent) {
+        return None;
+    }
+    let (_, methods) = crate::signin::methods(&ctx.state_dir, agent)?;
+    for method in methods {
+        if method.kind == "account" {
+            if let Some(secret) = ctx
+                .policy
+                .secrets
+                .iter()
+                .find(|secret| secret.credential_kind() == "grok-subscription")
+            {
+                if let Some(reason) = crate::credhealth::unusable_reason(ctx, &secret.id) {
+                    return Some(reason);
+                }
+            }
+            continue;
+        }
+        if !crate::signin::env_saved(ctx, method.env) {
+            continue;
+        }
+        for secret in &ctx.policy.secrets {
+            if secret.env == method.env || secret.also_env.iter().any(|name| name == method.env) {
+                if let Some(reason) = crate::credhealth::unusable_reason(ctx, &secret.id) {
+                    return Some(reason);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// `{"agents": [...], "addons": [...]}`: exeat's own agents, Grok Build

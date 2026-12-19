@@ -181,6 +181,8 @@ struct Ready {
     model: Option<String>,
     host: String,
     payload: Vec<u8>,
+    /// Policy secret injected on this request. Never the value.
+    secret_id: String,
 }
 
 struct ForwardErr {
@@ -305,6 +307,7 @@ fn prepare(
         model,
         host,
         payload,
+        secret_id: secret.id.clone(),
     })
 }
 
@@ -384,7 +387,13 @@ fn injected_headers(
         prefix: secret.prefix.clone(),
         basic_user: String::new(),
     };
-    let lookup = |id: &str| ctx.secrets.get(id);
+    let lookup = |id: &str| {
+        let value = ctx.secrets.get(id);
+        if value.is_none() && ctx.secrets.has(id) {
+            ctx.creds.mark_refresh_failed(ctx, id);
+        }
+        value
+    };
     rewrite_headers(&headers, &[plan], &lookup).map_err(|_| ())
 }
 
@@ -574,6 +583,7 @@ fn forward(
     }
     match relay(&mut *upstream, client) {
         Ok(outcome) => {
+            crate::credhealth::observe_status(ctx, &ready.secret_id, outcome.status);
             let cost = charged_cost_micros(outcome.usage);
             remember(
                 ctx,
