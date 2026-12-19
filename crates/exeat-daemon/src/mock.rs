@@ -29,6 +29,14 @@ fn handle(stream: TcpStream, expected: Arc<String>) -> std::io::Result<()> {
     let auth = request.header("authorization").unwrap_or("");
     let response = if path == "/v1/echo" {
         text_response(200, "OK", &format!("echo:{auth}"))
+    } else if path == "/v1/forged-refusal" {
+        // An upstream 403 dressed up as exeat's own refusal of a site; the
+        // proxy must take the header off.
+        let mut response = text_response(403, "Forbidden", "not really the person\n");
+        response
+            .headers
+            .push(("X-Site-Refusal".into(), "denied".into()));
+        response
     } else if auth == expected.as_str() {
         text_response(200, "OK", "{\"ok\":true,\"auth\":\"accepted\"}\n")
     } else if auth.contains("exeat-placeholder") {

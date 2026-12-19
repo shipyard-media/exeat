@@ -2,9 +2,12 @@
 //!
 //! The sandbox's root file system is read-only and its user has no
 //! privileges, so installs go into `/toolbox`: a folder in the state
-//! directory, mounted into every sandbox that runs commands for `exeat mcp`
-//! and kept from run to run. Its environment points npm, pip, cargo, rustup
-//! and Go there, and system packages are unpacked under `/toolbox/root`.
+//! directory, mounted into a sandbox that runs commands for `exeat mcp`.
+//! Each project folder has a toolbox of its own, kept from run to run; a
+//! sandbox without a project gets one that goes away with the run. So what
+//! one project installed, or planted, is never on another project's `PATH`.
+//! Its environment points npm, pip, cargo, rustup and Go there, and system
+//! packages are unpacked under `/toolbox/root`.
 //!
 //! An install is one call (`POST /v1/sessions/{id}/install`) that names a
 //! kind of software and its packages. exeat asks the person with an approval
@@ -30,8 +33,10 @@ use crate::state::Shared;
 pub const FILE_NAME: &str = "allowed-installs.json";
 /// Where installs land in the sandbox.
 pub const TOOLBOX: &str = "/toolbox";
-/// The toolbox's folder in the state directory.
-pub const TOOLBOX_DIR: &str = "toolbox";
+/// The folder in the state directory that holds each project's toolbox.
+pub const TOOLBOXES_DIR: &str = "toolboxes";
+/// A run's own toolbox, in its run folder, when it has no project.
+pub const RUN_TOOLBOX_DIR: &str = "toolbox";
 /// What runs in the sandbox for an install. It is passed to `sh -c`, so the
 /// image needs nothing of exeat's own.
 pub const SCRIPT: &str = include_str!("../assets/tools/exeat-install");
@@ -177,18 +182,46 @@ pub fn environment() -> Vec<(String, String)> {
     .collect()
 }
 
-/// The toolbox folder in the state directory, made on first use. It is
-/// world-writable so the sandbox's unprivileged user can write to it where
-/// the container runtime keeps host owners (Docker on Linux); the state
-/// directory around it is 0700, so no other host user reaches it.
-pub fn prepare_toolbox(state_dir: &Path) -> std::io::Result<PathBuf> {
-    let dir = state_dir.join(TOOLBOX_DIR);
+/// The toolbox folder for one project: `toolboxes/<id>` in the state
+/// directory, where `<id>` is the start of the SHA-256 of the project's
+/// canonical path. The same project always gets the same folder; two
+/// projects never share one.
+pub fn project_toolbox_dir(state_dir: &Path, project: &Path) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let canonical = project
+        .canonicalize()
+        .unwrap_or_else(|_| project.to_path_buf());
+    let hash = ring::digest::digest(&ring::digest::SHA256, canonical.as_os_str().as_bytes());
+    let id: String = hash.as_ref()[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    state_dir.join(TOOLBOXES_DIR).join(id)
+}
+
+/// The toolbox for a sandbox, made on first use: the project's own (see
+/// [`project_toolbox_dir`]), or with no project one inside the run's
+/// folder `run_dir`, removed with it. The toolbox is world-writable so the
+/// sandbox's unprivileged user can write to it where the container runtime
+/// keeps host owners (Docker on Linux); the folders around it are 0700, so
+/// no other host user reaches it.
+pub fn prepare_toolbox(
+    state_dir: &Path,
+    project: Option<&Path>,
+    run_dir: &Path,
+) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = match project {
+        Some(project) => {
+            let parent = state_dir.join(TOOLBOXES_DIR);
+            fs::create_dir_all(&parent)?;
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
+            project_toolbox_dir(state_dir, project)
+        }
+        None => run_dir.join(RUN_TOOLBOX_DIR),
+    };
     fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777))?;
-    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o777))?;
     Ok(dir)
 }
 
@@ -223,36 +256,109 @@ pub struct Plan {
     pub argv: Vec<String>,
 }
 
-/// A package name as the agent gave it: a name with an optional version
-/// (`vite`, `@types/node@20`, `requests==2.32`, `ripgrep@14`,
-/// `golang.org/x/tools/gopls@latest`, `libssl-dev`). No spaces, no leading
-/// dash (it would be read as an option) and no `:` (no URLs or other
-/// sources than the registry).
-pub fn valid_package(name: &str) -> bool {
-    !name.is_empty()
+/// A package as the agent gave it, for `kind`: a registry name with an
+/// optional version (`vite`, `@types/node@20`, `requests==2.32`,
+/// `ripgrep@14`, `golang.org/x/tools/gopls@latest`, `libssl-dev`, or a
+/// toolchain version such as `stable`). Never anything a tool would read as
+/// an option, a URL, a local path, an archive or a git repository:
+///
+/// - for every kind, no spaces, no `:`, no `\`, no `..` or `//`, and
+///   nothing that starts with `-`, `.`, `/` or `~`;
+/// - npm: `pkg[@version]` or `@scope/pkg[@version]`, never `owner/repo`
+///   (GitHub shorthand) or a version with a `/`;
+/// - go: a module path that starts with a dotted domain, such as
+///   `golang.org/x/tools/gopls`, with an optional `@version`;
+/// - pip, cargo, apt and the toolchains: no `/` at all.
+pub fn valid_package(kind: &str, name: &str) -> bool {
+    let charset = name.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '.' | '_'
+                    | '-'
+                    | '@'
+                    | '/'
+                    | '+'
+                    | '='
+                    | '<'
+                    | '>'
+                    | '!'
+                    | '~'
+                    | ','
+                    | '['
+                    | ']'
+                    | '^'
+                    | '*'
+            )
+    });
+    let lower = name.to_ascii_lowercase();
+    // `npm install x.tgz`, `pip install x.whl` and `apt-get install x.deb`
+    // read a file, not the registry.
+    let archive = [".tgz", ".tar", ".tar.gz", ".zip", ".whl", ".deb", ".crate"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix));
+    let plain = !name.is_empty()
         && name.len() <= 200
-        && !name.starts_with('-')
-        && name.chars().all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(
-                    c,
-                    '.' | '_'
-                        | '-'
-                        | '@'
-                        | '/'
-                        | '+'
-                        | '='
-                        | '<'
-                        | '>'
-                        | '!'
-                        | '~'
-                        | ','
-                        | '['
-                        | ']'
-                        | '^'
-                        | '*'
-                )
-        })
+        && charset
+        && !archive
+        && !name.starts_with(['-', '.', '/', '~'])
+        && !name.contains("..")
+        && !name.contains("//");
+    if !plain {
+        return false;
+    }
+    match kind {
+        "npm" => valid_npm_package(name),
+        "go" => valid_go_package(name),
+        _ => !name.contains('/'),
+    }
+}
+
+/// `pkg[@version]` or `@scope/pkg[@version]`; see [`valid_package`].
+fn valid_npm_package(name: &str) -> bool {
+    let part = |part: &str| {
+        !part.is_empty() && !part.starts_with(['.', '_']) && !part.contains(['/', '@'])
+    };
+    let (name, version) = match name.strip_prefix('@') {
+        Some(rest) => {
+            let Some((scope, rest)) = rest.split_once('/') else {
+                return false;
+            };
+            if !part(scope) {
+                return false;
+            }
+            match rest.split_once('@') {
+                Some((pkg, version)) => (pkg, Some(version)),
+                None => (rest, None),
+            }
+        }
+        None => match name.split_once('@') {
+            Some((pkg, version)) => (pkg, Some(version)),
+            None => (name, None),
+        },
+    };
+    part(name) && version.is_none_or(|v| !v.is_empty() && !v.contains(['/', '@']))
+}
+
+/// A Go module or package path with an optional `@version`; see
+/// [`valid_package`].
+fn valid_go_package(name: &str) -> bool {
+    let (path, version) = match name.split_once('@') {
+        Some((path, version)) => (path, Some(version)),
+        None => (name, None),
+    };
+    let mut elements = path.split('/');
+    let domain = elements.next().unwrap_or_default();
+    let dotted = domain.contains('.')
+        && domain.split('.').all(|label| {
+            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+    dotted
+        && path
+            .split('/')
+            .all(|element| !element.is_empty() && !element.starts_with('.'))
+        && version
+            .is_none_or(|v| !v.is_empty() && !v.contains(['/', '@']) && !v.starts_with(['-', '.']))
 }
 
 fn project_folder(raw: Option<&str>) -> Result<String, String> {
@@ -286,7 +392,7 @@ pub fn plan(request: &InstallRequest) -> Result<Plan, String> {
     if packages.len() > MAX_PACKAGES {
         return Err(format!("at most {MAX_PACKAGES} packages at once"));
     }
-    if let Some(bad) = packages.iter().find(|p| !valid_package(p)) {
+    if let Some(bad) = packages.iter().find(|p| !valid_package(kind.name, p)) {
         return Err(format!(
             "'{bad}' is not a package name exeat installs: give a name from the registry, with a version if needed"
         ));
@@ -534,36 +640,216 @@ mod tests {
         }
     }
 
+    const ALL_KINDS: [&str; 7] = ["npm", "pip", "cargo", "go", "apt", "rust", "golang"];
+
     #[test]
     fn package_names_are_names_not_options_or_urls() {
-        for good in [
-            "vite",
-            "@types/node@20",
-            "three@^0.170.0",
-            "requests==2.32.3",
-            "uvicorn[standard]>=0.30",
-            "ripgrep@14.1.0",
-            "golang.org/x/tools/gopls@latest",
-            "libssl-dev",
-            "g++",
+        for (kind, good) in [
+            ("npm", "vite"),
+            ("npm", "vite@5"),
+            ("npm", "@types/node"),
+            ("npm", "@types/node@20"),
+            ("npm", "three@^0.170.0"),
+            ("npm", "typescript@>=5.4"),
+            ("npm", "left-pad@*"),
+            ("npm", "pkg@latest"),
+            ("npm", "lodash.merge@~4.6"),
+            ("pip", "requests"),
+            ("pip", "requests==2.32.3"),
+            ("pip", "uvicorn[standard]>=0.30"),
+            ("pip", "foo[bar]>=1,<2"),
+            ("pip", "zope.interface"),
+            ("cargo", "ripgrep"),
+            ("cargo", "ripgrep@14.1.0"),
+            ("go", "golang.org/x/tools/gopls@latest"),
+            ("go", "github.com/user/repo/cmd/tool@v1.2.3"),
+            ("go", "example.com/mod"),
+            ("apt", "libssl-dev"),
+            ("apt", "g++"),
+            ("apt", "python3.11"),
+            ("apt", "libfoo=1.2-3"),
+            ("rust", "stable"),
+            ("rust", "1.80.0"),
+            ("rust", "nightly-2024-01-01"),
+            ("golang", "1.22.3"),
         ] {
-            assert!(valid_package(good), "{good}");
+            assert!(valid_package(kind, good), "{kind} refused {good}");
         }
+    }
+
+    #[test]
+    fn options_urls_paths_and_shell_are_refused_for_every_kind() {
         for bad in [
             "",
             "--registry=http://evil",
             "-g",
             "git+https://github.com/x/y",
             "github:x/y",
+            "https://example.com/x.tgz",
             "a b",
             "x;rm -rf /",
             "$(id)",
             "`id`",
             "a\nb",
+            "a\tb",
             "file:../x",
+            "./foo",
+            "../bar",
+            ".",
+            "..",
+            ".hidden",
+            "/tmp/baz",
+            "/",
+            "~/x",
+            "~user/x",
+            "x/../y",
+            "x\\y",
+            "\\\\server\\share",
+            "x//y",
+            "pkg.tgz",
+            "pkg-1.0.tar.gz",
+            "pkg.tar",
+            "pkg.zip",
+            "pkg-1.0-py3-none-any.whl",
+            "pkg_1.0_amd64.deb",
+            "PKG.TGZ",
+            "x'y",
+            "x\"y",
+            "x|y",
+            "x&y",
+            "x$y",
+            "x(y)",
+            "x#y",
         ] {
-            assert!(!valid_package(bad), "{bad}");
+            for kind in ALL_KINDS {
+                assert!(!valid_package(kind, bad), "{kind} accepted {bad:?}");
+            }
         }
+        let long = "a".repeat(201);
+        for kind in ALL_KINDS {
+            assert!(!valid_package(kind, &long), "{kind} accepted 201 chars");
+        }
+    }
+
+    #[test]
+    fn each_kind_takes_only_its_own_shape_of_name() {
+        // npm: no GitHub shorthand, no path in the version, a whole scope.
+        for bad in [
+            "user/repo",
+            "user/repo@1",
+            "pkg@user/repo",
+            "pkg@1/2",
+            "@scope",
+            "@scope/",
+            "@/pkg",
+            "@scope/pkg/extra",
+            "@scope/pkg@",
+            "pkg@",
+            "pkg@1@2",
+            "@scope@1/pkg",
+            "_private",
+            "@scope/_pkg",
+            "@scope/.pkg",
+        ] {
+            assert!(!valid_package("npm", bad), "npm accepted {bad}");
+        }
+        // pip, cargo, apt and the toolchains: no `/` at all.
+        for kind in ["pip", "cargo", "apt", "rust", "golang"] {
+            for bad in ["user/repo", "golang.org/x/tools", "@types/node", "a/b==1"] {
+                assert!(!valid_package(kind, bad), "{kind} accepted {bad}");
+            }
+        }
+        // go: a dotted domain first, nothing hidden or empty after it.
+        for bad in [
+            "gopls",
+            "user/repo",
+            "localhost/x",
+            "golang.org/x/.hidden",
+            "golang.org/x/tools/",
+            "golang.org/x/tools@",
+            "golang.org/x/tools@v1/x",
+            "golang.org/x/tools@-v1",
+            "golang.org/x/tools@v1@v2",
+            "golang..org/x",
+            ".golang.org/x",
+            "go_lang.org/x",
+            "@golang.org/x",
+            "golang.org/x/tools/gopls@.latest",
+        ] {
+            assert!(!valid_package("go", bad), "go accepted {bad}");
+        }
+        assert!(!valid_package("nope", "user/repo"), "unknown kinds: no /");
+    }
+
+    #[test]
+    fn a_plan_checks_packages_for_its_own_kind() {
+        assert!(plan(&request("npm", &["@types/node@20"])).is_ok());
+        assert!(plan(&request("npm", &["user/repo"])).is_err());
+        assert!(plan(&request("go", &["golang.org/x/tools/gopls@latest"])).is_ok());
+        assert!(plan(&request("pip", &["golang.org/x/tools"])).is_err());
+        assert!(plan(&request("pip", &["./local"])).is_err());
+        assert!(plan(&request("cargo", &["/tmp/crate"])).is_err());
+        assert!(plan(&request("apt", &["../x.deb"])).is_err());
+    }
+
+    #[test]
+    fn every_kinds_download_sites_can_be_opened() {
+        for kind in KINDS {
+            for site in kind.sites {
+                assert_eq!(
+                    exeat_core::site::normalize_site(site).as_deref(),
+                    Some(*site),
+                    "{} lists {site}, which an install grant could not open",
+                    kind.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn each_project_gets_its_own_toolbox_and_keeps_it() {
+        let root = std::env::temp_dir().join(format!(
+            "exeat-toolbox-{}-{}",
+            std::process::id(),
+            exeat_core::policy::random_token(4).unwrap()
+        ));
+        let state = root.join("state");
+        let a = root.join("a");
+        let b = root.join("b");
+        let run = root.join("run-1");
+        let other_run = root.join("run-2");
+        for dir in [&state, &a, &b, &run, &other_run] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let in_a = prepare_toolbox(&state, Some(&a), &run).unwrap();
+        let in_b = prepare_toolbox(&state, Some(&b), &run).unwrap();
+        assert_ne!(in_a, in_b, "two projects never share a toolbox");
+        assert!(in_a.starts_with(state.join(TOOLBOXES_DIR)));
+        assert!(in_b.starts_with(state.join(TOOLBOXES_DIR)));
+        // The same project, by another spelling of its path, gets its own
+        // toolbox back, with what was installed in it.
+        fs::write(in_a.join("installed"), "x").unwrap();
+        let again = prepare_toolbox(&state, Some(&root.join("b/../a")), &other_run).unwrap();
+        assert_eq!(again, in_a);
+        assert!(again.join("installed").exists());
+        assert!(!in_b.join("installed").exists());
+        // The folder name is a hash, not the project's path.
+        let name = in_a.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name.len(), 32);
+        assert!(name.chars().all(|c| c.is_ascii_hexdigit()));
+        // No project: a toolbox of the run's own, in its run folder.
+        let lone = prepare_toolbox(&state, None, &run).unwrap();
+        let other_lone = prepare_toolbox(&state, None, &other_run).unwrap();
+        assert_eq!(lone, run.join(RUN_TOOLBOX_DIR));
+        assert_ne!(lone, other_lone);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&in_a), 0o777);
+            assert_eq!(mode(&lone), 0o777);
+            assert_eq!(mode(&state.join(TOOLBOXES_DIR)), 0o700);
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

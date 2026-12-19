@@ -5,7 +5,7 @@
 //! new pull request or comment become an ask that always shows a card, and
 //! everything else that would change GitHub is refused. When the GitHub
 //! token would be injected, a repository the person didn't choose for the
-//! app is refused here with words Kip can show.
+//! app is refused here with words the app can show.
 
 use crate::state::Shared;
 use exeat_core::github::{classify, repo_from_path, GithubCall};
@@ -23,7 +23,7 @@ pub struct Gate {
     connection_generation: Option<u64>,
 }
 
-pub const NOT_CHOSEN: &str = "Kip can't reach that repository on GitHub. Choose it for Kip on GitHub, then refresh the list in Settings.";
+pub const NOT_CHOSEN: &str = "exeat can't reach that repository on GitHub. Choose it for exeat on GitHub, then refresh the list in Settings.";
 
 pub fn apply(
     ctx: &Shared,
@@ -182,7 +182,7 @@ mod tests {
     }
 
     fn chosen(repo: &str) -> Option<bool> {
-        Some(repo == "shipyard-media/kip")
+        Some(repo == "shipyard-media/app")
     }
 
     #[test]
@@ -190,7 +190,7 @@ mod tests {
         let (decision, gate) = gate(
             "github-api",
             "GET",
-            "/repos/shipyard-media/kip/pulls",
+            "/repos/shipyard-media/app/pulls",
             b"",
             allow(),
             &chosen,
@@ -203,11 +203,11 @@ mod tests {
     #[test]
     fn a_new_pull_request_asks_with_its_details_and_keeps_the_token() {
         let body =
-            br#"{"title":"Fix the send button","head":"kip/fix","base":"main","body":"Bigger"}"#;
+            br#"{"title":"Fix the send button","head":"exeat/fix","base":"main","body":"Bigger"}"#;
         let (decision, gate) = gate(
             "github-api",
             "POST",
-            "/repos/shipyard-media/kip/pulls",
+            "/repos/shipyard-media/app/pulls",
             body,
             allow(),
             &chosen,
@@ -217,14 +217,14 @@ mod tests {
             Decision::Ask {
                 label, injections, ..
             } => {
-                assert_eq!(label, "open a pull request in shipyard-media/kip");
+                assert_eq!(label, "open a pull request in shipyard-media/app");
                 assert_eq!(injections.len(), 1);
             }
             other => panic!("{other:?}"),
         }
         let pr = gate.pull_request.unwrap();
         assert_eq!(pr.title, "Fix the send button");
-        assert_eq!(pr.head, "kip/fix");
+        assert_eq!(pr.head, "exeat/fix");
         assert!(gate.always_ask);
     }
 
@@ -242,7 +242,7 @@ mod tests {
                 &serde_json::to_vec(&request).unwrap(),
                 allow(),
                 &chosen,
-                &|key| (key == "R_ok").then(|| "shipyard-media/kip".to_string()),
+                &|key| (key == "R_ok").then(|| "shipyard-media/app".to_string()),
             )
         };
         let (ok, card) = inspect("R_ok");
@@ -250,7 +250,7 @@ mod tests {
         let pr = card.pull_request.unwrap();
         assert_eq!(
             (pr.repo.as_str(), pr.title.as_str()),
-            ("shipyard-media/kip", "actual")
+            ("shipyard-media/app", "actual")
         );
         let (denied, card) = inspect("R_other");
         assert!(matches!(denied, Decision::Deny {reason} if reason == NOT_CHOSEN));
@@ -262,7 +262,7 @@ mod tests {
         let (decision, _) = gate(
             "github-api",
             "PUT",
-            "/repos/shipyard-media/kip/pulls/3/merge",
+            "/repos/shipyard-media/app/pulls/3/merge",
             b"{}",
             allow(),
             &chosen,
@@ -311,7 +311,7 @@ mod tests {
         let (decision, gate) = gate(
             "github-git",
             "POST",
-            "/shipyard-media/kip.git/git-receive-pack",
+            "/shipyard-media/app.git/git-receive-pack",
             b"",
             allow(),
             &chosen,

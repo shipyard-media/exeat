@@ -1426,6 +1426,9 @@ fn install_session(
             }
         }
     };
+    // Takes this sandbox's install turn and opens the kind's registry sites
+    // for this sandbox alone; both end when `opened` is dropped, right
+    // after the command.
     let opened = ctx.sites.open_for_install(&record.id, plan.kind.sites);
     let sandbox = record.id.clone();
     let waiting_ctx = ctx.clone();
@@ -1444,7 +1447,7 @@ fn install_session(
         })),
     };
     let result = backend.exec(&record.container_id, &exec);
-    ctx.sites.restore(&record.id, opened);
+    drop(opened);
     let needles = ctx.secrets.needles();
     let mut event = exeat_core::AuditEvent::new(
         &ctx.session.id,
@@ -1975,21 +1978,11 @@ fn launch(
     let mut env: Vec<(String, String)> = guest.into_iter().collect();
     env.push(("HOME".into(), "/tmp".into()));
     // A sandbox that runs commands for `exeat mcp` keeps installed software
-    // in /toolbox, the one writable place for it.
-    let toolbox = if exec_only {
-        match crate::installs::prepare_toolbox(&ctx.state_dir) {
-            Ok(dir) => {
-                env.extend(crate::installs::environment());
-                Some(dir)
-            }
-            Err(err) => {
-                ctx.warn(format!("could not prepare the toolbox folder: {err}"));
-                None
-            }
-        }
-    } else {
-        None
-    };
+    // in /toolbox, the one writable place for it. The folder is mounted
+    // below, once the run has its folder.
+    if exec_only {
+        env.extend(crate::installs::environment());
+    }
     env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
     env.extend(local_env);
     if let Some(recipe) = &addon {
@@ -2061,6 +2054,27 @@ fn launch(
     }
     let mut warnings = Vec::new();
     let mut guard = None;
+    if exec_only {
+        // The project's own toolbox, or with no project the run's own: what
+        // one project installed is never on another's PATH.
+        let dir = match crate::installs::prepare_toolbox(
+            &ctx.state_dir,
+            project.as_deref(),
+            &run_dir.dir,
+        ) {
+            Ok(dir) => dir,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&run_dir.dir);
+                return Err((500, format!("could not prepare the toolbox folder: {err}")));
+            }
+        };
+        mounts.retain(|mount| mount.target != crate::installs::TOOLBOX);
+        mounts.push(Mount {
+            source: dir,
+            target: crate::installs::TOOLBOX.into(),
+            readonly: false,
+        });
+    }
     if let Some(project) = &project {
         mounts.retain(|mount| {
             mount.target != PROJECT_TARGET && !mount.target.starts_with("/work/.git")
@@ -2107,14 +2121,6 @@ fn launch(
         target: GUEST_STATUS_DIR.into(),
         readonly: false,
     });
-    if let Some(dir) = toolbox {
-        mounts.retain(|mount| mount.target != crate::installs::TOOLBOX);
-        mounts.push(Mount {
-            source: dir,
-            target: crate::installs::TOOLBOX.into(),
-            readonly: false,
-        });
-    }
     if let Some(hosts) = run_dir.hosts {
         mounts.push(Mount {
             source: hosts,

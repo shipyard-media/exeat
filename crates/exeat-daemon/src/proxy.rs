@@ -923,7 +923,7 @@ fn site_refusal(site: &str, why: Refusal) -> crate::httpx::HttpResponse {
     let mut response = text_response(403, "Forbidden", &body);
     response
         .headers
-        .push(("x-site-refusal".into(), kind.into()));
+        .push((crate::httpx::SITE_REFUSAL_HEADER.into(), kind.into()));
     response
 }
 
@@ -1172,6 +1172,87 @@ pub(crate) fn tls_client_config() -> Arc<ClientConfig> {
             )
         })
         .clone()
+}
+
+#[cfg(test)]
+mod refusal_header_tests {
+    use super::{site_refusal, Refusal};
+    use crate::httpx::{redact_http_response, response_bytes, SITE_REFUSAL_HEADER};
+
+    fn head_of(raw: &[u8]) -> String {
+        let text = String::from_utf8_lossy(raw).to_string();
+        text.split("\r\n\r\n").next().unwrap().to_string()
+    }
+
+    #[test]
+    fn the_proxys_own_refusal_carries_the_header() {
+        for (why, kind) in [
+            (Refusal::Denied, "denied"),
+            (Refusal::Unanswered, "unanswered"),
+            (Refusal::NotAsked, "not-asked"),
+        ] {
+            let response = site_refusal("example.com", why);
+            assert_eq!(response.status, 403);
+            assert!(response
+                .headers
+                .iter()
+                .any(|(name, value)| name == SITE_REFUSAL_HEADER && value == kind));
+        }
+    }
+
+    #[test]
+    fn an_upstream_response_never_keeps_the_refusal_header() {
+        for name in ["x-site-refusal", "X-Site-Refusal", "X-SITE-REFUSAL"] {
+            let raw = format!(
+                "HTTP/1.1 403 Forbidden\r\n{name}: denied\r\nX-Other: kept\r\nContent-Length: 2\r\n\r\nno"
+            );
+            let clean = redact_http_response(raw.as_bytes(), &[]);
+            let head = head_of(&clean);
+            assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+            assert!(
+                !head.to_ascii_lowercase().contains("x-site-refusal"),
+                "{head}"
+            );
+            assert!(head.contains("X-Other: kept"), "{head}");
+            assert!(String::from_utf8_lossy(&clean).ends_with("no"));
+        }
+        // The proxy's own response is never passed through this: its
+        // header is set after, by `site_refusal`, so it stays.
+        let own = response_bytes(&site_refusal("example.com", Refusal::Denied));
+        assert!(head_of(&own).contains("x-site-refusal: denied"));
+    }
+
+    #[test]
+    fn a_response_too_odd_to_rebuild_is_not_passed_on_with_the_header() {
+        // More headers than the parser takes: the response can't be
+        // rebuilt, so it would go through as it is.
+        let mut raw = String::from("HTTP/1.1 403 Forbidden\r\n");
+        for n in 0..80 {
+            raw.push_str(&format!("X-Filler-{n}: x\r\n"));
+        }
+        let plain = format!("{raw}\r\nbody");
+        assert_eq!(
+            redact_http_response(plain.as_bytes(), &[]),
+            plain.as_bytes(),
+            "an odd response without the header passes as it is"
+        );
+        let forged = format!("{raw}X-Site-Refusal: denied\r\n\r\nbody");
+        let out = redact_http_response(forged.as_bytes(), &[]);
+        assert!(
+            head_of(&out).starts_with("HTTP/1.1 502"),
+            "{}",
+            head_of(&out)
+        );
+        assert!(!String::from_utf8_lossy(&out)
+            .to_ascii_lowercase()
+            .contains("x-site-refusal"));
+        // In the body, the words are just words.
+        let in_body = format!("{raw}\r\nx-site-refusal: denied");
+        assert_eq!(
+            redact_http_response(in_body.as_bytes(), &[]),
+            in_body.as_bytes()
+        );
+    }
 }
 
 #[cfg(test)]

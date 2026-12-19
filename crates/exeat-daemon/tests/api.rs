@@ -137,7 +137,11 @@ struct FakeBackend {
     unstall: std::sync::Condvar,
     specs: std::sync::Mutex<Vec<exeat_daemon::backend::SandboxSpec>>,
     execs: std::sync::Mutex<Vec<(String, exeat_daemon::backend::ExecRequest)>>,
+    /// Runs inside every `exec`, while the daemon waits for it.
+    on_exec: std::sync::Mutex<Option<ExecHook>>,
 }
+
+type ExecHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 impl FakeBackend {
     fn new() -> std::sync::Arc<Self> {
@@ -148,6 +152,7 @@ impl FakeBackend {
             unstall: std::sync::Condvar::new(),
             specs: std::sync::Mutex::new(Vec::new()),
             execs: std::sync::Mutex::new(Vec::new()),
+            on_exec: std::sync::Mutex::new(None),
         })
     }
 }
@@ -210,6 +215,10 @@ impl exeat_daemon::backend::Backend for FakeBackend {
             .lock()
             .unwrap()
             .push((container.to_string(), request.clone()));
+        let hook = self.on_exec.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(container);
+        }
         Ok(exeat_daemon::backend::ExecOutput {
             code: Some(0),
             stdout: format!(
@@ -1827,7 +1836,10 @@ fn a_tools_sandbox_gets_a_toolbox_that_lasts_and_an_agent_sandbox_does_not() {
         .collect();
     assert_eq!(toolbox.len(), 1);
     assert!(!toolbox[0].readonly);
-    assert!(toolbox[0].source.ends_with("toolbox"));
+    assert_eq!(
+        toolbox[0].source,
+        exeat_daemon::installs::project_toolbox_dir(&harness.ctx.state_dir, &project)
+    );
     assert!(toolbox[0].source.is_dir());
     let env: std::collections::BTreeMap<_, _> = specs[0].env.iter().cloned().collect();
     assert_eq!(env["NPM_CONFIG_PREFIX"], "/toolbox/npm");
@@ -1835,6 +1847,208 @@ fn a_tools_sandbox_gets_a_toolbox_that_lasts_and_an_agent_sandbox_does_not() {
     assert!(specs[1].mounts.iter().all(|m| m.target != "/toolbox"));
     assert!(specs[1].env.iter().all(|(k, _)| k != "NPM_CONFIG_PREFIX"));
     drop(specs);
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+fn toolbox_of(spec: &exeat_daemon::backend::SandboxSpec) -> std::path::PathBuf {
+    let found: Vec<_> = spec
+        .mounts
+        .iter()
+        .filter(|m| m.target == "/toolbox")
+        .collect();
+    assert_eq!(found.len(), 1, "one toolbox mount");
+    assert!(!found[0].readonly);
+    found[0].source.clone()
+}
+
+#[test]
+fn two_projects_never_share_a_toolbox_and_one_project_keeps_its_own() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let a = temp_project("toolbox-a");
+    let b = temp_project("toolbox-b");
+    start_session(harness.api, "tools", &a);
+    start_session(harness.api, "tools", &b);
+    start_session(harness.api, "tools", &a);
+    let reply = post(harness.api, "/v1/sessions", r#"{"agent":"tools"}"#);
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let reply = post(harness.api, "/v1/sessions", r#"{"agent":"tools"}"#);
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let specs = backend.specs.lock().unwrap();
+    let boxes: Vec<_> = specs.iter().map(toolbox_of).collect();
+    assert_eq!(boxes.len(), 5);
+    assert_ne!(boxes[0], boxes[1], "project B can't reach what A installed");
+    assert_eq!(boxes[0], boxes[2], "project A gets its own toolbox back");
+    let shared = harness.ctx.state_dir.join("toolboxes");
+    for (n, dir) in boxes[..3].iter().enumerate() {
+        assert!(dir.is_dir(), "{n}");
+        assert!(dir.starts_with(&shared), "{}", dir.display());
+    }
+    // Without a project, each sandbox gets a toolbox of its own, in its run
+    // folder, never the shared one of the old layout or another project's.
+    assert_ne!(boxes[3], boxes[4]);
+    for dir in &boxes[3..] {
+        assert!(
+            dir.starts_with(harness.ctx.state_dir.join("run")),
+            "{}",
+            dir.display()
+        );
+        assert!(!boxes[..3].contains(dir));
+    }
+    assert!(!harness.ctx.state_dir.join("toolbox").exists());
+    drop(specs);
+    let _ = std::fs::remove_dir_all(&a);
+    let _ = std::fs::remove_dir_all(&b);
+}
+
+/// `unlisted_sites: deny`: nothing outside the policy is asked about.
+const TOOLS_DENY_POLICY: &str = r#"
+version: 1
+default: deny
+unlisted_sites: deny
+agents:
+  tools:
+    image: exeat-tools:local
+    command: ["sleep", "infinity"]
+    prompt_args: []
+    exec: true
+"#;
+
+/// Whether the proxy would open `host:443` for a connection from `ip`.
+fn opens(ctx: &exeat_daemon::state::Shared, ip: &str, host: &str) -> bool {
+    let policy = exeat_daemon::localserver::effective_policy(ctx, Some(ip));
+    let headers = Vec::new();
+    let decision = exeat_core::decide::decide_network(
+        &policy,
+        &ctx.session,
+        &exeat_core::decide::NetworkRequest {
+            destination_host: host,
+            destination_port: 443,
+            method: "CONNECT",
+            path: "/",
+            host_header: None,
+            headers: &headers,
+        },
+    );
+    matches!(decision, exeat_core::decide::Decision::Allow { .. })
+}
+
+#[test]
+fn an_allowed_install_opens_its_registry_only_while_it_runs_even_under_deny() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_DENY_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let ctx = harness.ctx.clone();
+    let project = temp_project("install-deny");
+    let id = start_session(harness.api, "tools", &project);
+    let other = start_session(harness.api, "tools", &project);
+    ctx.bind_run_ip(&id, "10.77.0.2");
+    ctx.bind_run_ip(&other, "10.77.0.3");
+    ctx.installs.allow("npm").unwrap();
+    // The person said no to the registry earlier in this run.
+    ctx.sites.remember(&id, "npmjs.org", false);
+    assert!(!opens(&ctx, "10.77.0.2", "registry.npmjs.org"));
+
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    *backend.on_exec.lock().unwrap() = Some({
+        let ctx = ctx.clone();
+        let seen = seen.clone();
+        std::sync::Arc::new(move |_container: &str| {
+            seen.lock().unwrap().push((
+                opens(&ctx, "10.77.0.2", "registry.npmjs.org"),
+                opens(&ctx, "10.77.0.2", "registry.yarnpkg.com"),
+                opens(&ctx, "10.77.0.3", "registry.npmjs.org"),
+                opens(&ctx, "10.77.0.2", "pypi.org"),
+            ));
+        })
+    });
+    let reply = post(
+        harness.api,
+        &format!("/v1/sessions/{id}/install"),
+        r#"{"kind":"npm","packages":["vite"],"global":true}"#,
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert_eq!(json_body(&reply)["allowed"], "always");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(true, true, false, false)],
+        "open for this sandbox during the install only, and only its kind's sites"
+    );
+    // Closed again, and the person's own answer is as they gave it.
+    assert!(!opens(&ctx, "10.77.0.2", "registry.npmjs.org"));
+    assert!(ctx.sites.install_sites(&id).is_empty());
+    assert_eq!(ctx.sites.answer(&id, "npmjs.org"), Some(false));
+    assert_eq!(ctx.sites.answer(&id, "yarnpkg.com"), None);
+    assert_eq!(ctx.sites.answer(&other, "npmjs.org"), None);
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn overlapping_installs_in_one_sandbox_take_turns_and_leave_nothing_open() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let ctx = harness.ctx.clone();
+    let project = temp_project("install-overlap");
+    let id = start_session(harness.api, "tools", &project);
+    ctx.installs.allow("npm").unwrap();
+    ctx.installs.allow("pip").unwrap();
+    let running = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let most = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let open_sites = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    *backend.on_exec.lock().unwrap() = Some({
+        let (ctx, id) = (ctx.clone(), id.clone());
+        let (running, most, open_sites) = (running.clone(), most.clone(), open_sites.clone());
+        std::sync::Arc::new(move |_container: &str| {
+            use std::sync::atomic::Ordering;
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(now, Ordering::SeqCst);
+            open_sites
+                .lock()
+                .unwrap()
+                .push(ctx.sites.install_sites(&id).into_iter().collect::<Vec<_>>());
+            thread::sleep(Duration::from_millis(150));
+            running.fetch_sub(1, Ordering::SeqCst);
+        })
+    });
+    let api = harness.api;
+    let installs: Vec<_> = [
+        r#"{"kind":"npm","packages":["vite"],"global":true}"#,
+        r#"{"kind":"pip","packages":["requests"]}"#,
+        r#"{"kind":"npm","packages":["three"],"global":true}"#,
+    ]
+    .into_iter()
+    .map(|body| {
+        let path = format!("/v1/sessions/{id}/install");
+        thread::spawn(move || post(api, &path, body))
+    })
+    .collect();
+    for install in installs {
+        let reply = install.join().unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    }
+    assert_eq!(
+        most.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "installs in one sandbox run one at a time"
+    );
+    let open_sites = open_sites.lock().unwrap();
+    assert_eq!(open_sites.len(), 3);
+    for sites in open_sites.iter() {
+        // Each install saw only its own kind's sites, never a leftover.
+        assert!(
+            sites == &["npmjs.org", "yarnpkg.com"] || sites == &["pypi.org", "pythonhosted.org"],
+            "{sites:?}"
+        );
+    }
+    assert!(ctx.sites.install_sites(&id).is_empty());
+    for site in ["npmjs.org", "yarnpkg.com", "pypi.org", "pythonhosted.org"] {
+        assert_eq!(ctx.sites.answer(&id, site), None, "{site} left open");
+    }
     let _ = std::fs::remove_dir_all(&project);
 }
 

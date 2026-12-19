@@ -10,7 +10,7 @@
 //! with `Connection: close`, so known secrets can be redacted on the way
 //! without breaking the framing.
 
-use crate::httpx::{hop_by_hop, parse_response_head};
+use crate::httpx::{hop_by_hop, parse_response_head, proxy_only};
 use anyhow::{anyhow, Context, Result};
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -216,7 +216,7 @@ pub fn relay(streaming: Streaming, client: &mut impl Write) -> Result<u64> {
     let mut out = format!("HTTP/1.1 {status} {reason}\r\n").into_bytes();
     for (name, value) in &headers {
         let length = name.eq_ignore_ascii_case("content-length");
-        if hop_by_hop(name) || (length && framing != Framing::None) {
+        if hop_by_hop(name) || proxy_only(name) || (length && framing != Framing::None) {
             continue;
         }
         out.extend_from_slice(name.as_bytes());
@@ -336,6 +336,28 @@ mod tests {
             method: method.into(),
             needles: needles.iter().map(|s| s.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn an_upstream_cannot_send_the_proxys_refusal_header() {
+        let mut out = Vec::new();
+        relay(
+            stream_from(
+                b"HTTP/1.1 403 Forbidden\r\nX-Site-Refusal: denied\r\nx-site-refusal: unanswered\r\nX-Other: kept\r\nContent-Length: 2\r\n\r\nno",
+                "GET",
+                &[],
+            ),
+            &mut out,
+        )
+        .unwrap();
+        let (head, body) = split(&out);
+        assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+        assert!(
+            !head.to_ascii_lowercase().contains("x-site-refusal"),
+            "{head}"
+        );
+        assert!(head.contains("X-Other: kept"), "{head}");
+        assert_eq!(dechunk(&body), b"no");
     }
 
     #[test]

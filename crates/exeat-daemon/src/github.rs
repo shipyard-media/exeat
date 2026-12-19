@@ -1,7 +1,7 @@
 //! The GitHub connection: a GitHub App user token kept on this Mac.
 //!
 //! The person signs in with GitHub's device code: the daemon asks GitHub for
-//! a short code, Kip shows it, and the person types it on GitHub. A user
+//! a short code, the app shows it, and the person types it on GitHub. A user
 //! token from a GitHub App reaches only the repositories the person chose
 //! when they installed the app, and only what the app's permissions allow.
 //! It lasts eight hours; the daemon refreshes it here with the six-month
@@ -29,8 +29,8 @@ use zeroize::Zeroizing;
 
 /// Used until Shipyard's GitHub App is registered. With these, GitHub
 /// reports as not set up and nothing is sent to GitHub.
-pub const CLIENT_ID_PLACEHOLDER: &str = "Iv23-kip-placeholder";
-pub const SLUG_PLACEHOLDER: &str = "kip-placeholder";
+pub const CLIENT_ID_PLACEHOLDER: &str = "Iv23-exeat-placeholder";
+pub const SLUG_PLACEHOLDER: &str = "exeat-placeholder";
 
 /// What the app was registered as. `EXEAT_GITHUB_CLIENT_ID` and
 /// `EXEAT_GITHUB_APP_SLUG` win, then `<state>/github-app.json`
@@ -493,7 +493,7 @@ impl GithubConnection {
                 "Content-Type".to_string(),
                 "application/x-www-form-urlencoded".to_string(),
             ),
-            ("User-Agent".to_string(), "Kip".to_string()),
+            ("User-Agent".to_string(), "exeat".to_string()),
         ];
         let (status, raw) = self
             .transport
@@ -515,7 +515,7 @@ impl GithubConnection {
                 "application/vnd.github+json".to_string(),
             ),
             ("X-GitHub-Api-Version".to_string(), "2022-11-28".to_string()),
-            ("User-Agent".to_string(), "Kip".to_string()),
+            ("User-Agent".to_string(), "exeat".to_string()),
         ];
         let bytes = match body {
             Some(value) => {
@@ -535,7 +535,7 @@ impl GithubConnection {
         Ok((status, value))
     }
 
-    /// What Kip shows. Never holds a token.
+    /// What the app shows. Never holds a token.
     pub fn status(&self) -> Value {
         let inner = self.inner.lock().expect("github");
         let state = if !self.app.configured() {
@@ -882,7 +882,7 @@ impl GithubConnection {
         }
     }
 
-    /// A pull request's state and checks, for Kip's card.
+    /// A pull request's state and checks, for the approval card.
     pub fn pull_status(&self, repo: &str, number: u64) -> Result<Value> {
         let (status, pr) = self.api("GET", &format!("/repos/{repo}/pulls/{number}"), None)?;
         if status != 200 {
@@ -941,7 +941,7 @@ impl GithubConnection {
     }
 
     /// Merge a pull request. Only the host API calls this, after the
-    /// person tapped Merge in Kip; a sandbox can never reach it.
+    /// person tapped Merge in the app; a sandbox can never reach it.
     pub fn merge(&self, repo: &str, number: u64, method: &str, sha: &str) -> Result<Value> {
         if !valid_sha(sha) {
             return Err(anyhow!("a reviewed 40-character head SHA is required"));
@@ -965,7 +965,7 @@ impl GithubConnection {
                     .and_then(Value::as_str)
                     .unwrap_or("not mergeable")
             )),
-            403 | 404 => Err(anyhow!("Kip isn't allowed to merge in {repo}")),
+            403 | 404 => Err(anyhow!("exeat isn't allowed to merge in {repo}")),
             other => Err(anyhow!("GitHub answered {other}")),
         }
     }
@@ -1142,7 +1142,7 @@ fn trouble(status: u16, err: impl std::fmt::Display) -> crate::httpx::HttpRespon
 /// - `POST /v1/connections/github/repos/refresh`: re-read the repositories.
 /// - `GET /v1/connections/github/pulls/{owner}/{repo}/{n}`: state and checks.
 /// - `POST /v1/connections/github/pulls/{owner}/{repo}/{n}/merge`: merge,
-///   with `{"sha": "<reviewed head SHA>", "method": "merge" | "squash" | "rebase"}`. Kip calls this only
+///   with `{"sha": "<reviewed head SHA>", "method": "merge" | "squash" | "rebase"}`. The app calls this only
 ///   when the person taps Merge.
 /// - `POST /v1/connections/github/clone`: `{"repo": "o/r", "path": "/new"}`.
 pub fn connections_route(
@@ -1227,7 +1227,7 @@ pub fn connections_route(
             match github.merge(&full, number, how, sha) {
                 Ok(value) => {
                     audit(
-                        "pull request merged from Kip",
+                        "pull request merged from exeat",
                         &format!("{full}#{number} ({how})"),
                     );
                     reply(200, value)
@@ -1386,7 +1386,7 @@ mod tests {
     fn app() -> AppConfig {
         AppConfig {
             client_id: "Iv23liTestClient".into(),
-            slug: "kip-test".into(),
+            slug: "exeat-test".into(),
         }
     }
 
@@ -1430,7 +1430,7 @@ mod tests {
         fake.push(
             "/user/installations/7/repositories",
             200,
-            json!({"repositories": [{"full_name": "toddw/kip", "node_id": "R_chosen"}, {"full_name": "shipyard-media/exeat"}]}),
+            json!({"repositories": [{"full_name": "toddw/app", "node_id": "R_chosen"}, {"full_name": "shipyard-media/exeat"}]}),
         );
         fake.push(
             "/user",
@@ -1453,16 +1453,16 @@ mod tests {
         assert_eq!(status["account"], "toddw");
         assert_eq!(
             status["repositories"],
-            json!(["shipyard-media/exeat", "toddw/kip"])
+            json!(["shipyard-media/exeat", "toddw/app"])
         );
         assert!(!status.to_string().contains("ghu_real"));
         assert_eq!(conn.token().as_deref(), Some("ghu_real"));
         assert_eq!(
             conn.chosen_repo_by_node("R_chosen").as_deref(),
-            Some("toddw/kip")
+            Some("toddw/app")
         );
         assert_eq!(conn.chosen_repo_by_node("R_other"), None);
-        assert_eq!(conn.repo_allowed("ToddW/Kip"), Some(true));
+        assert_eq!(conn.repo_allowed("ToddW/App"), Some(true));
         assert_eq!(conn.repo_allowed("toddw/other"), Some(false));
         assert_eq!(
             conn.identity(),
@@ -1486,7 +1486,7 @@ mod tests {
         assert!(again.available());
         assert_eq!(
             again.chosen_repo_by_node("R_chosen").as_deref(),
-            Some("toddw/kip")
+            Some("toddw/app")
         );
         conn.disconnect().unwrap();
         assert!(!path.exists());
@@ -1685,7 +1685,7 @@ mod tests {
 
     #[test]
     fn repo_names_are_checked() {
-        assert!(valid_repo("shipyard-media/kip"));
+        assert!(valid_repo("shipyard-media/app"));
         assert!(valid_repo("o/r.js"));
         assert!(!valid_repo("o/../r"));
         assert!(!valid_repo("o"));

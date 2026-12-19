@@ -9,7 +9,7 @@
 //! The rule of thumb: the agent may read, fetch, push a branch and open a
 //! pull request or comment after the person says yes. Merging, deleting,
 //! force pushing, approving reviews and changing settings stay with the
-//! person, in Kip or on GitHub.
+//! person, in your app or on GitHub.
 
 use crate::approval::PullRequestDetails;
 use serde_json::Value;
@@ -34,7 +34,7 @@ pub enum GithubCall {
     Refused(String),
 }
 
-const MERGE_IS_YOURS: &str = "Merging a pull request is yours to do, with Merge in Kip.";
+const MERGE_IS_YOURS: &str = "Merging a pull request is yours to do, from your app or on GitHub.";
 
 pub fn classify(inspect: &str, method: &str, path: &str, body: &[u8]) -> GithubCall {
     let method = method.to_ascii_uppercase();
@@ -231,17 +231,17 @@ mod tests {
 
     #[test]
     fn rest_pull_request_is_an_ask_with_its_details() {
-        let body = br#"{"title":"Fix login","head":"kip/fix-login","base":"main","body":"Why","draft":true}"#;
+        let body = br#"{"title":"Fix login","head":"exeat/fix-login","base":"main","body":"Why","draft":true}"#;
         match classify(
             "github-api",
             "POST",
-            "/repos/Shipyard-Media/kip/pulls",
+            "/repos/Shipyard-Media/app/pulls",
             body,
         ) {
             GithubCall::OpenPullRequest(d) => {
-                assert_eq!(d.repo, "Shipyard-Media/kip");
+                assert_eq!(d.repo, "Shipyard-Media/app");
                 assert_eq!(d.title, "Fix login");
-                assert_eq!(d.head, "kip/fix-login");
+                assert_eq!(d.head, "exeat/fix-login");
                 assert_eq!(d.base, "main");
                 assert!(d.draft);
             }
@@ -327,12 +327,12 @@ mod tests {
         );
         // The shape gh sends for `gh pr create`.
         let create = "\n\t\tmutation PullRequestCreate($input: CreatePullRequestInput!) {\n\t\t\tcreatePullRequest(input: $input) {\n\t\t\t\tpullRequest {\n\t\t\t\t\tid\n\t\t\t\t\turl\n\t\t\t\t}\n\t\t\t}\n\t}";
-        let vars = json!({"input": {"repositoryId": "R_1", "baseRefName": "main", "headRefName": "kip/x", "title": "Add a thing", "body": "Because", "draft": false}});
+        let vars = json!({"input": {"repositoryId": "R_1", "baseRefName": "main", "headRefName": "exeat/x", "title": "Add a thing", "body": "Because", "draft": false}});
         match classify_graphql(&gql(create, vars)) {
             GithubCall::OpenPullRequest(d) => {
                 assert_eq!(d.title, "Add a thing");
                 assert_eq!(d.base, "main");
-                assert_eq!(d.head, "kip/x");
+                assert_eq!(d.head, "exeat/x");
                 assert_eq!(d.repo, "");
             }
             other => panic!("{other:?}"),
@@ -378,8 +378,8 @@ mod tests {
     #[test]
     fn repo_names_come_from_git_and_rest_paths() {
         assert_eq!(
-            repo_from_path("github-git", "/Shipyard-Media/Kip.git/info/refs"),
-            Some("shipyard-media/kip".into())
+            repo_from_path("github-git", "/Shipyard-Media/App.git/info/refs"),
+            Some("shipyard-media/app".into())
         );
         assert_eq!(
             repo_from_path("github-git", "/o/r/git-receive-pack"),

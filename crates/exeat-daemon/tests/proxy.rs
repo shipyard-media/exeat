@@ -91,6 +91,66 @@ fn denies_unknown_https_and_injects_only_for_the_matching_host() {
     }));
 }
 
+/// Response headers and status for `url` through the harness proxy.
+fn curl_headers(harness: &exeat_daemon::harness::Harness, url: &str) -> String {
+    let output = Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "20",
+            "--proxy",
+            &format!("http://{}", harness.proxy),
+            "--cacert",
+            harness.ca_cert.to_str().unwrap(),
+            "-D",
+            "-",
+            "-o",
+            "/dev/null",
+            url,
+        ])
+        .output()
+        .expect("curl");
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+#[test]
+fn an_upstream_403_cannot_pass_for_the_proxys_refusal() {
+    // Inspected HTTPS: the proxy reads the upstream response and rebuilds it.
+    let harness = start(include_str!("../../../policies/demo.yaml"), &demo_secrets()).unwrap();
+    let headers = curl_headers(&harness, "https://api.demo.exeat.test/v1/forged-refusal");
+    assert!(headers.contains(" 403"), "{headers}");
+    assert!(
+        !headers.to_ascii_lowercase().contains("x-site-refusal"),
+        "{headers}"
+    );
+
+    // Plain HTTP to a streamed upstream.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nX-Site-Refusal: denied\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno",
+            );
+        }
+    });
+    let yaml = format!(
+        "version: 1\ndefault: deny\nhosts:\n  - host: 127.0.0.1\n    action: allow\n    upstream: ollama://127.0.0.1:{port}\n"
+    );
+    let harness = start(&yaml, "").unwrap();
+    let reply = http(
+        harness.proxy,
+        &format!("GET http://127.0.0.1:{port}/api/tags HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+    assert!(
+        !reply.to_ascii_lowercase().contains("x-site-refusal"),
+        "{reply}"
+    );
+}
+
 #[test]
 fn placeholder_is_not_upgraded_on_a_different_allowed_host() {
     let recorder = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -785,7 +845,7 @@ fn the_agent_cannot_merge_or_delete_on_github() {
     };
     let merge = call("PUT", "https://api.github.com/repos/o/r/pulls/1/merge");
     assert!(merge.ends_with("403"), "{merge}");
-    assert!(merge.contains("Merge in Kip"), "{merge}");
+    assert!(merge.contains("yours to do"), "{merge}");
     let delete = call("DELETE", "https://api.github.com/repos/o/r");
     assert!(delete.ends_with("403"), "{delete}");
     let settings = call("PATCH", "https://api.github.com/repos/o/r");
@@ -794,7 +854,7 @@ fn the_agent_cannot_merge_or_delete_on_github() {
 
 const SITES_POLICY: &str = "version: 1\ndefault: deny\nunlisted_sites: ask\nhosts:\n  - host: blocked.example.net\n    action: deny\n";
 
-/// Holds `/v1/events` open, as Kip's agent loop does, so the daemon knows
+/// Holds `/v1/events` open, as an app or agent loop does, so the daemon knows
 /// someone is there to answer.
 fn watch_events(harness: &exeat_daemon::harness::Harness) -> std::net::TcpStream {
     let mut stream = std::net::TcpStream::connect(harness.api).unwrap();
@@ -846,7 +906,7 @@ fn an_answer_to_a_site_ask_is_sent_on_the_event_stream() {
 
     for (target, verb, body, state) in [
         (
-            "kip-test.invalid:443",
+            "exeat-test.invalid:443",
             "approve",
             r#"{"always":true}"#,
             "approved",
@@ -960,7 +1020,7 @@ fn an_unlisted_site_asks_once_per_run_and_always_allow_is_kept() {
     let asked = thread::spawn(move || {
         http(
             proxy,
-            "CONNECT kip-test.invalid:443 HTTP/1.1\r\nHost: kip-test.invalid:443\r\n\r\n",
+            "CONNECT exeat-test.invalid:443 HTTP/1.1\r\nHost: exeat-test.invalid:443\r\n\r\n",
         )
     });
     let id = wait_approval(&harness);
@@ -980,15 +1040,15 @@ fn an_unlisted_site_asks_once_per_run_and_always_allow_is_kept() {
         "GET /v1/sites HTTP/1.1\r\nHost: localhost\r\n\r\n",
     );
     assert!(
-        sites.contains("\"sites\":[\"kip-test.invalid\"]"),
+        sites.contains("\"sites\":[\"exeat-test.invalid\"]"),
         "{sites}"
     );
     let saved = std::fs::read_to_string(harness.state.join("allowed-sites.json")).unwrap();
-    assert!(saved.contains("kip-test.invalid"), "{saved}");
+    assert!(saved.contains("exeat-test.invalid"), "{saved}");
 
     harness.ctx.sites.forget_run("sbx_harness");
     let started = Instant::now();
-    let listed = connect(&harness, "www.kip-test.invalid:443");
+    let listed = connect(&harness, "www.exeat-test.invalid:443");
     assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
     assert!(started.elapsed() < Duration::from_secs(5));
 
@@ -1001,13 +1061,13 @@ fn an_unlisted_site_asks_once_per_run_and_always_allow_is_kept() {
 
     let removed = http(
         harness.api,
-        "DELETE /v1/sites/kip-test.invalid HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "DELETE /v1/sites/exeat-test.invalid HTTP/1.1\r\nHost: localhost\r\n\r\n",
     );
     assert!(removed.starts_with("HTTP/1.1 200"), "{removed}");
     assert!(removed.contains("\"sites\":[]"), "{removed}");
     let missing = http(
         harness.api,
-        "DELETE /v1/sites/kip-test.invalid HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "DELETE /v1/sites/exeat-test.invalid HTTP/1.1\r\nHost: localhost\r\n\r\n",
     );
     assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
 }
