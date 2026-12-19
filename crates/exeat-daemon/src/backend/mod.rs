@@ -6,16 +6,41 @@ use anyhow::{Context, Result};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Answers whether the command is waiting on a person's approval right now.
+pub type WaitingCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// One command to run in a sandbox that is already up.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ExecRequest {
     pub argv: Vec<String>,
     pub stdin: Vec<u8>,
+    /// How long the command may run. Time it spends waiting on an approval
+    /// (see `waiting`) does not count.
     pub timeout: Duration,
     /// The most bytes kept from stdout, and again from stderr.
     pub max_output: usize,
+    /// The most time, on top of `timeout`, that the command may spend
+    /// waiting on approvals.
+    pub wait_allowance: Duration,
+    /// True while the sandbox has an approval waiting on a person. None
+    /// means the command never waits, so every second counts.
+    pub waiting: Option<WaitingCheck>,
+}
+
+impl std::fmt::Debug for ExecRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecRequest")
+            .field("argv", &self.argv)
+            .field("stdin", &self.stdin.len())
+            .field("timeout", &self.timeout)
+            .field("max_output", &self.max_output)
+            .field("wait_allowance", &self.wait_allowance)
+            .field("waiting", &self.waiting.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -33,17 +58,27 @@ pub struct ExecOutput {
 /// to kill the command (137, from `-k`).
 const TIMEOUT_CODES: [i32; 2] = [124, 137];
 
-/// Runs `request` through `cmd`, a container engine's `exec -i <id>`
+/// How often the clock checks whether the command waits on an approval.
+const WAITING_CHECK_EVERY: Duration = Duration::from_millis(250);
+
+/// Runs `request` through `prefix()`, a container engine's `exec -i <id>`
 /// prefix. Inside the sandbox the command starts in `/work` under
-/// `timeout`, so a command that runs too long is stopped in the sandbox
-/// too, not only its client on the host.
-pub fn run_exec(mut cmd: Command, request: &ExecRequest) -> Result<ExecOutput> {
+/// `timeout`, set to the command's own time plus its wait allowance, so a
+/// command that runs too long is stopped in the sandbox too, not only its
+/// client on the host. The host counts only the time the command does not
+/// spend waiting on an approval; when that reaches `request.timeout`, it
+/// stops the command in the sandbox with a second `prefix()` call.
+pub fn run_exec(prefix: impl Fn() -> Command, request: &ExecRequest) -> Result<ExecOutput> {
     let secs = request.timeout.as_secs().max(1);
+    let ceiling = secs + request.wait_allowance.as_secs();
+    let pid_file = format!("/tmp/.exeat-exec-{}", exeat_core::policy::random_token(8)?);
+    let mut cmd = prefix();
     cmd.args([
         "sh",
         "-c",
-        "cd /work 2>/dev/null; exec timeout -k 2 \"$0\" \"$@\"",
-        &secs.to_string(),
+        "cd /work 2>/dev/null; echo $$ >\"$1\" 2>/dev/null; shift; exec timeout -k 2 \"$0\" \"$@\"",
+        &ceiling.to_string(),
+        &pid_file,
     ])
     .args(&request.argv)
     .stdin(Stdio::piped())
@@ -58,13 +93,35 @@ pub fn run_exec(mut cmd: Command, request: &ExecRequest) -> Result<ExecOutput> {
     let cap = request.max_output;
     let out = capped_reader(child.stdout.take().context("exec stdout")?, cap);
     let err = capped_reader(child.stderr.take().context("exec stderr")?, cap);
+    let started = Instant::now();
     // The in-sandbox timeout should end it first; this is the backstop
     // for an engine that hangs.
-    let deadline = Instant::now() + request.timeout + Duration::from_secs(10);
+    let mut deadline = started + Duration::from_secs(ceiling) + Duration::from_secs(10);
+    let mut used = Duration::ZERO;
+    let mut last = started;
+    let mut waiting = false;
+    let mut checked: Option<Instant> = None;
+    let mut out_of_time = false;
     let mut killed = false;
     let status = loop {
         if let Some(status) = child.try_wait().context("wait for exec")? {
             break Some(status);
+        }
+        let now = Instant::now();
+        if let Some(check) = &request.waiting {
+            if checked.is_none_or(|at| now.duration_since(at) >= WAITING_CHECK_EVERY) {
+                waiting = check();
+                checked = Some(now);
+            }
+        }
+        if !waiting {
+            used += now.duration_since(last);
+        }
+        last = now;
+        if !out_of_time && used >= request.timeout {
+            out_of_time = true;
+            stop_in_sandbox(prefix(), &pid_file);
+            deadline = deadline.min(Instant::now() + Duration::from_secs(10));
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -76,18 +133,37 @@ pub fn run_exec(mut cmd: Command, request: &ExecRequest) -> Result<ExecOutput> {
     let _ = writer.join();
     let (stdout, cut_out) = out.join().unwrap_or_default();
     let (stderr, cut_err) = err.join().unwrap_or_default();
-    let code = if killed {
+    let code = if killed || out_of_time {
         None
     } else {
         status.and_then(|s| s.code())
     };
+    let ran_out = status
+        .and_then(|s| s.code())
+        .is_some_and(|c| TIMEOUT_CODES.contains(&c));
     Ok(ExecOutput {
-        timed_out: killed || code.is_some_and(|c| TIMEOUT_CODES.contains(&c)),
+        timed_out: killed || out_of_time || ran_out,
         code,
         stdout,
         stderr,
         truncated: cut_out || cut_err,
     })
+}
+
+/// Sends TERM to the in-sandbox `timeout`, which passes it on to the
+/// command's process group and kills it 2 seconds later if it is still up.
+fn stop_in_sandbox(mut cmd: Command, pid_file: &str) {
+    let _ = cmd
+        .args([
+            "sh",
+            "-c",
+            "kill -TERM \"$(cat \"$0\")\" 2>/dev/null; rm -f \"$0\"",
+            pid_file,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// Reads all of `pipe` so the writer never blocks, keeping the first `cap`
@@ -257,8 +333,10 @@ mod tests {
             stdin: b"hello".to_vec(),
             timeout: Duration::from_secs(5),
             max_output: 1024,
+            wait_allowance: Duration::ZERO,
+            waiting: None,
         };
-        let out = run_exec(Command::new("env"), &request).unwrap();
+        let out = run_exec(|| Command::new("env"), &request).unwrap();
         assert_eq!(out.stdout, b"hello");
         assert_eq!(out.code, Some(0));
         assert!(!out.timed_out);
@@ -267,11 +345,39 @@ mod tests {
             stdin: Vec::new(),
             timeout: Duration::from_secs(1),
             max_output: 1024,
+            wait_allowance: Duration::from_secs(30),
+            waiting: None,
         };
         let started = Instant::now();
-        let out = run_exec(Command::new("env"), &slow).unwrap();
+        let out = run_exec(|| Command::new("env"), &slow).unwrap();
         assert!(out.timed_out, "{out:?}");
         assert!(started.elapsed() < Duration::from_secs(8));
+    }
+
+    /// Time spent waiting on an approval does not count: a 2 second command
+    /// with a 1 second limit finishes when the first 2 seconds are a wait.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_does_not_count_time_spent_waiting_on_an_approval() {
+        use super::{run_exec, ExecRequest};
+        use std::process::Command;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let started = Instant::now();
+        let request = ExecRequest {
+            argv: vec!["sh".into(), "-c".into(), "sleep 2; echo done".into()],
+            stdin: Vec::new(),
+            timeout: Duration::from_secs(1),
+            max_output: 1024,
+            wait_allowance: Duration::from_secs(30),
+            waiting: Some(Arc::new(move || {
+                started.elapsed() < Duration::from_millis(1800)
+            })),
+        };
+        let out = run_exec(|| Command::new("env"), &request).unwrap();
+        assert!(!out.timed_out, "{out:?}");
+        assert_eq!(out.code, Some(0));
+        assert_eq!(out.stdout, b"done\n");
     }
 
     #[test]

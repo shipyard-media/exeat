@@ -14,15 +14,20 @@ pub const CODEX_POLICY: &str = include_str!("../assets/policies/codex.yaml");
 pub const DEFAULT_POLICY: &str = include_str!("../assets/policies/default.yaml");
 pub const OLLAMA_POLICY: &str = include_str!("../assets/policies/ollama.yaml");
 pub const GROK_POLICY: &str = include_str!("../assets/policies/grok.yaml");
+pub const AGY_POLICY: &str = include_str!("../assets/policies/agy.yaml");
 
 const SECRETS_TEMPLATE: &str = "\
 # Real keys stay in this file. The sandbox only sees a placeholder.
 # One KEY=value per line. Keep the mode at 0600.
-# `exeat login claude` writes CLAUDE_CODE_OAUTH_TOKEN; `exeat login codex` and
-# `exeat login grok` write the API keys below. A local Ollama model needs none.
+# `exeat login claude` writes CLAUDE_CODE_OAUTH_TOKEN; `exeat login codex`,
+# `exeat login grok` and `exeat login agy` write the API keys below. A local
+# Ollama model needs none. `exeat login grok --subscription` keeps its
+# sign-in in grok/auth.json beside this file, not here.
 # ANTHROPIC_API_KEY=
 # OPENAI_API_KEY=
 # XAI_API_KEY=
+# Gemini, for agy in the sandbox and for Gemini through egress.
+# GEMINI_API_KEY=
 # Groq (api.groq.com) and OpenRouter (openrouter.ai) for frontier egress.
 # Not written by `exeat login`.
 # GROQ_API_KEY=
@@ -681,6 +686,7 @@ pub fn init_state(state: &Path) -> Result<Vec<String>> {
         &mut notes,
     )?;
     write_missing(&state.join("policies/grok.yaml"), GROK_POLICY, &mut notes)?;
+    write_missing(&state.join("policies/agy.yaml"), AGY_POLICY, &mut notes)?;
     let secrets = state.join("secrets.env");
     if secrets.exists() {
         notes.push(format!("kept {}", secrets.display()));

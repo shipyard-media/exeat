@@ -2,91 +2,195 @@ use anyhow::{anyhow, Context, Result};
 use exeat_core::Policy;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use zeroize::Zeroizing;
 
+use crate::grok_session::GrokSession;
+
+/// A credential the daemon gets some other way than the secrets file, such
+/// as the GitHub connection's user token, which is refreshed while the
+/// daemon runs. It stays in this process like any other secret.
+pub trait DynamicSecret: Send + Sync {
+    /// There is a credential to inject now.
+    fn available(&self) -> bool;
+    /// The value to inject, refreshed if needed.
+    fn current(&self) -> Option<String>;
+    /// Every value to redact, including ones it replaced.
+    fn needles(&self) -> Vec<String>;
+}
+
+type Dynamic = Arc<RwLock<BTreeMap<String, Arc<dyn DynamicSecret>>>>;
+
 /// Real credentials. They stay in this process. Debug output lists ids only.
+///
+/// Most are fixed values from the secrets file. A `grok-subscription`
+/// secret is a sign-in whose access token the daemon refreshes on the
+/// host ([`GrokSession`]); its value is read at each use.
+///
+/// The values can be read again while the daemon runs ([`Self::reload`]),
+/// after a sign-in saved from the Mac app. Clones share them.
 #[derive(Clone)]
 pub struct SecretStore {
+    inner: Arc<RwLock<Loaded>>,
+    /// The secrets file this store reads, when there is one.
+    file: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    /// Attached sources such as the GitHub connection. Kept across reloads.
+    dynamic: Dynamic,
+}
+
+#[derive(Default)]
+struct Loaded {
     by_id: BTreeMap<String, Zeroizing<String>>,
+    sessions: BTreeMap<String, Arc<GrokSession>>,
 }
 
 impl std::fmt::Debug for SecretStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let loaded = self.inner.read().expect("secrets");
         f.debug_struct("SecretStore")
-            .field("ids", &self.by_id.keys().collect::<Vec<_>>())
+            .field("ids", &loaded.by_id.keys().collect::<Vec<_>>())
+            .field("sessions", &loaded.sessions.keys().collect::<Vec<_>>())
+            .field(
+                "dynamic",
+                &self
+                    .dynamic
+                    .read()
+                    .expect("dynamic secrets")
+                    .keys()
+                    .collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
 
 impl SecretStore {
+    /// Secrets from `file` and the environment. Subscription sign-ins that
+    /// live in a state directory are not loaded; see [`Self::load_with_state`].
     pub fn load(policy: &Policy, file: Option<&Path>) -> Result<Self> {
-        let mut env_values = BTreeMap::new();
-        if let Some(path) = file {
-            let text = fs::read_to_string(path)
-                .with_context(|| format!("read secrets file {}", path.display()))?;
-            warn_if_secrets_are_loose(path);
-            for (idx, line) in text.lines().enumerate() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                let Some((key, value)) = line.split_once('=') else {
-                    return Err(anyhow!("secrets file line {} is not KEY=value", idx + 1));
-                };
-                env_values.insert(key.trim().to_string(), value.to_string());
-            }
-        }
-        let mut by_id = BTreeMap::new();
-        for secret in &policy.secrets {
-            let found = env_values
-                .get(&secret.env)
-                .cloned()
-                .or_else(|| std::env::var(&secret.env).ok())
-                .filter(|value| !(secret.optional && value.trim().is_empty()));
-            if found.is_none() && secret.optional {
-                // Optional: the daemon runs without it; no sandbox gets its
-                // placeholder and it is never injected.
-                continue;
-            }
-            let value = found
-                .ok_or_else(|| {
-                    let name = exeat_core::NAME;
-                    anyhow!(
-                        "missing host secret for '{}' (environment variable {}). Add it to the secrets file as {}=..., mode 0600. `{name} init` creates that file.",
-                        secret.id, secret.env, secret.env
-                    )
-                })?;
-            if value.is_empty() {
-                return Err(anyhow!("host secret '{}' is empty", secret.id));
-            }
-            if !secret.placeholder.is_empty()
-                && (value == secret.placeholder || value.contains(&secret.placeholder))
-            {
-                return Err(anyhow!(
-                    "host secret '{}' matches its placeholder; refusing to start",
-                    secret.id
-                ));
-            }
-            by_id.insert(secret.id.clone(), Zeroizing::new(value));
-        }
-        Ok(Self { by_id })
+        Self::load_with_state(policy, file, None)
+    }
+
+    /// [`Self::load`], plus the sign-ins kept under `state_dir`: a
+    /// `grok-subscription` secret reads `<state>/grok/auth.json`, written by
+    /// `exeat login grok --subscription`.
+    pub fn load_with_state(
+        policy: &Policy,
+        file: Option<&Path>,
+        state_dir: Option<&Path>,
+    ) -> Result<Self> {
+        Ok(Self {
+            inner: Arc::new(RwLock::new(read_all(policy, file, state_dir)?)),
+            file: file.map(Path::to_path_buf),
+            state_dir: state_dir.map(Path::to_path_buf),
+            dynamic: Dynamic::default(),
+        })
+    }
+
+    /// Serve secret `id` from `source` from now on.
+    pub fn attach(&self, id: &str, source: Arc<dyn DynamicSecret>) {
+        self.inner.write().expect("secrets").by_id.remove(id);
+        self.dynamic
+            .write()
+            .expect("dynamic secrets")
+            .insert(id.to_string(), source);
+    }
+
+    fn source(&self, id: &str) -> Option<Arc<dyn DynamicSecret>> {
+        self.dynamic
+            .read()
+            .expect("dynamic secrets")
+            .get(id)
+            .cloned()
+    }
+
+    /// The secrets file a sign-in is saved to: the one this store read, or
+    /// `secrets.env` in the state directory. None for a store with neither.
+    pub fn file_for_saving(&self) -> Option<PathBuf> {
+        self.file
+            .clone()
+            .or_else(|| self.state_dir.as_ref().map(|dir| dir.join("secrets.env")))
+    }
+
+    /// Read the secrets file and the sign-ins again, after a sign-in was
+    /// saved or removed. Nothing changes when the new values would be
+    /// refused at startup (a missing required key, a value that matches a
+    /// sandbox placeholder). Returns the values that are new, so the audit
+    /// log can keep them out too.
+    pub fn reload(&self, policy: &Policy, session: &exeat_core::Session) -> Result<Vec<String>> {
+        let file = self.file_for_saving().filter(|path| path.exists());
+        let fresh = Self {
+            inner: Arc::new(RwLock::new(read_all(
+                policy,
+                file.as_deref(),
+                self.state_dir.as_deref(),
+            )?)),
+            file: self.file.clone(),
+            state_dir: self.state_dir.clone(),
+            dynamic: self.dynamic.clone(),
+        };
+        fresh.ensure_session_placeholders(policy, session)?;
+        let before = self.needles();
+        let added: Vec<String> = fresh
+            .needles()
+            .into_iter()
+            .filter(|value| !before.contains(value))
+            .collect();
+        let loaded = std::mem::take(&mut *fresh.inner.write().expect("secrets"));
+        *self.inner.write().expect("secrets") = loaded;
+        Ok(added)
     }
 
     /// The host has this secret.
     pub fn has(&self, id: &str) -> bool {
-        self.by_id.contains_key(id)
+        if let Some(source) = self.source(id) {
+            return source.available();
+        }
+        let loaded = self.inner.read().expect("secrets");
+        loaded.by_id.contains_key(id) || loaded.sessions.contains_key(id)
     }
 
+    /// The real value for `id`. For a sign-in, the current access token,
+    /// refreshed first when it is about to expire; None when that fails, so
+    /// the request is refused rather than sent with a stale token.
     pub fn get(&self, id: &str) -> Option<String> {
-        self.by_id.get(id).map(|value| value.as_str().to_string())
+        if let Some(source) = self.source(id) {
+            return source.current();
+        }
+        let (session, value) = {
+            let loaded = self.inner.read().expect("secrets");
+            (
+                loaded.sessions.get(id).cloned(),
+                loaded.by_id.get(id).map(|value| value.as_str().to_string()),
+            )
+        };
+        if let Some(session) = session {
+            return match session.token() {
+                Ok(token) => Some(token),
+                Err(err) => {
+                    eprintln!("{}: {err:#}", exeat_core::NAME);
+                    None
+                }
+            };
+        }
+        value
     }
 
     pub fn needles(&self) -> Vec<String> {
-        self.by_id
+        let loaded = self.inner.read().expect("secrets");
+        let mut out: Vec<String> = loaded
+            .by_id
             .values()
             .map(|value| value.as_str().to_string())
-            .collect()
+            .collect();
+        for session in loaded.sessions.values() {
+            out.extend(session.needles());
+        }
+        for source in self.dynamic.read().expect("dynamic secrets").values() {
+            out.extend(source.needles().into_iter().filter(|n| !n.is_empty()));
+        }
+        out
     }
 
     pub fn ensure_session_placeholders(
@@ -94,12 +198,39 @@ impl SecretStore {
         policy: &Policy,
         session: &exeat_core::Session,
     ) -> Result<()> {
+        let loaded = self.inner.read().expect("secrets");
         for secret in &policy.secrets {
             let placeholder = session
                 .placeholder(&secret.id)
                 .ok_or_else(|| anyhow!("missing placeholder for '{}'", secret.id))?;
-            let Some(real) = self.by_id.get(&secret.id) else {
-                if secret.optional {
+            if let Some(source) = self.source(&secret.id) {
+                if source
+                    .needles()
+                    .iter()
+                    .any(|real| real.contains(placeholder))
+                {
+                    return Err(anyhow!(
+                        "host secret '{}' collides with the sandbox placeholder",
+                        secret.id
+                    ));
+                }
+                continue;
+            }
+            if let Some(session) = loaded.sessions.get(&secret.id) {
+                if session
+                    .needles()
+                    .iter()
+                    .any(|real| real.as_str() == placeholder || real.contains(placeholder))
+                {
+                    return Err(anyhow!(
+                        "host secret '{}' collides with the sandbox placeholder",
+                        secret.id
+                    ));
+                }
+                continue;
+            }
+            let Some(real) = loaded.by_id.get(&secret.id) else {
+                if secret.optional || secret.kind == "github-app" {
                     continue;
                 }
                 return Err(anyhow!("missing host secret '{}'", secret.id));
@@ -113,6 +244,91 @@ impl SecretStore {
         }
         Ok(())
     }
+}
+
+fn read_all(policy: &Policy, file: Option<&Path>, state_dir: Option<&Path>) -> Result<Loaded> {
+    let mut env_values = BTreeMap::new();
+    if let Some(path) = file {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("read secrets file {}", path.display()))?;
+        warn_if_secrets_are_loose(path);
+        for (idx, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                return Err(anyhow!("secrets file line {} is not KEY=value", idx + 1));
+            };
+            env_values.insert(key.trim().to_string(), value.to_string());
+        }
+    }
+    let mut by_id = BTreeMap::new();
+    let mut sessions = BTreeMap::new();
+    for secret in &policy.secrets {
+        if secret.kind == "github-app" {
+            // Comes from the GitHub connection, never from a file or the
+            // environment. See `SecretStore::attach`.
+            continue;
+        }
+        if secret.credential_kind() == "grok-subscription" {
+            let loaded = match state_dir {
+                Some(dir) => GrokSession::load(&crate::grok_session::auth_path(dir)),
+                None => Ok(None),
+            };
+            match loaded {
+                Ok(Some(session)) => {
+                    sessions.insert(secret.id.clone(), Arc::new(session));
+                }
+                Ok(None) if secret.optional => {}
+                Ok(None) => {
+                    return Err(anyhow!(
+                        "missing Grok sign-in for '{}'. Run `{} login grok --subscription`.",
+                        secret.id,
+                        exeat_core::NAME
+                    ))
+                }
+                Err(err) if secret.optional => eprintln!(
+                    "{}: ignoring the Grok sign-in for '{}': {err:#}",
+                    exeat_core::NAME,
+                    secret.id
+                ),
+                Err(err) => return Err(err),
+            }
+            continue;
+        }
+        let found = env_values
+            .get(&secret.env)
+            .cloned()
+            .or_else(|| process_env(&secret.env))
+            .filter(|value| !(secret.optional && value.trim().is_empty()));
+        if found.is_none() && secret.optional {
+            // Optional: the daemon runs without it; no sandbox gets its
+            // placeholder and it is never injected.
+            continue;
+        }
+        let value = found
+            .ok_or_else(|| {
+                let name = exeat_core::NAME;
+                anyhow!(
+                    "missing host secret for '{}' (environment variable {}). Add it to the secrets file as {}=..., mode 0600. `{name} init` creates that file.",
+                    secret.id, secret.env, secret.env
+                )
+            })?;
+        if value.is_empty() {
+            return Err(anyhow!("host secret '{}' is empty", secret.id));
+        }
+        if !secret.placeholder.is_empty()
+            && (value == secret.placeholder || value.contains(&secret.placeholder))
+        {
+            return Err(anyhow!(
+                "host secret '{}' matches its placeholder; refusing to start",
+                secret.id
+            ));
+        }
+        by_id.insert(secret.id.clone(), Zeroizing::new(value));
+    }
+    Ok(Loaded { by_id, sessions })
 }
 
 fn warn_if_secrets_are_loose(path: &Path) {
@@ -131,4 +347,14 @@ fn warn_if_secrets_are_loose(path: &Path) {
             );
         }
     }
+}
+
+/// A key in the daemon's own environment, the fallback after the secrets file. Tests and the
+/// test harness never read it: an API key exported in the shell that runs them would otherwise
+/// change what they see, and could reach a test's mock upstream.
+pub(crate) fn process_env(name: &str) -> Option<String> {
+    if cfg!(any(test, feature = "test-harness")) {
+        return None;
+    }
+    std::env::var(name).ok()
 }

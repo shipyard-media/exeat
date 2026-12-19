@@ -14,18 +14,20 @@ use chrono::{DateTime, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const KNOWN_PROVIDERS: &[&str] = &["anthropic", "groq", "openai", "openrouter", "xai"];
+pub const KNOWN_PROVIDERS: &[&str] =
+    &["anthropic", "gemini", "groq", "openai", "openrouter", "xai"];
 
 /// OpenRouter includes `usage.cost` (USD) on every chat completion, in the
 /// JSON body and in the final SSE chunk. The usage-accounting docs, checked
 /// 2026-12-12, say that needs no request flag: `usage: {include: true}` is
-/// deprecated and ignored. Anthropic, Groq, OpenAI, and xAI do not report a
+/// deprecated and ignored. Anthropic, Gemini, Groq, OpenAI, and xAI do not report a
 /// dollar cost, so a dollar cap does not move for them.
 pub fn provider_reports_cost(provider: &str) -> bool {
     provider == "openrouter"
 }
 
 pub const ANTHROPIC_PLACEHOLDER: &str = "exeat-egress-anthropic-placeholder";
+pub const GEMINI_PLACEHOLDER: &str = "exeat-egress-gemini-placeholder";
 pub const GROQ_PLACEHOLDER: &str = "exeat-egress-groq-placeholder";
 pub const OPENAI_PLACEHOLDER: &str = "exeat-egress-openai-placeholder";
 pub const OPENROUTER_PLACEHOLDER: &str = "exeat-egress-openrouter-placeholder";
@@ -35,6 +37,7 @@ pub const XAI_PLACEHOLDER: &str = "exeat-egress-xai-placeholder";
 pub fn placeholder_header(provider: &str) -> Option<(&'static str, &'static str)> {
     match provider {
         "anthropic" => Some(("x-api-key", ANTHROPIC_PLACEHOLDER)),
+        "gemini" => Some(("authorization", "Bearer exeat-egress-gemini-placeholder")),
         "groq" => Some(("authorization", "Bearer exeat-egress-groq-placeholder")),
         "openai" => Some(("authorization", "Bearer exeat-egress-openai-placeholder")),
         "openrouter" => Some((
@@ -49,11 +52,13 @@ pub fn placeholder_header(provider: &str) -> Option<(&'static str, &'static str)
 /// Upstream origin. The request cannot choose this.
 ///
 /// Groq's OpenAI-compatible API is `https://api.groq.com/openai/v1`.
-/// OpenRouter's is `https://openrouter.ai/api/v1`. The origin here is only
-/// the host; [`upstream_request_target`] adds `/openai` or `/api`.
+/// OpenRouter's is `https://openrouter.ai/api/v1`. Gemini's is
+/// `https://generativelanguage.googleapis.com/v1beta/openai`. The origin here
+/// is only the host; [`upstream_request_target`] adds the rest.
 pub fn upstream_origin(provider: &str) -> Option<&'static str> {
     match provider {
         "anthropic" => Some("https://api.anthropic.com"),
+        "gemini" => Some("https://generativelanguage.googleapis.com"),
         "groq" => Some("https://api.groq.com"),
         "openai" => Some("https://api.openai.com"),
         "openrouter" => Some("https://openrouter.ai"),
@@ -62,9 +67,11 @@ pub fn upstream_origin(provider: &str) -> Option<&'static str> {
     }
 }
 
-/// Extra path on the origin. Empty except Groq (`/openai`) and OpenRouter (`/api`).
+/// Extra path on the origin. Empty except Gemini (`/v1beta/openai`), Groq
+/// (`/openai`), and OpenRouter (`/api`).
 pub fn upstream_path_prefix(provider: &str) -> &'static str {
     match provider {
+        "gemini" => "/v1beta/openai",
         "groq" => "/openai",
         "openrouter" => "/api",
         _ => "",
@@ -74,8 +81,15 @@ pub fn upstream_path_prefix(provider: &str) -> &'static str {
 /// Request target sent upstream. The client's path is unchanged (`v1/chat/completions`).
 /// Groq is prefixed so the wire path is `/openai/v1/chat/completions`.
 /// OpenRouter is prefixed so the wire path is `/api/v1/chat/completions`.
+/// Gemini's compatible API has no `v1` segment, so `v1/chat/completions` is
+/// sent as `/v1beta/openai/chat/completions`.
 pub fn upstream_request_target(provider: &str, path: &str, query: &str) -> String {
     let prefix = upstream_path_prefix(provider);
+    let path = if provider == "gemini" {
+        path.strip_prefix("v1/").unwrap_or(path)
+    } else {
+        path
+    };
     if query.is_empty() {
         format!("{prefix}/{path}")
     } else {
@@ -94,7 +108,7 @@ const OPENAI_CHAT_PATHS: &[&str] = &["v1/chat/completions", "v1/models"];
 fn allowed_paths(provider: &str) -> &'static [&'static str] {
     match provider {
         "anthropic" => &["v1/messages", "v1/messages/count_tokens", "v1/models"],
-        "groq" | "openrouter" => OPENAI_CHAT_PATHS,
+        "gemini" | "groq" | "openrouter" => OPENAI_CHAT_PATHS,
         "openai" => &["v1/chat/completions", "v1/responses", "v1/models"],
         "xai" => &[
             "v1/chat/completions",
@@ -602,13 +616,47 @@ pub struct ClientUsage {
     pub output_tokens: u64,
     #[serde(default)]
     pub cost_micros: i64,
+    /// The same tokens split by the request's `model`, so a client that knows prices can
+    /// estimate a cost. A call with no model in its body is counted only in the totals.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, ModelUsage>,
 }
+
+/// One model's share of a client's day.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+}
+
+/// At most this many models are kept per client per day; later ones count only in the totals.
+pub const MAX_MODELS_PER_DAY: usize = 64;
 
 impl ClientUsage {
     pub fn add(&mut self, usage: TokenUse, cost_micros: i64) {
         self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
         self.cost_micros = self.cost_micros.saturating_add(cost_micros);
+    }
+
+    /// `add`, and the model's own line when `model` is given.
+    pub fn add_for_model(&mut self, model: Option<&str>, usage: TokenUse, cost_micros: i64) {
+        self.add(usage, cost_micros);
+        let Some(model) = model else {
+            return;
+        };
+        if !self.models.contains_key(model) && self.models.len() >= MAX_MODELS_PER_DAY {
+            return;
+        }
+        let line = self.models.entry(model.to_string()).or_default();
+        line.input_tokens = line.input_tokens.saturating_add(usage.input_tokens);
+        line.output_tokens = line.output_tokens.saturating_add(usage.output_tokens);
+    }
+
+    pub fn tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
     }
 }
 
@@ -633,13 +681,24 @@ impl UsageFile {
     }
 
     pub fn add(&mut self, day: &str, client: &str, usage: TokenUse, cost_micros: i64) {
+        self.add_for_model(day, client, None, usage, cost_micros);
+    }
+
+    pub fn add_for_model(
+        &mut self,
+        day: &str,
+        client: &str,
+        model: Option<&str>,
+        usage: TokenUse,
+        cost_micros: i64,
+    ) {
         let entry = self
             .days
             .entry(day.to_string())
             .or_default()
             .entry(client.to_string())
             .or_default();
-        entry.add(usage, cost_micros);
+        entry.add_for_model(model, usage, cost_micros);
     }
 
     /// Drop days other than the latest 14 so the file stays small.
@@ -657,6 +716,118 @@ impl UsageFile {
             }
         }
     }
+}
+
+/// The token limit a person set from an app, kept beside the policy in
+/// `egress-limits.json`. The policy's `daily_token_cap` is the limit until a person changes
+/// it; `daily_token_cap` here then replaces it for every day, and `extra` adds tokens for
+/// one UTC day only ("raise it for today").
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LimitsFile {
+    #[serde(default)]
+    pub clients: BTreeMap<String, ClientLimit>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClientLimit {
+    /// Replaces the policy's `daily_token_cap`. `None`: the policy's applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_token_cap: Option<u64>,
+    /// Tokens added for one day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<DayExtra>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DayExtra {
+    /// `YYYY-MM-DD`, UTC.
+    pub day: String,
+    pub tokens: u64,
+}
+
+/// The smallest daily token limit an app may set. Below this, one ordinary request could
+/// spend the day.
+pub const MIN_DAILY_TOKENS: u64 = 10_000;
+/// The largest daily token limit, or raise, an app may set. There is no "no limit" from an
+/// app: a person who wants none removes `daily_token_cap` from the policy.
+pub const MAX_DAILY_TOKENS: u64 = 1_000_000_000;
+
+/// The token limit in force for `client` on `day`, or `None` when there is none.
+pub struct TokenLimit {
+    /// The limit for today, raise included.
+    pub limit: Option<u64>,
+    /// The limit for every day, without today's raise.
+    pub daily: Option<u64>,
+    /// The policy's own limit.
+    pub policy: Option<u64>,
+    /// Tokens added for today only.
+    pub extra_today: u64,
+}
+
+impl LimitsFile {
+    pub fn token_limit(&self, rule: &ClientRule, client: &str, day: &str) -> TokenLimit {
+        let set = self.clients.get(client);
+        let daily = set.and_then(|c| c.daily_token_cap).or(rule.daily_token_cap);
+        let extra_today = set
+            .and_then(|c| c.extra.as_ref())
+            .filter(|e| e.day == day)
+            .map(|e| e.tokens)
+            .unwrap_or(0);
+        TokenLimit {
+            limit: daily.map(|d| d.saturating_add(extra_today)),
+            daily,
+            policy: rule.daily_token_cap,
+            extra_today,
+        }
+    }
+
+    /// The rule with today's token limit in place of the policy's, for [`check_caps`].
+    pub fn apply(&self, rule: &ClientRule, client: &str, day: &str) -> ClientRule {
+        let mut rule = rule.clone();
+        rule.daily_token_cap = self.token_limit(&rule, client, day).limit;
+        rule
+    }
+
+    /// Sets the limit for every day. `None` goes back to the policy's.
+    pub fn set_daily(&mut self, client: &str, tokens: Option<u64>) -> Result<(), String> {
+        if let Some(t) = tokens {
+            check_token_amount(t)?;
+        }
+        let entry = self.clients.entry(client.to_string()).or_default();
+        entry.daily_token_cap = tokens;
+        if entry == &ClientLimit::default() {
+            self.clients.remove(client);
+        }
+        Ok(())
+    }
+
+    /// Adds `tokens` for `day` only. A raise from an earlier day is dropped first; two raises
+    /// on one day add up.
+    pub fn raise(&mut self, client: &str, day: &str, tokens: u64) -> Result<u64, String> {
+        check_token_amount(tokens)?;
+        let entry = self.clients.entry(client.to_string()).or_default();
+        let before = entry
+            .extra
+            .as_ref()
+            .filter(|e| e.day == day)
+            .map(|e| e.tokens)
+            .unwrap_or(0);
+        let total = before.saturating_add(tokens).min(MAX_DAILY_TOKENS);
+        entry.extra = Some(DayExtra {
+            day: day.to_string(),
+            tokens: total,
+        });
+        Ok(total)
+    }
+}
+
+fn check_token_amount(tokens: u64) -> Result<(), String> {
+    if !(MIN_DAILY_TOKENS..=MAX_DAILY_TOKENS).contains(&tokens) {
+        return Err(format!(
+            "a daily token limit must be between {MIN_DAILY_TOKENS} and {MAX_DAILY_TOKENS}"
+        ));
+    }
+    Ok(())
 }
 
 /// Model field from a JSON body. Missing, empty, or not a string is `None`.
@@ -861,6 +1032,30 @@ clients:
     }
 
     #[test]
+    fn gemini_reuses_openai_chat_paths_on_google_s_compatible_api() {
+        let route = parse_route("/v1/egress/gemini/v1/chat/completions?x=1").unwrap();
+        assert_eq!(route.provider, "gemini");
+        assert_eq!(
+            upstream_host("gemini"),
+            Some("generativelanguage.googleapis.com")
+        );
+        assert_eq!(
+            upstream_request_target("gemini", &route.path, &route.query),
+            "/v1beta/openai/chat/completions?x=1"
+        );
+        assert_eq!(
+            upstream_request_target("gemini", "v1/models", ""),
+            "/v1beta/openai/models"
+        );
+        assert_eq!(
+            placeholder_header("gemini"),
+            Some(("authorization", "Bearer exeat-egress-gemini-placeholder"))
+        );
+        assert!(parse_route("/v1/egress/gemini/v1/responses").is_err());
+        assert!(!provider_reports_cost("gemini"));
+    }
+
+    #[test]
     fn openrouter_reuses_openai_chat_paths_on_openrouter_ai() {
         let route = parse_route("/v1/egress/openrouter/v1/chat/completions?x=1").unwrap();
         assert_eq!(route.provider, "openrouter");
@@ -1055,6 +1250,91 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\
         assert_eq!(err.code, CapCode::DailyCost);
         assert_eq!(err.limit, 20.0);
         assert!((err.used - 20.0).abs() < 0.000_001);
+    }
+
+    #[test]
+    fn a_limit_set_from_an_app_replaces_the_policy_s_and_a_raise_lasts_one_day() {
+        let policy = policy();
+        let rule = crate::policy::client_rule(&policy, "planloopd").unwrap();
+        let mut limits = LimitsFile::default();
+        let l = limits.token_limit(rule, "planloopd", "2026-12-18");
+        assert_eq!(
+            (l.limit, l.daily, l.policy, l.extra_today),
+            (Some(2_000_000), Some(2_000_000), Some(2_000_000), 0)
+        );
+
+        limits.set_daily("planloopd", Some(500_000)).unwrap();
+        assert_eq!(
+            limits.raise("planloopd", "2026-12-18", 100_000).unwrap(),
+            100_000
+        );
+        assert_eq!(
+            limits.raise("planloopd", "2026-12-18", 100_000).unwrap(),
+            200_000
+        );
+        let l = limits.token_limit(rule, "planloopd", "2026-12-18");
+        assert_eq!(
+            (l.limit, l.daily, l.extra_today),
+            (Some(700_000), Some(500_000), 200_000)
+        );
+        assert_eq!(
+            limits
+                .apply(rule, "planloopd", "2026-12-18")
+                .daily_token_cap,
+            Some(700_000)
+        );
+        // The next day the raise is gone; a raise that day starts again from zero.
+        assert_eq!(
+            limits.token_limit(rule, "planloopd", "2026-12-19").limit,
+            Some(500_000)
+        );
+        assert_eq!(
+            limits.raise("planloopd", "2026-12-19", 10_000).unwrap(),
+            10_000
+        );
+
+        assert!(limits
+            .set_daily("planloopd", Some(MIN_DAILY_TOKENS - 1))
+            .is_err());
+        assert!(limits
+            .set_daily("planloopd", Some(MAX_DAILY_TOKENS + 1))
+            .is_err());
+        assert!(limits.raise("planloopd", "2026-12-19", 0).is_err());
+        limits.set_daily("planloopd", None).unwrap();
+        assert_eq!(
+            limits.token_limit(rule, "planloopd", "2026-12-20").limit,
+            Some(2_000_000)
+        );
+        // A client with no cap in the policy has none until someone sets one.
+        let open = crate::policy::client_rule(&policy, "openai-only").unwrap();
+        assert_eq!(
+            limits.token_limit(open, "openai-only", "2026-12-20").limit,
+            None
+        );
+        limits.set_daily("openai-only", Some(50_000)).unwrap();
+        assert_eq!(
+            limits.token_limit(open, "openai-only", "2026-12-20").limit,
+            Some(50_000)
+        );
+    }
+
+    #[test]
+    fn usage_is_split_by_model_and_an_old_file_still_reads() {
+        let mut file: UsageFile = serde_json::from_str(
+            r#"{"days":{"2026-12-18":{"planloopd":{"input_tokens":3,"output_tokens":4,"cost_micros":0}}}}"#,
+        )
+        .unwrap();
+        let use_ = TokenUse {
+            input_tokens: 10,
+            output_tokens: 2,
+            ..TokenUse::default()
+        };
+        file.add_for_model("2026-12-18", "planloopd", Some("claude-haiku-5-5"), use_, 0);
+        file.add_for_model("2026-12-18", "planloopd", None, use_, 0);
+        let c = file.client("2026-12-18", "planloopd");
+        assert_eq!(c.tokens(), 31);
+        assert_eq!(c.models["claude-haiku-5-5"].input_tokens, 10);
+        assert_eq!(c.models.len(), 1);
     }
 
     #[test]

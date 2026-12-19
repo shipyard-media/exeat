@@ -45,7 +45,11 @@ pub struct ServeConfig {
 
 pub fn serve(config: ServeConfig) -> Result<()> {
     let policy = load_policy_file(&config.policy_path)?;
-    let secrets = SecretStore::load(&policy, config.secrets_path.as_deref())?;
+    let secrets = SecretStore::load_with_state(
+        &policy,
+        config.secrets_path.as_deref(),
+        Some(&config.state_dir),
+    )?;
     let approval_timeout = config
         .approval_timeout
         .unwrap_or_else(|| Duration::from_secs(policy.approval_timeout_secs.max(1)));

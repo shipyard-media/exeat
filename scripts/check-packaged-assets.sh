@@ -25,5 +25,17 @@ check policies/codex.yaml crates/exeat-cli/assets/policies/codex.yaml
 check policies/default.yaml crates/exeat-cli/assets/policies/default.yaml
 check policies/ollama.yaml crates/exeat-cli/assets/policies/ollama.yaml
 check policies/grok.yaml crates/exeat-cli/assets/policies/grok.yaml
+check policies/agy.yaml crates/exeat-cli/assets/policies/agy.yaml
+
+check images/Dockerfile.claude crates/exeat-daemon/assets/agent-images/images/Dockerfile.claude
+check images/Dockerfile.codex crates/exeat-daemon/assets/agent-images/images/Dockerfile.codex
+check images/Dockerfile.grok crates/exeat-daemon/assets/agent-images/images/Dockerfile.grok
+check images/Dockerfile.agy crates/exeat-daemon/assets/agent-images/images/Dockerfile.agy
+check images/grok/entrypoint.sh crates/exeat-daemon/assets/agent-images/images/grok/entrypoint.sh
+check images/grok/exeat-grok-token crates/exeat-daemon/assets/agent-images/images/grok/exeat-grok-token
+check images/agy/entrypoint.sh crates/exeat-daemon/assets/agent-images/images/agy/entrypoint.sh
+check images/agy/settings.json crates/exeat-daemon/assets/agent-images/images/agy/settings.json
+check demo/entrypoint.sh crates/exeat-daemon/assets/agent-images/demo/entrypoint.sh
+check recipes/opencode.yaml crates/exeat-core/assets/recipes/opencode.yaml
 
 echo "exeat: packaged assets match the originals"

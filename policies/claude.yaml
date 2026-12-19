@@ -13,10 +13,14 @@
 # proxy swaps it for the real value only on requests to api.anthropic.com.
 version: 1
 default: deny
+# A host this file does not list: ask the person whether the sandbox may open
+# that site (ports 443 and 80), instead of refusing it. Refused at once when
+# no app is there to ask. "Always Allow" is kept in allowed-sites.json.
+unlisted_sites: ask
 agents:
   # Holds a sandbox open for `exeat mcp`, which runs one command at a time
   # in it for another agent loop (read, write, edit, glob, grep, exec,
-  # web_fetch). It gets no credential. Not an agent to start by hand. Build:
+  # web_fetch, web_screenshot). It gets no credential. Not an agent to start by hand. Build:
   #   docker build -f images/Dockerfile.tools -t exeat-tools:local .
   tools:
     image: exeat-tools:local
@@ -51,6 +55,21 @@ secrets:
     header: x-api-key
     hosts: ["api.anthropic.com"]
     optional: true
+  # The GitHub connection's user token. It comes from the sign-in kept on
+  # this Mac (Kip's Settings, or POST /v1/connections/github/sign-in), never
+  # from secrets.env. A sandbox gets GH_TOKEN only once GitHub is connected,
+  # and only a placeholder: git (through a credential helper) and gh send
+  # it, and the proxy swaps in the real token on GitHub's hosts.
+  - id: github
+    kind: github-app
+    env: GH_TOKEN
+    also_env: ["GITHUB_TOKEN"]
+    header: authorization
+    prefix: "token "
+    also_prefixes: ["Bearer "]
+    basic_user: x-access-token
+    hosts: ["github.com", "api.github.com"]
+    optional: true
 hosts:
   # Ollama on this Mac, for runs with a local model (`exeat run --ollama
   # <tag>`). The proxy dials only 127.0.0.1:11434; nothing else on the host
@@ -60,8 +79,15 @@ hosts:
     upstream: ollama
     description: Local model server on this Mac. Only a local run may use it, and only this one port.
   # Only api.anthropic.com gets a credential. The token refresh host
-  # (platform.claude.com) and claude.ai are not listed, so they stay denied;
-  # a token from `claude setup-token` lasts a year and is not refreshed.
+  # (platform.claude.com) and claude.ai stay denied; a token from
+  # `claude setup-token` lasts a year and is not refreshed. They are listed
+  # as deny so neither is offered as a site to open (other hosts on
+  # claude.com, claude.ai and anthropic.com are refused the same way, because
+  # the policy lists a host on each).
+  - host: platform.claude.com
+    action: deny
+  - host: claude.ai
+    action: deny
   - host: api.anthropic.com
     action: allow
     secrets: ["claude-subscription", "anthropic"]
@@ -78,13 +104,25 @@ hosts:
   - host: files.pythonhosted.org
     action: allow
     methods: ["GET", "HEAD"]
+  # Fetching and reading pass; with GitHub connected they carry the token.
+  # A push asks. Opening a pull request or commenting asks with its own
+  # card. Merging, deleting, force pushing and settings are refused: the
+  # inspectors look at each decrypted request and only ever tighten this.
   - host: github.com
     action: allow
     mitm: true
+    secret: github
+    credential_optional: true
+    inspect: github-git
     routes:
       - suffix: /git-receive-pack
         action: ask
         label: git push
+  - host: api.github.com
+    action: allow
+    secret: github
+    credential_optional: true
+    inspect: github-api
   - host: "*.githubusercontent.com"
     action: allow
     methods: ["GET", "HEAD"]

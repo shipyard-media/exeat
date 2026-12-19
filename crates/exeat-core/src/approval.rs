@@ -1,5 +1,11 @@
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// The most time one `exec` command may spend waiting on approvals, on top
+/// of its own `timeout_secs`. Clients wait this much longer than the
+/// command's time before they give up on the daemon.
+pub const EXEC_WAIT_CAP: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -38,6 +44,57 @@ pub struct Approval {
     /// the push arrived. Absent for other asks or when it could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push: Option<PushDetails>,
+    /// What a new GitHub pull request would say, read from the request the
+    /// agent sent. Absent for other asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<PullRequestDetails>,
+    /// For an ask about a site the policy does not list: the site as a
+    /// person knows it (`linkedin.com`). Approving with `always` adds it to
+    /// the allowed sites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    /// For an ask to install software in the sandbox's toolbox: what kind,
+    /// which packages and why. Approving with `always` lets that kind of
+    /// install go ahead without asking from then on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<InstallDetails>,
+}
+
+/// Software the agent asked to install, for the approval card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct InstallDetails {
+    /// `npm`, `pip`, `cargo`, `go`, `apt`, `rust` or `golang`.
+    pub kind: String,
+    /// The kind in plain words: "Node packages", "Rust".
+    pub what: String,
+    /// The packages, as the agent named them. Empty for a toolchain or for
+    /// a project's own dependencies.
+    pub packages: Vec<String>,
+    /// The project folder whose dependencies are installed, relative to the
+    /// project (`.` for its top), when the install is for a project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Why the agent wants it, in its own words.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub why: String,
+}
+
+/// A pull request the agent asked to open, for the approval card. Text is
+/// what the agent wrote; the body is cut to a preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct PullRequestDetails {
+    /// `owner/repo`, when the request names it (REST). GraphQL names the
+    /// repository by node id only, so it is empty there.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub repo: String,
+    pub title: String,
+    /// The first part of the description.
+    pub body: String,
+    /// The branch with the changes.
+    pub head: String,
+    /// The branch it would merge into.
+    pub base: String,
+    pub draft: bool,
 }
 
 /// One commit in a push: full hash and first line of the message.
@@ -158,6 +215,9 @@ mod tests {
             host: Some("github.com".into()),
             expires: None,
             push: None,
+            pull_request: None,
+            site: None,
+            install: None,
         });
         assert_eq!(inbox.pending().len(), 1);
         let json = serde_json::to_string(inbox.get("ap_1").unwrap()).unwrap();
@@ -184,6 +244,9 @@ mod tests {
             host: None,
             expires: Some("2026-12-09T00:10:00Z".into()),
             push: None,
+            pull_request: None,
+            site: None,
+            install: None,
         });
         let json = serde_json::to_string(inbox.get("ap_2").unwrap()).unwrap();
         assert!(json.contains("\"sandbox\":\"sbx_1\""), "{json}");
