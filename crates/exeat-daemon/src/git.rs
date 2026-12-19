@@ -152,7 +152,11 @@ fn cgi_to_http(raw: &[u8]) -> Vec<u8> {
         .chain(raw.iter().copied())
         .collect();
     };
-    let head = String::from_utf8_lossy(&raw[..idx]).replace('\n', "\r\n");
+    // CGI heads already use CRLF. Replacing every LF would turn those into
+    // CRCRLF and make the response unparseable.
+    let head = String::from_utf8_lossy(&raw[..idx])
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n");
     let body = &raw[idx + sep..];
     let mut status = "200 OK".to_string();
     let mut headers = Vec::new();
@@ -162,6 +166,9 @@ fn cgi_to_http(raw: &[u8]) -> Vec<u8> {
         }
         if let Some(rest) = line.strip_prefix("Status:") {
             status = rest.trim().to_string();
+            if !status.contains(' ') {
+                status.push_str(" OK");
+            }
             continue;
         }
         headers.push(line.to_string());
@@ -204,6 +211,39 @@ fn git_in(dir: &Path, args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cgi_upload_pack_advertisement_is_a_parseable_http_response() {
+        let dir = std::env::temp_dir().join(format!(
+            "exeat-git-cgi-{}-{}",
+            std::process::id(),
+            exeat_core::policy::random_token(4).unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        ensure_seed_repo(&dir).unwrap();
+        let raw = handle(
+            &dir,
+            "GET",
+            "/repo.git/info/refs",
+            "service=git-upload-pack",
+            "",
+            b"",
+        )
+        .unwrap();
+        let parsed = crate::httpx::parse_response_head(&raw);
+        assert!(
+            parsed.is_some(),
+            "unparseable git response: {}",
+            String::from_utf8_lossy(&raw[..raw.len().min(300)])
+        );
+        let redacted = crate::httpx::redact_http_response(&raw, &[]);
+        assert!(
+            redacted.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&redacted[..redacted.len().min(200)])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_denied_push_is_a_report_status_git_will_print() {

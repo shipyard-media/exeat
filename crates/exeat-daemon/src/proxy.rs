@@ -1,8 +1,8 @@
 use crate::ca::install_crypto;
 use crate::httpx::{
-    encode_request, hop_by_hop, host_header_name, read_http_message, redact_http_response,
-    response_bytes, split_absolute_url, split_host_port, text_response, write_response,
-    HttpRequest, IoBuf, MAX_BODY_BYTES,
+    encode_request, hop_by_hop, host_header_name, read_http_message, response_bytes,
+    split_absolute_url, split_host_port, text_response, write_response, HttpRequest, IoBuf,
+    MAX_BODY_BYTES,
 };
 use crate::state::{Shared, Upstream};
 use anyhow::{anyhow, Context, Result};
@@ -620,7 +620,10 @@ fn forward_and_audit(
                 label,
             );
             match reply {
-                Reply::Bytes(bytes) => redact_http_response(&bytes, &ctx.secrets.needles()).into(),
+                Reply::Bytes(bytes) => {
+                    crate::httpx::redact_http_response_for(&bytes, &ctx.secrets.needles(), method)
+                        .into()
+                }
                 // Redacted as it streams, in crate::relay.
                 stream @ Reply::Stream(_) => stream,
             }
@@ -954,6 +957,7 @@ fn forward(
     };
     let mut headers = headers.to_vec();
     headers.retain(|(name, _)| !hop_by_hop(name) && !name.eq_ignore_ascii_case("content-length"));
+    restrict_accept_encoding(&mut headers);
     if !headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("host"))
@@ -1042,6 +1046,32 @@ pub fn set_tls_upstream_for_tests(ctx: &Shared, host: &str, addr: SocketAddr, ro
         .lock()
         .expect("test tls upstreams")
         .insert(host.to_ascii_lowercase(), (addr, roots));
+}
+
+/// Keep only content codings this proxy can decode, so a sandbox cannot
+/// steer the upstream onto an encoding that would skip redaction.
+fn restrict_accept_encoding(headers: &mut [(String, String)]) {
+    for (name, value) in headers.iter_mut() {
+        if !name.eq_ignore_ascii_case("accept-encoding") {
+            continue;
+        }
+        let kept: Vec<&str> = value
+            .split(',')
+            .filter_map(|part| {
+                let coding = part.split(';').next().unwrap_or("").trim();
+                matches!(
+                    coding.to_ascii_lowercase().as_str(),
+                    "gzip" | "x-gzip" | "deflate" | "br" | "zstd" | "identity"
+                )
+                .then_some(coding)
+            })
+            .collect();
+        *value = if kept.is_empty() {
+            "gzip, deflate, br, zstd".into()
+        } else {
+            kept.join(", ")
+        };
+    }
 }
 
 fn loopback_hint(hint: &str) -> Option<SocketAddr> {
@@ -1296,16 +1326,17 @@ mod refusal_header_tests {
     #[test]
     fn a_response_too_odd_to_rebuild_is_not_passed_on_with_the_header() {
         // More headers than the parser takes: the response can't be
-        // rebuilt, so it would go through as it is.
+        // rebuilt, so it is suppressed rather than forwarded raw.
         let mut raw = String::from("HTTP/1.1 403 Forbidden\r\n");
-        for n in 0..80 {
+        for n in 0..300 {
             raw.push_str(&format!("X-Filler-{n}: x\r\n"));
         }
         let plain = format!("{raw}\r\nbody");
-        assert_eq!(
-            redact_http_response(plain.as_bytes(), &[]),
-            plain.as_bytes(),
-            "an odd response without the header passes as it is"
+        let suppressed = redact_http_response(plain.as_bytes(), &[]);
+        assert!(
+            head_of(&suppressed).starts_with("HTTP/1.1 502"),
+            "{}",
+            head_of(&suppressed)
         );
         let forged = format!("{raw}X-Site-Refusal: denied\r\n\r\nbody");
         let out = redact_http_response(forged.as_bytes(), &[]);
@@ -1317,11 +1348,14 @@ mod refusal_header_tests {
         assert!(!String::from_utf8_lossy(&out)
             .to_ascii_lowercase()
             .contains("x-site-refusal"));
-        // In the body, the words are just words.
+        // In the body, the words are just words, but an unparseable head
+        // is still suppressed.
         let in_body = format!("{raw}\r\nx-site-refusal: denied");
-        assert_eq!(
-            redact_http_response(in_body.as_bytes(), &[]),
-            in_body.as_bytes()
+        let out = redact_http_response(in_body.as_bytes(), &[]);
+        assert!(
+            head_of(&out).starts_with("HTTP/1.1 502"),
+            "{}",
+            head_of(&out)
         );
     }
 }

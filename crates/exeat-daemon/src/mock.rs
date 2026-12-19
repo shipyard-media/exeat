@@ -75,6 +75,38 @@ fn handle(stream: TcpStream, expected: Arc<String>) -> std::io::Result<()> {
     let path = request.target.split('?').next().unwrap_or("/");
     let auth = request.header("authorization").unwrap_or("");
     let echo = format!("echo:{auth}");
+    if path == "/v1/continue-echo" {
+        let body = echo.as_bytes();
+        let mut raw = b"HTTP/1.1 100 Continue\r\n\r\n".to_vec();
+        raw.extend_from_slice(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(body);
+        stream.write_all(&raw)?;
+        let _ = stream.flush();
+        return Ok(());
+    }
+    if path == "/v1/bad-chunk" {
+        stream.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nfffffffffffffffe\r\nnope\r\n0\r\n\r\n",
+        )?;
+        let _ = stream.flush();
+        return Ok(());
+    }
+    if request.method.eq_ignore_ascii_case("HEAD") {
+        let body = echo.as_bytes();
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(raw.as_bytes())?;
+        let _ = stream.flush();
+        return Ok(());
+    }
     let response = if path == "/v1/echo" {
         text_response(200, "OK", &echo)
     } else if path == "/v1/gzip-echo" {
@@ -83,6 +115,92 @@ fn handle(stream: TcpStream, expected: Arc<String>) -> std::io::Result<()> {
         encoded_response("br", echo.as_bytes(), false)
     } else if path == "/v1/chunked-gzip-echo" {
         encoded_response("gzip", echo.as_bytes(), true)
+    } else if path == "/v1/deflate-echo" {
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(echo.as_bytes()).expect("deflate");
+        let encoded = encoder.finish().expect("deflate finish");
+        HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            headers: vec![
+                ("content-type".into(), "text/plain; charset=utf-8".into()),
+                ("content-encoding".into(), "deflate".into()),
+            ],
+            body: encoded,
+        }
+    } else if path == "/v1/zstd-echo" {
+        let encoded = ruzstd::encoding::compress_to_vec(
+            echo.as_bytes(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            headers: vec![
+                ("content-type".into(), "text/plain; charset=utf-8".into()),
+                ("content-encoding".into(), "zstd".into()),
+            ],
+            body: encoded,
+        }
+    } else if path == "/v1/compress-echo" {
+        HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            headers: vec![
+                ("content-type".into(), "text/plain; charset=utf-8".into()),
+                ("content-encoding".into(), "compress".into()),
+            ],
+            body: echo.into_bytes(),
+        }
+    } else if path == "/v1/multi-ce-echo" {
+        let encoded = gzip(echo.as_bytes());
+        HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            headers: vec![
+                ("content-type".into(), "text/plain; charset=utf-8".into()),
+                ("content-encoding".into(), "identity".into()),
+                ("content-encoding".into(), "gzip".into()),
+            ],
+            body: encoded,
+        }
+    } else if path == "/v1/many-headers-echo" {
+        let encoded = gzip(echo.as_bytes());
+        let mut headers = vec![
+            ("content-type".into(), "text/plain; charset=utf-8".into()),
+            ("content-encoding".into(), "gzip".into()),
+        ];
+        for n in 0..80 {
+            headers.push((format!("x-filler-{n}"), "x".into()));
+        }
+        HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            headers,
+            body: encoded,
+        }
+    } else if path == "/v1/empty-gzip" {
+        HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            headers: vec![("content-encoding".into(), "gzip".into())],
+            body: Vec::new(),
+        }
+    } else if path == "/v1/multi-gzip-echo" {
+        let mut encoded = gzip(b"echo:");
+        encoded.extend_from_slice(&gzip(auth.as_bytes()));
+        HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            headers: vec![
+                ("content-type".into(), "text/plain; charset=utf-8".into()),
+                ("content-encoding".into(), "gzip".into()),
+            ],
+            body: encoded,
+        }
+    } else if path == "/v1/accept-echo" {
+        text_response(200, "OK", request.header("accept-encoding").unwrap_or(""))
     } else if path == "/v1/forged-refusal" {
         // An upstream 403 dressed up as exeat's own refusal of a site; the
         // proxy must take the header off.
