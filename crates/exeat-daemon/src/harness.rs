@@ -265,6 +265,8 @@ pub fn assemble(
         audit,
         ca,
         upstreams,
+        #[cfg(feature = "test-harness")]
+        test_tls_upstreams: Mutex::new(BTreeMap::new()),
         git_root,
         approval_timeout: timeout,
         events: Events::new(),
@@ -308,4 +310,75 @@ fn parse_loopback(hint: &str) -> Option<SocketAddr> {
         return None;
     }
     Some(SocketAddr::new("127.0.0.1".parse().ok()?, port))
+}
+
+/// Loopback HTTPS server used by proxy tests. Dropping a connection after
+/// the response, without `close_notify`, matches Google API frontends.
+#[cfg(feature = "test-harness")]
+pub struct TestTlsUpstream {
+    pub addr: SocketAddr,
+    pub ca_der: Vec<u8>,
+}
+
+/// Serve `response` for every request on a TLS listener for `host`. When
+/// `truncate_to` is set, only that many response bytes are written before
+/// the TCP connection is dropped.
+#[cfg(feature = "test-harness")]
+pub fn spawn_tls_upstream(
+    host: &str,
+    response: Vec<u8>,
+    truncate_to: Option<usize>,
+) -> Result<TestTlsUpstream> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::{ServerConfig, ServerConnection, StreamOwned};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    crate::ca::install_crypto();
+    let mut params = rcgen::CertificateParams::default();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().context("test ca key")?;
+    let ca = params.self_signed(&ca_key).context("test ca")?;
+    let mut leaf = rcgen::CertificateParams::new(vec![host.to_string()])
+        .map_err(|err| anyhow!("leaf params: {err}"))?;
+    leaf.is_ca = rcgen::IsCa::NoCa;
+    let leaf_key = rcgen::KeyPair::generate().context("test leaf key")?;
+    let leaf_cert = leaf
+        .signed_by(&leaf_key, &ca, &ca_key)
+        .map_err(|err| anyhow!("sign leaf: {err}"))?;
+    let cert_der = CertificateDer::from(leaf_cert.der().to_vec());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .map_err(|err| anyhow!("test tls server: {err}"))?;
+    let config = Arc::new(config);
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let config = Arc::clone(&config);
+            let response = response.clone();
+            std::thread::spawn(move || {
+                let Ok(conn) = ServerConnection::new(config) else {
+                    return;
+                };
+                let mut tls = StreamOwned::new(conn, stream);
+                let mut buf = [0u8; 4096];
+                let _ = tls.read(&mut buf);
+                let bytes = match truncate_to {
+                    Some(n) => &response[..n.min(response.len())],
+                    None => response.as_slice(),
+                };
+                let _ = tls.write_all(bytes);
+                let _ = tls.flush();
+                // Drop without close_notify: the TCP socket goes away while
+                // the TLS session is still open.
+            });
+        }
+    });
+    Ok(TestTlsUpstream {
+        addr,
+        ca_der: ca.der().to_vec(),
+    })
 }

@@ -1,4 +1,4 @@
-use crate::httpx::{text_response, write_response, IoBuf};
+use crate::httpx::{text_response, write_response, HttpResponse, IoBuf};
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -18,6 +18,53 @@ pub fn spawn(real_authorization: String) -> std::io::Result<SocketAddr> {
     Ok(addr)
 }
 
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes).expect("gzip");
+    encoder.finish().expect("gzip finish")
+}
+
+fn brotli_compress(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut writer = brotli::CompressorWriter::new(&mut out, 4096, 5, 22);
+        writer.write_all(bytes).expect("brotli");
+    }
+    out
+}
+
+fn encoded_response(coding: &str, body: &[u8], chunked: bool) -> HttpResponse {
+    let encoded = match coding {
+        "br" => brotli_compress(body),
+        _ => gzip(body),
+    };
+    if chunked {
+        let mut framed = format!("{:x}\r\n", encoded.len()).into_bytes();
+        framed.extend_from_slice(&encoded);
+        framed.extend_from_slice(b"\r\n0\r\n\r\n");
+        HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            headers: vec![
+                ("content-type".into(), "text/plain; charset=utf-8".into()),
+                ("content-encoding".into(), coding.into()),
+                ("transfer-encoding".into(), "chunked".into()),
+            ],
+            body: framed,
+        }
+    } else {
+        HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            headers: vec![
+                ("content-type".into(), "text/plain; charset=utf-8".into()),
+                ("content-encoding".into(), coding.into()),
+            ],
+            body: encoded,
+        }
+    }
+}
+
 fn handle(stream: TcpStream, expected: Arc<String>) -> std::io::Result<()> {
     let mut stream = stream;
     let mut io = IoBuf::new(stream.try_clone()?);
@@ -27,8 +74,15 @@ fn handle(stream: TcpStream, expected: Arc<String>) -> std::io::Result<()> {
     };
     let path = request.target.split('?').next().unwrap_or("/");
     let auth = request.header("authorization").unwrap_or("");
+    let echo = format!("echo:{auth}");
     let response = if path == "/v1/echo" {
-        text_response(200, "OK", &format!("echo:{auth}"))
+        text_response(200, "OK", &echo)
+    } else if path == "/v1/gzip-echo" {
+        encoded_response("gzip", echo.as_bytes(), false)
+    } else if path == "/v1/br-echo" {
+        encoded_response("br", echo.as_bytes(), false)
+    } else if path == "/v1/chunked-gzip-echo" {
+        encoded_response("gzip", echo.as_bytes(), true)
     } else if path == "/v1/forged-refusal" {
         // An upstream 403 dressed up as exeat's own refusal of a site; the
         // proxy must take the header off.
@@ -52,7 +106,24 @@ fn handle(stream: TcpStream, expected: Arc<String>) -> std::io::Result<()> {
             "{\"ok\":false,\"auth\":\"rejected\"}\n",
         )
     };
-    write_response(&mut stream, &response).map_err(std::io::Error::other)?;
+    if response
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
+    {
+        let mut raw = format!("HTTP/1.1 {} {}\r\n", response.status, response.reason).into_bytes();
+        for (name, value) in &response.headers {
+            raw.extend_from_slice(name.as_bytes());
+            raw.extend_from_slice(b": ");
+            raw.extend_from_slice(value.as_bytes());
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"Connection: close\r\n\r\n");
+        raw.extend_from_slice(&response.body);
+        stream.write_all(&raw)?;
+    } else {
+        write_response(&mut stream, &response).map_err(std::io::Error::other)?;
+    }
     let _ = stream.flush();
     Ok(())
 }
