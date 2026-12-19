@@ -67,6 +67,7 @@ hosts:
   - host: github.com
     action: allow
     mitm: true
+    inspect: github-git
     routes:
       - suffix: /git-receive-pack
         action: ask

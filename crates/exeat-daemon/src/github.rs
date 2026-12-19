@@ -18,7 +18,10 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -92,6 +95,10 @@ fn valid_slug(slug: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn valid_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// `owner/repo` as GitHub allows it.
 pub fn valid_repo(full: &str) -> bool {
     let Some((owner, repo)) = full.split_once('/') else {
@@ -126,6 +133,8 @@ struct Stored {
     #[serde(default)]
     repos: Vec<String>,
     #[serde(default)]
+    repo_nodes: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
     repos_checked: Option<String>,
 }
 
@@ -149,21 +158,37 @@ pub trait Transport: Send + Sync {
         path: &str,
         headers: &[(String, String)],
         body: &[u8],
-    ) -> Result<(u16, Vec<u8>)>;
+    ) -> Result<(u16, Vec<u8>)> {
+        let mut stream = self.open(method, host, path, headers, body)?;
+        let raw = crate::httpx::read_http_response(&mut stream, 16 * 1024 * 1024)?;
+        split_response(&raw)
+    }
+
+    /// Raw HTTP response for streaming a Git pack of arbitrary size.
+    fn open(
+        &self,
+        _method: &str,
+        _host: &str,
+        _path: &str,
+        _headers: &[(String, String)],
+        _body: &[u8],
+    ) -> Result<Box<dyn Read>> {
+        Err(anyhow!("streaming Git requests unavailable"))
+    }
 }
 
 /// The real transport: TLS to github.com or api.github.com only.
 pub struct Tls;
 
 impl Transport for Tls {
-    fn call(
+    fn open(
         &self,
         method: &str,
         host: &str,
         path: &str,
         headers: &[(String, String)],
         body: &[u8],
-    ) -> Result<(u16, Vec<u8>)> {
+    ) -> Result<Box<dyn Read>> {
         use rustls::pki_types::ServerName;
         use rustls::{ClientConnection, StreamOwned};
         use std::io::Write;
@@ -182,8 +207,7 @@ impl Transport for Tls {
         let mut tls = StreamOwned::new(conn, stream);
         tls.write_all(&payload)?;
         tls.flush()?;
-        let raw = crate::httpx::read_http_response(&mut tls, 16 * 1024 * 1024)?;
-        split_response(&raw)
+        Ok(Box::new(tls))
     }
 }
 
@@ -241,6 +265,7 @@ enum Phase {
 }
 
 struct Inner {
+    generation: u64,
     stored: Option<Stored>,
     phase: Phase,
     /// The refresh token was refused: the person has to sign in again.
@@ -319,6 +344,7 @@ impl GithubConnection {
             app,
             transport,
             inner: Mutex::new(Inner {
+                generation: 0,
                 stored,
                 phase: Phase::Idle,
                 needs_sign_in: false,
@@ -683,6 +709,7 @@ impl GithubConnection {
                         .old_tokens
                         .push(Zeroizing::new(old.access_token.clone()));
                 }
+                inner.generation += 1;
                 inner.stored = Some(stored);
                 inner.needs_sign_in = false;
             }
@@ -729,6 +756,8 @@ impl GithubConnection {
     /// Re-read which repositories the app is installed on for this person.
     pub fn refresh_repos(&self) -> Result<Vec<String>> {
         let mut repos = Vec::new();
+        let mut nodes = std::collections::BTreeMap::new();
+        let generation = self.generation();
         let (status, installs) = self.api("GET", "/user/installations?per_page=100", None)?;
         if status != 200 {
             return Err(anyhow!("GitHub answered {status} for installations"));
@@ -761,6 +790,9 @@ impl GithubConnection {
                 for item in &items {
                     if let Some(name) = item.get("full_name").and_then(Value::as_str) {
                         if valid_repo(name) {
+                            if let Some(id) = item.get("node_id").and_then(Value::as_str) {
+                                nodes.insert(id.to_string(), name.to_string());
+                            }
                             repos.push(name.to_string());
                         }
                     }
@@ -774,11 +806,17 @@ impl GithubConnection {
         repos.dedup();
         let copy = {
             let mut inner = self.inner.lock().expect("github");
+            if inner.generation != generation {
+                return Err(anyhow!(
+                    "GitHub connection changed during repository refresh"
+                ));
+            }
             let stored = inner
                 .stored
                 .as_mut()
                 .ok_or_else(|| anyhow!("GitHub isn't connected"))?;
             stored.repos = repos.clone();
+            stored.repo_nodes = nodes;
             stored.repos_checked = Some(now().to_rfc3339());
             stored.clone()
         };
@@ -793,6 +831,17 @@ impl GithubConnection {
         let stored = inner.stored.as_ref()?;
         stored.repos_checked.as_ref()?;
         Some(stored.repos.iter().any(|r| r.eq_ignore_ascii_case(repo)))
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.inner.lock().expect("github").generation
+    }
+
+    pub fn chosen_repo_by_node(&self, id: &str) -> Option<String> {
+        let inner = self.inner.lock().expect("github");
+        let stored = inner.stored.as_ref()?;
+        stored.repos_checked.as_ref()?;
+        stored.repo_nodes.get(id).cloned()
     }
 
     /// Name and noreply address for commits made in a sandbox.
@@ -818,6 +867,7 @@ impl GithubConnection {
     pub fn disconnect(&self) -> Result<()> {
         self.cancel_sign_in();
         let mut inner = self.inner.lock().expect("github");
+        inner.generation += 1;
         if let Some(old) = inner.stored.take() {
             inner
                 .old_tokens
@@ -846,7 +896,7 @@ impl GithubConnection {
             .unwrap_or("")
             .to_string();
         let mut checks = json!({"total": 0, "passed": 0, "failed": 0, "running": 0});
-        if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if valid_sha(&sha) {
             if let Ok((200, runs)) = self.api(
                 "GET",
                 &format!("/repos/{repo}/commits/{sha}/check-runs?per_page=100"),
@@ -883,6 +933,7 @@ impl GithubConnection {
             "mergeable": pr.get("mergeable").cloned().unwrap_or(Value::Null),
             "mergeable_state": text(&pr, "mergeable_state"),
             "url": text(&pr, "html_url"),
+            "head_sha": sha,
             "head": pr.get("head").map(|h| text(h, "ref")).unwrap_or_default(),
             "base": pr.get("base").map(|b| text(b, "ref")).unwrap_or_default(),
             "checks": checks,
@@ -891,14 +942,17 @@ impl GithubConnection {
 
     /// Merge a pull request. Only the host API calls this, after the
     /// person tapped Merge in Kip; a sandbox can never reach it.
-    pub fn merge(&self, repo: &str, number: u64, method: &str) -> Result<Value> {
+    pub fn merge(&self, repo: &str, number: u64, method: &str, sha: &str) -> Result<Value> {
+        if !valid_sha(sha) {
+            return Err(anyhow!("a reviewed 40-character head SHA is required"));
+        }
         if !matches!(method, "merge" | "squash" | "rebase") {
             return Err(anyhow!("merge method must be merge, squash or rebase"));
         }
         let (status, value) = self.api(
             "PUT",
             &format!("/repos/{repo}/pulls/{number}/merge"),
-            Some(&json!({"merge_method": method})),
+            Some(&json!({"merge_method": method, "sha": sha})),
         )?;
         match status {
             200 => {
@@ -916,9 +970,8 @@ impl GithubConnection {
         }
     }
 
-    /// Clone a repository into a new folder on this Mac, outside any
-    /// sandbox. The token goes to git through its environment, never
-    /// through the command line or the repository's config.
+    /// Keep the credential in this process. Git sees only a temporary,
+    /// read-only loopback remote for this one repository.
     pub fn clone_repo(&self, repo: &str, dest: &Path) -> Result<()> {
         if !valid_repo(repo) {
             return Err(anyhow!("not a repository name"));
@@ -926,37 +979,150 @@ impl GithubConnection {
         if !dest.is_absolute() || dest.exists() {
             return Err(anyhow!("choose a new folder by its full path"));
         }
-        let parent = dest
-            .parent()
-            .filter(|p| p.is_dir())
-            .ok_or_else(|| anyhow!("the folder to clone into has to exist"))?;
-        let token = Zeroizing::new(
-            self.token()
-                .ok_or_else(|| anyhow!("GitHub isn't connected"))?,
-        );
-        let header = Zeroizing::new(format!(
-            "Authorization: {}",
-            exeat_core::basic_credential("x-access-token", &token)
-        ));
-        let status = std::process::Command::new("git")
-            .current_dir(parent)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
-            .env("GIT_CONFIG_VALUE_0", header.as_str())
-            .arg("clone")
-            .arg("--quiet")
-            .arg("--")
-            .arg(format!("https://github.com/{repo}.git"))
-            .arg(dest)
-            .status()
-            .context("run git")?;
+        if !dest.parent().is_some_and(Path::is_dir) {
+            return Err(anyhow!("the folder to clone into has to exist"));
+        }
+        if !self.available() || self.repo_allowed(repo) == Some(false) {
+            return Err(anyhow!(
+                "the GitHub connection cannot access this repository"
+            ));
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let address = listener.local_addr()?;
+        let prefix = format!("/{}", exeat_core::policy::random_token(32)?);
+        let done = AtomicBool::new(false);
+        let status = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for client in listener.incoming() {
+                    if done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(mut client) = client else { break };
+                    if client
+                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .is_ok()
+                        && client
+                            .set_write_timeout(Some(Duration::from_secs(30)))
+                            .is_ok()
+                    {
+                        let _ = self.serve_clone(&mut client, repo, &prefix);
+                    }
+                }
+            });
+            let local = format!("http://{address}{prefix}");
+            let result = clone_command(repo, dest, &local).status();
+            done.store(true, Ordering::Release);
+            let _ = TcpStream::connect(address); // wake accept on success and spawn failure
+            result
+        })
+        .context("run git")?;
         if !status.success() {
             return Err(anyhow!("git couldn't clone {repo}"));
         }
         Ok(())
     }
+
+    fn serve_clone(
+        &self,
+        client: &mut (impl Read + Write),
+        repo: &str,
+        prefix: &str,
+    ) -> Result<()> {
+        let req = crate::httpx::IoBuf::new(&mut *client).read_request()?;
+        let route = req.target.strip_prefix(prefix).unwrap_or("");
+        let kind = match (req.method.as_str(), route) {
+            ("GET", "/info/refs?service=git-upload-pack") => "advertisement",
+            ("POST", "/git-upload-pack") => "result",
+            _ => {
+                return crate::httpx::write_response(
+                    client,
+                    &crate::httpx::text_response(403, "Forbidden", "unknown clone request"),
+                )
+            }
+        };
+        if self.repo_allowed(repo) == Some(false) {
+            return Err(anyhow!("repository access revoked"));
+        }
+        let token = Zeroizing::new(
+            self.token()
+                .ok_or_else(|| anyhow!("GitHub isn't connected"))?,
+        );
+        let mut headers = vec![
+            (
+                "Authorization".into(),
+                exeat_core::basic_credential("x-access-token", &token),
+            ),
+            ("User-Agent".into(), "git/exeat".into()),
+        ];
+        if req.method == "POST" {
+            headers.push((
+                "Content-Type".into(),
+                "application/x-git-upload-pack-request".into(),
+            ));
+        }
+        if req.header("git-protocol") == Some("version=2") {
+            headers.push(("Git-Protocol".into(), "version=2".into()));
+        }
+        let path = format!("/{repo}.git{route}");
+        let mut upstream =
+            self.transport
+                .open(&req.method, "github.com", &path, &headers, &req.body)?;
+        let (head, rest) = crate::relay::read_head(&mut upstream, crate::httpx::MAX_HEADER_BYTES)?;
+        let (_, status, _, headers) = crate::httpx::parse_response_head(&head)
+            .ok_or_else(|| anyhow!("invalid Git response"))?;
+        let media = format!("application/x-git-upload-pack-{kind}");
+        if status != 200
+            || !headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v == &media)
+        {
+            return crate::httpx::write_response(
+                client,
+                &crate::httpx::text_response(502, "Bad Gateway", "GitHub refused the clone"),
+            );
+        }
+        write!(
+            client,
+            "HTTP/1.1 200 OK\r\nContent-Type: {media}\r\nConnection: close\r\n"
+        )?;
+        for (key, value) in headers {
+            if key.eq_ignore_ascii_case("content-length")
+                || key.eq_ignore_ascii_case("transfer-encoding")
+            {
+                write!(client, "{key}: {value}\r\n")?;
+            }
+        }
+        client.write_all(b"\r\n")?;
+        client.write_all(&rest)?;
+        std::io::copy(&mut upstream, client)?;
+        Ok(())
+    }
+}
+
+fn clone_command(repo: &str, dest: &Path, local: &str) -> Command {
+    let origin = format!("https://github.com/{repo}.git");
+    let mut git = Command::new("git");
+    git.current_dir("/")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "http")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            &format!("url.{local}.insteadOf={origin}"),
+            "clone",
+            "--quiet",
+            "--",
+            &origin,
+        ])
+        .arg(dest);
+    git
 }
 
 fn reply(status: u16, value: Value) -> crate::httpx::HttpResponse {
@@ -976,7 +1142,7 @@ fn trouble(status: u16, err: impl std::fmt::Display) -> crate::httpx::HttpRespon
 /// - `POST /v1/connections/github/repos/refresh`: re-read the repositories.
 /// - `GET /v1/connections/github/pulls/{owner}/{repo}/{n}`: state and checks.
 /// - `POST /v1/connections/github/pulls/{owner}/{repo}/{n}/merge`: merge,
-///   with `{"method": "merge" | "squash" | "rebase"}`. Kip calls this only
+///   with `{"sha": "<reviewed head SHA>", "method": "merge" | "squash" | "rebase"}`. Kip calls this only
 ///   when the person taps Merge.
 /// - `POST /v1/connections/github/clone`: `{"repo": "o/r", "path": "/new"}`.
 pub fn connections_route(
@@ -1054,7 +1220,11 @@ pub fn connections_route(
                 .get("method")
                 .and_then(Value::as_str)
                 .unwrap_or("merge");
-            match github.merge(&full, number, how) {
+            let sha = input.get("sha").and_then(Value::as_str).unwrap_or("");
+            if !valid_sha(sha) {
+                return trouble(400, "a reviewed 40-character head SHA is required");
+            }
+            match github.merge(&full, number, how, sha) {
                 Ok(value) => {
                     audit(
                         "pull request merged from Kip",
@@ -1260,7 +1430,7 @@ mod tests {
         fake.push(
             "/user/installations/7/repositories",
             200,
-            json!({"repositories": [{"full_name": "toddw/kip"}, {"full_name": "shipyard-media/exeat"}]}),
+            json!({"repositories": [{"full_name": "toddw/kip", "node_id": "R_chosen"}, {"full_name": "shipyard-media/exeat"}]}),
         );
         fake.push(
             "/user",
@@ -1287,6 +1457,11 @@ mod tests {
         );
         assert!(!status.to_string().contains("ghu_real"));
         assert_eq!(conn.token().as_deref(), Some("ghu_real"));
+        assert_eq!(
+            conn.chosen_repo_by_node("R_chosen").as_deref(),
+            Some("toddw/kip")
+        );
+        assert_eq!(conn.chosen_repo_by_node("R_other"), None);
         assert_eq!(conn.repo_allowed("ToddW/Kip"), Some(true));
         assert_eq!(conn.repo_allowed("toddw/other"), Some(false));
         assert_eq!(
@@ -1309,6 +1484,10 @@ mod tests {
         // A new process reads the same connection.
         let again = GithubConnection::with_app(&state, app(), fake.clone());
         assert!(again.available());
+        assert_eq!(
+            again.chosen_repo_by_node("R_chosen").as_deref(),
+            Some("toddw/kip")
+        );
         conn.disconnect().unwrap();
         assert!(!path.exists());
         assert_eq!(conn.status()["state"], "not_connected");
@@ -1356,21 +1535,144 @@ mod tests {
         assert_eq!(conn.status()["state"], "needs_sign_in");
     }
 
+    // Real Git protocol responses from a local bare repository, with the
+    // same transport boundary as the production TLS connection.
+    struct GitServer {
+        repo: PathBuf,
+        requests: Mutex<Vec<String>>,
+    }
+
+    impl Transport for GitServer {
+        fn open(
+            &self,
+            method: &str,
+            host: &str,
+            path: &str,
+            headers: &[(String, String)],
+            body: &[u8],
+        ) -> Result<Box<dyn Read>> {
+            assert_eq!(host, "github.com");
+            assert!(headers.contains(&(
+                "Authorization".into(),
+                exeat_core::basic_credential("x-access-token", "fixture-token")
+            )));
+            self.requests.lock().unwrap().push(path.into());
+            let (kind, advertise) = match (method, path) {
+                ("GET", "/o/r.git/info/refs?service=git-upload-pack") => ("advertisement", true),
+                ("POST", "/o/r.git/git-upload-pack") => ("result", false),
+                _ => panic!("unexpected upstream request {method} {path}"),
+            };
+            let mut command = Command::new("git");
+            command.args(["upload-pack", "--stateless-rpc"]);
+            let mut bytes = Vec::new();
+            if advertise {
+                command.arg("--advertise-refs");
+                bytes.extend(b"001e# service=git-upload-pack\n0000");
+            }
+            let mut git = command
+                .arg(&self.repo)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()?;
+            git.stdin.take().unwrap().write_all(body)?;
+            let output = git.wait_with_output()?;
+            anyhow::ensure!(output.status.success(), "local Git failed");
+            bytes.extend(output.stdout);
+            let mut response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-{kind}\r\nContent-Length: {}\r\n\r\n",bytes.len()).into_bytes();
+            response.extend(bytes);
+            Ok(Box::new(std::io::Cursor::new(response)))
+        }
+    }
+
+    fn clone_fixture(name: &str) -> (GithubConnection, Arc<GitServer>, PathBuf) {
+        let dir = dir(name);
+        crate::git::ensure_seed_repo(&dir).unwrap();
+        let server = Arc::new(GitServer {
+            repo: dir.join("repo.git"),
+            requests: Mutex::new(Vec::new()),
+        });
+        let conn = GithubConnection::with_app(&dir, app(), server.clone());
+        conn.inner.lock().unwrap().stored = Some(stored("fixture-token", None, None));
+        (conn, server, dir)
+    }
+
+    #[test]
+    fn clone_credentials_are_confined_to_the_authenticated_transport() {
+        let (conn, server, dir) = clone_fixture("clone-handler");
+        let cmd = clone_command("o/r", &dir.join("clone"), "http://127.0.0.1:1/nonce");
+        let args: Vec<_> = cmd.get_args().map(|s| s.to_string_lossy()).collect();
+        assert!(args.iter().any(|s| s == "core.hooksPath=/dev/null"));
+        let env: Vec<_> = cmd.get_envs().collect();
+        assert!(env.contains(&(
+            std::ffi::OsStr::new("GIT_CONFIG_GLOBAL"),
+            Some(std::ffi::OsStr::new("/dev/null"))
+        )));
+        for secret in [
+            "fixture-token",
+            &exeat_core::basic_credential("x-access-token", "fixture-token"),
+        ] {
+            assert!(!format!("{args:?} {env:?}").contains(secret));
+        }
+        for (target, status) in [
+            ("/nonce/info/refs?service=git-upload-pack", 200),
+            ("/wrong/info/refs?service=git-upload-pack", 403),
+            ("/nonce/git-receive-pack", 403),
+        ] {
+            let request = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let len = request.len();
+            let mut io = std::io::Cursor::new(request.into_bytes());
+            conn.serve_clone(&mut io, "o/r", "/nonce").unwrap();
+            let response = &io.into_inner()[len..];
+            assert!(response.starts_with(format!("HTTP/1.1 {status}").as_bytes()));
+            assert!(!String::from_utf8_lossy(response).contains("fixture-token"));
+        }
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn host_git_clones_via_the_daemon_and_keeps_a_clean_origin() {
+        let (conn, server, dir) = clone_fixture("clone");
+        let dest = dir.join("clone");
+        conn.clone_repo("o/r", &dest).unwrap();
+        assert_eq!(fs::read_to_string(dest.join("README")).unwrap(), "seed\n");
+        let config = fs::read_to_string(dest.join(".git/config")).unwrap();
+        assert!(config.contains("url = https://github.com/o/r.git"));
+        assert!(!config.contains("127.0.0.1") && !config.contains("fixture-token"));
+        assert!(server
+            .requests
+            .lock()
+            .unwrap()
+            .contains(&"/o/r.git/git-upload-pack".to_string()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn merge_takes_only_known_methods() {
         let fake = Arc::new(Fake::default());
         let conn = GithubConnection::with_app(&dir("merge"), app(), fake.clone());
         conn.inner.lock().unwrap().stored = Some(stored("ghu_x", None, None));
-        assert!(conn.merge("o/r", 1, "force").is_err());
+        let sha = "a".repeat(40);
+        assert!(conn.merge("o/r", 1, "force", &sha).is_err());
+        for invalid in ["", "abc", &"g".repeat(40)] {
+            assert!(conn.merge("o/r", 1, "merge", invalid).is_err());
+        }
+        assert!(fake.seen.lock().unwrap().is_empty());
         fake.push(
             "/repos/o/r/pulls/1/merge",
             200,
             json!({"sha": "abc", "merged": true}),
         );
-        assert_eq!(conn.merge("o/r", 1, "squash").unwrap()["merged"], true);
+        assert_eq!(
+            conn.merge("o/r", 1, "squash", &sha).unwrap()["merged"],
+            true
+        );
         let seen = fake.seen.lock().unwrap();
         assert_eq!(seen[0].0, "PUT");
-        assert!(seen[0].4.contains("\"merge_method\":\"squash\""));
+        assert_eq!(
+            serde_json::from_str::<Value>(&seen[0].4).unwrap(),
+            json!({"merge_method":"squash","sha":sha})
+        );
     }
 
     #[test]

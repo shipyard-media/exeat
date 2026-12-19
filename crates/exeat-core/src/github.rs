@@ -14,6 +14,9 @@
 use crate::approval::PullRequestDetails;
 use serde_json::Value;
 
+mod graphql;
+pub use graphql::classify_graphql;
+
 /// Longest description kept for the approval card.
 pub const BODY_PREVIEW: usize = 2000;
 
@@ -78,16 +81,20 @@ fn classify_api(method: &str, path: &str, body: &[u8]) -> GithubCall {
         let rest = &parts[3..];
         match (method, rest) {
             ("POST", ["pulls"]) => {
-                return match serde_json::from_slice::<Value>(body) {
-                    Ok(value) => {
-                        let mut details = details_from(&value);
-                        details.repo = repo;
-                        GithubCall::OpenPullRequest(details)
-                    }
-                    Err(_) => GithubCall::Refused(
-                        "The new pull request couldn't be read, so it wasn't sent.".into(),
-                    ),
-                };
+                return serde_json::from_slice::<Value>(body)
+                    .ok()
+                    .and_then(|value| {
+                        if value.get("issue").is_some() || value.get("head_repo").is_some() {
+                            return None;
+                        }
+                        details_from(&value, "head", "base").map(|mut details| {
+                            details.repo = repo;
+                            GithubCall::OpenPullRequest(details)
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        GithubCall::Refused("The new pull request couldn't be previewed.".into())
+                    });
             }
             ("POST", ["issues", n, "comments"]) | ("POST", ["pulls", n, "comments"])
                 if is_number(n) =>
@@ -129,25 +136,33 @@ fn classify_api(method: &str, path: &str, body: &[u8]) -> GithubCall {
 }
 
 /// Pull request fields from a REST body or a GraphQL `CreatePullRequestInput`.
-fn details_from(value: &Value) -> PullRequestDetails {
-    let text = |keys: &[&str]| {
-        keys.iter()
-            .find_map(|key| value.get(*key).and_then(Value::as_str))
-            .unwrap_or("")
-            .to_string()
+fn details_from(value: &Value, head: &str, base: &str) -> Option<PullRequestDetails> {
+    let required = |key| {
+        value
+            .get(key)?
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
     };
-    let mut body = text(&["body"]);
+    let mut body = match value.get("body") {
+        None | Some(Value::Null) => String::new(),
+        Some(v) => v.as_str()?.to_string(),
+    };
     if body.chars().count() > BODY_PREVIEW {
         body = body.chars().take(BODY_PREVIEW).collect::<String>() + "…";
     }
-    PullRequestDetails {
+    Some(PullRequestDetails {
         repo: String::new(),
-        title: text(&["title"]),
+        repository_id: None,
+        title: required("title")?,
         body,
-        head: text(&["head", "headRefName"]),
-        base: text(&["base", "baseRefName"]),
-        draft: value.get("draft").and_then(Value::as_bool).unwrap_or(false),
-    }
+        head: required(head)?,
+        base: required(base)?,
+        draft: match value.get("draft") {
+            None => false,
+            Some(v) => v.as_bool()?,
+        },
+    })
 }
 
 /// `owner/repo` (lowercase) a request is about, when its path names one.
@@ -169,265 +184,15 @@ pub fn repo_from_path(inspect: &str, path: &str) -> Option<String> {
         }
         _ => return None,
     };
-    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    let repo = if inspect == "github-git" {
+        repo.strip_suffix(".git").unwrap_or(repo)
+    } else {
+        repo
+    };
     if owner.is_empty() || repo.is_empty() {
         return None;
     }
     Some(format!("{owner}/{repo}").to_ascii_lowercase())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Token {
-    Name(String),
-    Punct(char),
-    Spread,
-}
-
-/// GraphQL tokens without strings, comments or commas. Strings become a
-/// single `Name("\"")` so a brace inside one is never counted.
-fn tokenize(text: &str) -> Option<Vec<Token>> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c.is_whitespace() || c == ',' || c == '\u{feff}' {
-            i += 1;
-        } else if c == '#' {
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-        } else if c == '"' {
-            let block = chars.get(i + 1) == Some(&'"') && chars.get(i + 2) == Some(&'"');
-            if block {
-                i += 3;
-                loop {
-                    if i + 2 >= chars.len() + 2 && i >= chars.len() {
-                        return None;
-                    }
-                    if chars.get(i) == Some(&'\\')
-                        && chars.get(i + 1) == Some(&'"')
-                        && chars.get(i + 2) == Some(&'"')
-                        && chars.get(i + 3) == Some(&'"')
-                    {
-                        i += 4;
-                        continue;
-                    }
-                    if chars.get(i) == Some(&'"')
-                        && chars.get(i + 1) == Some(&'"')
-                        && chars.get(i + 2) == Some(&'"')
-                    {
-                        i += 3;
-                        break;
-                    }
-                    if i >= chars.len() {
-                        return None;
-                    }
-                    i += 1;
-                }
-            } else {
-                i += 1;
-                loop {
-                    match chars.get(i) {
-                        None | Some('\n') => return None,
-                        Some('\\') => i += 2,
-                        Some('"') => {
-                            i += 1;
-                            break;
-                        }
-                        Some(_) => i += 1,
-                    }
-                }
-            }
-            out.push(Token::Name("\"".into()));
-        } else if c == '.' {
-            if chars.get(i + 1) == Some(&'.') && chars.get(i + 2) == Some(&'.') {
-                out.push(Token::Spread);
-                i += 3;
-            } else {
-                return None;
-            }
-        } else if c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '+' {
-            let start = i;
-            while i < chars.len()
-                && (chars[i].is_ascii_alphanumeric()
-                    || chars[i] == '_'
-                    || chars[i] == '.'
-                    || chars[i] == '-'
-                    || chars[i] == '+')
-            {
-                i += 1;
-            }
-            out.push(Token::Name(chars[start..i].iter().collect()));
-        } else if "{}()[]:$!=@&|".contains(c) {
-            out.push(Token::Punct(c));
-            i += 1;
-        } else {
-            return None;
-        }
-    }
-    Some(out)
-}
-
-#[derive(Debug, Default)]
-struct Operation {
-    kind: String,
-    name: String,
-    /// Top-level fields of the selection set (aliases resolved).
-    fields: Vec<String>,
-    /// A fragment spread or inline fragment at the top level.
-    spreads: bool,
-}
-
-/// Operations in a document. Fragment definitions are skipped.
-fn operations(tokens: &[Token]) -> Option<Vec<Operation>> {
-    let mut ops = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        let mut op = Operation::default();
-        match &tokens[i] {
-            Token::Punct('{') => op.kind = "query".into(),
-            Token::Name(word)
-                if word == "query" || word == "mutation" || word == "subscription" =>
-            {
-                op.kind = word.clone();
-                i += 1;
-                if let Some(Token::Name(name)) = tokens.get(i) {
-                    op.name = name.clone();
-                }
-                // Skip variables and directives up to the selection set.
-                let mut parens = 0usize;
-                while i < tokens.len() {
-                    match tokens[i] {
-                        Token::Punct('(') => parens += 1,
-                        Token::Punct(')') => parens = parens.checked_sub(1)?,
-                        Token::Punct('{') if parens == 0 => break,
-                        _ => {}
-                    }
-                    i += 1;
-                }
-            }
-            Token::Name(word) if word == "fragment" => {
-                op.kind = "fragment".into();
-                while i < tokens.len() && tokens[i] != Token::Punct('{') {
-                    i += 1;
-                }
-            }
-            _ => return None,
-        }
-        // tokens[i] is the opening brace of the selection set.
-        if tokens.get(i) != Some(&Token::Punct('{')) {
-            return None;
-        }
-        let mut depth = 0usize;
-        let mut parens = 0usize;
-        while i < tokens.len() {
-            match &tokens[i] {
-                Token::Punct('(') => parens += 1,
-                Token::Punct(')') => parens = parens.checked_sub(1)?,
-                Token::Punct('{') if parens == 0 => depth += 1,
-                Token::Punct('}') if parens == 0 => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 {
-                        i += 1;
-                        break;
-                    }
-                }
-                Token::Spread if depth == 1 && parens == 0 => op.spreads = true,
-                Token::Name(name) if depth == 1 && parens == 0 && name != "\"" => {
-                    let previous_is_at = i > 0 && tokens[i - 1] == Token::Punct('@');
-                    let previous_is_spread = i > 0 && tokens[i - 1] == Token::Spread;
-                    let alias = tokens.get(i + 1) == Some(&Token::Punct(':'));
-                    if !previous_is_at && !previous_is_spread && !alias {
-                        op.fields.push(name.clone());
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        if depth != 0 {
-            return None;
-        }
-        if op.kind != "fragment" {
-            ops.push(op);
-        }
-    }
-    Some(ops)
-}
-
-/// Queries pass as reads. A mutation may only be one `createPullRequest`
-/// (an ask with its details) or one `addComment` (an ask). Anything else
-/// that changes GitHub is refused.
-pub fn classify_graphql(body: &[u8]) -> GithubCall {
-    let unreadable = || GithubCall::Refused("That GitHub request couldn't be read.".into());
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return unreadable();
-    };
-    let Some(query) = value.get("query").and_then(Value::as_str) else {
-        return unreadable();
-    };
-    let Some(ops) = tokenize(query).and_then(|tokens| operations(&tokens)) else {
-        return unreadable();
-    };
-    if ops.is_empty() {
-        return unreadable();
-    }
-    if ops.iter().all(|op| op.kind == "query") {
-        return GithubCall::Read;
-    }
-    if ops.iter().any(|op| op.kind == "subscription") || ops.len() != 1 {
-        return GithubCall::Refused(
-            "A GitHub change has to come as one request on its own.".into(),
-        );
-    }
-    let op = &ops[0];
-    let fields: Vec<&str> = op
-        .fields
-        .iter()
-        .map(String::as_str)
-        .filter(|name| *name != "__typename")
-        .collect();
-    if op.spreads {
-        return GithubCall::Refused("That GitHub change couldn't be checked.".into());
-    }
-    let variables = value.get("variables").cloned().unwrap_or(Value::Null);
-    match fields.as_slice() {
-        ["createPullRequest"] => {
-            let input = find_object_with(&variables, "title").unwrap_or(&Value::Null);
-            let details = details_from(input);
-            if details.title.is_empty() {
-                // Title inline in the query text: not shown, so not sent.
-                return GithubCall::Refused(
-                    "The new pull request couldn't be read, so it wasn't sent.".into(),
-                );
-            }
-            GithubCall::OpenPullRequest(details)
-        }
-        ["addComment"] => GithubCall::Comment {
-            label: "comment on GitHub".into(),
-        },
-        ["mergePullRequest"] | ["enablePullRequestAutoMerge"] => {
-            GithubCall::Refused(MERGE_IS_YOURS.into())
-        }
-        _ => GithubCall::Refused(format!(
-            "That GitHub change ({}) isn't one the agent can make from here.",
-            fields.join(", ")
-        )),
-    }
-}
-
-fn find_object_with<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
-    match value {
-        Value::Object(map) => {
-            if map.contains_key(key) {
-                return Some(value);
-            }
-            map.values().find_map(|inner| find_object_with(inner, key))
-        }
-        Value::Array(items) => items.iter().find_map(|inner| find_object_with(inner, key)),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -481,6 +246,26 @@ mod tests {
                 assert!(d.draft);
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn rest_requires_a_previewable_title_and_both_branches() {
+        for input in [
+            json!({"issue":4,"head":"topic","base":"main"}),
+            json!({"issue":4,"title":"decoy","head":"topic","base":"main"}),
+            json!({"title":"t","headRefName":"topic","base":"main"}),
+            json!({"title":"t","head":"topic","base":false}),
+        ] {
+            assert!(matches!(
+                classify(
+                    "github-api",
+                    "POST",
+                    "/repos/o/r/pulls",
+                    &serde_json::to_vec(&input).unwrap()
+                ),
+                GithubCall::Refused(_)
+            ));
         }
     }
 
@@ -570,7 +355,7 @@ mod tests {
             // Braces inside a string must not end the selection early.
             "mutation($i: CreatePullRequestInput!) { createPullRequest(input: $i) { clientMutationId } } # }",
         ];
-        let vars = json!({"i": {"title": "t", "baseRefName": "main", "headRefName": "x"}});
+        let vars = json!({"i": {"repositoryId": "R_1", "title": "t", "baseRefName": "main", "headRefName": "x"}});
         for (n, query) in cases.iter().enumerate() {
             let result = classify_graphql(&gql(query, vars.clone()));
             if n == 5 {

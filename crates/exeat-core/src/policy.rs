@@ -509,6 +509,12 @@ impl Policy {
                     INSPECTORS.join(" or ")
                 )));
             }
+            if !host.inspect.is_empty() && !host.mitm {
+                return Err(Error::new(format!(
+                    "inspector on '{}' requires MITM decryption",
+                    host.host
+                )));
+            }
             for method in &mut host.methods {
                 *method = method.to_ascii_uppercase();
             }
@@ -770,6 +776,16 @@ pub fn random_token(nbytes: usize) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_requires_decryption() {
+        let policy =
+            "version: 1\nhosts:\n  - host: github.com\n    action: allow\n    inspect: github-git";
+        assert!(load_policy_str(policy)
+            .unwrap_err()
+            .to_string()
+            .contains("MITM"));
+    }
 
     #[test]
     fn a_secret_can_name_more_sandbox_variables() {

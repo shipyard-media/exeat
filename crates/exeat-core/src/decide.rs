@@ -598,7 +598,7 @@ fn fallback_decision(policy: &Policy, host: &str, port: u16) -> Decision {
     }
 }
 
-fn best_host_rule<'a>(policy: &'a Policy, host: &str) -> Option<&'a crate::policy::HostRule> {
+pub fn best_host_rule<'a>(policy: &'a Policy, host: &str) -> Option<&'a crate::policy::HostRule> {
     policy
         .hosts
         .iter()
@@ -698,8 +698,10 @@ fn value_carries_placeholder(
     }
     // A placeholder hidden in Basic auth is still a placeholder.
     let trimmed = value.trim();
-    trimmed.len() > 6
-        && trimmed[..6].eq_ignore_ascii_case("basic ")
+    trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"basic "))
         && crate::b64::decode(trimmed[6..].trim())
             .map(|raw| String::from_utf8_lossy(&raw).contains(placeholder))
             .unwrap_or(false)
@@ -709,6 +711,11 @@ fn value_carries_placeholder(
 mod tests {
     use super::*;
     use crate::policy::load_policy_str;
+
+    #[test]
+    fn unicode_header_crossing_basic_prefix_boundary_is_safe() {
+        assert!(!value_carries_placeholder("abcdeéxyz", "placeholder", &[]));
+    }
 
     fn policy() -> (Policy, Session) {
         let yaml = r#"

@@ -1784,6 +1784,13 @@ fn the_github_connection_is_host_only_and_waits_for_the_app() {
         "{}",
     );
     assert!(merge.starts_with("HTTP/1.1 404"), "{merge}");
+    let missing_sha = post(
+        harness.api,
+        "/v1/connections/github/pulls/o/r/1/merge",
+        r#"{"method":"squash"}"#,
+    );
+    assert!(missing_sha.starts_with("HTTP/1.1 400"), "{missing_sha}");
+    assert!(missing_sha.contains("reviewed"));
     // Not connected: setup lists no GitHub key to paste.
     let setup = json_body(&get(harness.api, "/v1/setup"));
     let keys = setup["keys"].as_array().unwrap();

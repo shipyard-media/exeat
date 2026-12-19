@@ -747,6 +747,7 @@ const STANDARD_HOSTS: &str = "  - host: registry.npmjs.org
   - host: github.com
     action: allow
     mitm: true
+    inspect: github-git
     routes:
       - suffix: /git-receive-pack
         action: ask
@@ -883,6 +884,18 @@ mod tests {
     fn the_policy_only_opens_the_listed_providers_and_the_standard_hosts() {
         let r = opencode();
         let policy = load_policy_str(&r.policy_yaml()).unwrap();
+        for policy in [
+            &policy,
+            &load_policy_str(include_str!("../../../policies/agy.yaml")).unwrap(),
+        ] {
+            let git = policy
+                .hosts
+                .iter()
+                .find(|rule| rule.host == "github.com")
+                .unwrap();
+            assert_eq!(git.inspect, "github-git");
+            assert!(git.mitm);
+        }
         let mut hosts: Vec<&str> = policy.hosts.iter().map(|h| h.host.as_str()).collect();
         hosts.sort();
         let mut want = vec![

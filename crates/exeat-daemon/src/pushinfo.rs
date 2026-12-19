@@ -42,38 +42,51 @@ fn is_zero(sha: &str) -> bool {
 
 /// The ref updates at the start of a `git-receive-pack` request body: pkt-lines
 /// of `<old> <new> <ref>` up to the first flush. The first line carries the
-/// capabilities after a NUL. Anything malformed ends the list.
-pub fn parse_push_commands(body: &[u8]) -> Vec<PushCommand> {
+/// capabilities after a NUL. Never return a partially parsed command list.
+pub fn parse_push_commands(mut body: &[u8]) -> Option<Vec<PushCommand>> {
     let mut commands = Vec::new();
-    let mut at = 0;
-    while at + 4 <= body.len() && commands.len() < 64 {
-        let Ok(len_text) = std::str::from_utf8(&body[at..at + 4]) else {
-            break;
-        };
-        let Ok(len) = usize::from_str_radix(len_text, 16) else {
-            break;
-        };
-        if len == 0 || len < 4 || at + len > body.len() {
-            break;
+    loop {
+        let header = body.get(..4)?;
+        if !header.iter().all(u8::is_ascii_hexdigit) {
+            return None;
         }
-        let payload = &body[at + 4..at + len];
-        at += len;
-        let line = payload.split(|b| *b == 0).next().unwrap_or(payload);
-        let line = String::from_utf8_lossy(line);
-        let mut parts = line.trim_end_matches('\n').split(' ');
-        let (Some(old), Some(new), Some(refname)) = (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        if is_sha(old) && is_sha(new) && refname.starts_with("refs/") {
-            commands.push(PushCommand {
-                old: old.to_ascii_lowercase(),
-                new: new.to_ascii_lowercase(),
-                refname: refname.to_string(),
-            });
+        let len = usize::from_str_radix(std::str::from_utf8(header).ok()?, 16).ok()?;
+        if len == 0 {
+            return (!commands.is_empty()).then_some(commands);
         }
+        if commands.len() >= 64 {
+            return None;
+        }
+        let payload = std::str::from_utf8(body.get(4..len)?).ok()?;
+        body = &body[len..];
+        let line = match payload.split_once('\0') {
+            Some((cmd, caps))
+                if commands.is_empty()
+                    && !caps.contains(['\0', '\r'])
+                    && !caps.trim_end_matches('\n').contains('\n') =>
+            {
+                cmd
+            }
+            Some(_) => return None,
+            None => payload,
+        };
+        let mut parts = line.strip_suffix('\n').unwrap_or(line).split(' ');
+        let (old, new, refname) = (parts.next()?, parts.next()?, parts.next()?);
+        if parts.next().is_some()
+            || !is_sha(old)
+            || !is_sha(new)
+            || old.len() != new.len()
+            || !refname.starts_with("refs/")
+            || refname.chars().any(char::is_control)
+        {
+            return None;
+        }
+        commands.push(PushCommand {
+            old: old.to_ascii_lowercase(),
+            new: new.to_ascii_lowercase(),
+            refname: refname.to_string(),
+        });
     }
-    commands
 }
 
 /// `refs/heads/main` → `main`, `refs/tags/v1` → `v1`.
@@ -351,7 +364,7 @@ pub fn details(
     repo_path: &str,
     body: &[u8],
 ) -> Option<PushDetails> {
-    let commands = parse_push_commands(body);
+    let commands = parse_push_commands(body)?;
     let first = commands.first()?;
     let remote_url = format!("https://{host}{repo_path}");
     let mut out = PushDetails {
@@ -360,7 +373,11 @@ pub fn details(
         branch: short_ref(&first.refname),
         refs: commands.iter().map(|c| c.refname.clone()).collect(),
         new_branch: is_zero(&first.old),
-        delete: is_zero(&first.new),
+        delete: commands.iter().any(|cmd| is_zero(&cmd.new)),
+        forced: commands
+            .iter()
+            .all(|cmd| is_zero(&cmd.old))
+            .then_some(false),
         ..PushDetails::default()
     };
     let Some((_, common)) = git_dirs(project) else {
@@ -379,6 +396,29 @@ pub fn details(
         scratch,
         objects: common.join("objects"),
     };
+    // The card samples commits from the first ref, but its safety verdict
+    // covers every update. An existing tag cannot be fast-forwarded.
+    out.forced = Some(false);
+    for cmd in commands.iter().filter(|cmd| !is_zero(&cmd.old)) {
+        let forced = if cmd.refname.starts_with("refs/heads/") {
+            match view.git(&[
+                "merge-base".into(),
+                "--is-ancestor".into(),
+                cmd.old.clone(),
+                cmd.new.clone(),
+            ]) {
+                Some((0, _)) => Some(false),
+                Some((1, _)) => Some(true),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if forced != Some(false) {
+            out.forced = forced;
+            break;
+        }
+    }
     let new = first.new.as_str();
     match view.git(&["cat-file".into(), "-e".into(), format!("{new}^{{commit}}")]) {
         Some((0, _)) => {}
@@ -444,18 +484,6 @@ pub fn details(
             out.files_changed = Some(total);
         }
     }
-    if !out.new_branch {
-        out.forced = match view.git(&[
-            "merge-base".into(),
-            "--is-ancestor".into(),
-            first.old.clone(),
-            new.into(),
-        ]) {
-            Some((0, _)) => Some(false),
-            Some((1, _)) => Some(true),
-            _ => None,
-        };
-    }
     Some(out)
 }
 
@@ -511,14 +539,14 @@ mod tests {
         body.extend(pkt(&format!("{a} {b} refs/heads/main\n")));
         body.extend(b"0000PACK....");
         body.extend(pkt(&format!("{a} {b} refs/heads/after-flush\n")));
-        let commands = parse_push_commands(&body);
+        let commands = parse_push_commands(&body).unwrap();
         assert_eq!(commands.len(), 2);
         assert_eq!(commands[0].refname, "refs/heads/feature");
         assert!(is_zero(&commands[0].old));
         assert_eq!(commands[1].new, b);
-        assert!(parse_push_commands(b"zzzz").is_empty());
-        assert!(parse_push_commands(b"").is_empty());
-        assert!(parse_push_commands(&pkt("shallow abc\n")).is_empty());
+        assert!(parse_push_commands(b"zzzz").is_none());
+        assert!(parse_push_commands(b"").is_none());
+        assert!(parse_push_commands(&pkt("shallow abc\n")).is_none());
     }
 
     #[test]
@@ -618,7 +646,7 @@ mod tests {
         assert!(found.new_branch);
         assert_eq!(found.branch, "topic");
         assert_eq!(found.commit_count, Some(3));
-        assert_eq!(found.forced, None);
+        assert_eq!(found.forced, Some(false));
 
         // Rewritten history is flagged.
         let mut body = pkt(&format!("{head} {base} refs/heads/main\0 x\n"));
@@ -626,6 +654,22 @@ mod tests {
         let found = details(&project, &scratch, "github.com", "/o/r.git", &body).unwrap();
         assert_eq!(found.forced, Some(true));
         assert_eq!(found.commit_count, Some(0));
+
+        for (old, new, forced, delete) in [
+            (&base, &head, Some(false), false),
+            (&head, &base, Some(true), false),
+            (&"e".repeat(40), &head, None, false),
+            (&head, &ZERO_SHA1.to_string(), None, true),
+        ] {
+            let mut multi = pkt(&format!(
+                "{ZERO_SHA1} {head} refs/heads/topic\0 report-status\n"
+            ));
+            multi.extend(pkt(&format!("{old} {new} refs/heads/other\n")));
+            assert!(parse_push_commands(&multi).is_none());
+            multi.extend(b"0000");
+            let found = details(&project, &scratch, "github.com", "/o/r.git", &multi).unwrap();
+            assert_eq!((found.forced, found.delete), (forced, delete));
+        }
 
         // An unknown remote and a missing project still name the ref.
         let found = details(

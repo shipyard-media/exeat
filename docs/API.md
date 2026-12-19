@@ -634,9 +634,9 @@ Host surfaces only. The connection is a GitHub App user token kept on this Mac i
 - `DELETE /v1/connections/github/sign-in`: stop waiting.
 - `DELETE /v1/connections/github`: forget the sign-in on this Mac. The app stays installed on GitHub.
 - `POST /v1/connections/github/repos/refresh`: re-read the repositories the app is installed on for this person.
-- `GET /v1/connections/github/pulls/{owner}/{repo}/{number}`: `title`, `state`, `merged`, `draft`, `mergeable`, `mergeable_state`, `url`, `head`, `base`, and `checks: {total, passed, failed, running}`.
-- `POST /v1/connections/github/pulls/{owner}/{repo}/{number}/merge`: `{"method": "merge" | "squash" | "rebase"}`. The app calls this only when the person taps Merge. A sandbox cannot merge: the proxy refuses the merge route.
-- `POST /v1/connections/github/clone`: `{"repo": "me/app", "path": "/Users/me/Code/app"}` clones into a new folder on the host. The token goes to git through its environment, never its config.
+- `GET /v1/connections/github/pulls/{owner}/{repo}/{number}`: `title`, `state`, `merged`, `draft`, `mergeable`, `mergeable_state`, `url`, `head`, `head_sha`, `base`, and `checks: {total, passed, failed, running}`.
+- `POST /v1/connections/github/pulls/{owner}/{repo}/{number}/merge`: `{"sha": "<reviewed head_sha>", "method": "merge" | "squash" | "rebase"}`. The app calls this only when the person taps Merge. A sandbox cannot merge: the proxy refuses the merge route.
+- `POST /v1/connections/github/clone`: `{"repo": "me/app", "path": "/Users/me/Code/app"}` clones into a new folder on the host. Git fetches through a temporary loopback URL. The daemon authenticates the upstream requests, and the clone keeps its GitHub origin URL.
 
 Status:
 
