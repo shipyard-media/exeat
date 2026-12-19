@@ -231,6 +231,9 @@ pub struct Shared {
     pub mlx: crate::mlx::MlxHandle,
     /// Frontier-model egress counters, log lines, and the test upstream.
     pub egress: Mutex<crate::egress::Runtime>,
+    /// Credentials known to be expired or rejected. Status reads this;
+    /// the proxy and egress update it. Never holds a secret value.
+    pub creds: crate::credhealth::CredentialHealth,
 }
 
 impl Shared {

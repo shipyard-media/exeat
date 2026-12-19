@@ -196,6 +196,28 @@ impl GrokSession {
         }
     }
 
+    /// True when `expires_at` is in the past. A token with no expiry is
+    /// treated as live: Grok Build does the same, and a 401 is the real check.
+    pub fn access_expired(&self) -> bool {
+        self.access_expired_at(Utc::now())
+    }
+
+    fn access_expired_at(&self, now: DateTime<Utc>) -> bool {
+        let inner = self.inner.lock().expect("grok session");
+        match inner.entry.expires_at {
+            Some(at) => at <= now,
+            None => false,
+        }
+    }
+
+    /// True when a refresh token is stored. Load already requires one; this
+    /// is the local check status uses so a refreshable session is not
+    /// reported as signed out just because the access token is stale.
+    pub fn can_refresh(&self) -> bool {
+        let inner = self.inner.lock().expect("grok session");
+        !inner.entry.refresh.is_empty()
+    }
+
     /// Every token value this session has held, for redaction.
     pub fn needles(&self) -> Vec<String> {
         let inner = self.inner.lock().expect("grok session");
@@ -668,6 +690,19 @@ mod tests {
         ] {
             assert_eq!(xai_https_url(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn an_expired_access_token_with_a_refresh_token_is_still_refreshable() {
+        let dir = temp_dir("expiry");
+        let path = dir.join("auth.json");
+        fs::write(&path, auth_json("2020-01-01T00:00:00Z")).unwrap();
+        let (exchange, seen) = fake_xai((500, "{}".into()));
+        let session = GrokSession::load_with(&path, exchange).unwrap().unwrap();
+        assert!(session.access_expired());
+        assert!(session.can_refresh());
+        assert!(seen.lock().unwrap().is_empty(), "status must not refresh");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

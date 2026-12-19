@@ -120,7 +120,7 @@ fn start_full(
     std::fs::create_dir_all(&dir)?;
     let secrets_path = dir.join("secrets.env");
     std::fs::write(&secrets_path, secrets_env)?;
-    let secrets = SecretStore::load(&policy, Some(&secrets_path))?;
+    let secrets = SecretStore::load_with_state(&policy, Some(&secrets_path), Some(&dir))?;
     let ctx = assemble(policy, secrets, dir.clone(), timeout)?;
     if backend.is_some() {
         *ctx.network.lock().expect("network") = Some(crate::state::LiveNetwork {
@@ -256,6 +256,7 @@ pub fn assemble(
         }
     }
     let egress = Mutex::new(crate::egress::Runtime::open(&state));
+    let creds = crate::credhealth::CredentialHealth::load(&state);
     let shared = Arc::new(Shared {
         policy,
         session,
@@ -295,6 +296,7 @@ pub fn assemble(
             handle
         },
         egress,
+        creds,
     });
     for line in cost_warnings {
         shared.warn(line);

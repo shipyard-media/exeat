@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Stale credentials are not reported as signed in
+
+- `/v1/setup`, `/v1/addons`, and `/v1/sign-in/{agent}` no longer treat a stored key or sign-in as healthy just because the file exists. When the proxy or frontier egress sees HTTP 401 on a request that carried an injected credential, that credential is marked rejected. A later 2xx, or saving or removing the credential, clears the mark. Status reads stay local: they do not call the provider.
+- A Grok access token that is expired but still has a refresh token stays signed in until a refresh fails. An expired token whose refresh already failed, or that cannot be refreshed, is reported as needing a new sign-in. If a subscription credential is unusable and an API key is still valid, setup and add-on status use the key.
+- The health file (`credential-health.json`) stores secret ids, a plain-language reason, and a timestamp. It never stores a key or token.
+
 ### Installing software with the person's OK
 
 - The tools image (`images/Dockerfile.tools`) has Node.js 22 with npm and corepack, Python's venv and pip, and unzip.

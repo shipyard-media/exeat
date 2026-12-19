@@ -536,7 +536,13 @@ fn finish(
     let headers = if injections.is_empty() {
         headers
     } else {
-        match rewrite_headers(&headers, injections, &|id| ctx.secrets.get(id)) {
+        match rewrite_headers(&headers, injections, &|id| {
+            let value = ctx.secrets.get(id);
+            if value.is_none() && ctx.secrets.has(id) {
+                ctx.creds.mark_refresh_failed(ctx, id);
+            }
+            value
+        }) {
             Ok(headers) => headers,
             Err(err) => {
                 record(
@@ -604,6 +610,11 @@ fn forward_and_audit(
         upstream.as_deref(),
     ) {
         Ok(reply) => {
+            if let Some(id) = &injected {
+                if let Some(status) = crate::credhealth::reply_status(&reply) {
+                    crate::credhealth::observe_status(ctx, id, status);
+                }
+            }
             record(
                 ctx,
                 "allow",

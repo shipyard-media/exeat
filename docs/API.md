@@ -417,8 +417,8 @@ Whether this Mac can start an agent now. Key values are never returned, only pro
 
 - `backend.running` comes from `container system status` or `docker info`, with a 3 second limit. `fix` is `container system start` or `open -a Docker`.
 - `firewall.state` is `active`, `stale` (installed but not protecting the bridge in use: pf disabled, a different bridge, or a restart since setup), `missing` (no anchor), or `not_needed` when the backend is Docker. It is the same check every Apple sandbox start runs.
-- `keys` lists the policy's secrets (`configured` is false for an optional one the host does not have; `kind` is `api-key`, `claude-subscription`, `grok-subscription`, or `codex-access-token`), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`, by provider and variable name, never a value. `also_env` lists the other names the sandbox sees the same placeholder under (`CODEX_API_KEY` for Codex); a `CODEX_API_KEY` line in `secrets.env` is not listed as a second key.
-- Each agent the policy defines has `auth`: `subscription`, `api-key`, `none` (nothing configured), or `not-needed` (a local model), and `auth_detail`, the same as a sentence: "Claude: signed in with your subscription", "Claude: API key. `exeat login claude` signs in with your subscription instead.", "Claude: not signed in. Run `exeat login claude`, or add an API key to ~/.exeat/secrets.env." When both are configured, the subscription wins and the sentence says how to use the key instead.
+- `keys` lists the policy's secrets (`configured` is false for an optional one the host does not have; `kind` is `api-key`, `claude-subscription`, `grok-subscription`, or `codex-access-token`), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`, by provider and variable name, never a value. `also_env` lists the other names the sandbox sees the same placeholder under (`CODEX_API_KEY` for Codex); a `CODEX_API_KEY` line in `secrets.env` is not listed as a second key. `usable` is false when the credential is stored but known to be expired or rejected; `detail` then says to sign in again. Status reads do not call the provider.
+- Each agent the policy defines has `auth`: `subscription`, `api-key`, `none` (nothing configured, or the stored credential is expired or rejected), or `not-needed` (a local model), and `auth_detail`, the same as a sentence: "Claude: signed in with your subscription", "Claude: API key. `exeat login claude` signs in with your subscription instead.", "Claude: not signed in. Run `exeat login claude`, or add an API key to ~/.exeat/secrets.env." When both are configured, the subscription wins and the sentence says how to use the key instead. A subscription the API rejected falls back to a still-valid API key.
 - `agents` always includes `claude`, `codex`, and `ollama`, plus any other profile in the policy.
 
 `agent` is present when the session was started with `exeat run claude`. `exit_code` appears after the container exits.
@@ -441,8 +441,8 @@ Which coding agents this Mac has, and adding or removing them one at a time. Hos
 }
 ```
 
-- `agents` are exeat's own: Grok Build (the default), Claude Code, Codex, and Antigravity. `installed` is whether the image is on this Mac (left out with no container backend). `signed_in` is whether `secrets.env` has one of its keys or exeat holds its sign-in; only names are read.
-- `addons` are recipes: the ones exeat ships (`checked: true`) and any installed one. `signed_in` lists the recipe's providers with a key on this Mac. `active` is true when the daemon's loaded policy is the add-on's.
+- `agents` are exeat's own: Grok Build (the default), Claude Code, Codex, and Antigravity. `installed` is whether the image is on this Mac (left out with no container backend). `signed_in` is whether a usable key or sign-in is on this Mac: a stored credential the API rejected, or a Grok session whose refresh already failed, is not signed in. `detail` explains that when it applies. Only names are read.
+- `addons` are recipes: the ones exeat ships (`checked: true`) and any installed one. `signed_in` lists the recipe's providers with a usable key on this Mac. `active` is true when the daemon's loaded policy is the add-on's.
 - `build` appears while an image builds (`building`), after (`ready`), or when it failed (`failed`, with the last lines of the build's output in `error`).
 
 ### `POST /v1/addons`
@@ -482,7 +482,9 @@ restart. No response contains a key or token.
 ```
 
 `kind` is `key` (an API key), `token` (a token the person makes on their
-account, pasted) or `account` (a sign-in the daemon starts). `account` is
+account, pasted) or `account` (a sign-in the daemon starts). `signed_in` is
+false when that method's credential is stored but expired or rejected;
+`detail` then says to sign in again. `account` is
 null until one is started; its `state` is `starting`, `waiting` (show `url`
 and `code`), `signed-in`, `failed` (with `error`) or `cancelled`.
 

@@ -278,6 +278,10 @@ pub struct Method {
     #[serde(skip)]
     pub strict: bool,
     pub signed_in: bool,
+    /// Why a saved credential is not signed in: rejected, expired, or
+    /// needing a new sign-in. Left out when the method is healthy or unused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 fn key_method(provider_id: &str) -> Option<Method> {
@@ -300,6 +304,7 @@ fn key_method(provider_id: &str) -> Option<Method> {
         env: p.env,
         strict: false,
         signed_in: false,
+        detail: None,
     })
 }
 
@@ -318,6 +323,7 @@ pub fn methods(state_dir: &Path, agent: &str) -> Option<(String, Vec<Method>)> {
                 env: "",
                 strict: false,
                 signed_in: false,
+                detail: None,
             });
             out.extend(key_method("xai"));
             "grok".to_string()
@@ -332,6 +338,7 @@ pub fn methods(state_dir: &Path, agent: &str) -> Option<(String, Vec<Method>)> {
                 env: CLAUDE_TOKEN_ENV,
                 strict: false,
                 signed_in: false,
+                detail: None,
             });
             out.extend(key_method("anthropic"));
             "claude".to_string()
@@ -346,6 +353,7 @@ pub fn methods(state_dir: &Path, agent: &str) -> Option<(String, Vec<Method>)> {
                 env: CODEX_TOKEN_ENV,
                 strict: true,
                 signed_in: false,
+                detail: None,
             });
             out.extend(key_method("openai"));
             "codex".to_string()
@@ -397,17 +405,72 @@ fn grok_account_saved(state_dir: &Path) -> bool {
     )
 }
 
-/// `methods` with `signed_in` filled in.
+fn grok_secret_id(ctx: &Shared) -> Option<&str> {
+    ctx.policy
+        .secrets
+        .iter()
+        .find(|secret| secret.credential_kind() == "grok-subscription")
+        .map(|secret| secret.id.as_str())
+}
+
+/// `methods` with `signed_in` filled in. A stored credential that the API
+/// rejected, or that expired with no way to refresh it, is not signed in.
 fn methods_with_status(ctx: &Shared, agent: &str) -> Option<(String, Vec<Method>)> {
     let (name, mut list) = methods(&ctx.state_dir, agent)?;
     let saved = saved_names(ctx);
     for method in &mut list {
-        method.signed_in = match method.kind {
+        let present = match method.kind {
             "account" => grok_account_saved(&ctx.state_dir),
             _ => env_saved_in(ctx, &saved, method.env),
         };
+        if !present {
+            method.signed_in = false;
+            method.detail = None;
+            continue;
+        }
+        let usable = match method.kind {
+            "account" => grok_secret_id(ctx)
+                .map(|id| crate::credhealth::usable(ctx, id))
+                .unwrap_or_else(|| grok_account_locally_usable(&ctx.state_dir)),
+            _ => crate::credhealth::env_usable(ctx, method.env),
+        };
+        method.signed_in = usable;
+        method.detail = if usable {
+            None
+        } else {
+            Some(method_detail(ctx, method))
+        };
     }
     Some((name, list))
+}
+
+fn grok_account_locally_usable(state_dir: &Path) -> bool {
+    match crate::grok_session::GrokSession::load(&crate::grok_session::auth_path(state_dir)) {
+        Ok(Some(session)) => !(session.access_expired() && !session.can_refresh()),
+        _ => false,
+    }
+}
+
+fn method_detail(ctx: &Shared, method: &Method) -> String {
+    if method.kind == "account" {
+        if let Some(id) = grok_secret_id(ctx) {
+            if let Some(reason) = crate::credhealth::unusable_reason(ctx, id) {
+                return reason;
+            }
+        }
+        return "The Grok subscription sign-in has expired. Sign in again.".into();
+    }
+    for secret in &ctx.policy.secrets {
+        if secret.env == method.env || secret.also_env.iter().any(|name| name == method.env) {
+            if let Some(reason) = crate::credhealth::unusable_reason(ctx, &secret.id) {
+                return reason;
+            }
+        }
+    }
+    format!(
+        "The saved {} is no longer accepted. Sign in again.",
+        method.title
+    )
 }
 
 /// Whether any way of signing `agent` in is saved.
@@ -733,7 +796,11 @@ fn finish_grok_account(ctx: Arc<Shared>, child: Arc<Mutex<Child>>) {
     }
     let result = match exit {
         Some(status) if status.success() => check_grok_sign_in(&ctx.state_dir).and_then(|()| {
-            reload(&ctx).map_err(|_| "the sign-in was saved but couldn't be loaded".to_string())
+            reload(&ctx).map_err(|_| "the sign-in was saved but couldn't be loaded".to_string())?;
+            if let Some(id) = grok_secret_id(&ctx) {
+                ctx.creds.clear(id);
+            }
+            Ok(())
         }),
         Some(_) => Err("xAI didn't finish the sign-in. Try again.".into()),
         None => Err("the sign-in took too long. Try again.".into()),
@@ -914,6 +981,7 @@ fn sign_in_with(
             "That doesn't look like a real key, so it wasn't saved.",
         );
     }
+    crate::credhealth::clear_env(ctx, method.env);
     drop(value);
     json_response(
         200,
@@ -960,6 +1028,13 @@ pub fn sign_out_response(ctx: &Arc<Shared>, agent: &str, method_id: &str) -> Htt
             500,
             "the sign-in was removed from disk, but the daemon could not reload its secrets; restart the daemon",
         );
+    }
+    if method.kind == "account" {
+        if let Some(id) = grok_secret_id(ctx) {
+            ctx.creds.clear(id);
+        }
+    } else {
+        crate::credhealth::clear_env(ctx, method.env);
     }
     let note = match method.kind {
         "account" => "Signed out. Grok on this Mac outside exeat keeps its own sign-in.",
