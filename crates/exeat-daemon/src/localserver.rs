@@ -242,6 +242,10 @@ pub fn local_only_policy(policy: &Policy, port: u16) -> Policy {
     policy
         .hosts
         .retain(|host| host.host == "127.0.0.1" && is_local_upstream(host.upstream.as_deref()));
+    // A local run reaches nothing else: no asks for unlisted sites, and the
+    // sites the person allowed for hosted runs do not apply.
+    policy.unlisted_sites = exeat_core::Action::Deny;
+    policy.allowed_sites.clear();
     policy
 }
 
@@ -269,10 +273,16 @@ pub fn effective_policy(ctx: &Shared, source: Option<&str>) -> Policy {
     };
     match ctx.egress_of(&id) {
         Some(crate::state::RunEgress::Local { port }) => local_only_policy(&ctx.policy, port),
-        Some(crate::state::RunEgress::Hosted) => hosted_policy(&ctx.policy),
-        Some(crate::state::RunEgress::Inherit) => inherit_policy(ctx),
+        Some(crate::state::RunEgress::Hosted) => with_sites(ctx, hosted_policy(&ctx.policy)),
+        Some(crate::state::RunEgress::Inherit) => with_sites(ctx, inherit_policy(ctx)),
         None => deny_all(),
     }
+}
+
+/// The person's allowed sites, for a hosted run.
+fn with_sites(ctx: &Shared, mut policy: Policy) -> Policy {
+    policy.allowed_sites = ctx.sites.allowed();
+    policy
 }
 
 fn deny_all() -> Policy {

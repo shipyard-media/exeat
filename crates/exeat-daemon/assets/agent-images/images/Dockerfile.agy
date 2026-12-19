@@ -1,0 +1,23 @@
+# The Antigravity CLI (agy, Google's coding agent CLI) for exeat.
+# Build from the repo root:
+#   docker build -f images/Dockerfile.agy -t exeat-agy:local .
+#   container build -f images/Dockerfile.agy -t exeat-agy:local .   (Apple container)
+# Google's installer picks the build for this CPU (amd64 or arm64) and
+# checks it against the SHA-512 in Google's manifest. It always installs the
+# newest agy; rebuild the image to update it, since the sandbox cannot reach
+# agy's update host.
+FROM debian:bookworm-slim
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates git curl \
+  && rm -rf /var/lib/apt/lists/*
+# https://antigravity.google/docs/cli/install
+RUN curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin \
+  && test -x /usr/local/bin/agy
+COPY demo/entrypoint.sh /entrypoint.sh
+COPY images/agy/settings.json /etc/exeat/agy-settings.json
+COPY images/agy/entrypoint.sh /agy-entrypoint.sh
+RUN chmod 755 /entrypoint.sh /agy-entrypoint.sh && chmod 644 /etc/exeat/agy-settings.json
+# The sandbox runs as uid 65534 with a read-only root; /tmp is writable.
+ENV HOME=/tmp/agy-home
+ENTRYPOINT ["/agy-entrypoint.sh"]
+CMD ["agy"]

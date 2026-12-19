@@ -66,12 +66,17 @@ pub fn guest_environment_excluding(
 /// `env`. A count that is not a number is replaced, along with nothing
 /// else, since git would reject the whole set anyway.
 pub fn add_git_safe_directory(env: &mut BTreeMap<String, String>, dir: &str) {
+    add_git_config(env, "safe.directory", dir);
+}
+
+/// One more `git config` entry through `GIT_CONFIG_COUNT`, after any there.
+pub fn add_git_config(env: &mut BTreeMap<String, String>, key: &str, value: &str) {
     let index = env
         .get("GIT_CONFIG_COUNT")
         .and_then(|count| count.trim().parse::<usize>().ok())
         .unwrap_or(0);
-    env.insert(format!("GIT_CONFIG_KEY_{index}"), "safe.directory".into());
-    env.insert(format!("GIT_CONFIG_VALUE_{index}"), dir.into());
+    env.insert(format!("GIT_CONFIG_KEY_{index}"), key.into());
+    env.insert(format!("GIT_CONFIG_VALUE_{index}"), value.into());
     env.insert("GIT_CONFIG_COUNT".into(), (index + 1).to_string());
 }
 

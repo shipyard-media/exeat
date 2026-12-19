@@ -4,8 +4,8 @@
 //! test hook on the daemon, never taken from the request.
 
 use exeat_core::egress::{
-    ANTHROPIC_PLACEHOLDER, GROQ_PLACEHOLDER, OPENAI_PLACEHOLDER, OPENROUTER_PLACEHOLDER,
-    XAI_PLACEHOLDER,
+    ANTHROPIC_PLACEHOLDER, GEMINI_PLACEHOLDER, GROQ_PLACEHOLDER, OPENAI_PLACEHOLDER,
+    OPENROUTER_PLACEHOLDER, XAI_PLACEHOLDER,
 };
 use exeat_daemon::egress::{log_text, set_upstream_for_tests};
 use exeat_daemon::harness::{start, start_in, Harness};
@@ -21,6 +21,7 @@ const OAUTH: &str = "oat-egress-test-REAL-9f3a";
 const XAI_KEY: &str = "xai-egress-test-REAL-9f3a";
 const GROQ_KEY: &str = "gsk-egress-test-REAL-9f3a";
 const OPENROUTER_KEY: &str = "sk-or-egress-test-REAL-9f3a";
+const GEMINI_KEY: &str = "AIza-egress-test-REAL-9f3a";
 
 fn policy() -> &'static str {
     r#"
@@ -35,6 +36,10 @@ clients:
   groq-tiny:
     providers: [groq]
     models: ["qwen/*"]
+    daily_token_cap: 5
+  gemini-tiny:
+    providers: [gemini]
+    models: ["gemini-*"]
     daily_token_cap: 5
   openrouter-tiny:
     providers: [openrouter]
@@ -100,18 +105,24 @@ secrets:
     prefix: "Bearer "
     hosts: [openrouter.ai]
     optional: true
+  - id: gemini
+    env: GEMINI_API_KEY
+    header: authorization
+    prefix: "Bearer "
+    hosts: [generativelanguage.googleapis.com]
+    optional: true
 "#
 }
 
 fn secrets_subscription_only() -> String {
     format!(
-        "CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\nANTHROPIC_API_KEY=\nOPENAI_API_KEY=\nXAI_API_KEY=\nGROQ_API_KEY=\nOPENROUTER_API_KEY=\n"
+        "CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\nANTHROPIC_API_KEY=\nOPENAI_API_KEY=\nXAI_API_KEY=\nGROQ_API_KEY=\nOPENROUTER_API_KEY=\nGEMINI_API_KEY=\n"
     )
 }
 
 fn secrets(oauth: bool, xai: bool) -> String {
     let mut text = format!(
-        "OPENAI_API_KEY={OPENAI_KEY}\nANTHROPIC_API_KEY={ANTHROPIC_KEY}\nGROQ_API_KEY={GROQ_KEY}\nOPENROUTER_API_KEY={OPENROUTER_KEY}\n"
+        "OPENAI_API_KEY={OPENAI_KEY}\nANTHROPIC_API_KEY={ANTHROPIC_KEY}\nGROQ_API_KEY={GROQ_KEY}\nOPENROUTER_API_KEY={OPENROUTER_KEY}\nGEMINI_API_KEY={GEMINI_KEY}\n"
     );
     if oauth {
         text.push_str(&format!("CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\n"));
@@ -286,7 +297,9 @@ fn no_secret(text: &str) {
             && !text.contains(GROQ_KEY)
             && !text.contains(GROQ_PLACEHOLDER)
             && !text.contains(OPENROUTER_KEY)
-            && !text.contains(OPENROUTER_PLACEHOLDER),
+            && !text.contains(OPENROUTER_PLACEHOLDER)
+            && !text.contains(GEMINI_KEY)
+            && !text.contains(GEMINI_PLACEHOLDER),
         "a credential leaked into audit or logs"
     );
 }
@@ -1012,6 +1025,56 @@ fn groq_injects_the_key_on_the_openai_chat_path() {
 }
 
 #[test]
+fn gemini_injects_the_key_on_google_s_openai_compatible_path() {
+    let mock = spawn_mock(json_ok(r#"{"prompt_tokens":3,"completion_tokens":2}"#));
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    arm(&harness, &mock);
+    let body = r#"{"model":"gemini-4-neon"}"#;
+    let request = post(
+        "/v1/egress/gemini/v1/chat/completions",
+        Some("gemini-tiny"),
+        &format!("Authorization: Bearer {GEMINI_PLACEHOLDER}"),
+        body,
+    );
+    let response = unix(&harness.socket, &request);
+    assert_eq!(status_of(&response), 200, "{response}");
+    let hit = mock.hits.lock().unwrap().pop().unwrap();
+    assert!(
+        hit.contains("POST /v1beta/openai/chat/completions HTTP/1.1"),
+        "{hit}"
+    );
+    assert!(
+        hit.to_ascii_lowercase()
+            .contains("host: generativelanguage.googleapis.com"),
+        "{hit}"
+    );
+    assert!(has_header(
+        &hit,
+        "authorization",
+        &format!("Bearer {GEMINI_KEY}")
+    ));
+    assert!(!hit.contains(GEMINI_PLACEHOLDER));
+    assert!(!hit.contains("x-exeat-client"));
+    drop(hit);
+
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    no_secret(&audit);
+    assert!(audit.contains("\"provider\":\"gemini\""));
+    assert!(audit.contains("\"input_tokens\":3"));
+
+    // Another provider's placeholder does not open the Gemini route.
+    let wrong = post(
+        "/v1/egress/gemini/v1/chat/completions",
+        Some("gemini-tiny"),
+        &format!("Authorization: Bearer {GROQ_PLACEHOLDER}"),
+        body,
+    );
+    let refused = unix(&harness.socket, &wrong);
+    assert_eq!(error_code(&refused), "bad_credential", "{refused}");
+    no_secret(&refused);
+}
+
+#[test]
 fn openrouter_injects_the_key_on_the_openai_chat_path() {
     let mock = spawn_mock(json_ok(r#"{"prompt_tokens":3,"completion_tokens":2}"#));
     let harness = start(policy(), &secrets(false, false)).unwrap();
@@ -1400,4 +1463,121 @@ fn a_keepalive_upstream_stops_draining_at_the_deadline() {
         elapsed <= Duration::from_secs(40),
         "drain ran past the 30s deadline: {elapsed:?}\n{audit}"
     );
+}
+
+fn api(method: &str, path: &str, body: &str) -> String {
+    format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\ncontent-type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn json_of(response: &str) -> serde_json::Value {
+    serde_json::from_str(body_of(response)).unwrap_or(serde_json::Value::Null)
+}
+
+#[test]
+fn the_daily_limit_can_be_read_changed_and_raised_for_today_without_a_restart() {
+    let usage = r#"{"prompt_tokens":4,"completion_tokens":1}"#;
+    let mock = spawn_mock(json_ok(usage));
+    let dir = std::env::temp_dir().join(format!(
+        "exeat-egress-limit-{}-{}",
+        std::process::id(),
+        exeat_core::policy::random_token(4).unwrap()
+    ));
+    let first = start_in(&dir, policy(), &secrets(false, false)).unwrap();
+    arm(&first, &mock);
+    let call = post(
+        "/v1/egress/openai/v1/responses",
+        Some("tiny"),
+        &openai_auth(),
+        r#"{"model":"gpt-4o-mini"}"#,
+    );
+    assert_eq!(status_of(&unix(&first.socket, &call)), 200);
+    let limited = unix(&first.socket, &call);
+    assert_eq!(status_of(&limited), 429, "{limited}");
+
+    // Today's use, split by model, with the policy's limit.
+    let read = unix(&first.socket, &api("GET", "/v1/usage", ""));
+    assert_eq!(status_of(&read), 200, "{read}");
+    let v = json_of(&read);
+    let tiny = &v["clients"]["tiny"];
+    assert_eq!(tiny["tokens"], 5);
+    assert_eq!(tiny["limit"], 5);
+    assert_eq!(tiny["policy_limit"], 5);
+    assert_eq!(tiny["raised_today"], 0);
+    assert_eq!(tiny["models"]["gpt-4o-mini"]["input_tokens"], 4);
+    assert_eq!(tiny["models"]["gpt-4o-mini"]["output_tokens"], 1);
+    assert_eq!(v["clients"]["planloopd"]["limit"], 2_000_000);
+    assert!(v["resets_at"].as_str().unwrap().ends_with("T00:00:00Z"));
+
+    // Raised for today: the next call goes through at once.
+    let raised = unix(
+        &first.socket,
+        &api(
+            "POST",
+            "/v1/usage/raise",
+            r#"{"client":"tiny","tokens":10000}"#,
+        ),
+    );
+    assert_eq!(status_of(&raised), 200, "{raised}");
+    assert_eq!(json_of(&raised)["clients"]["tiny"]["limit"], 10_005);
+    assert_eq!(json_of(&raised)["clients"]["tiny"]["raised_today"], 10_000);
+    assert_eq!(status_of(&unix(&first.socket, &call)), 200);
+
+    // Out of range and unknown clients are refused and change nothing.
+    for (body, status) in [
+        (r#"{"client":"tiny","daily_tokens":5}"#, 400),
+        (r#"{"client":"tiny","daily_tokens":2000000000}"#, 400),
+        (r#"{"client":"nobody","daily_tokens":20000}"#, 404),
+        (r#"{"client":"tiny","daily_tokens":"lots"}"#, 400),
+    ] {
+        let r = unix(&first.socket, &api("PUT", "/v1/usage/limit", body));
+        assert_eq!(status_of(&r), status, "{body}: {r}");
+    }
+
+    // A limit for every day replaces the policy's and survives a restart.
+    let set = unix(
+        &first.socket,
+        &api(
+            "PUT",
+            "/v1/usage/limit",
+            r#"{"client":"tiny","daily_tokens":20000}"#,
+        ),
+    );
+    assert_eq!(status_of(&set), 200, "{set}");
+    assert_eq!(json_of(&set)["clients"]["tiny"]["daily_limit"], 20_000);
+    assert_eq!(json_of(&set)["clients"]["tiny"]["limit"], 30_000);
+    drop(first);
+    std::thread::sleep(Duration::from_millis(80));
+    let second = start_in(&dir, policy(), &secrets(false, false)).unwrap();
+    arm(&second, &mock);
+    let v = json_of(&unix(&second.socket, &api("GET", "/v1/usage", "")));
+    assert_eq!(v["clients"]["tiny"]["daily_limit"], 20_000);
+    assert_eq!(v["clients"]["tiny"]["tokens"], 10);
+    assert_eq!(status_of(&unix(&second.socket, &call)), 200);
+
+    // Back to the policy's limit (today's raise stays for today).
+    let back = unix(
+        &second.socket,
+        &api(
+            "PUT",
+            "/v1/usage/limit",
+            r#"{"client":"tiny","daily_tokens":null}"#,
+        ),
+    );
+    assert_eq!(json_of(&back)["clients"]["tiny"]["daily_limit"], 5);
+    assert_eq!(json_of(&back)["clients"]["tiny"]["limit"], 10_005);
+    let file = std::fs::read_to_string(dir.join("egress-limits.json")).unwrap();
+    assert!(!file.contains("daily_token_cap"), "{file}");
+}
+
+#[test]
+fn the_usage_routes_are_not_on_the_sandbox_control_api() {
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    let r = tcp(
+        harness.sandbox,
+        &api("POST", "/v1/usage/raise", r#"{"tokens":10000}"#),
+    );
+    assert_eq!(status_of(&r), 404, "{r}");
 }

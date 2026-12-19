@@ -29,6 +29,13 @@ pub enum Decision {
         mitm: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         upstream: Option<String>,
+        /// Credentials to add once the human approves, on a credential host.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        injections: Vec<PlannedInjection>,
+        /// Set when the policy does not list the host and asks the person
+        /// whether the sandbox may open this site (`unlisted_sites: ask`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        site: Option<String>,
     },
 }
 
@@ -47,6 +54,57 @@ pub struct PlannedInjection {
     pub secret_id: String,
     pub header: String,
     pub prefix: String,
+    /// Set for HTTP Basic auth: the outgoing header is
+    /// `Basic base64(basic_user:secret)` and `prefix` is unused.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub basic_user: String,
+}
+
+impl PlannedInjection {
+    /// The outgoing header value for this injection.
+    pub fn outgoing(&self, secret: &str) -> String {
+        if self.basic_user.is_empty() {
+            outgoing_credential(&self.prefix, secret)
+        } else {
+            basic_credential(&self.basic_user, secret)
+        }
+    }
+}
+
+/// `Basic base64(user:password)`.
+pub fn basic_credential(user: &str, password: &str) -> String {
+    format!(
+        "Basic {}",
+        crate::b64::encode(format!("{user}:{password}").as_bytes())
+    )
+}
+
+/// Every header value a request may present for `secret` with this
+/// session's placeholder, with the prefix and Basic user each one maps to.
+pub fn presented_forms(
+    secret: &crate::policy::SecretRule,
+    placeholder: &str,
+) -> Vec<(String, String, String)> {
+    let mut forms = vec![(
+        expected_presented(&secret.prefix, placeholder),
+        secret.prefix.clone(),
+        String::new(),
+    )];
+    for prefix in &secret.also_prefixes {
+        forms.push((
+            expected_presented(prefix, placeholder),
+            prefix.clone(),
+            String::new(),
+        ));
+    }
+    if !secret.basic_user.is_empty() {
+        forms.push((
+            basic_credential(&secret.basic_user, placeholder),
+            String::new(),
+            secret.basic_user.clone(),
+        ));
+    }
+    forms
 }
 
 #[derive(Debug, Clone)]
@@ -96,10 +154,7 @@ pub fn rewrite_headers(
                     plan.secret_id
                 ))
             })?;
-            out.push((
-                plan.header.clone(),
-                outgoing_credential(&plan.prefix, &real),
-            ));
+            out.push((plan.header.clone(), plan.outgoing(&real)));
             applied[idx] = true;
             let _ = value;
         } else {
@@ -116,10 +171,7 @@ pub fn rewrite_headers(
                 plan.secret_id
             ))
         })?;
-        out.push((
-            plan.header.clone(),
-            outgoing_credential(&plan.prefix, &real),
-        ));
+        out.push((plan.header.clone(), plan.outgoing(&real)));
     }
     Ok(out)
 }
@@ -245,6 +297,8 @@ pub fn decide_network(policy: &Policy, session: &Session, req: &NetworkRequest<'
                 reason: "ip literal requires approval".into(),
                 mitm: rule.mitm,
                 upstream: rule.upstream.clone(),
+                injections: Vec::new(),
+                site: None,
             },
             _ => Decision::Deny {
                 reason: format!("ip literal '{host}' is not allow-listed"),
@@ -253,7 +307,7 @@ pub fn decide_network(policy: &Policy, session: &Session, req: &NetworkRequest<'
     }
 
     let Some(rule) = best_host_rule(policy, &host) else {
-        return fallback_decision(policy, &host);
+        return fallback_decision(policy, &host, req.destination_port);
     };
 
     if !rule.secrets.is_empty() && req.destination_port != 443 {
@@ -300,6 +354,8 @@ pub fn decide_network(policy: &Policy, session: &Session, req: &NetworkRequest<'
                 reason: format!("policy asks before contacting {host}"),
                 mitm: rule.mitm || !rule.secrets.is_empty(),
                 upstream: rule.upstream.clone(),
+                injections: Vec::new(),
+                site: None,
             },
             Action::Allow => Decision::Allow {
                 mitm: rule.mitm || !rule.secrets.is_empty(),
@@ -315,16 +371,31 @@ pub fn decide_network(policy: &Policy, session: &Session, req: &NetworkRequest<'
         Action::Deny => Decision::Deny {
             reason: format!("{host} is denied by policy"),
         },
-        Action::Ask => Decision::Ask {
-            label: if label.is_empty() {
-                format!("connect {host}")
+        Action::Ask => {
+            // On a credential host the approved request still needs its
+            // credential, checked now so a wrong one is refused before
+            // anyone is asked.
+            let injections = if rule.secrets.is_empty() {
+                Vec::new()
             } else {
-                label
-            },
-            reason: format!("policy asks before contacting {host}"),
-            mitm: rule.mitm || !rule.secrets.is_empty(),
-            upstream: rule.upstream.clone(),
-        },
+                match credential_decision(policy, session, rule, &host, req.headers) {
+                    Decision::Allow { injections, .. } => injections,
+                    deny => return deny,
+                }
+            };
+            Decision::Ask {
+                label: if label.is_empty() {
+                    format!("connect {host}")
+                } else {
+                    label
+                },
+                reason: format!("policy asks before contacting {host}"),
+                mitm: rule.mitm || !rule.secrets.is_empty(),
+                upstream: rule.upstream.clone(),
+                injections,
+                site: None,
+            }
+        }
         Action::Allow => {
             if !rule.secrets.is_empty() {
                 credential_decision(policy, session, rule, &host, req.headers)
@@ -352,35 +423,50 @@ fn credential_decision(
     headers: &[(String, String)],
 ) -> Decision {
     let mut mismatch: Option<String> = None;
+    let mut any_credential_header = false;
     for secret_id in &rule.secrets {
         let Some(secret) = policy.secret(secret_id) else {
             return Decision::Deny {
                 reason: format!("unknown secret '{secret_id}'"),
             };
         };
+        let presented = header_value(headers, &secret.header);
+        any_credential_header |= presented.is_some();
         let Some(placeholder) = session.placeholder(secret_id) else {
             continue;
         };
-        let expected = expected_presented(&secret.prefix, placeholder);
-        match header_value(headers, &secret.header) {
-            Some(value) if value == expected => {
-                return Decision::Allow {
-                    mitm: true,
-                    injections: vec![PlannedInjection {
-                        secret_id: secret_id.clone(),
-                        header: secret.header.clone(),
-                        prefix: secret.prefix.clone(),
-                    }],
-                    upstream: rule.upstream.clone(),
-                    reason: format!("allow {host} with credential injection"),
-                    label: None,
-                };
-            }
-            Some(_) if mismatch.is_none() => {
-                mismatch = Some(secret_id.clone());
-            }
-            _ => {}
+        let Some(value) = presented else {
+            continue;
+        };
+        if let Some((_, prefix, basic_user)) = presented_forms(secret, placeholder)
+            .into_iter()
+            .find(|(form, _, _)| form == value)
+        {
+            return Decision::Allow {
+                mitm: true,
+                injections: vec![PlannedInjection {
+                    secret_id: secret_id.clone(),
+                    header: secret.header.clone(),
+                    prefix,
+                    basic_user,
+                }],
+                upstream: rule.upstream.clone(),
+                reason: format!("allow {host} with credential injection"),
+                label: None,
+            };
         }
+        if mismatch.is_none() {
+            mismatch = Some(secret_id.clone());
+        }
+    }
+    if rule.credential_optional && !any_credential_header {
+        return Decision::Allow {
+            mitm: true,
+            injections: Vec::new(),
+            upstream: rule.upstream.clone(),
+            reason: format!("allow {host} without a credential"),
+            label: None,
+        };
     }
     let ids = rule.secrets.join("' or '");
     match mismatch {
@@ -439,12 +525,57 @@ pub fn decide_command(policy: &Policy, req: &CommandRequest<'_>) -> Decision {
                 reason: format!("policy asks before {}", rule.label),
                 mitm: false,
                 upstream: None,
+                injections: Vec::new(),
+                site: None,
             },
         },
     }
 }
 
-fn fallback_decision(policy: &Policy, host: &str) -> Decision {
+/// Whether the policy already lists a host on the same site as `host`
+/// (`auth.x.ai` and `foo.x.ai` are both on `x.ai`). Such a site is the
+/// policy's to decide: an unlisted host on it is refused, never asked about
+/// or opened as an allowed site, so a sign-in or account host next to a
+/// credential host can't be opened by a click.
+fn site_is_listed(policy: &Policy, site: &str) -> bool {
+    policy.hosts.iter().any(|rule| {
+        let listed = rule.host.strip_prefix("*.").unwrap_or(&rule.host);
+        crate::site::site_of(listed).is_some_and(|other| other == site)
+    })
+}
+
+fn fallback_decision(policy: &Policy, host: &str, port: u16) -> Decision {
+    if policy.fallback == Action::Deny
+        && !crate::site::site_of(host).is_some_and(|site| site_is_listed(policy, &site))
+    {
+        if let Some(site) = policy
+            .allowed_sites
+            .iter()
+            .find(|site| crate::site::site_matches(site, host))
+        {
+            if port == 80 || port == 443 {
+                return Decision::Allow {
+                    mitm: false,
+                    injections: Vec::new(),
+                    upstream: None,
+                    reason: format!("{site} is a site the person allowed"),
+                    label: None,
+                };
+            }
+        }
+        if policy.unlisted_sites == Action::Ask && (port == 80 || port == 443) {
+            if let Some(site) = crate::site::site_of(host) {
+                return Decision::Ask {
+                    label: format!("open {site}"),
+                    reason: format!("{host} is not listed; asking before opening {site}"),
+                    mitm: false,
+                    upstream: None,
+                    site: Some(site),
+                    injections: Vec::new(),
+                };
+            }
+        }
+    }
     match policy.fallback {
         Action::Allow => Decision::Allow {
             mitm: false,
@@ -458,6 +589,8 @@ fn fallback_decision(policy: &Policy, host: &str) -> Decision {
             reason: format!("default ask for {host}"),
             mitm: false,
             upstream: None,
+            injections: Vec::new(),
+            site: None,
         },
         Action::Deny => Decision::Deny {
             reason: format!("{host} is not on the allow list"),
@@ -530,17 +663,20 @@ fn placeholder_misuse(
         if placeholder.is_empty() {
             continue;
         }
-        let expected = expected_presented(&secret.prefix, placeholder);
+        let forms = presented_forms(secret, placeholder);
         let bound = bound_secrets.iter().any(|id| id == &secret.id)
             && secret
                 .hosts
                 .iter()
                 .any(|pattern| host_matches(pattern, host));
         for (name, value) in headers {
-            if !value_carries_placeholder(value, placeholder, &expected) {
+            if !value_carries_placeholder(value, placeholder, &forms) {
                 continue;
             }
-            if bound && name.eq_ignore_ascii_case(&secret.header) && value == &expected {
+            if bound
+                && name.eq_ignore_ascii_case(&secret.header)
+                && forms.iter().any(|(form, _, _)| form == value)
+            {
                 continue;
             }
             return Some(format!(
@@ -552,8 +688,21 @@ fn placeholder_misuse(
     None
 }
 
-fn value_carries_placeholder(value: &str, placeholder: &str, expected: &str) -> bool {
-    value == expected || value == placeholder || value.contains(placeholder)
+fn value_carries_placeholder(
+    value: &str,
+    placeholder: &str,
+    forms: &[(String, String, String)],
+) -> bool {
+    if forms.iter().any(|(form, _, _)| form == value) || value.contains(placeholder) {
+        return true;
+    }
+    // A placeholder hidden in Basic auth is still a placeholder.
+    let trimmed = value.trim();
+    trimmed.len() > 6
+        && trimmed[..6].eq_ignore_ascii_case("basic ")
+        && crate::b64::decode(trimmed[6..].trim())
+            .map(|raw| String::from_utf8_lossy(&raw).contains(placeholder))
+            .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -697,18 +846,30 @@ hosts:
             }
             other => panic!("{other:?}"),
         }
-        // The signed-in hosts are not in V1's policy at all.
-        for host in [
-            "auth.x.ai",
-            "cli-chat-proxy.grok.com",
-            "code.grok.com",
-            "x.ai",
-        ] {
+        // The sign-in host is denied outright, so it is never offered as a
+        // site to open. The daemon refreshes the subscription itself,
+        // outside the sandbox. Other grok hosts that aren't listed are never
+        // allowed, only asked about as unlisted sites.
+        assert!(matches!(
+            ask(&policy, &session, "auth.x.ai", &[]),
+            Decision::Deny { .. }
+        ));
+        for host in ["code.grok.com", "x.ai"] {
             assert!(
-                matches!(ask(&policy, &session, host, &[]), Decision::Deny { .. }),
+                !matches!(ask(&policy, &session, host, &[]), Decision::Allow { .. }),
                 "{host}"
             );
         }
+        // The key never goes to the subscription host.
+        assert!(matches!(
+            ask(
+                &policy,
+                &session,
+                "cli-chat-proxy.grok.com",
+                &[("authorization", format!("Bearer {key}"))]
+            ),
+            Decision::Deny { .. }
+        ));
         // The key placeholder in the wrong header, or without Bearer: refused.
         assert!(matches!(
             ask(&policy, &session, "api.x.ai", &[("x-api-key", key.clone())]),
@@ -716,6 +877,187 @@ hosts:
         ));
         assert!(matches!(
             ask(&policy, &session, "api.x.ai", &[("authorization", key)]),
+            Decision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn a_grok_subscription_goes_to_grok_s_session_host_and_nowhere_else() {
+        let policy = load_policy_str(include_str!("../../../policies/grok.yaml")).unwrap();
+        let session = Session::materialize(&policy, "ses_t").unwrap();
+        let token = session
+            .placeholder("grok-subscription")
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            policy
+                .secret("grok-subscription")
+                .unwrap()
+                .credential_kind(),
+            "grok-subscription"
+        );
+        assert_eq!(
+            policy.agent("grok").unwrap().auth,
+            vec!["grok-subscription".to_string(), "xai".to_string()]
+        );
+        match ask(
+            &policy,
+            &session,
+            "cli-chat-proxy.grok.com",
+            &[("authorization", format!("Bearer {token}"))],
+        ) {
+            Decision::Allow { injections, .. } => {
+                assert_eq!(injections.len(), 1);
+                assert_eq!(injections[0].secret_id, "grok-subscription");
+                assert_eq!(injections[0].header, "authorization");
+                assert_eq!(injections[0].prefix, "Bearer ");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Not to the API host, not to the sign-in host, not in another header.
+        for host in ["api.x.ai", "auth.x.ai", "code.grok.com"] {
+            assert!(
+                matches!(
+                    ask(
+                        &policy,
+                        &session,
+                        host,
+                        &[("authorization", format!("Bearer {token}"))]
+                    ),
+                    Decision::Deny { .. }
+                ),
+                "{host}"
+            );
+        }
+        assert!(matches!(
+            ask(
+                &policy,
+                &session,
+                "cli-chat-proxy.grok.com",
+                &[("x-api-key", token)]
+            ),
+            Decision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn agy_gets_its_gemini_key_on_google_s_api_and_nowhere_else() {
+        let policy = load_policy_str(include_str!("../../../policies/agy.yaml")).unwrap();
+        let session = Session::materialize(&policy, "ses_t").unwrap();
+        let key = session.placeholder("gemini").unwrap().to_string();
+        assert_eq!(
+            policy.agent("agy").unwrap().effective_prompt_args("agy"),
+            vec!["-p"]
+        );
+        assert_eq!(
+            policy.agent("agy").unwrap().command,
+            vec!["agy", "--dangerously-skip-permissions"]
+        );
+        match ask(
+            &policy,
+            &session,
+            "generativelanguage.googleapis.com",
+            &[("x-goog-api-key", key.clone())],
+        ) {
+            Decision::Allow { injections, .. } => {
+                assert_eq!(injections[0].secret_id, "gemini");
+                assert_eq!(injections[0].header, "x-goog-api-key");
+            }
+            other => panic!("{other:?}"),
+        }
+        for host in ["oauth2.googleapis.com", "accounts.google.com", "api.x.ai"] {
+            assert!(
+                matches!(
+                    ask(&policy, &session, host, &[("x-goog-api-key", key.clone())]),
+                    Decision::Deny { .. }
+                ),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_codex_access_token_reaches_only_codex_routes() {
+        let policy = load_policy_str(include_str!("../../../policies/codex.yaml")).unwrap();
+        let session = Session::materialize(&policy, "ses_t").unwrap();
+        let token = session
+            .placeholder("codex-access-token")
+            .unwrap()
+            .to_string();
+        // Codex reads CODEX_ACCESS_TOKEN as a workspace token only with `at-`.
+        assert!(token.starts_with("at-"), "{token}");
+        assert!(!session.placeholder("openai").unwrap().starts_with("at-"));
+        assert_eq!(
+            policy.agent("codex").unwrap().auth,
+            vec!["codex-access-token".to_string(), "openai".to_string()]
+        );
+        let bearer = format!("Bearer {token}");
+        let at = |host: &str, method: &str, path: &str, auth: &str| {
+            let headers = vec![("authorization".to_string(), auth.to_string())];
+            decide_network(
+                &policy,
+                &session,
+                &NetworkRequest {
+                    destination_host: host,
+                    destination_port: 443,
+                    method,
+                    path,
+                    host_header: Some(host),
+                    headers: &headers,
+                },
+            )
+        };
+        for (host, method, path) in [
+            ("chatgpt.com", "POST", "/backend-api/codex/responses"),
+            (
+                "chatgpt.com",
+                "GET",
+                "/backend-api/codex/models?client_version=1",
+            ),
+            ("chatgpt.com", "GET", "/backend-api/wham/usage"),
+            (
+                "auth.openai.com",
+                "GET",
+                "/api/accounts/v1/user-auth-credential/whoami",
+            ),
+        ] {
+            match at(host, method, path, &bearer) {
+                Decision::Allow { injections, .. } => {
+                    assert_eq!(injections.len(), 1, "{host}{path}");
+                    assert_eq!(injections[0].secret_id, "codex-access-token");
+                    assert_eq!(injections[0].prefix, "Bearer ");
+                }
+                other => panic!("{host}{path}: {other:?}"),
+            }
+        }
+        for (host, method, path) in [
+            ("chatgpt.com", "POST", "/backend-api/conversation"),
+            ("chatgpt.com", "GET", "/backend-api/me"),
+            (
+                "chatgpt.com",
+                "POST",
+                "/backend-api/wham/remote/control/server",
+            ),
+            ("chatgpt.com", "DELETE", "/backend-api/codex/responses"),
+            ("auth.openai.com", "POST", "/oauth/token"),
+            ("auth.openai.com", "GET", "/api/accounts/me"),
+            ("api.openai.com", "POST", "/v1/responses"),
+        ] {
+            assert!(
+                matches!(at(host, method, path, &bearer), Decision::Deny { .. }),
+                "{method} {host}{path}"
+            );
+        }
+        // A site the codex policy doesn't list at all may be asked about, but
+        // is never allowed with the token: nothing is injected there.
+        assert!(!matches!(
+            at("api.x.ai", "POST", "/v1/responses", &bearer),
+            Decision::Allow { .. }
+        ));
+        // The API key never goes to chatgpt.com.
+        let key = format!("Bearer {}", session.placeholder("openai").unwrap());
+        assert!(matches!(
+            at("chatgpt.com", "POST", "/backend-api/codex/responses", &key),
             Decision::Deny { .. }
         ));
     }
@@ -1088,6 +1430,7 @@ hosts:
             secret_id: "demo".into(),
             header: "authorization".into(),
             prefix: "Bearer ".into(),
+            basic_user: String::new(),
         }];
         let lookup = |id: &str| (id == "demo").then(|| "demo-real-key".to_string());
         let out = rewrite_headers(&headers, &plan, &lookup).unwrap();
@@ -1208,5 +1551,104 @@ hosts:
         let json = serde_json::to_string(&decision).unwrap();
         assert!(json.contains("anthropic"));
         assert!(!json.contains("demo-real"));
+    }
+
+    fn connect(policy: &Policy, host: &str, port: u16) -> Decision {
+        let session = Session::materialize(policy, "ses_sites").unwrap();
+        decide_network(
+            policy,
+            &session,
+            &NetworkRequest {
+                destination_host: host,
+                destination_port: port,
+                method: "CONNECT",
+                path: "",
+                host_header: None,
+                headers: &[],
+            },
+        )
+    }
+
+    #[test]
+    fn unlisted_sites_ask_only_where_the_policy_says_and_only_for_web_ports() {
+        let deny = load_policy_str("version: 1\ndefault: deny\n").unwrap();
+        assert!(matches!(
+            connect(&deny, "www.linkedin.com", 443),
+            Decision::Deny { .. }
+        ));
+
+        let yaml = "version: 1\ndefault: deny\nunlisted_sites: ask\nhosts:\n  - host: evil.example.com\n    action: deny\n  - host: github.com\n    action: allow\n";
+        let mut ask = load_policy_str(yaml).unwrap();
+        match connect(&ask, "www.linkedin.com", 443) {
+            Decision::Ask {
+                site, label, mitm, ..
+            } => {
+                assert_eq!(site.as_deref(), Some("linkedin.com"));
+                assert_eq!(label, "open linkedin.com");
+                assert!(!mitm);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            connect(&ask, "linkedin.com", 80),
+            Decision::Ask { .. }
+        ));
+        assert!(matches!(
+            connect(&ask, "linkedin.com", 22),
+            Decision::Deny { .. }
+        ));
+        assert!(matches!(
+            connect(&ask, "1.2.3.4", 443),
+            Decision::Deny { .. }
+        ));
+        assert!(matches!(
+            connect(&ask, "localhost", 443),
+            Decision::Deny { .. }
+        ));
+        assert!(matches!(
+            connect(&ask, "evil.example.com", 443),
+            Decision::Deny { .. }
+        ));
+        assert!(matches!(
+            connect(&ask, "github.com", 443),
+            Decision::Allow { .. }
+        ));
+        // A site the policy already lists a host on is the policy's to decide.
+        for host in ["other.example.com", "api.github.com", "gist.github.com"] {
+            assert!(
+                matches!(connect(&ask, host, 443), Decision::Deny { .. }),
+                "{host}"
+            );
+        }
+
+        ask.allowed_sites.insert("linkedin.com".into());
+        ask.allowed_sites.insert("github.com".into());
+        assert!(matches!(
+            connect(&ask, "api.github.com", 443),
+            Decision::Deny { .. }
+        ));
+        assert!(matches!(
+            connect(&ask, "static.linkedin.com", 443),
+            Decision::Allow { mitm: false, .. }
+        ));
+        assert!(matches!(
+            connect(&ask, "linkedin.com", 8080),
+            Decision::Deny { .. }
+        ));
+        assert!(matches!(
+            connect(&ask, "evil.example.com", 443),
+            Decision::Deny { .. }
+        ));
+        assert!(matches!(
+            connect(&ask, "notlinkedin.com", 443),
+            Decision::Ask { .. }
+        ));
+    }
+
+    #[test]
+    fn unlisted_sites_cannot_be_allow() {
+        let err =
+            load_policy_str("version: 1\ndefault: deny\nunlisted_sites: allow\n").unwrap_err();
+        assert!(err.to_string().contains("unlisted_sites"), "{err}");
     }
 }

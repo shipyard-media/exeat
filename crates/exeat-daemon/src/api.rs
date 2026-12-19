@@ -181,6 +181,14 @@ fn route(
             decide(ctx, request, path, false)
         }
         ("GET", "/v1/audit", Surface::Host) => audit_body(ctx),
+        ("GET", "/v1/sites", Surface::Host) => crate::sites::list_response(ctx),
+        ("DELETE", path, Surface::Host) if path.starts_with("/v1/sites/") => {
+            crate::sites::remove_response(ctx, path)
+        }
+        ("GET", "/v1/installs", Surface::Host) => crate::installs::list_response(ctx),
+        ("DELETE", path, Surface::Host) if path.starts_with("/v1/installs/") => {
+            crate::installs::remove_response(ctx, path)
+        }
         ("GET", "/v1/decisions", Surface::Host) => recent_decisions(ctx, request),
         ("GET", "/v1/sessions", Surface::Host) => list_sessions(ctx),
         ("POST", "/v1/sessions", Surface::Host) => start_session(ctx, request, backend),
@@ -195,8 +203,50 @@ fn route(
         {
             exec_session(ctx, request, path, backend)
         }
+        ("POST", path, Surface::Host)
+            if path.starts_with("/v1/sessions/") && path.ends_with("/install") =>
+        {
+            install_session(ctx, request, path, backend)
+        }
         ("GET", "/v1/stats", Surface::Host) => crate::stats::stats_response(ctx, request),
+        ("GET", "/v1/usage", Surface::Host) => crate::usage::usage_response(ctx),
+        ("PUT", "/v1/usage/limit", Surface::Host) => crate::usage::set_limit_response(ctx, request),
+        ("POST", "/v1/usage/raise", Surface::Host) => crate::usage::raise_response(ctx, request),
         ("GET", "/v1/setup", Surface::Host) => crate::setup::setup_response(ctx, backend),
+        ("GET", "/v1/addons", Surface::Host) => crate::addons::list_response(ctx, backend),
+        ("POST", "/v1/addons", Surface::Host) => crate::addons::add_response(ctx, request, backend),
+        ("POST", path, Surface::Host) if crate::addons::name_in_path(path, "/update").is_some() => {
+            crate::addons::update_response(
+                ctx,
+                crate::addons::name_in_path(path, "/update").unwrap_or_default(),
+                backend,
+            )
+        }
+        ("DELETE", path, Surface::Host) if crate::addons::name_in_path(path, "").is_some() => {
+            crate::addons::remove_response(
+                ctx,
+                crate::addons::name_in_path(path, "").unwrap_or_default(),
+                backend,
+            )
+        }
+        ("GET", path, Surface::Host)
+            if matches!(crate::signin::parse_path(path), Some((_, None))) =>
+        {
+            let (agent, _) = crate::signin::parse_path(path).unwrap_or_default();
+            crate::signin::status_response(ctx, agent)
+        }
+        ("POST", path, Surface::Host)
+            if matches!(crate::signin::parse_path(path), Some((_, None))) =>
+        {
+            let (agent, _) = crate::signin::parse_path(path).unwrap_or_default();
+            crate::signin::sign_in_response(ctx, request, agent)
+        }
+        ("DELETE", path, Surface::Host)
+            if matches!(crate::signin::parse_path(path), Some((_, Some(_)))) =>
+        {
+            let (agent, method) = crate::signin::parse_path(path).unwrap_or_default();
+            crate::signin::sign_out_response(ctx, agent, method.unwrap_or_default())
+        }
         ("GET", "/v1/ollama", Surface::Host) => json_response(
             200,
             &serde_json::to_string(&crate::ollama::status(&ctx.policy))
@@ -219,6 +269,9 @@ fn route(
         }
         ("GET", path, Surface::Host) if path.starts_with("/v1/sessions/") => {
             session_status(ctx, path)
+        }
+        (method, path, Surface::Host) if path.starts_with("/v1/connections") => {
+            crate::github::connections_route(ctx, method, path, &request.body)
         }
         ("POST", "/v1/sandbox/approvals", Surface::Sandbox) => sandbox_submit(ctx, request),
         ("GET", path, Surface::Sandbox)
@@ -339,12 +392,37 @@ fn decide(
     };
     match ctx.broker.resolve(id, approve) {
         Ok(approval) => {
-            if approve && always {
+            let mut site_saved = None;
+            if let Some(site) = &approval.site {
+                // An ask about an unlisted site: the answer covers the rest
+                // of that run, and "always" adds the site to the list.
+                if let Some(sandbox) = &approval.sandbox_id {
+                    ctx.sites.remember(sandbox, site, approve);
+                }
+                if approve && always {
+                    site_saved = Some(ctx.sites.allow(site));
+                }
+            } else if let Some(install) = &approval.install {
+                // "Always Allow" on an install: that kind goes ahead
+                // without asking from then on.
+                if approve && always {
+                    if let Err(err) = ctx.installs.allow(&install.kind) {
+                        ctx.warn(format!("could not save the allowed install: {err}"));
+                    }
+                }
+            } else if approve && always {
                 if let Some(host) = &approval.host {
                     ctx.allow_host(host);
                 }
             }
-            let reason = if approve && always {
+            if let Some(Err(err)) = &site_saved {
+                ctx.warn(format!("could not save the allowed site: {err}"));
+            }
+            let reason = if matches!(site_saved, Some(Ok(()))) {
+                "human approved; site added to the allowed sites"
+            } else if approve && always && approval.install.is_some() {
+                "human approved; this kind of install is always allowed"
+            } else if approve && always && approval.site.is_none() {
                 "human approved; host allowed for this session"
             } else if approve {
                 "human approved"
@@ -352,6 +430,10 @@ fn decide(
                 "human denied"
             };
             ctx.audit_approval(&approval, if approve { "approve" } else { "deny" }, reason);
+            // Every client sees the answer once: another device takes its card down, the
+            // agent loop records it as approved or denied rather than as unanswered, and a
+            // client waiting on the approval can count the command's time again.
+            ctx.publish_approval(&approval);
             json_response(
                 200,
                 &serde_json::to_string(&approval).unwrap_or_else(|_| "{}".into()),
@@ -459,6 +541,9 @@ fn sandbox_submit(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpResp
         host: None,
         expires: Some((chrono::Utc::now() + ctx.approval_timeout).to_rfc3339()),
         push: None,
+        pull_request: None,
+        site: None,
+        install: None,
     };
     ctx.broker.submit(approval.clone());
     ctx.audit_approval(&approval, "ask", "sandbox asked for approval");
@@ -739,7 +824,13 @@ fn start_run(
     } else {
         crate::ollama::harness(&agent_name)
             .map(|h| prompt_args_for(ctx, h.name))
-            .unwrap_or_default()
+            .unwrap_or_else(|| {
+                if local_addon(ctx, &agent_name).is_some() {
+                    prompt_args_for(ctx, &agent_name)
+                } else {
+                    Vec::new()
+                }
+            })
     };
     // The command echoes the task, and a task refused for holding a real
     // key must not hand the key back in the error.
@@ -1051,6 +1142,14 @@ impl Drop for ExecGuard<'_> {
 
 /// The longest a single exec may run.
 pub const MAX_EXEC_SECS: u64 = 600;
+
+/// How long one command may wait on approvals, on top of its own time:
+/// two approval windows, at most `exeat_core::approval::EXEC_WAIT_CAP`.
+pub fn exec_wait_allowance(approval_window: Duration) -> Duration {
+    approval_window
+        .saturating_mul(2)
+        .min(exeat_core::approval::EXEC_WAIT_CAP)
+}
 /// The most stdin an exec takes, and the most it returns from each of
 /// stdout and stderr.
 pub const MAX_EXEC_STDIN: usize = 8 * 1024 * 1024;
@@ -1070,7 +1169,7 @@ struct ExecBody {
 /// whose agent profile has `exec: true`. The command runs as the sandbox
 /// user, in `/work`, behind the same proxy and policy as the agents.
 fn exec_session(
-    ctx: &Shared,
+    ctx: &Arc<Shared>,
     request: &HttpRequest,
     path: &str,
     backend: Option<&Arc<dyn Backend>>,
@@ -1140,11 +1239,23 @@ fn exec_session(
             ),
         );
     }
+    // Time the command spends waiting on a person's approval does not
+    // count toward `timeout_secs`; it gets up to two approval windows of it.
+    let sandbox = record.id.clone();
+    let waiting_ctx = ctx.clone();
     let exec = crate::backend::ExecRequest {
         argv: body.argv.clone(),
         stdin: body.stdin.into_bytes(),
         timeout: Duration::from_secs(secs),
         max_output: MAX_EXEC_OUTPUT,
+        wait_allowance: exec_wait_allowance(ctx.approval_timeout),
+        waiting: Some(std::sync::Arc::new(move || {
+            waiting_ctx
+                .broker
+                .pending()
+                .iter()
+                .any(|a| a.sandbox_id.as_deref() == Some(sandbox.as_str()))
+        })),
     };
     let result = backend.exec(&record.container_id, &exec);
     let mut event = exeat_core::AuditEvent::new(
@@ -1180,6 +1291,196 @@ fn exec_session(
                     "stderr": text(&out.stderr),
                     "timed_out": out.timed_out,
                     "truncated": out.truncated,
+                })
+                .to_string(),
+            )
+        }
+        Err(err) => error(500, format!("{err:#}")),
+    }
+}
+
+/// `POST /v1/sessions/{id}/install`: install software into the toolbox of a
+/// running sandbox whose profile has `exec: true`, once the person allows
+/// it (or always allows that kind). The download sites the kind needs are
+/// open for this one command; anything else it reaches is asked about as
+/// usual. Answers like `exec`, with `allowed`: `"person"` or `"always"`. A
+/// refusal is 403 with `denied: true`; nobody answering is 408.
+fn install_session(
+    ctx: &Arc<Shared>,
+    request: &HttpRequest,
+    path: &str,
+    backend: Option<&Arc<dyn Backend>>,
+) -> crate::httpx::HttpResponse {
+    let error = |status: u16, message: String| {
+        json_response(status, &json!({ "error": message }).to_string())
+    };
+    let id = path
+        .trim_start_matches("/v1/sessions/")
+        .trim_end_matches("/install")
+        .trim_matches('/');
+    let Some(backend) = backend else {
+        return error(503, "no container backend".into());
+    };
+    let body: crate::installs::InstallRequest = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(err) => return error(400, err.to_string()),
+    };
+    let plan = match crate::installs::plan(&body) {
+        Ok(plan) => plan,
+        Err(err) => return error(400, err),
+    };
+    let _running = ExecGuard::new(ctx, id);
+    let record = {
+        let sandboxes = ctx.sandboxes.lock().expect("sandboxes");
+        let Some(record) = sandboxes.get(id) else {
+            return error(404, "no such session".into());
+        };
+        if record.status != "running" || record.stop_requested {
+            return error(409, format!("session {id} is not running"));
+        }
+        record.clone()
+    };
+    let allowed = record
+        .agent
+        .as_deref()
+        .and_then(|agent| ctx.policy.agent(agent))
+        .is_some_and(|profile| profile.exec);
+    if !allowed {
+        return error(
+            403,
+            format!(
+                "session {id} runs agent '{}', whose profile does not set `exec: true`",
+                record.agent.as_deref().unwrap_or("")
+            ),
+        );
+    }
+    let allowed_by = if ctx.installs.is_allowed(plan.kind.name) {
+        let mut event = exeat_core::AuditEvent::new(
+            &ctx.session.id,
+            "allow",
+            format!("{} (always allowed)", plan.label),
+            "install",
+        );
+        event.sandbox = Some(record.id.clone());
+        event.command = Some(plan.detail.clone());
+        ctx.publish_audit(&event);
+        "always"
+    } else {
+        if !ctx.events.watching() {
+            return error(
+                409,
+                format!(
+                    "nobody is there to allow it: {} needs the person's OK",
+                    plan.label
+                ),
+            );
+        }
+        let approval_id = format!(
+            "ap_{}",
+            exeat_core::policy::random_token(6).unwrap_or_else(|_| "x".repeat(12))
+        );
+        let approval = exeat_core::Approval {
+            id: approval_id.clone(),
+            session_id: ctx.session.id.clone(),
+            sandbox_id: Some(record.id.clone()),
+            label: plan.label.clone(),
+            detail: plan.detail.clone(),
+            created: chrono::Utc::now().to_rfc3339(),
+            state: exeat_core::ApprovalState::Pending,
+            host: None,
+            expires: Some((chrono::Utc::now() + ctx.approval_timeout).to_rfc3339()),
+            push: None,
+            pull_request: None,
+            site: None,
+            install: Some(plan.details.clone()),
+        };
+        ctx.broker.submit(approval.clone());
+        ctx.audit_approval(&approval, "ask", "the agent asked to install software");
+        ctx.publish_approval(&approval);
+        match ctx.broker.wait(&approval_id, ctx.approval_timeout) {
+            Ok(exeat_core::ApprovalState::Approved) => "person",
+            Ok(exeat_core::ApprovalState::Denied) => {
+                return json_response(
+                    403,
+                    &json!({
+                        "error": format!("the person chose not to allow this: {}", plan.label),
+                        "denied": true,
+                    })
+                    .to_string(),
+                );
+            }
+            _ => {
+                if let Some(expired) = ctx.broker.get(&approval_id) {
+                    if expired.state == exeat_core::ApprovalState::Expired {
+                        ctx.audit_approval(&expired, "deny", "approval expired");
+                    }
+                    ctx.publish_approval(&expired);
+                }
+                return error(
+                    408,
+                    format!(
+                        "nobody answered in time, so nothing was installed: {}",
+                        plan.label
+                    ),
+                );
+            }
+        }
+    };
+    let opened = ctx.sites.open_for_install(&record.id, plan.kind.sites);
+    let sandbox = record.id.clone();
+    let waiting_ctx = ctx.clone();
+    let exec = crate::backend::ExecRequest {
+        argv: plan.argv.clone(),
+        stdin: Vec::new(),
+        timeout: Duration::from_secs(MAX_EXEC_SECS),
+        max_output: MAX_EXEC_OUTPUT,
+        wait_allowance: exec_wait_allowance(ctx.approval_timeout),
+        waiting: Some(std::sync::Arc::new(move || {
+            waiting_ctx
+                .broker
+                .pending()
+                .iter()
+                .any(|a| a.sandbox_id.as_deref() == Some(sandbox.as_str()))
+        })),
+    };
+    let result = backend.exec(&record.container_id, &exec);
+    ctx.sites.restore(&record.id, opened);
+    let needles = ctx.secrets.needles();
+    let mut event = exeat_core::AuditEvent::new(
+        &ctx.session.id,
+        if result.is_ok() { "allow" } else { "error" },
+        match &result {
+            Ok(out) => format!(
+                "{} ({})",
+                plan.label,
+                match (out.timed_out, out.code) {
+                    (true, _) => "timed out".to_string(),
+                    (false, Some(code)) => format!("exit {code}"),
+                    (false, None) => "no exit code".to_string(),
+                }
+            ),
+            Err(err) => format!("install failed: {err:#}"),
+        },
+        "install",
+    );
+    event.sandbox = Some(record.id.clone());
+    event.command = Some(plan.detail.clone());
+    ctx.publish_audit(&event);
+    match result {
+        Ok(out) => {
+            let text = |bytes: &[u8]| {
+                exeat_core::redact::redact(&String::from_utf8_lossy(bytes), &needles)
+            };
+            json_response(
+                200,
+                &json!({
+                    "exit_code": out.code,
+                    "stdout": text(&out.stdout),
+                    "stderr": text(&out.stderr),
+                    "timed_out": out.timed_out,
+                    "truncated": out.truncated,
+                    "allowed": allowed_by,
+                    "label": plan.label,
                 })
                 .to_string(),
             )
@@ -1229,6 +1530,31 @@ fn start_session(
     }
 }
 
+/// Who runs a local-model task: one of exeat's own coding agents, or an
+/// installed add-on whose recipe says how to point it at a local server.
+enum LocalRunner {
+    Builtin(&'static crate::ollama::LocalHarness),
+    Addon(Box<exeat_core::Recipe>),
+}
+
+impl LocalRunner {
+    fn name(&self) -> &str {
+        match self {
+            LocalRunner::Builtin(harness) => harness.name,
+            LocalRunner::Addon(recipe) => &recipe.name,
+        }
+    }
+}
+
+/// The installed add-on `name` when this daemon's policy is the one exeat
+/// wrote for it and its recipe has a local-model setting.
+fn local_addon(ctx: &Shared, name: &str) -> Option<exeat_core::Recipe> {
+    let item = crate::addons::installed(&ctx.state_dir, name)?;
+    let agent = ctx.policy.agent(name)?;
+    (agent.image == item.recipe.image() && item.recipe.models.local.is_some())
+        .then_some(item.recipe)
+}
+
 /// The error for an agent this daemon's policy does not define, naming the
 /// policy under the state directory that does, when there is one.
 fn unknown_agent(ctx: &Shared, agent: &str) -> String {
@@ -1243,30 +1569,46 @@ fn unknown_agent(ctx: &Shared, agent: &str) -> String {
     format!("this daemon's policy has no '{agent}' agent.{hint}")
 }
 
-/// A hosted run whose agent lists secrets, and the host has none of them.
-/// Local runs never call this. Claude's `auth` list is not checked here:
-/// a missing sign-in is reported by setup, and the run still starts.
+/// A hosted run whose agent lists secrets or `auth` alternatives, and the
+/// host has none of them. Local runs never call this. An `auth` list with a
+/// Claude sign-in is not checked here: a missing sign-in is reported by
+/// setup, and the run still starts, so Claude Code can say so itself.
 fn hosted_credential_error(ctx: &Shared, agent_name: &str) -> Option<String> {
     let agent = ctx.policy.agent(agent_name)?;
-    if !agent.auth.is_empty() || agent.secrets.is_empty() {
+    let ids = if agent.auth.is_empty() {
+        &agent.secrets
+    } else {
+        &agent.auth
+    };
+    if ids.is_empty() {
         return None;
     }
-    if agent.secrets.iter().any(|id| ctx.secrets.has(id)) {
+    if agent.auth.iter().any(|id| {
+        ctx.policy
+            .secret(id)
+            .is_some_and(|rule| rule.credential_kind() == "claude-subscription")
+    }) {
         return None;
     }
-    let names: Vec<&str> = agent
-        .secrets
+    if ids.iter().any(|id| ctx.secrets.has(id)) {
+        return None;
+    }
+    let names: Vec<&str> = ids
         .iter()
         .map(|id| {
-            ctx.policy
-                .secret(id)
-                .map(|rule| rule.env.as_str())
-                .unwrap_or(id.as_str())
+            match ctx.policy.secret(id) {
+                // Kept in exeat's Grok home, not in the secrets file.
+                Some(rule) if rule.credential_kind() == "grok-subscription" => {
+                    "a Grok sign-in (`--subscription`)"
+                }
+                Some(rule) => rule.env.as_str(),
+                None => id.as_str(),
+            }
         })
         .collect();
     Some(format!(
         "{agent_name} needs {} in the secrets file for the hosted API (`{NAME} login {agent_name}`). A local model needs no key: `{NAME} run --ollama llama3.2 {agent_name}`.",
-        names.join(", ")
+        names.join(if agent.auth.is_empty() { ", " } else { " or " })
     ))
 }
 
@@ -1325,11 +1667,17 @@ fn launch(
         } else {
             body.agent.as_str()
         };
-        let Some(harness) = crate::ollama::harness(name) else {
-            return Err((
-                400,
-                format!("local models run with codex, claude, or grok, not '{name}'"),
-            ));
+        let harness = match crate::ollama::harness(name) {
+            Some(harness) => LocalRunner::Builtin(harness),
+            None => match local_addon(ctx, name) {
+                Some(recipe) => LocalRunner::Addon(Box::new(recipe)),
+                None => {
+                    return Err((
+                        400,
+                        format!("local models run with codex, claude, grok, or an add-on that supports them, not '{name}'"),
+                    ))
+                }
+            },
         };
         if crate::ollama::policy_port(&ctx.policy).is_none() {
             return Err((
@@ -1432,7 +1780,15 @@ fn launch(
                     format!("could not check what {} serves ({err})", endpoint.url),
                 )
             })?;
-        if let Some(why) = crate::localserver::capability_error(harness.name, caps) {
+        let why = match &harness {
+            LocalRunner::Builtin(builtin) => crate::localserver::capability_error(builtin.name, caps),
+            LocalRunner::Addon(recipe) if !caps.chat => Some(format!(
+                "{} needs /v1/chat/completions. This server does not have it. LM Studio, Ollama and mlx_lm.server all serve it.",
+                recipe.title
+            )),
+            LocalRunner::Addon(_) => None,
+        };
+        if let Some(why) = why {
             return Err((400, why));
         }
         // A plain `--ollama` run uses Ollama for this run and leaves a saved
@@ -1451,7 +1807,8 @@ fn launch(
     // gets exactly one; a run without an agent gets each agent's default.
     let mut selected_auth: BTreeSet<String> = BTreeSet::new();
     let mut run_auth: Option<String> = None;
-    let (image, mut command) = if let Some((harness, tag, endpoint)) = &local {
+    let (image, mut command) = if let Some((LocalRunner::Builtin(harness), tag, endpoint)) = &local
+    {
         let plan = crate::ollama::plan_local_run(
             &ctx.policy,
             harness,
@@ -1463,6 +1820,28 @@ fn launch(
         .map_err(|err| (400, err))?;
         local_env = plan.env;
         (plan.image, plan.command)
+    } else if let Some((LocalRunner::Addon(recipe), tag, endpoint)) = &local {
+        let agent = ctx
+            .policy
+            .agent(&recipe.name)
+            .ok_or_else(|| (404, unknown_agent(ctx, &recipe.name)))?;
+        let (args, env) = recipe
+            .local_plan(tag, &format!("{}/v1", endpoint.url))
+            .ok_or_else(|| {
+                (
+                    400,
+                    format!("{} has no setting for a local model", recipe.title),
+                )
+            })?;
+        local_env = env;
+        let mut command = agent.command.clone();
+        command.extend(args);
+        command.extend(body.command.iter().cloned());
+        if !prompt.is_empty() {
+            command.extend(agent.effective_prompt_args(&recipe.name));
+            command.push(prompt.clone());
+        }
+        (agent.image.clone(), command)
     } else if !body.agent.is_empty() {
         let Some(agent) = ctx.policy.agent(&body.agent) else {
             return Err((404, unknown_agent(ctx, &body.agent)));
@@ -1509,9 +1888,30 @@ fn launch(
     let Some(backend) = backend else {
         return Err((503, "no container backend".into()));
     };
+    // An installed add-on names a hosted model its own way
+    // (`opencode run … --model openrouter/qwen/qwen3-coder`).
+    let addon = if local.is_none() && !body.agent.is_empty() {
+        crate::addons::installed(&ctx.state_dir, &body.agent)
+            .filter(|item| {
+                ctx.policy
+                    .agent(&body.agent)
+                    .is_some_and(|agent| agent.image == item.recipe.image())
+            })
+            .map(|item| item.recipe)
+    } else {
+        match &local {
+            Some((LocalRunner::Addon(recipe), _, _)) => Some((**recipe).clone()),
+            _ => None,
+        }
+    };
     if !body.model.is_empty() && local.is_none() {
-        command.push("--model".into());
-        command.push(body.model.clone());
+        match &addon {
+            Some(recipe) => command.extend(recipe.hosted_model_args(&body.model)),
+            None => {
+                command.push("--model".into());
+                command.push(body.model.clone());
+            }
+        }
     }
     let network = ctx.network.lock().expect("network").clone();
     let Some(network) = network else {
@@ -1560,11 +1960,57 @@ fn launch(
         // it as dubious ownership. Trust /work only.
         exeat_core::add_git_safe_directory(&mut guest, PROJECT_TARGET);
     }
+    if guest.contains_key("GH_TOKEN") {
+        // GitHub is connected: git and gh use the placeholder, and the proxy
+        // swaps in the real token on github.com only.
+        exeat_core::add_git_config(
+            &mut guest,
+            "credential.https://github.com.helper",
+            crate::github::GIT_CREDENTIAL_HELPER,
+        );
+        for (key, value) in crate::github::sandbox_git_env(ctx) {
+            guest.entry(key).or_insert(value);
+        }
+    }
     let mut env: Vec<(String, String)> = guest.into_iter().collect();
     env.push(("HOME".into(), "/tmp".into()));
+    // A sandbox that runs commands for `exeat mcp` keeps installed software
+    // in /toolbox, the one writable place for it.
+    let toolbox = if exec_only {
+        match crate::installs::prepare_toolbox(&ctx.state_dir) {
+            Ok(dir) => {
+                env.extend(crate::installs::environment());
+                Some(dir)
+            }
+            Err(err) => {
+                ctx.warn(format!("could not prepare the toolbox folder: {err}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
     env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
     env.extend(local_env);
-    if !body.model.is_empty() && local.is_none() {
+    if let Some(recipe) = &addon {
+        let needles = ctx.secrets.needles();
+        for (key, value) in &recipe.run.env {
+            if needles
+                .iter()
+                .any(|n| !n.is_empty() && value.contains(n.as_str()))
+            {
+                return Err((
+                    400,
+                    format!(
+                        "{}'s setting {key} holds one of your real keys",
+                        recipe.title
+                    ),
+                ));
+            }
+            env.push((key.clone(), value.clone()));
+        }
+    }
+    if !body.model.is_empty() && local.is_none() && addon.is_none() {
         // The old `ollama` agent profile appends `--model` and these
         // variables. A local run sets its own, from the configured server.
         env.push(("OLLAMA_HOST".into(), "http://127.0.0.1:11434".into()));
@@ -1661,6 +2107,14 @@ fn launch(
         target: GUEST_STATUS_DIR.into(),
         readonly: false,
     });
+    if let Some(dir) = toolbox {
+        mounts.retain(|mount| mount.target != crate::installs::TOOLBOX);
+        mounts.push(Mount {
+            source: dir,
+            target: crate::installs::TOOLBOX.into(),
+            readonly: false,
+        });
+    }
     if let Some(hosts) = run_dir.hosts {
         mounts.push(Mount {
             source: hosts,
@@ -1732,7 +2186,7 @@ fn launch(
         exit_code: None,
         log_path: log_path.display().to_string(),
         agent: match &local {
-            Some((harness, _, _)) => Some(harness.name.to_string()),
+            Some((harness, _, _)) => Some(harness.name().to_string()),
             None if body.agent.is_empty() => None,
             None => Some(body.agent.clone()),
         },
@@ -1995,6 +2449,10 @@ fn write_events<S: Write>(stream: &mut S, ctx: &Shared) -> std::io::Result<()> {
     loop {
         match rx.recv_timeout(Duration::from_secs(15)) {
             Ok(line) => {
+                if line.is_empty() {
+                    // `Events::watching` checks for readers with an empty line.
+                    continue;
+                }
                 stream.write_all(b"data: ")?;
                 stream.write_all(line.as_bytes())?;
                 stream.write_all(b"\n\n")?;
@@ -2361,6 +2819,7 @@ pub(crate) fn finish_session(
 
 pub fn mark_exited(ctx: &Shared, id: &str, code: Option<i32>) {
     ctx.stop_signals.lock().expect("stop signals").remove(id);
+    ctx.sites.forget_run(id);
     let exited = {
         let mut sandboxes = ctx.sandboxes.lock().expect("sandboxes");
         sandboxes.get_mut(id).map(|record| {
@@ -2381,6 +2840,19 @@ pub fn mark_exited(ctx: &Shared, id: &str, code: Option<i32>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_command_may_wait_two_approval_windows_at_most_half_an_hour() {
+        use std::time::Duration;
+        assert_eq!(
+            super::exec_wait_allowance(Duration::from_secs(600)),
+            Duration::from_secs(1200)
+        );
+        assert_eq!(
+            super::exec_wait_allowance(Duration::from_secs(3600)),
+            exeat_core::approval::EXEC_WAIT_CAP
+        );
+    }
+
     use super::*;
     use crate::backend::NetworkInfo;
     use std::sync::Mutex;

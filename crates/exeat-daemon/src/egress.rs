@@ -21,7 +21,7 @@ use anyhow::{anyhow, Context, Result};
 use exeat_core::egress::{
     self, charged_cost_micros, check_caps, client_name, model_from_body, parse_route,
     placeholder_header, upstream_host, upstream_request_target, usage_from_json, CapExceeded,
-    ClientUsage, EgressCode, EgressDecisionInput, SseUsageTap, TokenUse, UsageFile,
+    ClientUsage, EgressCode, EgressDecisionInput, LimitsFile, SseUsageTap, TokenUse, UsageFile,
 };
 use exeat_core::{rewrite_headers, AuditEvent, PlannedInjection, SecretRule, NAME};
 use rustls::pki_types::ServerName;
@@ -47,6 +47,9 @@ pub struct Runtime {
     pub usage: UsageFile,
     pub logs: Vec<String>,
     pub path: PathBuf,
+    /// Limits a person set from an app (`egress-limits.json`), over the policy's.
+    pub limits: LimitsFile,
+    pub limits_path: PathBuf,
 }
 
 impl Runtime {
@@ -56,11 +59,18 @@ impl Runtime {
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
+        let limits_path = dir.join("egress-limits.json");
+        let limits = std::fs::read_to_string(&limits_path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
         Self {
             upstream_base: None,
             usage,
             logs: Vec::new(),
             path,
+            limits,
+            limits_path,
         }
     }
 }
@@ -235,13 +245,14 @@ fn prepare(
         exeat_core::policy::client_rule(&ctx.policy, caller).expect("decide allowed the client");
     let now = chrono::Utc::now();
     let day = UsageFile::utc_day(now);
-    let used = ctx
-        .egress
-        .lock()
-        .expect("egress")
-        .usage
-        .client(&day, policy_client);
-    if let Err(cap) = check_caps(rule, &used, now) {
+    let (used, rule) = {
+        let runtime = ctx.egress.lock().expect("egress");
+        (
+            runtime.usage.client(&day, policy_client),
+            runtime.limits.apply(rule, policy_client, &day),
+        )
+    };
+    if let Err(cap) = check_caps(&rule, &used, now) {
         return Err(Box::new(cap_rejection(
             caller,
             provider,
@@ -304,7 +315,10 @@ fn prepare(
 /// A non-stream body and every other provider or path are returned unchanged.
 fn with_stream_usage(provider: &str, path: &str, body: &[u8]) -> Vec<u8> {
     if path != "v1/chat/completions"
-        || !matches!(provider, "openai" | "groq" | "openrouter" | "xai")
+        || !matches!(
+            provider,
+            "openai" | "gemini" | "groq" | "openrouter" | "xai"
+        )
     {
         return body.to_vec();
     }
@@ -368,6 +382,7 @@ fn injected_headers(
         secret_id: secret.id.clone(),
         header: secret.header.clone(),
         prefix: secret.prefix.clone(),
+        basic_user: String::new(),
     };
     let lookup = |id: &str| ctx.secrets.get(id);
     rewrite_headers(&headers, &[plan], &lookup).map_err(|_| ())
@@ -563,6 +578,7 @@ fn forward(
             remember(
                 ctx,
                 exeat_core::policy::policy_client_name(&ready.client),
+                safe_model(ready.model.as_deref()).as_deref(),
                 outcome.usage,
                 cost.unwrap_or(0),
             );
@@ -1014,10 +1030,12 @@ fn loopback_base(base: &str) -> Result<std::net::SocketAddr> {
     Ok(std::net::SocketAddr::new(ip, port))
 }
 
-fn remember(ctx: &Shared, client: &str, usage: TokenUse, cost_micros: i64) {
+fn remember(ctx: &Shared, client: &str, model: Option<&str>, usage: TokenUse, cost_micros: i64) {
     let mut runtime = ctx.egress.lock().expect("egress");
     let day = UsageFile::utc_day(chrono::Utc::now());
-    runtime.usage.add(&day, client, usage, cost_micros);
+    runtime
+        .usage
+        .add_for_model(&day, client, model, usage, cost_micros);
     runtime.usage.prune(&day);
     if let Err(err) = save_usage(&runtime.path, &runtime.usage) {
         let line = format!("egress usage file could not be saved ({err})");
@@ -1027,7 +1045,12 @@ fn remember(ctx: &Shared, client: &str, usage: TokenUse, cost_micros: i64) {
 }
 
 fn save_usage(path: &Path, usage: &UsageFile) -> Result<()> {
-    let text = serde_json::to_string(usage)?;
+    save_json(path, usage)
+}
+
+/// Writes `value` as JSON to `path` (mode 0600) through a temporary file and a rename.
+pub(crate) fn save_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
+    let text = serde_json::to_string(value)?;
     let tmp = path.with_extension("json.tmp");
     {
         let mut file = crate::auditlog::create_private(&tmp, true)?;
@@ -1130,10 +1153,12 @@ fn line_has_secret(ctx: &Shared, line: &str) -> bool {
 fn secret_needles(ctx: &Shared) -> Vec<String> {
     let mut needles = ctx.secrets.needles();
     needles.push(egress::ANTHROPIC_PLACEHOLDER.into());
+    needles.push(egress::GEMINI_PLACEHOLDER.into());
     needles.push(egress::GROQ_PLACEHOLDER.into());
     needles.push(egress::OPENAI_PLACEHOLDER.into());
     needles.push(egress::OPENROUTER_PLACEHOLDER.into());
     needles.push(egress::XAI_PLACEHOLDER.into());
+    needles.push("Bearer exeat-egress-gemini-placeholder".into());
     needles.push("Bearer exeat-egress-groq-placeholder".into());
     needles.push("Bearer exeat-egress-openai-placeholder".into());
     needles.push("Bearer exeat-egress-openrouter-placeholder".into());

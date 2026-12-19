@@ -233,7 +233,32 @@ fn handle_connect<S: ProxyConn>(
             reason,
             mitm,
             upstream,
-        } => match wait_approval(ctx, label, reason, &host, "", "CONNECT", &[]) {
+            site: Some(site),
+            ..
+        } => match ask_site(ctx, site, label, reason, &host, "", "CONNECT") {
+            Ok(id) => Some((id, *mitm, upstream.clone())),
+            Err(response) => {
+                write_response(&mut stream, &response)?;
+                return Ok(());
+            }
+        },
+        Decision::Ask {
+            label,
+            reason,
+            mitm,
+            upstream,
+            site: None,
+            ..
+        } => match wait_approval(
+            ctx,
+            label,
+            reason,
+            &host,
+            "",
+            "CONNECT",
+            &[],
+            &crate::github_gate::Gate::default(),
+        ) {
             Ok(id) => Some((id, *mitm, upstream.clone())),
             Err(response) => {
                 write_response(&mut stream, &response)?;
@@ -407,6 +432,7 @@ fn finish(
     headers: Vec<(String, String)>,
     body: &[u8],
 ) -> Reply {
+    let (decision, gate) = crate::github_gate::apply(ctx, host, method, path, body, decision);
     match decision {
         Decision::Deny { reason } => {
             record(ctx, "deny", host, path, method, &reason, None, None, None);
@@ -416,9 +442,64 @@ fn finish(
             label,
             reason,
             upstream,
+            site: Some(site),
+            ..
+        } => match ask_site(ctx, &site, &label, &reason, host, path, method) {
+            Ok(id) => forward_and_audit(
+                ctx,
+                host,
+                port,
+                path,
+                query,
+                https,
+                method,
+                headers,
+                body,
+                upstream,
+                None,
+                id,
+                Some(label),
+            ),
+            Err(response) => response_bytes(&response).into(),
+        },
+        Decision::Ask {
+            label,
+            reason,
+            upstream,
+            injections,
             ..
         } => {
-            if ctx.allows_host(host) {
+            // A credential host's ask carries the injection to make once
+            // the human says yes, such as the GitHub token on a push.
+            let injected = injections.first().map(|plan| plan.secret_id.clone());
+            let headers = if injections.is_empty() {
+                headers
+            } else {
+                let lookup = |id: &str| ctx.secrets.get(id);
+                match rewrite_headers(&headers, &injections, &lookup) {
+                    Ok(headers) => headers,
+                    Err(err) => {
+                        record(
+                            ctx,
+                            "deny",
+                            host,
+                            path,
+                            method,
+                            &err.to_string(),
+                            None,
+                            None,
+                            Some(label.clone()),
+                        );
+                        return response_bytes(&text_response(
+                            502,
+                            "Bad Gateway",
+                            "credential injection failed",
+                        ))
+                        .into();
+                    }
+                }
+            };
+            if ctx.allows_host(host) && !gate.always_ask {
                 return forward_and_audit(
                     ctx,
                     host,
@@ -430,12 +511,12 @@ fn finish(
                     headers,
                     body,
                     upstream,
-                    None,
+                    injected,
                     None,
                     Some(label),
                 );
             }
-            match wait_approval(ctx, &label, &reason, host, path, method, body) {
+            match wait_approval(ctx, &label, &reason, host, path, method, body, &gate) {
                 Ok(id) => forward_and_audit(
                     ctx,
                     host,
@@ -447,7 +528,7 @@ fn finish(
                     headers,
                     body,
                     upstream,
-                    None,
+                    injected,
                     id,
                     Some(label),
                 ),
@@ -580,6 +661,7 @@ fn wait_approval(
     path: &str,
     method: &str,
     body: &[u8],
+    gate: &crate::github_gate::Gate,
 ) -> std::result::Result<Option<String>, crate::httpx::HttpResponse> {
     let id = rid("ap");
     let push = if path.ends_with("/git-receive-pack") {
@@ -587,6 +669,22 @@ fn wait_approval(
     } else {
         None
     };
+    if gate.refuse_rewrites {
+        if let Some(reason) = push.as_ref().and_then(crate::github_gate::rewrite_reason) {
+            record(
+                ctx,
+                "deny",
+                host,
+                path,
+                method,
+                reason,
+                None,
+                None,
+                Some(label.to_string()),
+            );
+            return Err(rejection(path, body, reason));
+        }
+    }
     let approval = Approval {
         id: id.clone(),
         session_id: ctx.session.id.clone(),
@@ -598,6 +696,9 @@ fn wait_approval(
         host: Some(host.to_string()),
         expires: Some((chrono::Utc::now() + ctx.approval_timeout).to_rfc3339()),
         push,
+        pull_request: gate.pull_request.clone(),
+        site: None,
+        install: None,
     };
     ctx.broker.submit(approval.clone());
     record(
@@ -634,6 +735,202 @@ fn wait_approval(
             Err(rejection(path, body, "exeat: approval expired"))
         }
     }
+}
+
+/// A host the policy does not list, under `unlisted_sites: ask`. The person
+/// is asked once per site for each run: the answer to an earlier ask in the
+/// same run is reused, and a second request while the first ask is up waits
+/// on that same ask. Nobody is asked when the request cannot be tied to one
+/// sandbox, or when no app or agent loop is reading `/v1/events` to show the
+/// ask (a headless run): the site is refused at once.
+fn ask_site(
+    ctx: &Shared,
+    site: &str,
+    label: &str,
+    reason: &str,
+    host: &str,
+    path: &str,
+    method: &str,
+) -> std::result::Result<Option<String>, crate::httpx::HttpResponse> {
+    let refuse = |why: &str| {
+        record(
+            ctx,
+            "deny",
+            host,
+            path,
+            method,
+            why,
+            None,
+            None,
+            Some(label.to_string()),
+        );
+        Err(site_refusal(site, Refusal::NotAsked))
+    };
+    let Some(sandbox) = crate::source::current() else {
+        return refuse("unlisted site from a connection that is not one sandbox");
+    };
+    match ctx.sites.answer(&sandbox, site) {
+        Some(true) => {
+            record(
+                ctx,
+                "allow",
+                host,
+                path,
+                method,
+                &format!("{site} allowed earlier in this run"),
+                None,
+                None,
+                Some(label.to_string()),
+            );
+            return Ok(None);
+        }
+        Some(false) => {
+            record(
+                ctx,
+                "deny",
+                host,
+                path,
+                method,
+                &format!("{site} was not allowed earlier in this run"),
+                None,
+                None,
+                Some(label.to_string()),
+            );
+            return Err(site_refusal(site, Refusal::Denied));
+        }
+        None => {}
+    }
+    if let Some(open) =
+        ctx.broker.pending().into_iter().find(|ap| {
+            ap.site.as_deref() == Some(site) && ap.sandbox_id.as_deref() == Some(&sandbox)
+        })
+    {
+        let answer = ctx.broker.wait(&open.id, ctx.approval_timeout);
+        if let Ok(ApprovalState::Approved) = answer {
+            return Ok(Some(open.id));
+        }
+        let why = if let Ok(ApprovalState::Denied) = answer {
+            Refusal::Denied
+        } else {
+            Refusal::Unanswered
+        };
+        record(
+            ctx,
+            "deny",
+            host,
+            path,
+            method,
+            &format!("{site} was not allowed"),
+            None,
+            None,
+            Some(label.to_string()),
+        );
+        return Err(site_refusal(site, why));
+    }
+    if !ctx.events.watching() {
+        return refuse(&format!("{site} is not listed and nobody is there to ask"));
+    }
+    let id = rid("ap");
+    let approval = Approval {
+        id: id.clone(),
+        session_id: ctx.session.id.clone(),
+        sandbox_id: Some(sandbox.clone()),
+        label: label.to_string(),
+        detail: format!("{method} {path} host={host}"),
+        created: chrono::Utc::now().to_rfc3339(),
+        state: ApprovalState::Pending,
+        host: Some(host.to_string()),
+        expires: Some((chrono::Utc::now() + ctx.approval_timeout).to_rfc3339()),
+        push: None,
+        pull_request: None,
+        site: Some(site.to_string()),
+        install: None,
+    };
+    ctx.broker.submit(approval.clone());
+    record(
+        ctx,
+        "ask",
+        host,
+        path,
+        method,
+        reason,
+        None,
+        Some(id.clone()),
+        Some(label.to_string()),
+    );
+    ctx.publish_approval(&approval);
+    eprintln!("{NAME}: approval {id} pending ({label})");
+    match ctx.broker.wait(&id, ctx.approval_timeout) {
+        Ok(ApprovalState::Approved) => Ok(Some(id)),
+        Ok(ApprovalState::Denied) => {
+            record(
+                ctx,
+                "deny",
+                host,
+                path,
+                method,
+                "human denied",
+                None,
+                Some(id),
+                Some(label.to_string()),
+            );
+            Err(site_refusal(site, Refusal::Denied))
+        }
+        Ok(ApprovalState::Pending) | Ok(ApprovalState::Expired) | Err(_) => {
+            if let Some(expired) = ctx.broker.get(&id) {
+                ctx.publish_approval(&expired);
+            }
+            record(
+                ctx,
+                "deny",
+                host,
+                path,
+                method,
+                "exeat: approval expired",
+                None,
+                Some(id),
+                Some(label.to_string()),
+            );
+            Err(site_refusal(site, Refusal::Unanswered))
+        }
+    }
+}
+
+/// Why an unlisted site was not opened.
+#[derive(Clone, Copy)]
+enum Refusal {
+    /// The person answered Don't Allow, now or earlier in the run.
+    Denied,
+    /// The person was asked and nobody answered in time.
+    Unanswered,
+    /// Nobody could be asked.
+    NotAsked,
+}
+
+/// What the sandbox reads when a site was not opened. The agent passes this
+/// on to a person, so it is plain words with no internals. The
+/// `x-site-refusal` header says which, also on a refused `CONNECT`, whose
+/// body most clients never show.
+fn site_refusal(site: &str, why: Refusal) -> crate::httpx::HttpResponse {
+    let (kind, body) = match why {
+        Refusal::Denied => (
+            "denied",
+            format!("{site} was not opened because the person chose not to allow it."),
+        ),
+        Refusal::Unanswered => (
+            "unanswered",
+            format!("{site} was not opened because nobody answered in time."),
+        ),
+        Refusal::NotAsked => (
+            "not-asked",
+            format!("{site} was not opened: it is not one of the allowed sites, and nobody could be asked."),
+        ),
+    };
+    let mut response = text_response(403, "Forbidden", &body);
+    response
+        .headers
+        .push(("x-site-refusal".into(), kind.into()));
+    response
 }
 
 fn rejection(path: &str, body: &[u8], reason: &str) -> crate::httpx::HttpResponse {
@@ -751,7 +1048,7 @@ fn exchange_clear(payload: &[u8], addr: SocketAddr) -> Result<Vec<u8>> {
     read_http_response(&mut stream, MAX_BODY_BYTES)
 }
 
-fn exchange_tls(host: &str, port: u16, payload: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn exchange_tls(host: &str, port: u16, payload: &[u8]) -> Result<Vec<u8>> {
     let stream = TcpStream::connect_timeout(&public_addr(host, port)?, Duration::from_secs(10))?;
     install_crypto();
     let name = ServerName::try_from(host.to_string()).map_err(|_| anyhow!("bad server name"))?;

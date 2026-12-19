@@ -13,6 +13,7 @@
     clippy::type_complexity
 )]
 
+pub mod addons;
 pub mod api;
 pub mod auditlog;
 pub mod backend;
@@ -24,8 +25,12 @@ pub mod egress;
 pub mod firewall;
 pub mod git;
 pub mod gitguard;
+pub mod github;
+pub mod github_gate;
+pub mod grok_session;
 pub mod harness;
 pub mod httpx;
+pub mod installs;
 pub mod localserver;
 pub mod logtail;
 pub mod mlx;
@@ -39,9 +44,13 @@ pub mod relay;
 pub mod secrets;
 pub mod serve;
 pub mod setup;
+pub mod signin;
+pub mod sites;
 pub mod source;
 pub mod state;
 pub mod stats;
+pub mod toolimages;
+pub mod usage;
 
 pub use backend::select::{
     choose, current_facts, install_hint, Choice, ChosenBackend, Facts, APPLE_RELEASES,

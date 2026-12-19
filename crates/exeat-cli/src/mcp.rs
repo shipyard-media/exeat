@@ -1,6 +1,6 @@
 //! `exeat mcp`: an MCP server on stdin and stdout that gives another agent
 //! loop (planloop, Claude Code, any MCP client) the usual agent tools:
-//! read, write, edit, glob, grep, exec and web_fetch. Every call is one
+//! read, write, edit, glob, grep, exec, install, web_fetch and web_screenshot. Every call is one
 //! command in one exeat sandbox, started on the first call and stopped when
 //! the client goes away, so the policy, the proxy, the approvals and the
 //! audit log apply to the tools as they do to a sandboxed agent.
@@ -36,6 +36,11 @@ pub struct Exec {
 /// folder on the host.
 pub trait Sandbox {
     fn exec(&mut self, argv: &[String], stdin: &str, timeout_secs: u64) -> Result<Exec>;
+    /// Installs software into the sandbox's toolbox once the person allows
+    /// it (`POST /v1/sessions/{id}/install`). The reply is the daemon's.
+    fn install(&mut self, _body: &Value) -> Result<Value> {
+        Err(anyhow!("installing software isn't available here"))
+    }
     fn stop(&mut self) {}
 }
 
@@ -129,20 +134,44 @@ pub fn tool_specs() -> Value {
         },
         {
             "name": "exec",
-            "description": "Run a shell command in the sandbox, in the project folder. Use it to run programs, tests or scripts. Network access is limited to what the exeat policy allows, and some actions wait for the user's approval.",
+            "description": "Run a shell command in the sandbox, in the project folder. Use it to run programs, tests or scripts; to install software, use install. Network access is limited to what the exeat policy allows, and some actions wait for the user's approval.",
             "inputSchema": {"type": "object", "properties": {
                 "command": {"type": "string", "description": "The command, run with sh -c."},
-                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Stop the command after this many seconds. Default 120."}
+                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Stop the command after this many seconds. Default 120. Time spent waiting on an approval does not count."}
             }, "required": ["command"], "additionalProperties": false},
             "annotations": {"destructiveHint": true, "idempotentHint": false, "openWorldHint": true}
         },
         {
+            "name": "install",
+            "description": "Install software the task needs, after the person allows it: Node packages (npm), Python packages (pip), Rust crates (cargo), Go packages (go), Debian system packages (apt), or the Rust (rust) or Go (golang) toolchain. With no packages, npm, pip, cargo and go install the dependencies of the project folder in path (its package.json, requirements.txt or pyproject.toml, Cargo.toml or go.mod). Node.js 22 with npm, and Python 3, are already there. Use this for every install: in exec only the project folder is writable and package registries are not open, so npm install -g, pip install, apt-get, curl | sh and the like fail there. The person sees what and why, and can say no; installed software stays for later conversations.",
+            "inputSchema": {"type": "object", "properties": {
+                "kind": {"type": "string", "enum": ["npm", "pip", "cargo", "go", "apt", "rust", "golang"], "description": "npm, pip, cargo, go: packages for those tools. apt: Debian system packages, such as ffmpeg or libssl-dev. rust: the Rust toolchain (rustc, cargo) with a C compiler to link with. golang: the Go toolchain."},
+                "packages": {"type": "array", "items": {"type": "string"}, "description": "Package names from the registry, with a version if needed (vite, three@0.170.0, requests==2.32.3, ripgrep, golang.org/x/tools/gopls@latest, ffmpeg). Leave empty to install a project's own dependencies. For rust or golang: nothing for the latest stable, or one version (1.83.0, nightly, 1.23.4)."},
+                "path": {"type": "string", "description": "The project folder, relative to the project: where its package.json, requirements.txt, Cargo.toml or go.mod is, and where npm adds packages. Default: the top of the project."},
+                "global": {"type": "boolean", "description": "npm only: install the packages as commands to run (npm install -g), not as the project's dependencies."},
+                "why": {"type": "string", "description": "What it is for, in a few plain words the person will read, such as \"to build the Ultra-Water page\"."}
+            }, "required": ["kind", "why"], "additionalProperties": false},
+            // Not idempotent for a caller's retries: each call asks the person again.
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true}
+        },
+        {
             "name": "web_fetch",
-            "description": "Fetch a web page or file over http(s) and return its text. HTML is reduced to plain text. Only hosts the exeat policy allows can be reached.",
+            "description": "Fetch a web page or file over http(s) and return its text. HTML is reduced to plain text. Only sites the person allows can be reached.",
             "inputSchema": {"type": "object", "properties": {
                 "url": {"type": "string", "description": "An http or https URL."}
             }, "required": ["url"], "additionalProperties": false},
             "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true}
+        },
+        {
+            "name": "web_screenshot",
+            "description": "Open a web page in a headless browser and save a PNG screenshot of it in the project folder. Returns the saved path. Only sites the person allows can be reached, so parts of a page from other hosts may be missing.",
+            "inputSchema": {"type": "object", "properties": {
+                "url": {"type": "string", "description": "An http or https URL."},
+                "path": {"type": "string", "description": "Where to save it, relative to the project folder, ending in .png. Default: .screenshots/<host>-<time>.png, kept out of git."},
+                "width": {"type": "integer", "minimum": 320, "maximum": 1920, "description": "Window width in pixels. Default 1280."},
+                "height": {"type": "integer", "minimum": 240, "maximum": 4000, "description": "Window height in pixels; a taller window shows more of the page. Default 800."}
+            }, "required": ["url"], "additionalProperties": false},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true}
         }
     ])
 }
@@ -239,7 +268,9 @@ impl<S: Sandbox> Tools<S> {
             "glob" => self.glob(args),
             "grep" => self.grep(args),
             "exec" => self.exec(args),
+            "install" => self.install(args),
             "web_fetch" => self.web_fetch(args),
+            "web_screenshot" => self.web_screenshot(args),
             other => Err(fail(format!("there is no tool named {other}"))),
         };
         result.unwrap_or_else(|outcome| outcome)
@@ -498,6 +529,97 @@ impl<S: Sandbox> Tools<S> {
         }
     }
 
+    fn install(&mut self, args: &Value) -> Result<Outcome, Outcome> {
+        let kind = arg_str(args, "kind")?.trim().to_string();
+        let packages: Vec<String> = match args.get("packages") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| fail("packages must be a list of names"))
+                })
+                .collect::<Result<_, _>>()?,
+            Some(_) => return Err(fail("packages must be a list of names")),
+        };
+        let project = match opt_str(args, "path") {
+            Some(path) => self.resolve(path)?,
+            None => WORK.to_string(),
+        };
+        let body = json!({
+            "kind": kind,
+            "packages": packages,
+            "project": project,
+            "global": opt_bool(args, "global"),
+            "why": opt_str(args, "why").unwrap_or(""),
+        });
+        let reply = match self.sandbox.install(&body) {
+            Ok(reply) => reply,
+            Err(err) => {
+                let message = format!("{err:#}");
+                if message.contains("chose not to allow") {
+                    return Err(fail(format!(
+                        "The person chose not to allow this install. Go on without it if you can; otherwise tell them plainly what you couldn't do. ({message})"
+                    )));
+                }
+                if message.contains("nobody answered") || message.contains("nobody is there") {
+                    return Err(fail(format!("Nothing was installed: {message}")));
+                }
+                return Err(fail(format!("Nothing was installed: {message}")));
+            }
+        };
+        let label = reply
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("the install")
+            .to_string();
+        let code = reply.get("exit_code").and_then(Value::as_i64);
+        let timed_out = reply
+            .get("timed_out")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let tail = |text: &str| {
+            let count = text.chars().count();
+            if count > 6000 {
+                format!(
+                    "[…]\n{}",
+                    text.chars().skip(count - 6000).collect::<String>()
+                )
+            } else {
+                text.to_string()
+            }
+        };
+        let stdout = tail(reply.get("stdout").and_then(Value::as_str).unwrap_or(""));
+        let stderr = tail(reply.get("stderr").and_then(Value::as_str).unwrap_or(""));
+        let ok_run = !timed_out && code == Some(0);
+        let mut text = if ok_run {
+            format!("Done: {label}.\n")
+        } else if timed_out {
+            format!("{label} took too long and was stopped.\n")
+        } else {
+            format!(
+                "{label} failed (exit code {}).\n",
+                code.map(|c| c.to_string()).unwrap_or_else(|| "none".into())
+            )
+        };
+        if !stdout.trim().is_empty() {
+            text.push_str(&stdout);
+            if !stdout.ends_with('\n') {
+                text.push('\n');
+            }
+        }
+        if !stderr.trim().is_empty() {
+            text.push_str("[stderr]\n");
+            text.push_str(&stderr);
+        }
+        if ok_run {
+            Ok(ok(text))
+        } else {
+            Err(fail(text))
+        }
+    }
+
     fn web_fetch(&mut self, args: &Value) -> Result<Outcome, Outcome> {
         let url = arg_str(args, "url")?.trim();
         if !(url.starts_with("https://") || url.starts_with("http://")) {
@@ -505,6 +627,9 @@ impl<S: Sandbox> Tools<S> {
         }
         const MARK: &str = "\n__exeat_fetch__ ";
         let write_out = format!("{MARK}%{{http_code}} %{{content_type}}");
+        // No `--max-time`: the command's own time limit applies, and with
+        // it the time a person takes to answer "open this site?" is not
+        // counted. A curl limit would cut that question off.
         let out = self.run(
             &[
                 "curl",
@@ -512,12 +637,16 @@ impl<S: Sandbox> Tools<S> {
                 "-L",
                 "--max-redirs",
                 "5",
-                "--max-time",
-                "60",
+                "--connect-timeout",
+                "1800",
                 "--max-filesize",
                 "5000000",
                 "-A",
                 "exeat-mcp",
+                // Response headers go to stderr, so a refused site's
+                // `x-site-refusal` reason is seen even on a refused CONNECT.
+                "-D",
+                "/dev/stderr",
                 "-w",
                 &write_out,
                 "--",
@@ -533,19 +662,29 @@ impl<S: Sandbox> Tools<S> {
         let (status, content_type) = trailer.split_once(' ').unwrap_or((trailer, ""));
         let status: u16 = status.parse().unwrap_or(0);
         if out.code != Some(0) || status == 0 {
-            let why = out.stderr.trim();
-            let hint = if why.contains("403") || why.contains("CONNECT") {
-                "\nThe exeat policy may not allow this host."
-            } else {
-                ""
-            };
-            return Err(fail(format!("could not fetch {url}: {why}{hint}")));
+            let refusal = refusal_of(&out.stderr);
+            // Only curl's own error lines, not the headers it dumped.
+            let why = out
+                .stderr
+                .lines()
+                .filter(|line| line.starts_with("curl:"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if refusal.is_some() || why.contains("403") || why.contains("CONNECT") {
+                return Err(fail(not_opened(url, refusal.as_deref())));
+            }
+            return Err(fail(format!("could not fetch {url}: {}", why.trim())));
         }
         let text = if content_type.contains("html") {
             html_to_text(body)
         } else {
             body.to_string()
         };
+        if status == 403 {
+            if let Some(refusal) = refusal_of(&out.stderr) {
+                return Err(fail(not_opened(url, Some(&refusal))));
+            }
+        }
         let head = format!("HTTP {status} {content_type}\n\n");
         if status >= 400 {
             Err(fail(format!("{head}{text}")))
@@ -553,6 +692,181 @@ impl<S: Sandbox> Tools<S> {
             Ok(ok(format!("{head}{text}")))
         }
     }
+}
+
+/// The `x-site-refusal` reason in dumped response headers, if any.
+fn refusal_of(headers: &str) -> Option<String> {
+    headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("x-site-refusal")
+            .then(|| value.trim().to_ascii_lowercase())
+    })
+}
+
+/// What `web_fetch` says when the site was not opened. It gives the model
+/// the plain words to pass on, and nothing about how the refusal happened.
+/// `refusal` is the proxy's reason: `denied` when the person chose Don't
+/// Allow, `unanswered` when nobody answered in time.
+fn not_opened(url: &str, refusal: Option<&str>) -> String {
+    let host = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("");
+    let host = host.split(':').next().unwrap_or(host);
+    let site = exeat_core::site::site_of(host).unwrap_or_else(|| host.to_string());
+    match refusal {
+        Some("denied") => format!(
+            "{site} was not opened: the person chose not to allow it. Say so plainly, for example \"You chose not to let me open {site}, so I skipped it.\", and carry on without it, or ask them to paste what they need from it."
+        ),
+        Some("unanswered") => format!(
+            "{site} was not opened: nobody answered the question about opening it in time. Say so plainly, for example \"I didn't hear back about opening {site}, so I skipped it.\", and carry on without it."
+        ),
+        _ => format!(
+            "{site} could not be opened. Tell them in plain words that you couldn't open {site}, without technical details, and ask them to paste what they need from it if that helps."
+        ),
+    }
+}
+
+/// Takes the screenshot inside the sandbox. Arguments come in as `$1`..`$4` so
+/// nothing the model wrote is ever part of the script. Exit 3: no browser.
+const SCREENSHOT_SCRIPT: &str = r#"url=$1 out=$2 w=$3 h=$4
+browser=$(command -v chromium || command -v chromium-browser || command -v google-chrome || true)
+[ -n "$browser" ] || exit 3
+dir=$(dirname "$out")
+mkdir -p "$dir" || exit 4
+case "$dir" in */.screenshots) [ -e "$dir/.gitignore" ] || printf '*\n' > "$dir/.gitignore" ;; esac
+export HOME=/tmp/exeat-browser
+mkdir -p "$HOME" || exit 4
+# Hosts the proxy inspects are signed by exeat's own certificate; Chromium
+# reads trust from its NSS database, not from SSL_CERT_FILE.
+if [ -n "${SSL_CERT_FILE:-}" ] && [ -r "$SSL_CERT_FILE" ] && command -v certutil >/dev/null 2>&1 && [ ! -d "$HOME/.pki/nssdb" ]; then
+  mkdir -p "$HOME/.pki/nssdb" \
+    && certutil -d "sql:$HOME/.pki/nssdb" -N --empty-password >/dev/null 2>&1 \
+    && certutil -d "sql:$HOME/.pki/nssdb" -A -t C,, -n exeat -i "$SSL_CERT_FILE" >/dev/null 2>&1
+fi
+proxy=${HTTPS_PROXY:-${https_proxy:-}}
+# A fresh profile each time, so nothing piles up in the small /tmp.
+rm -rf "$HOME/profile"
+# Chromium calls Google in the background (component and model updates, safe
+# browsing lists, field trials, translate, metrics). Each would be a site the
+# person is asked about, so all of it is switched off; only the page is fetched.
+set -- --headless=new --no-sandbox --disable-gpu --hide-scrollbars --no-first-run \
+  --no-default-browser-check --disable-extensions --disable-background-networking \
+  --disable-component-update --disable-component-extensions-with-background-pages \
+  --disable-default-apps --disable-sync --disable-breakpad --disable-crash-reporter \
+  --disable-client-side-phishing-detection --safebrowsing-disable-auto-update \
+  --disable-domain-reliability --disable-field-trial-config --no-pings \
+  --metrics-recording-only --no-service-autorun --disable-search-engine-choice-screen \
+  --password-store=basic --use-mock-keychain --mute-audio \
+  --disable-features=OptimizationHints,OptimizationHintsFetching,OptimizationGuideModelDownloading,OptimizationTargetPrediction,OnDeviceModelService,Translate,MediaRouter,DialMediaRouteProvider,CertificateTransparencyComponentUpdater,AutofillServerCommunication,InterestFeedContentSuggestions,LensOverlay,PrivacySandboxSettings4 \
+  --renderer-process-limit=1 --user-data-dir="$HOME/profile" --window-size="$w,$h" \
+  --virtual-time-budget=10000 --timeout=45000 --screenshot="$out"
+if [ -n "$proxy" ]; then set -- "$@" --proxy-server="$proxy"; fi
+# Shared memory goes to /dev/shm when there is one, else to /tmp.
+[ -w /dev/shm ] || set -- "$@" --disable-dev-shm-usage
+rm -f "$out"
+"$browser" "$@" "$url" >"$HOME/out.log" 2>&1
+if [ ! -s "$out" ]; then tail -n 20 "$HOME/out.log" >&2; exit 5; fi
+wc -c < "$out"
+"#;
+
+impl<S: Sandbox> Tools<S> {
+    fn web_screenshot(&mut self, args: &Value) -> Result<Outcome, Outcome> {
+        let url = arg_str(args, "url")?.trim();
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err(fail("url must start with https:// or http://"));
+        }
+        if url.len() > 4096 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(fail("url has spaces or control characters in it"));
+        }
+        let width = opt_usize(args, "width").unwrap_or(1280).clamp(320, 1920);
+        let height = opt_usize(args, "height").unwrap_or(800).clamp(240, 4000);
+        let path = match opt_str(args, "path") {
+            Some(raw) => self.resolve(raw)?,
+            None => format!("{WORK}/.screenshots/{}", screenshot_name(url)),
+        };
+        if !path.to_ascii_lowercase().ends_with(".png") || path == WORK {
+            return Err(fail("path must name a file ending in .png"));
+        }
+        let (w, h) = (width.to_string(), height.to_string());
+        let out = self.run(
+            &[
+                "sh",
+                "-c",
+                SCREENSHOT_SCRIPT,
+                "exeat-screenshot",
+                url,
+                &path,
+                &w,
+                &h,
+            ],
+            "",
+            90,
+        )?;
+        if out.timed_out {
+            return Err(fail(format!("{url} took too long to load")));
+        }
+        match out.code {
+            Some(0) => {
+                let bytes: u64 = out.stdout.trim().parse().unwrap_or(0);
+                Ok(ok(format!(
+                    "Saved a {width}x{height} screenshot of {url} to {} ({} KB).",
+                    shown(&path),
+                    bytes.div_ceil(1024)
+                )))
+            }
+            Some(3) => Err(fail(
+                "no web browser is installed in this sandbox, so screenshots can't be taken here",
+            )),
+            Some(4) => Err(fail(format!(
+                "could not make the folder for {}",
+                shown(&path)
+            ))),
+            _ => {
+                let why = out.stderr.trim();
+                let blocked = ["ERR_TUNNEL_CONNECTION_FAILED", "ERR_PROXY", "403"]
+                    .iter()
+                    .any(|m| why.contains(m));
+                if blocked {
+                    // Same plain words as web_fetch: nothing about how it was refused.
+                    return Err(fail(not_opened(url, None)));
+                }
+                Err(fail(format!("could not take a screenshot of {url}: {why}")))
+            }
+        }
+    }
+}
+
+/// `<host>-<unix seconds>.png`, with only letters, digits, `.` and `-`.
+fn screenshot_name(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    let host: String = host
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+        .take(80)
+        .collect();
+    let host = host.trim_matches('.');
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    format!("{}-{secs}.png", if host.is_empty() { "page" } else { host })
 }
 
 /// `/work/a/b` as the model should see it: `a/b`, or `.` for the folder.
@@ -798,7 +1112,7 @@ pub fn serve<S: Sandbox, R: BufRead, W: Write>(
     Ok(())
 }
 
-pub const INSTRUCTIONS: &str = "Tools that work in one exeat sandbox. The project folder is the working folder: use paths relative to it. Use glob to find real paths before reading or writing. Network access, from exec and web_fetch, is limited to what the exeat policy allows.";
+pub const INSTRUCTIONS: &str = "Tools that work in one exeat sandbox. The project folder is the working folder: use paths relative to it. Use glob to find real paths before reading or writing. Node.js 22 with npm, and Python 3, are there; install anything else a task needs, including a project's own dependencies, with the install tool, which asks the person first. Network access, from exec, web_fetch and web_screenshot, is limited to sites the person allows; when a site is not opened, tell the person plainly that you couldn't open it, with no technical details.";
 
 pub fn handle<S: Sandbox>(tools: &mut Tools<S>, message: &Value) -> Option<Value> {
     let id = message.get("id").cloned();
@@ -899,7 +1213,9 @@ impl Sandbox for DaemonSandbox {
             "POST",
             &format!("/v1/sessions/{id}/exec"),
             &body.to_string(),
-            Duration::from_secs(timeout_secs + 30),
+            // Time spent waiting on approvals does not count toward the
+            // command's own time, so wait for that too.
+            Duration::from_secs(timeout_secs + 30) + exeat_core::approval::EXEC_WAIT_CAP,
         );
         let reply = match reply {
             Ok(reply) => reply,
@@ -934,6 +1250,24 @@ impl Sandbox for DaemonSandbox {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         })
+    }
+
+    fn install(&mut self, body: &Value) -> Result<Value> {
+        let id = self.session()?;
+        let reply = request(
+            &self.state,
+            "POST",
+            &format!("/v1/sessions/{id}/install"),
+            &body.to_string(),
+            // Waiting on the person, then up to the longest command.
+            Duration::from_secs(600 + 30) + exeat_core::approval::EXEC_WAIT_CAP * 2,
+        );
+        if let Err(err) = &reply {
+            if format!("{err:#}").contains("not running") {
+                self.session = None;
+            }
+        }
+        reply
     }
 
     fn stop(&mut self) {
@@ -1213,6 +1547,287 @@ mod tests {
         assert!(r.is_error);
     }
 
+    /// Gives back one canned reply and keeps the command it was asked to run.
+    struct Canned {
+        reply: Exec,
+        argv: Vec<String>,
+    }
+
+    impl Sandbox for &mut Canned {
+        fn exec(&mut self, argv: &[String], _: &str, _: u64) -> Result<Exec> {
+            self.argv = argv.to_vec();
+            Ok(self.reply.clone())
+        }
+    }
+
+    fn canned(code: i32, stdout: &str, stderr: &str) -> Canned {
+        Canned {
+            reply: Exec {
+                code: Some(code),
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+                ..Exec::default()
+            },
+            argv: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn screenshots_pass_the_url_as_an_argument_and_report_the_path() {
+        let mut sb = canned(0, "48213\n", "");
+        let r = Tools::new(&mut sb, None).call(
+            "web_screenshot",
+            &json!({"url": "https://example.com/a?b=1", "width": 5000}),
+        );
+        assert!(!r.is_error, "{}", r.text);
+        // The URL is never part of the script; it arrives as $1.
+        assert_eq!(&sb.argv[..2], ["sh", "-c"]);
+        assert!(!sb.argv[2].contains("example.com"));
+        assert_eq!(sb.argv[4], "https://example.com/a?b=1");
+        assert!(
+            sb.argv[5].starts_with("/work/.screenshots/example.com-")
+                && sb.argv[5].ends_with(".png"),
+            "{}",
+            sb.argv[5]
+        );
+        assert_eq!((sb.argv[6].as_str(), sb.argv[7].as_str()), ("1920", "800"));
+        assert!(r.text.starts_with("Saved a 1920x800 screenshot of https://example.com/a?b=1 to .screenshots/example.com-"), "{}", r.text);
+        assert!(r.text.ends_with("(48 KB)."), "{}", r.text);
+
+        let mut sb = canned(0, "10\n", "");
+        let r = Tools::new(&mut sb, None).call(
+            "web_screenshot",
+            &json!({"url": "http://x.test", "path": "/work/shots/home.png"}),
+        );
+        assert!(!r.is_error);
+        assert_eq!(sb.argv[5], "/work/shots/home.png");
+    }
+
+    #[test]
+    fn screenshots_switch_off_chromiums_background_calls() {
+        // Each background call to Google would be a site the person is asked about.
+        for flag in [
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-client-side-phishing-detection",
+            "--safebrowsing-disable-auto-update",
+            "--disable-domain-reliability",
+            "--disable-field-trial-config",
+            "--no-pings",
+            "OptimizationGuideModelDownloading",
+            "Translate",
+        ] {
+            assert!(SCREENSHOT_SCRIPT.contains(flag), "{flag}");
+        }
+        let policy: serde_json::Value =
+            serde_json::from_str(include_str!("../../../images/chromium-policy.json")).unwrap();
+        assert_eq!(policy["ComponentUpdatesEnabled"], false);
+        assert_eq!(policy["SafeBrowsingProtectionLevel"], 0);
+        assert!(include_str!("../../../images/Dockerfile.tools")
+            .contains("/etc/chromium/policies/managed/"));
+    }
+
+    #[test]
+    fn screenshots_refuse_bad_input_and_say_why_they_failed() {
+        for args in [
+            json!({"url": "file:///etc/passwd"}),
+            json!({"url": "https://a.test/x y"}),
+            json!({"url": "https://a.test", "path": "../out.png"}),
+            json!({"url": "https://a.test", "path": "/etc/out.png"}),
+            json!({"url": "https://a.test", "path": "notes.txt"}),
+        ] {
+            let mut sb = canned(0, "1", "");
+            let r = Tools::new(&mut sb, None).call("web_screenshot", &args);
+            assert!(r.is_error, "{args}");
+            assert!(sb.argv.is_empty(), "nothing ran for {args}");
+        }
+        let mut sb = canned(3, "", "");
+        let r = Tools::new(&mut sb, None).call("web_screenshot", &json!({"url": "https://a.test"}));
+        assert!(
+            r.is_error && r.text.contains("no web browser"),
+            "{}",
+            r.text
+        );
+        let mut sb = canned(5, "", "net::ERR_TUNNEL_CONNECTION_FAILED");
+        let r = Tools::new(&mut sb, None).call(
+            "web_screenshot",
+            &json!({"url": "https://www.linkedin.com/feed"}),
+        );
+        assert!(
+            r.is_error && r.text.starts_with("linkedin.com could not be opened"),
+            "{}",
+            r.text
+        );
+        assert!(
+            !r.text.contains("policy") && !r.text.contains("ERR_"),
+            "{}",
+            r.text
+        );
+    }
+
+    #[test]
+    fn screenshot_names_come_from_the_host() {
+        assert!(screenshot_name("https://user:pw@Example.com:8443/p").starts_with("Example.com-"));
+        assert!(screenshot_name("https://../../etc").starts_with("page-"));
+        assert!(!screenshot_name("https://a/b").contains('/'));
+    }
+
+    #[test]
+    fn a_site_that_was_not_allowed_is_told_in_plain_words() {
+        let url = "https://www.linkedin.com/in/someone?x=1";
+        let plain = not_opened(url, None);
+        assert!(
+            plain.starts_with("linkedin.com could not be opened"),
+            "{plain}"
+        );
+        let denied = not_opened(url, Some("denied"));
+        assert!(
+            denied.contains("chose not to allow it")
+                && denied.contains("You chose not to let me open linkedin.com, so I skipped it."),
+            "{denied}"
+        );
+        let unanswered = not_opened(url, Some("unanswered"));
+        assert!(unanswered.contains("nobody answered"), "{unanswered}");
+        for text in [&plain, &denied, &unanswered] {
+            for word in ["exeat", "sandbox", "proxy", "policy", "403", "list"] {
+                assert!(!text.contains(word), "{word} in {text}");
+            }
+        }
+        assert!(not_opened("http://user@example.co.uk:8080/", None).starts_with("example.co.uk "));
+    }
+
+    #[test]
+    fn web_fetch_passes_on_why_a_site_was_refused() {
+        // A refused CONNECT: curl fails, and the dumped headers carry the reason.
+        let refused = "HTTP/1.1 403 Forbidden\r\nx-site-refusal: denied\r\n\r\ncurl: (56) CONNECT tunnel failed, response 403\n";
+        let mut sb = canned(56, "", refused);
+        let r = Tools::new(&mut sb, None).call(
+            "web_fetch",
+            &json!({"url": "https://www.linkedin.com/feed"}),
+        );
+        assert!(
+            r.is_error && r.text.contains("You chose not to let me open linkedin.com"),
+            "{}",
+            r.text
+        );
+        assert!(sb.argv.iter().any(|a| a == "/dev/stderr"), "{:?}", sb.argv);
+
+        let late = "HTTP/1.1 403 Forbidden\r\nX-Site-Refusal: unanswered\r\n\r\ncurl: (56) CONNECT tunnel failed, response 403\n";
+        let mut sb = canned(56, "", late);
+        let r =
+            Tools::new(&mut sb, None).call("web_fetch", &json!({"url": "https://example.org/"}));
+        assert!(
+            r.is_error && r.text.contains("nobody answered"),
+            "{}",
+            r.text
+        );
+
+        // Plain http: curl succeeds with the 403 the proxy sent.
+        let mut sb = canned(
+            0,
+            "example.org was not opened\n__exeat_fetch__ 403 text/plain",
+            "HTTP/1.1 403 Forbidden\nx-site-refusal: denied\n",
+        );
+        let r = Tools::new(&mut sb, None).call("web_fetch", &json!({"url": "http://example.org/"}));
+        assert!(
+            r.is_error && r.text.contains("You chose not to let me open example.org"),
+            "{}",
+            r.text
+        );
+
+        // Any other failure keeps curl's own words, without the dumped headers.
+        let mut sb = canned(6, "", "curl: (6) Could not resolve host: nope.test\n");
+        let r = Tools::new(&mut sb, None).call("web_fetch", &json!({"url": "https://nope.test/"}));
+        assert_eq!(
+            r.text,
+            "could not fetch https://nope.test/: curl: (6) Could not resolve host: nope.test"
+        );
+    }
+
+    /// A sandbox that records install requests and answers as told.
+    struct Installer {
+        reply: Result<Value, String>,
+        asked: Vec<Value>,
+    }
+
+    impl Sandbox for &mut Installer {
+        fn exec(&mut self, _: &[String], _: &str, _: u64) -> Result<Exec> {
+            Err(anyhow!("no commands here"))
+        }
+        fn install(&mut self, body: &Value) -> Result<Value> {
+            self.asked.push(body.clone());
+            self.reply.clone().map_err(|err| anyhow!(err))
+        }
+    }
+
+    #[test]
+    fn install_passes_the_request_on_with_the_project_folder_resolved() {
+        let mut installer = Installer {
+            reply: Ok(
+                json!({"exit_code": 0, "stdout": "added 14 packages\n", "stderr": "", "timed_out": false, "label": "install the project's Node packages", "allowed": "person"}),
+            ),
+            asked: Vec::new(),
+        };
+        let mut tools = Tools::new(&mut installer, Some(PathBuf::from("/Users/me/site")));
+        let out = tools.call(
+            "install",
+            &json!({"kind": "npm", "path": "/Users/me/site/Ultra-Water", "why": "to build the page"}),
+        );
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out
+            .text
+            .starts_with("Done: install the project's Node packages."));
+        assert!(out.text.contains("added 14 packages"));
+        let bad = tools.call(
+            "install",
+            &json!({"kind": "npm", "path": "../elsewhere", "why": "x"}),
+        );
+        assert!(bad.is_error);
+        let bad = tools.call(
+            "install",
+            &json!({"kind": "npm", "packages": "vite", "why": "x"}),
+        );
+        assert!(bad.is_error);
+        drop(tools);
+        assert_eq!(installer.asked.len(), 1);
+        assert_eq!(
+            installer.asked[0],
+            json!({"kind": "npm", "packages": [], "project": "/work/Ultra-Water", "global": false, "why": "to build the page"})
+        );
+    }
+
+    #[test]
+    fn a_refused_or_failed_install_says_so_plainly() {
+        let mut refused = Installer {
+            reply: Err("the person chose not to allow this: install Rust".into()),
+            asked: Vec::new(),
+        };
+        let mut tools = Tools::new(&mut refused, None);
+        let out = tools.call(
+            "install",
+            &json!({"kind": "rust", "why": "to build the tool"}),
+        );
+        assert!(out.is_error);
+        assert!(out
+            .text
+            .starts_with("The person chose not to allow this install."));
+
+        let mut failed = Installer {
+            reply: Ok(
+                json!({"exit_code": 1, "stdout": "", "stderr": "E: Unable to locate package nope\n", "timed_out": false, "label": "install System packages nope"}),
+            ),
+            asked: Vec::new(),
+        };
+        let mut tools = Tools::new(&mut failed, None);
+        let out = tools.call(
+            "install",
+            &json!({"kind": "apt", "packages": ["nope"], "why": "x"}),
+        );
+        assert!(out.is_error);
+        assert!(out.text.contains("failed (exit code 1)"));
+        assert!(out.text.contains("Unable to locate package"));
+    }
+
     #[test]
     fn html_becomes_readable_text() {
         let html = "<html><head><title>T</title><style>p{}</style></head><body><script>x()</script><h1>Teams</h1><p>Red &amp; Blue&nbsp;win</p><ul><li>one</li><li>two</li></ul></body></html>";
@@ -1263,7 +1878,17 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["read", "write", "edit", "glob", "grep", "exec", "web_fetch"]
+            [
+                "read",
+                "write",
+                "edit",
+                "glob",
+                "grep",
+                "exec",
+                "install",
+                "web_fetch",
+                "web_screenshot"
+            ]
         );
         assert_eq!(replies[2]["result"]["isError"], false);
         assert_eq!(
@@ -1289,7 +1914,7 @@ mod tests {
         for name in ["read", "glob", "grep", "web_fetch"] {
             assert_eq!(hint(name), Some(json!(true)), "{name}");
         }
-        for name in ["write", "edit"] {
+        for name in ["write", "edit", "web_screenshot"] {
             assert_eq!(hint(name), Some(json!(false)), "{name}");
         }
         assert_eq!(hint("exec"), None, "exec can read or write");

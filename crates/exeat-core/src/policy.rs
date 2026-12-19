@@ -33,13 +33,25 @@ pub struct SecretRule {
     /// Use `"Bearer "` for Authorization bearer tokens.
     #[serde(default)]
     pub prefix: String,
+    /// More prefixes accepted with the same placeholder in the same header.
+    /// The outgoing value keeps the prefix the request used. `gh` sends
+    /// `token <value>` and other GitHub clients send `Bearer <value>`.
+    #[serde(default)]
+    pub also_prefixes: Vec<String>,
+    /// Also accept HTTP Basic auth whose user is this name and whose
+    /// password is exactly the placeholder (git over HTTPS). The outgoing
+    /// header is Basic auth with the same user and the real secret.
+    #[serde(default)]
+    pub basic_user: String,
     /// When empty, a per-session placeholder is generated.
     #[serde(default)]
     pub placeholder: String,
     pub hosts: Vec<String>,
     /// What the credential is, for the audit log and the setup check:
-    /// `api-key` (the default) or `claude-subscription` (the one-year
-    /// OAuth token from `claude setup-token`).
+    /// `api-key` (the default), `claude-subscription` (the one-year OAuth
+    /// token from `claude setup-token`) or `grok-subscription` (an
+    /// exeat-owned Grok sign-in whose access token the daemon refreshes on
+    /// the host; see `exeat login grok --subscription`).
     #[serde(default)]
     pub kind: String,
     /// The daemon starts without it. A missing optional secret gets no
@@ -49,7 +61,36 @@ pub struct SecretRule {
 }
 
 /// Credential kinds a secret may declare.
-pub const CREDENTIAL_KINDS: &[&str] = &["api-key", "claude-subscription"];
+/// `github-app` is the user token of the GitHub connection: the daemon reads
+/// it from the connection it keeps on this Mac, never from `secrets.env`.
+pub const CREDENTIAL_KINDS: &[&str] = &[
+    "api-key",
+    "claude-subscription",
+    "grok-subscription",
+    "codex-access-token",
+    "github-app",
+];
+
+/// Request inspectors a host rule may name.
+pub const INSPECTORS: &[&str] = &["github-git", "github-api"];
+
+/// A sign-in with a subscription account rather than an API key.
+pub fn is_subscription_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "claude-subscription" | "grok-subscription" | "codex-access-token"
+    )
+}
+
+/// What a kind's placeholder must start with for the agent to accept it.
+/// Codex reads `CODEX_ACCESS_TOKEN` as a workspace access token only when it
+/// starts with `at-`; anything else it parses as a JWT and refuses.
+pub fn placeholder_start(kind: &str) -> &'static str {
+    match kind {
+        "codex-access-token" => "at-",
+        _ => "",
+    }
+}
 
 impl SecretRule {
     /// `api-key` unless the policy says otherwise.
@@ -97,6 +138,16 @@ pub struct HostRule {
     pub methods: Vec<String>,
     #[serde(default)]
     pub routes: Vec<RouteRule>,
+    /// The host's credential is used only when a request presents its
+    /// placeholder. A request with no credential header at all passes
+    /// without one (public GitHub reads before a connection exists). A
+    /// request with any other credential is still denied.
+    #[serde(default)]
+    pub credential_optional: bool,
+    /// Named request inspector the daemon runs on the decrypted request
+    /// (`github-git`, `github-api`). It can only make a decision stricter.
+    #[serde(default)]
+    pub inspect: String,
     /// Daemon-interpreted upstream hint: `mock`, `git`, or `http://127.0.0.1:port`.
     #[serde(default)]
     pub upstream: Option<String>,
@@ -233,6 +284,7 @@ pub fn default_prompt_args(program_or_agent: &str) -> Vec<String> {
         "claude" | "claude-code" => vec!["-p".into()],
         "codex" | "codex-cli" | "ollama" => vec!["exec".into()],
         "grok" => vec!["-p".into()],
+        "agy" => vec!["-p".into()],
         _ => Vec::new(),
     }
 }
@@ -242,7 +294,7 @@ pub fn default_prompt_args(program_or_agent: &str) -> Vec<String> {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientRule {
-    /// Provider names: `anthropic`, `groq`, `openai`, `openrouter`, `xai`.
+    /// Provider names: `anthropic`, `gemini`, `groq`, `openai`, `openrouter`, `xai`.
     #[serde(default)]
     pub providers: Vec<String>,
     /// Globs matched against the JSON body's `model` (`claude-*`).
@@ -305,6 +357,17 @@ pub struct Policy {
     /// when this elapses, so the push does not hang past it.
     #[serde(default = "default_approval_timeout")]
     pub approval_timeout_secs: u64,
+    /// What happens to a host the policy does not list when `default` is
+    /// `deny`: `deny` (the default) refuses it, `ask` asks the person
+    /// whether the sandbox may open that site, on ports 80 and 443 only.
+    /// IP literals, explicit deny rules and every other refusal are not
+    /// affected. `allow` is not accepted.
+    #[serde(default = "action_deny")]
+    pub unlisted_sites: Action,
+    /// Sites the person chose "Always Allow" for. Never read from the
+    /// policy file: the daemon fills it from its own state for hosted runs.
+    #[serde(skip)]
+    pub allowed_sites: BTreeSet<String>,
     #[serde(skip)]
     pub source: Option<String>,
 }
@@ -336,6 +399,11 @@ impl Policy {
                 "unsupported policy version {} (want 1)",
                 self.version
             )));
+        }
+        if self.unlisted_sites == Action::Allow {
+            return Err(Error::new(
+                "unlisted_sites may be deny or ask; list a host to allow it",
+            ));
         }
         let mut ids = BTreeSet::new();
         for secret in &mut self.secrets {
@@ -371,6 +439,21 @@ impl Policy {
                     secret.id,
                     secret.kind,
                     CREDENTIAL_KINDS.join(" or ")
+                )));
+            }
+            if !secret.basic_user.is_empty()
+                && (secret.basic_user.contains(':')
+                    || !secret.header.eq_ignore_ascii_case("authorization"))
+            {
+                return Err(Error::new(format!(
+                    "secret '{}' basic_user needs header authorization and a name without ':'",
+                    secret.id
+                )));
+            }
+            if secret.kind == "github-app" && !secret.placeholder.is_empty() {
+                return Err(Error::new(format!(
+                    "secret '{}' is the GitHub connection and gets a per-session placeholder",
+                    secret.id
                 )));
             }
             secret.header = secret.header.to_ascii_lowercase();
@@ -411,6 +494,20 @@ impl Policy {
                         host.host
                     )));
                 }
+            }
+            if host.credential_optional && host.secrets.is_empty() {
+                return Err(Error::new(format!(
+                    "host '{}' has credential_optional but no secret",
+                    host.host
+                )));
+            }
+            if !host.inspect.is_empty() && !INSPECTORS.contains(&host.inspect.as_str()) {
+                return Err(Error::new(format!(
+                    "host '{}' has unknown inspect '{}' (expected {})",
+                    host.host,
+                    host.inspect,
+                    INSPECTORS.join(" or ")
+                )));
             }
             for method in &mut host.methods {
                 *method = method.to_ascii_uppercase();
@@ -597,7 +694,12 @@ impl Session {
         let mut placeholders = BTreeMap::new();
         for secret in &policy.secrets {
             let placeholder = if secret.placeholder.is_empty() {
-                format!("{}{}", placeholder_prefix(), random_token(16)?)
+                format!(
+                    "{}{}{}",
+                    placeholder_start(secret.credential_kind()),
+                    placeholder_prefix(),
+                    random_token(16)?
+                )
             } else {
                 secret.placeholder.clone()
             };

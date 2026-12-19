@@ -20,11 +20,11 @@ Responses are JSON unless noted. A non-2xx body is `{"error":"..."}`, except egr
 }
 ```
 
-`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`. `egress.providers` lists the frontier providers that have a credential egress can send (`anthropic`, `groq`, `openai`, `openrouter`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
+`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`. `egress.providers` lists the frontier providers that have a credential egress can send (`anthropic`, `gemini`, `groq`, `openai`, `openrouter`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
 
 ## Frontier egress (`/v1/egress`)
 
-A trusted local client such as planloopd calls Anthropic, Groq, OpenAI, OpenRouter, or xAI through the daemon without holding the real keys. These routes exist only on the daemon Unix socket `~/.exeat/exeat.sock`. The sandbox control port and every TCP listener, including `127.0.0.1`, answer `404` for `/v1/egress/*`. `api.groq.com` and `openrouter.ai` are not on any sandbox host list; only this egress path dials them.
+A trusted local client such as planloopd calls Anthropic, Google Gemini, Groq, OpenAI, OpenRouter, or xAI through the daemon without holding the real keys. These routes exist only on the daemon Unix socket `~/.exeat/exeat.sock`. The sandbox control port and every TCP listener, including `127.0.0.1`, answer `404` for `/v1/egress/*`. `api.groq.com` and `openrouter.ai` are not on any sandbox host list; only this egress path dials them.
 
 `x-exeat-client` names the caller (`planloopd`). `skipperd` is a deprecated alias for that same policy. A missing header is client `unknown`. The tag is advisory: the socket is mode `0600`, so only the same user can connect.
 
@@ -38,12 +38,13 @@ TODO: an optional per-client token file `~/.exeat/clients/<name>.token` would re
 | provider | upstream origin | allowed paths |
 | --- | --- | --- |
 | `anthropic` | `https://api.anthropic.com` | `v1/messages`, `v1/messages/count_tokens`, `v1/models` |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | `v1/chat/completions`, `v1/models` |
 | `groq` | `https://api.groq.com/openai/v1` | `v1/chat/completions`, `v1/models` |
 | `openrouter` | `https://openrouter.ai/api/v1` | `v1/chat/completions`, `v1/models` |
 | `openai` | `https://api.openai.com` | `v1/chat/completions`, `v1/responses`, `v1/models` |
 | `xai` | `https://api.x.ai` | `v1/chat/completions`, `v1/responses`, `v1/messages`, `v1/models` |
 
-Groq and OpenRouter use the same chat-completions request, response, and usage fields as OpenAI. For Groq the client path is `/v1/egress/groq/v1/chat/completions`. The daemon sends that as `POST /openai/v1/chat/completions` with `Host: api.groq.com`, which is `https://api.groq.com/openai/v1/chat/completions`. A client's OpenAI-compatible base URL on this socket is `http://exeat/v1/egress/groq/v1`. For OpenRouter the client path is `/v1/egress/openrouter/v1/chat/completions`. The daemon sends that as `POST /api/v1/chat/completions` with `Host: openrouter.ai`, which is `https://openrouter.ai/api/v1/chat/completions`. A client's OpenAI-compatible base URL on this socket is `http://exeat/v1/egress/openrouter/v1`.
+Groq and OpenRouter use the same chat-completions request, response, and usage fields as OpenAI. For Groq the client path is `/v1/egress/groq/v1/chat/completions`. The daemon sends that as `POST /openai/v1/chat/completions` with `Host: api.groq.com`, which is `https://api.groq.com/openai/v1/chat/completions`. A client's OpenAI-compatible base URL on this socket is `http://exeat/v1/egress/groq/v1`. For OpenRouter the client path is `/v1/egress/openrouter/v1/chat/completions`. The daemon sends that as `POST /api/v1/chat/completions` with `Host: openrouter.ai`, which is `https://openrouter.ai/api/v1/chat/completions`. A client's OpenAI-compatible base URL on this socket is `http://exeat/v1/egress/openrouter/v1`. Gemini's OpenAI-compatible API has no `v1` segment: the client path `/v1/egress/gemini/v1/chat/completions` is sent as `POST /v1beta/openai/chat/completions` with `Host: generativelanguage.googleapis.com`. A client's base URL on this socket is `http://exeat/v1/egress/gemini/v1`.
 
 `POST` is allowed on every path in that list. `GET` is allowed only for `v1/models`. The upstream host comes only from this table. The client's `Host` header is ignored. An absolute URL, a `..` segment, or percent-encoded traversal (`%2e`, `%2f`, `%5c`, `%00`) is `403 path_not_allowed`. Any other path is `403 path_not_allowed`.
 
@@ -56,12 +57,13 @@ A Claude subscription token is not sent. `exeat login claude` stores the value `
 | provider | header the client sends |
 | --- | --- |
 | `anthropic` | `x-api-key: exeat-egress-anthropic-placeholder` |
+| `gemini` | `Authorization: Bearer exeat-egress-gemini-placeholder` |
 | `groq` | `Authorization: Bearer exeat-egress-groq-placeholder` |
 | `openrouter` | `Authorization: Bearer exeat-egress-openrouter-placeholder` |
 | `openai` | `Authorization: Bearer exeat-egress-openai-placeholder` |
 | `xai` | `Authorization: Bearer exeat-egress-xai-placeholder` |
 
-The real Groq key is `GROQ_API_KEY` in `~/.exeat/secrets.env` (mode `0600`), one `KEY=value` line, the same file as `OPENAI_API_KEY`. The real OpenRouter key is `OPENROUTER_API_KEY` in that same file. The daemon policy also needs a secret that binds each variable to its host (`api.groq.com`, `openrouter.ai`). Without it the call is `403 no_upstream_key`. `exeat init` writes commented `GROQ_API_KEY=` and `OPENROUTER_API_KEY=` lines; it does not fill the values, and `exeat login grok` is the xAI key, not either of these.
+The real Groq key is `GROQ_API_KEY` in `~/.exeat/secrets.env` (mode `0600`), one `KEY=value` line, the same file as `OPENAI_API_KEY`. The real OpenRouter key is `OPENROUTER_API_KEY` in that same file, and the Gemini key is `GEMINI_API_KEY` (`exeat login agy` stores it). The daemon policy also needs a secret that binds each variable to its host (`api.groq.com`, `openrouter.ai`, `generativelanguage.googleapis.com`). Egress sends the key in the header that secret names. Google documents `Authorization: Bearer` for its OpenAI-compatible API, so bind the Gemini key that way for egress; `policies/agy.yaml` binds it as `x-goog-api-key` for agy in the sandbox. Without it the call is `403 no_upstream_key`. `exeat init` writes commented `GROQ_API_KEY=` and `OPENROUTER_API_KEY=` lines; it does not fill the values, and `exeat login grok` is the xAI key, not either of these.
 
 ```yaml
 secrets:
@@ -77,11 +79,18 @@ secrets:
     prefix: "Bearer "
     hosts: [openrouter.ai]
     optional: true
+  - id: gemini
+    env: GEMINI_API_KEY
+    header: authorization
+    prefix: "Bearer "
+    hosts: [generativelanguage.googleapis.com]
+    optional: true
 ```
 
 ```
 GROQ_API_KEY=gsk_...
 OPENROUTER_API_KEY=sk-or-...
+GEMINI_API_KEY=AIza...
 ```
 
 Anything else is `403 bad_credential`. `x-exeat-client` is stripped before the upstream request. These headers are forwarded: `anthropic-version`, `anthropic-beta`, `content-type`, `accept`, `openai-beta`.
@@ -113,7 +122,7 @@ clients:
 {"error":{"type":"egress_denied","code":"subscription_token","message":"Anthropic does not accept a Claude subscription token on raw /v1/messages (HTTP 401, OAuth access token is invalid, including with anthropic-beta: oauth-2025-04-20). Use an API key: `exeat login claude --api-key`."}}
 ```
 
-Caps are per client, per UTC day, and are stored under the state directory in `egress-usage.json` (mode `0600`) so they survive a daemon restart. The check happens before the request is forwarded. When `used >= limit`, the response is `429` with `Retry-After` set to the seconds until the next UTC midnight:
+Caps are per client, per UTC day, and are stored under the state directory in `egress-usage.json` (mode `0600`) so they survive a daemon restart. An app can change the token limit, or raise it for today, with `PUT /v1/usage/limit` and `POST /v1/usage/raise`; that replaces `daily_token_cap` without editing the policy. The check happens before the request is forwarded. When `used >= limit`, the response is `429` with `Retry-After` set to the seconds until the next UTC midnight:
 
 ```json
 {"error":{"type":"egress_cap_exceeded","code":"daily_tokens","limit":2000000,"used":2000000,"resets_at":"2026-12-12T00:00:00Z"}}
@@ -198,7 +207,7 @@ Running and recently exited sandboxes started by this daemon.
 }
 ```
 
-`started`, `project` (the host folder mounted at `/work`), `model` (an Ollama run), and `backend` are present for sandboxes started by this version. `credential` is the kind of credential the agent got (`claude-subscription` or `api-key`) and `auth` the policy secret id behind it; both are absent when the run got none. Never a value.
+`started`, `project` (the host folder mounted at `/work`), `model` (an Ollama run), and `backend` are present for sandboxes started by this version. `credential` is the kind of credential the agent got (`claude-subscription`, `grok-subscription`, `codex-access-token`, or `api-key`) and `auth` the policy secret id behind it; both are absent when the run got none. Never a value.
 
 `warnings` lists things to know about this sandbox, for example "git inside this sandbox can't use this worktree; its git dir is outside the project" for a project whose `.git` is a pointer file, or that the git guard could not find a moved `.git`. It is absent when empty.
 
@@ -276,7 +285,7 @@ Runs one command in a running sandbox whose agent profile sets `exec: true` (the
 { "argv": ["cat", "--", "/work/README.md"], "stdin": "", "timeout_secs": 60 }
 ```
 
-The command runs as the sandbox user, in `/work`, under `timeout` inside the sandbox. `timeout_secs` is 1 to 600 (default 60). `stdin` is at most 8 MiB. An argv or stdin that holds a real secret from `secrets.env` is refused with `400`, and the error does not repeat it. Unknown fields are `400`.
+The command runs as the sandbox user, in `/work`, under `timeout` inside the sandbox. `timeout_secs` is 1 to 600 (default 60). Time the command spends waiting on an approval for its sandbox (a host the policy marks `ask`, or a `git push`) does not count toward `timeout_secs`. It may wait up to twice the approval window in all (at most 30 minutes) on top of its own time. When its own time runs out, the daemon stops it inside the sandbox and answers `"timed_out": true`. `stdin` is at most 8 MiB. An argv or stdin that holds a real secret from `secrets.env` is refused with `400`, and the error does not repeat it. Unknown fields are `400`.
 
 ```json
 { "exit_code": 0, "stdout": "...", "stderr": "", "timed_out": false, "truncated": false }
@@ -285,6 +294,26 @@ The command runs as the sandbox user, in `/work`, under `timeout` inside the san
 stdout and stderr are each cut at 4 MiB (`truncated`), read as UTF-8 with bad bytes replaced, and redacted of real secrets. `timed_out` is true when the time ran out; `exit_code` is then `124` or `137`, or null when the engine itself had to be stopped. Each call writes one audit line on the `exec` channel with the command (redacted, at most 200 characters) and how it ended. `403` when the session's profile lacks `exec: true`, `404` for an unknown session, `409` when it is not running.
 
 A profile with `exec: true` gets no credential placeholder, and `GET /v1/setup` does not list it as an agent. The daemon stops a sandbox of such a profile once it has gone `idle_stop_secs` (default 1800, `0` for never) with no command running, and writes an `exec` audit line saying so; a command that arrives after that gets `409`. Such a session shows `idle_stopped_after` (the limit in seconds), and its exit line says exeat stopped it, not you. Each idle sandbox is removed on its own, so one the container engine stalls on does not hold the others; after 60 seconds the daemon writes a `warn` line for it and logs the outcome when the engine answers.
+
+## `POST /v1/sessions/{id}/install`
+
+Installs software into the toolbox of a running sandbox whose profile sets `exec: true`, after the person allows it. Host surfaces only.
+
+```json
+{ "kind": "npm", "packages": ["vite", "three"], "project": "/work/site", "global": false, "why": "to build the page" }
+```
+
+`kind` is `npm`, `pip`, `cargo` or `go` (packages for those tools), `apt` (Debian system packages), `rust` (rustup's stable toolchain, or the one version in `packages`, plus gcc and libc6-dev when there is no C compiler) or `golang` (the latest Go, or the one version in `packages`, from proxy.golang.org). With no packages, `npm`, `pip`, `cargo` and `go` install the dependencies of `project` (default `/work`). `global` is npm only (`npm install -g`). Package names may carry a version and may not hold spaces, start with `-` or hold `:`; at most 30. A bad request is `400`, before anyone is asked.
+
+The sandbox's root file system stays read-only and its user unprivileged. Every `exec: true` sandbox mounts `~/.exeat/toolbox` (made on first use) at `/toolbox`, kept from run to run, and its environment points npm (`NPM_CONFIG_PREFIX`), pip (a virtual environment at `/toolbox/python`), cargo and rustup, and Go there. System packages are downloaded with apt as the sandbox user and unpacked under `/toolbox/root`; `PATH`, `LD_LIBRARY_PATH`, `LIBRARY_PATH`, `CPATH` and `PKG_CONFIG_PATH` find them. System folders come before the toolbox on `PATH`, apart from the Python environment.
+
+Unless the person chose "Always Allow" for that kind, the daemon raises an approval with `install: {kind, what, packages, project?, why}`, a label such as `install Node packages vite, three` and the command in `detail`, and waits for it. Nobody reading `/v1/events` is `409`. Don't Allow is `403` with `"denied": true`; nobody answering in time is `408`. Approving with `"always": true` keeps the kind in `allowed-installs.json`. Once allowed, the install runs as `exec` does, for up to 600 seconds, with the download sites of its kind opened for that sandbox for that command only (`npmjs.org` and `yarnpkg.com`, `pypi.org` and `pythonhosted.org`, `crates.io`, `golang.org`, `debian.org`, `rust-lang.org` and `debian.org`). Any other site it reaches is asked about as an unlisted site. The answer is the `exec` one plus `allowed` (`person` or `always`) and `label`. Each install writes an audit line on the `install` channel.
+
+## `GET /v1/installs`
+
+## `DELETE /v1/installs/{kind}`
+
+Host surfaces only. `GET` answers `{"allowed": [{"kind": "npm", "what": "Node packages"}], "kinds": [...every kind...]}`. `DELETE` takes a kind off the always-allowed list, so the next install of that kind asks again, and answers with the new list, or `404`.
 
 ## `GET /v1/stats?since=today`
 
@@ -388,11 +417,105 @@ Whether this Mac can start an agent now. Key values are never returned, only pro
 
 - `backend.running` comes from `container system status` or `docker info`, with a 3 second limit. `fix` is `container system start` or `open -a Docker`.
 - `firewall.state` is `active`, `stale` (installed but not protecting the bridge in use: pf disabled, a different bridge, or a restart since setup), `missing` (no anchor), or `not_needed` when the backend is Docker. It is the same check every Apple sandbox start runs.
-- `keys` lists the policy's secrets (`configured` is false for an optional one the host does not have; `kind` is `api-key` or `claude-subscription`), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`, by provider and variable name, never a value. `also_env` lists the other names the sandbox sees the same placeholder under (`CODEX_API_KEY` for Codex); a `CODEX_API_KEY` line in `secrets.env` is not listed as a second key.
+- `keys` lists the policy's secrets (`configured` is false for an optional one the host does not have; `kind` is `api-key`, `claude-subscription`, `grok-subscription`, or `codex-access-token`), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`, by provider and variable name, never a value. `also_env` lists the other names the sandbox sees the same placeholder under (`CODEX_API_KEY` for Codex); a `CODEX_API_KEY` line in `secrets.env` is not listed as a second key.
 - Each agent the policy defines has `auth`: `subscription`, `api-key`, `none` (nothing configured), or `not-needed` (a local model), and `auth_detail`, the same as a sentence: "Claude: signed in with your subscription", "Claude: API key. `exeat login claude` signs in with your subscription instead.", "Claude: not signed in. Run `exeat login claude`, or add an API key to ~/.exeat/secrets.env." When both are configured, the subscription wins and the sentence says how to use the key instead.
 - `agents` always includes `claude`, `codex`, and `ollama`, plus any other profile in the policy.
 
 `agent` is present when the session was started with `exeat run claude`. `exit_code` appears after the container exits.
+
+## Coding agents (`/v1/addons`)
+
+Which coding agents this Mac has, and adding or removing them one at a time. Host surfaces only (the Unix socket or the loopback port), never the sandbox. A run starts only the agent it names, so an app can download just the ones a person picks.
+
+### `GET /v1/addons`
+
+```json
+{
+  "agents": [
+    { "name": "grok", "title": "Grok Build", "description": "...", "image": "exeat-grok:local", "installed": true, "active": true, "signed_in": true, "default": true },
+    { "name": "claude", "title": "Claude Code", "description": "...", "image": "exeat-claude:local", "installed": false, "active": false, "signed_in": false, "default": false, "build": { "state": "building" } }
+  ],
+  "addons": [
+    { "name": "opencode", "title": "OpenCode", "description": "...", "homepage": "https://opencode.ai", "checked": true, "providers": ["anthropic", "openai", "openrouter", "xai", "groq", "gemini"], "local_models": true, "image": "exeat-addon-opencode:local", "installed": false, "active": false, "signed_in": ["openrouter"] }
+  ]
+}
+```
+
+- `agents` are exeat's own: Grok Build (the default), Claude Code, Codex, and Antigravity. `installed` is whether the image is on this Mac (left out with no container backend). `signed_in` is whether `secrets.env` has one of its keys or exeat holds its sign-in; only names are read.
+- `addons` are recipes: the ones exeat ships (`checked: true`) and any installed one. `signed_in` lists the recipe's providers with a key on this Mac. `active` is true when the daemon's loaded policy is the add-on's.
+- `build` appears while an image builds (`building`), after (`ready`), or when it failed (`failed`, with the last lines of the build's output in `error`).
+
+### `POST /v1/addons`
+
+`{"name": "grok"}` builds one of exeat's own agents. `{"name": "opencode"}` adds a shipped recipe and builds its image. `{"recipe": "<yaml>", "unchecked": true}` adds any other recipe; without `unchecked` it is refused, so an app has to show that exeat has not checked it. `"no_build": true` writes the recipe and policy and leaves the image for later. A build is `202` with `"building": true`; poll the list for its state.
+
+A recipe says only how to install and start an agent and which model providers it talks to. It has no fields for hosts, mounts, secrets, commands, or privileges, and unknown fields are refused. exeat writes the add-on's policy itself (`~/.exeat/policies/<name>.yaml`, starting with `# Written by exeat for the`), opening only the providers the recipe names, with their keys swapped in by the proxy as for any agent, plus the npm and PyPI registries for reads and GitHub with pushes needing approval. A recipe holding one of your real keys is refused. Environment variables a recipe sets cannot be named like a key, a proxy or certificate setting, `PATH`, `HOME`, or `NODE_OPTIONS`. Install steps are one line each and cannot add Dockerfile flags or heredocs. The image builds from a context holding only its Dockerfile and entrypoint.
+
+The image build itself runs outside the sandbox, with network access, like `docker build`: package install scripts run there. That is why recipes exeat has not checked need `unchecked`.
+
+### `POST /v1/addons/{name}/update`
+
+Rebuilds the image from fresh packages (`--pull --no-cache`), which is how an agent picks up a new release. `202`.
+
+### `DELETE /v1/addons/{name}`
+
+Removes an add-on's recipe and the policy exeat wrote for it (never a policy exeat did not write), or one of exeat's own agents' images. Keys and sign-ins stay. `409` while it is running.
+
+### Running an add-on
+
+Start the daemon with its policy (`exeat daemon --policy ~/.exeat/policies/opencode.yaml`) and send `POST /v1/runs` with `"agent": "opencode"`. `model` is passed in the recipe's own form (`--model openrouter/...` for OpenCode). With `ollama_model` or `local_server`, the run goes to a model on this Mac, if the recipe has a local setting and the server answers chat completions.
+
+## Signing agents in (`/v1/sign-in/{agent}`)
+
+Host API only, for the app on this Mac. A sandbox has no route to it. Keys
+are written to the secrets file (mode 0600) and loaded at once, with no
+restart. No response contains a key or token.
+
+### `GET /v1/sign-in/{agent}`
+
+```json
+{"agent":"grok","signed_in":true,
+ "methods":[
+   {"id":"grok-account","kind":"account","title":"xAI account","help":"For a SuperGrok or X Premium plan. …","signed_in":true},
+   {"id":"xai","kind":"key","title":"xAI API key","help":"Create one at console.x.ai.","prefix":"xai-","signed_in":false}],
+ "account":{"state":"waiting","url":"https://accounts.x.ai/…","code":"ABCD-1234"}}
+```
+
+`kind` is `key` (an API key), `token` (a token the person makes on their
+account, pasted) or `account` (a sign-in the daemon starts). `account` is
+null until one is started; its `state` is `starting`, `waiting` (show `url`
+and `code`), `signed-in`, `failed` (with `error`) or `cancelled`.
+
+| Agent | Ways to sign in |
+| --- | --- |
+| `grok` | `grok-account` (account), `xai` |
+| `claude` | `claude-account` (token from `claude setup-token`), `anthropic` |
+| `codex` | `codex-account` (Codex access token, must start `at-`), `openai` |
+| `agy` | `gemini` |
+| an add-on | one key per provider in its recipe |
+
+Not offered, for the reasons in SECURITY.md: the ChatGPT browser login for
+Codex and agy's Google account sign-in. Both renew themselves, so the
+sandbox would hold a self-renewing sign-in.
+
+### `POST /v1/sign-in/{agent}`
+
+`{"method":"xai","value":"xai-…"}` saves a key or token: 200 with
+`{"agent","saved","warning","status"}`. A value with spaces inside, one for
+another agent's method, a Codex token without `at-`, or one the daemon would
+refuse at startup gets 400, and nothing is saved.
+
+`{"method":"grok-account"}` starts the xAI account sign-in: 202 with
+`{"agent","account"}`. The daemon runs `grok login --device-auth` on this
+Mac with its own Grok home, passes on only the xAI address and the code it
+prints, and loads the sign-in when it finishes. 409 when Grok Build isn't
+installed on this Mac. A second call while one is waiting returns that one.
+
+### `DELETE /v1/sign-in/{agent}/{method}`
+
+Removes a saved key or token, or the account sign-in (and stops one that is
+waiting). The key itself still works until it is revoked where it was made;
+`note` says so.
 
 ## `GET /v1/approvals`
 
@@ -440,11 +563,26 @@ A `git push` through the proxy also carries `push`, read from the project folder
 
 The project's `.git` is writable by the agent, so the daemon never runs git inside it. Git runs against a scratch bare repository in the state directory with the project's object directory as an alternate, `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ALLOW_PROTOCOL=none`, and a 4 second limit per call. The project's config, hooks, and attributes are not loaded; the remote name comes from reading the config text.
 
+A request to open a pull request on GitHub (REST `POST /repos/{owner}/{repo}/pulls`, or the `createPullRequest` mutation that `gh pr create` sends) carries `pull_request`, read from the request body. `body` is cut at 2000 characters.
+
+```json
+"pull_request": {
+  "repo": "me/app",
+  "title": "Add retry to the upload client",
+  "body": "Retries a failed upload three times…",
+  "head": "agent/upload-retry",
+  "base": "main",
+  "draft": false
+}
+```
+
+A GitHub push, pull request or comment always shows a card, even after `"always": true` for the host.
+
 ## `POST /v1/approvals/{id}/approve`
 
 ## `POST /v1/approvals/{id}/deny`
 
-Body is optional. `{}` or an empty body records the decision. `"always": true` on approve also lets that host through for the rest of this daemon process without another prompt. It does not edit the policy file.
+Body is optional. `{}` or an empty body records the decision. `"always": true` on approve also lets that host through for the rest of this daemon process without another prompt. It does not edit the policy file. On an ask about an unlisted site (one with `site`), `"always": true` keeps the site for good instead; see "Unlisted sites" below.
 
 ```json
 { "always": true }
@@ -465,7 +603,83 @@ Body is optional. `{}` or an empty body records the decision. `"always": true` o
 
 A second decision for the same id is `409`.
 
+### Unlisted sites
+
+With `unlisted_sites: ask` in the policy (the shipped agent policies set it), a host the policy does not list is asked about instead of refused, on ports 443 and 80 only. The approval carries `site`, the name a person knows (`linkedin.com` for `www.linkedin.com`), and the label `open <site>`:
+
+```json
+{ "id": "ap_9c1d", "sandbox": "sbx_7f3a", "label": "open linkedin.com", "site": "linkedin.com", "host": "www.linkedin.com", "state": "pending" }
+```
+
+- Approve is "Allow Once": the site is open for the rest of that sandbox's run. Approve with `"always": true` is "Always Allow": the site is added to `allowed-sites.json` in the state directory (mode 0600) and every later hosted run may open it and its subdomains without asking. The policy file is not edited. Deny is "Don't Allow": the site stays refused for the rest of that run without another ask.
+- Requests to the same site from the same run while the ask is up wait on that one ask.
+- Nobody is asked, and the site is refused at once, when no client is reading `/v1/events` (a headless run with no app or agent loop to show the ask), or when the request cannot be tied to one sandbox.
+- Still refused with no ask: IP literals, other ports, hosts with a `deny` rule, private and loopback answers, every run on a local model, and hosts on a site the policy already lists a host on (`code.grok.com` when `cli-chat-proxy.grok.com` is listed). An allowed site never opens such a host either.
+- A refused site gets `403` with a plain-words body an agent can pass on as is, and an `x-site-refusal` header that says why, also on a refused `CONNECT`: `denied` (the person chose Don't Allow, now or earlier in the run: `<site> was not opened because the person chose not to allow it.`), `unanswered` (nobody answered in time) or `not-asked` (nobody could be asked).
+
+## `GET /v1/sites`
+
+## `DELETE /v1/sites/{site}`
+
+Host surfaces only. `GET` lists the sites the person chose "Always Allow" for: `{"sites": ["linkedin.com"]}`. `DELETE` removes one and answers with the new list, or `404` when it was not on the list. There is no route to add a site: a site is added only by approving an ask with `"always": true`.
+
 `session_id` is the daemon's `ses_…` id and does not change. `sandbox` is the `sbx_…` the ask came from. It is present on `GET /v1/approvals`, on the approve and deny responses, and on the SSE `approval` event, and it is omitted when the caller cannot be tied to one sandbox. The proxy and the sandbox control port use the source address, and only when that address was recorded for exactly one running sandbox. The daemon does not fill it from "whichever sandbox started last".
+
+## GitHub connection (`/v1/connections`)
+
+Host surfaces only. The connection is a GitHub App user token kept on this Mac in `~/.exeat/connections/github.json` (mode 0600, folder 0700). It is never in `secrets.env` and never in a sandbox.
+
+- `GET /v1/connections`: `{"connections": [<status>]}`. `GET /v1/connections/github` returns the one status.
+- `POST /v1/connections/github/sign-in`: asks GitHub for a device code. The status then has `"state": "signing_in"` and `sign_in: {code, url, expires}`. Show the code and open the URL; the daemon waits for GitHub in the background. `409` while the app is not set up.
+- `DELETE /v1/connections/github/sign-in`: stop waiting.
+- `DELETE /v1/connections/github`: forget the sign-in on this Mac. The app stays installed on GitHub.
+- `POST /v1/connections/github/repos/refresh`: re-read the repositories the app is installed on for this person.
+- `GET /v1/connections/github/pulls/{owner}/{repo}/{number}`: `title`, `state`, `merged`, `draft`, `mergeable`, `mergeable_state`, `url`, `head`, `base`, and `checks: {total, passed, failed, running}`.
+- `POST /v1/connections/github/pulls/{owner}/{repo}/{number}/merge`: `{"method": "merge" | "squash" | "rebase"}`. The app calls this only when the person taps Merge. A sandbox cannot merge: the proxy refuses the merge route.
+- `POST /v1/connections/github/clone`: `{"repo": "me/app", "path": "/Users/me/Code/app"}` clones into a new folder on the host. The token goes to git through its environment, never its config.
+
+Status:
+
+```json
+{
+  "provider": "github",
+  "name": "GitHub",
+  "configured": true,
+  "state": "connected",
+  "account": "octocat",
+  "account_name": "The Octocat",
+  "repositories": ["octocat/hello-world"],
+  "repositories_checked": "2026-12-18T04:10:00Z",
+  "install_url": "https://github.com/apps/<slug>/installations/new"
+}
+```
+
+`state` is `not_set_up` (this build has no GitHub App yet), `not_connected`, `signing_in`, `connected`, or `needs_sign_in` (GitHub refused the refresh token). `error` says why the last sign-in ended without a token.
+
+Which app: `EXEAT_GITHUB_CLIENT_ID` and `EXEAT_GITHUB_APP_SLUG`, else `~/.exeat/github-app.json` (`{"client_id": "Iv23…", "slug": "…"}`), else placeholders. The device flow and the refresh need no client secret, so none ships.
+
+What a sandbox may do once connected: fetch and read; push (asks, with the push card; a force push or a branch deletion is refused); open a pull request or comment (asks, with the pull request on the card); nothing else that changes GitHub. A repository not in `repositories` is refused when the token would be sent.
+
+## `GET /v1/usage`
+
+Today's egress use and the daily token limit for each client in the policy, on the host API only.
+
+```json
+{"day":"2026-12-18","resets_at":"2026-12-19T00:00:00Z","min_tokens":10000,"max_tokens":1000000000,
+ "clients":{"planloopd":{"input_tokens":1100000,"output_tokens":140000,"tokens":1240000,
+  "limit":2400000,"daily_limit":2000000,"policy_limit":400000,"raised_today":400000,
+  "models":{"claude-haiku-5-5":{"input_tokens":1100000,"output_tokens":140000}}}}}
+```
+
+`limit` is today's limit (`null` when there is none). `daily_limit` is the limit for every day, `policy_limit` the policy's `daily_token_cap`, and `raised_today` what `POST /v1/usage/raise` added for today. `models` splits the tokens by the request's `model` (up to 64 a day); tokens from a call with no model count only in the totals. `reported_cost_usd` is present when an upstream reported a cost.
+
+## `PUT /v1/usage/limit`
+
+`{"client":"planloopd","daily_tokens":2000000}` sets the limit for every day; `"daily_tokens": null` goes back to the policy's. `client` defaults to `planloopd`. The amount must be 10,000 to 1,000,000,000 (`400`); there is no "no limit" here, so an app can't remove a cap the policy sets. A client the policy doesn't list is `404`. The change applies to the next egress request without a restart and is kept in `egress-limits.json` (mode `0600`) under the state directory; the policy file is not rewritten. The answer is the same as `GET /v1/usage`.
+
+## `POST /v1/usage/raise`
+
+`{"client":"planloopd","tokens":1000000}` adds tokens to the limit for the current UTC day only. Two raises on one day add up. Same range, answer and errors as `PUT /v1/usage/limit`.
 
 ## `GET /v1/decisions?limit=50`
 
@@ -514,6 +728,8 @@ data: {"type":"audit","event":{"ts":"2026-12-09T23:23:40.100Z","session":"ses_12
 data: {"type":"approval","approval":{"id":"ap_1","session_id":"ses_123","sandbox":"sbx_7f3a","label":"git push","detail":"POST /repo.git/git-receive-pack host=github.com","created":"2026-12-09T23:23:49Z","state":"pending","host":"github.com"}}
 ```
 
+An approval is sent when it is asked (`pending`), when a person answers it (`approved` or `denied`), and when it runs out of time (`expired`).
+
 ## `GET /v1/audit`
 
 The raw JSONL file as `application/x-ndjson`.
@@ -534,8 +750,12 @@ The sandbox control port accepts `POST /v1/sandbox/approvals` and `GET /v1/sandb
 
 A secret in the policy is `id`, `env` (the host variable with the real value, also the sandbox variable that gets the placeholder), `header`, optional `prefix` (`"Bearer "` for a bearer token), `hosts`, and:
 
-- `kind`: `api-key` (the default) or `claude-subscription`, for the audit log and the setup check.
+- `kind`: `api-key` (the default), `claude-subscription`, or `github-app` (the GitHub connection's token, never read from `secrets.env`).
+- `also_prefixes`: other prefixes the sandbox may send the placeholder with (`gh` sends `token `, others `Bearer `).
+- `basic_user`: also accept `Authorization: Basic base64(<user>:<placeholder>)`, as git sends; the real value goes out the same way.
 - `optional: true`: the daemon starts without it; a missing optional secret gets no placeholder and is never injected.
 - `also_env`: more sandbox variable names for the same placeholder.
 
 A host rule names its credential with `secret: <id>`, or several with `secrets: [<id>, …]`; the proxy injects the one whose exact placeholder the request presents in that secret's header (`Authorization: Bearer <placeholder>` for the Claude sign-in, `x-api-key: <placeholder>` for the key) and refuses a request that presents none. Other headers, such as `anthropic-beta`, pass through unchanged.
+
+`credential_optional: true` on a host rule lets a request with no credential header through without one (public reads from GitHub before a connection exists). Any other credential is still refused. `inspect: github-git` or `inspect: github-api` runs the GitHub rules above on each decrypted request; an inspector only ever makes a decision stricter.
