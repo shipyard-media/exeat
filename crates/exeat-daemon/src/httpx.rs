@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use std::io::{Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 
 pub const MAX_HEADER_BYTES: usize = 256 * 1024;
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -258,11 +258,26 @@ fn head_names_proxy_only_header(raw: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
+/// Read one HTTP response. Stops when the message is complete
+/// (Content-Length, chunked, or a no-body status) so a peer that closes
+/// without a TLS `close_notify` is not treated as a failed response.
+/// Close-delimited bodies still read until EOF.
 pub fn read_http_response(stream: &mut impl Read, limit: usize) -> Result<Vec<u8>> {
+    read_http_message(stream, limit, "GET")
+}
+
+pub fn read_http_message(stream: &mut impl Read, limit: usize, method: &str) -> Result<Vec<u8>> {
     let mut acc = Vec::new();
     let mut tmp = [0u8; 8192];
     loop {
-        let n = stream.read(&mut tmp)?;
+        match framed_end(&acc, method)? {
+            Frame::Complete(end) => {
+                acc.truncate(end);
+                return Ok(acc);
+            }
+            Frame::NeedMore | Frame::UntilEof => {}
+        }
+        let n = read_some(stream, &mut tmp)?;
         if n == 0 {
             break;
         }
@@ -274,7 +289,240 @@ pub fn read_http_response(stream: &mut impl Read, limit: usize) -> Result<Vec<u8
     if acc.is_empty() {
         return Err(anyhow!("empty upstream response"));
     }
-    Ok(acc)
+    match framed_end(&acc, method)? {
+        Frame::Complete(end) => {
+            acc.truncate(end);
+            Ok(acc)
+        }
+        Frame::UntilEof => Ok(acc),
+        Frame::NeedMore => Err(anyhow!("upstream closed mid-body")),
+    }
+}
+
+fn read_some(stream: &mut impl Read, tmp: &mut [u8]) -> Result<usize> {
+    loop {
+        match stream.read(tmp) {
+            Ok(n) => return Ok(n),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            // rustls reports a TCP close without close_notify as UnexpectedEof.
+            // HTTP/1.1 servers, including Google APIs, often close that way
+            // after a complete response. Treat it as EOF and then decide
+            // from the framing whether the message is complete.
+            Err(err) if unclean_close(&err) => return Ok(0),
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+fn unclean_close(err: &io::Error) -> bool {
+    if err.kind() == ErrorKind::UnexpectedEof {
+        return true;
+    }
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(item) = current {
+        if item.to_string().contains("close_notify") {
+            return true;
+        }
+        current = item.source();
+    }
+    false
+}
+
+enum Frame {
+    NeedMore,
+    UntilEof,
+    Complete(usize),
+}
+
+fn framed_end(raw: &[u8], method: &str) -> Result<Frame> {
+    let Some(header_end) = find_header_end(raw) else {
+        if raw.len() > MAX_HEADER_BYTES {
+            return Err(anyhow!("response headers too large"));
+        }
+        return Ok(Frame::NeedMore);
+    };
+    let Some((_, status, _, headers)) = parse_response_head(raw) else {
+        // Too odd to frame: keep the old until-EOF behaviour.
+        return Ok(Frame::UntilEof);
+    };
+    if no_body(method, status) {
+        return Ok(Frame::Complete(header_end));
+    }
+    if header_has_chunked(&headers) {
+        return match chunked_end(&raw[header_end..])? {
+            Some(body_len) => Ok(Frame::Complete(header_end + body_len)),
+            None => Ok(Frame::NeedMore),
+        };
+    }
+    if let Some(length) = content_length(&headers)? {
+        if length > MAX_BODY_BYTES {
+            return Err(anyhow!("upstream response exceeded {MAX_BODY_BYTES} bytes"));
+        }
+        let have = raw.len().saturating_sub(header_end);
+        if have >= length {
+            return Ok(Frame::Complete(header_end + length));
+        }
+        return Ok(Frame::NeedMore);
+    }
+    Ok(Frame::UntilEof)
+}
+
+fn no_body(method: &str, status: u16) -> bool {
+    method.eq_ignore_ascii_case("HEAD")
+        || (100..200).contains(&status)
+        || status == 204
+        || status == 304
+}
+
+fn header_has_chunked(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+    })
+}
+
+fn content_length(headers: &[(String, String)]) -> Result<Option<usize>> {
+    let mut found = None;
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-length") {
+            let length = value
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| anyhow!("bad content-length"))?;
+            found = Some(length);
+        }
+    }
+    Ok(found)
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+/// Byte offset just past a complete chunked body, or None if more is needed.
+fn chunked_end(body: &[u8]) -> Result<Option<usize>> {
+    let mut rest = body;
+    let mut consumed = 0usize;
+    loop {
+        let Some(line_end) = rest.windows(2).position(|w| w == b"\r\n") else {
+            if rest.len() > 1024 {
+                return Err(anyhow!("bad chunk size"));
+            }
+            return Ok(None);
+        };
+        let size_text = std::str::from_utf8(&rest[..line_end])
+            .map_err(|_| anyhow!("bad chunk size"))?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| anyhow!("bad chunk size"))?;
+        let after_size = line_end + 2;
+        if size == 0 {
+            let trailers = &rest[after_size..];
+            if trailers.starts_with(b"\r\n") {
+                return Ok(Some(consumed + after_size + 2));
+            }
+            if let Some(end) = trailers.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(Some(consumed + after_size + end + 4));
+            }
+            if trailers.len() > MAX_HEADER_BYTES {
+                return Err(anyhow!("response trailers too large"));
+            }
+            return Ok(None);
+        }
+        if rest.len() < after_size + size + 2 {
+            return Ok(None);
+        }
+        if &rest[after_size + size..after_size + size + 2] != b"\r\n" {
+            return Err(anyhow!("bad chunk"));
+        }
+        let step = after_size + size + 2;
+        consumed += step;
+        rest = &rest[step..];
+        if consumed > MAX_BODY_BYTES {
+            return Err(anyhow!("upstream response exceeded {MAX_BODY_BYTES} bytes"));
+        }
+    }
+}
+
+pub(crate) fn decode_chunked(body: &[u8]) -> Result<Vec<u8>> {
+    match chunked_end(body)? {
+        Some(_) => {}
+        None => return Err(anyhow!("truncated chunk")),
+    }
+    let mut rest = body;
+    let mut out = Vec::new();
+    loop {
+        let line_end = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| anyhow!("truncated chunk"))?;
+        let size_text = std::str::from_utf8(&rest[..line_end])
+            .map_err(|_| anyhow!("bad chunk size"))?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| anyhow!("bad chunk size"))?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        if rest.len() < size + 2 {
+            return Err(anyhow!("truncated chunk"));
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+        if out.len() > MAX_BODY_BYTES {
+            return Err(anyhow!("upstream response exceeded {MAX_BODY_BYTES} bytes"));
+        }
+    }
+}
+
+/// Replace secrets in raw bytes. Empty needles are ignored.
+pub fn redact_bytes(input: &[u8], needles: &[String]) -> Vec<u8> {
+    let mut ordered: Vec<&[u8]> = needles
+        .iter()
+        .map(|s| s.as_bytes())
+        .filter(|s| !s.is_empty())
+        .collect();
+    ordered.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    ordered.dedup();
+    let mut out = input.to_vec();
+    for needle in ordered {
+        out = replace_all_bytes(&out, needle, b"[redacted]");
+    }
+    out
+}
+
+fn replace_all_bytes(hay: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return hay.to_vec();
+    }
+    let mut out = Vec::with_capacity(hay.len());
+    let mut i = 0;
+    while i < hay.len() {
+        if hay[i..].starts_with(needle) {
+            out.extend_from_slice(with);
+            i += needle.len();
+        } else {
+            out.push(hay[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn suppressed() -> Vec<u8> {
+    response_bytes(&text_response(
+        502,
+        "Bad Gateway",
+        "upstream response suppressed\n",
+    ))
 }
 
 pub fn redact_http_response(raw: &[u8], needles: &[String]) -> Vec<u8> {
@@ -284,29 +532,128 @@ pub fn redact_http_response(raw: &[u8], needles: &[String]) -> Vec<u8> {
     let Some((head_len, status, reason, headers)) = parse_response_head(raw) else {
         // Passed on as it is, so it must carry nothing only the proxy may say.
         if contains || head_names_proxy_only_header(raw) {
-            return response_bytes(&text_response(
-                502,
-                "Bad Gateway",
-                "upstream response suppressed\n",
-            ));
+            return suppressed();
         }
         return raw.to_vec();
     };
+    let raw_body = &raw[head_len..];
+    let chunked = header_has_chunked(&headers);
+    let mut body = if chunked {
+        match decode_chunked(raw_body) {
+            Ok(body) => body,
+            Err(_) => return suppressed(),
+        }
+    } else if let Ok(Some(length)) = content_length(&headers) {
+        raw_body.get(..length).unwrap_or(raw_body).to_vec()
+    } else {
+        raw_body.to_vec()
+    };
+
+    let encodings = content_encodings(&headers);
+    let mut decoded_encoding = false;
+    if !encodings.is_empty() {
+        match decode_content_encodings(&body, &encodings) {
+            Ok(plain) => {
+                body = plain;
+                decoded_encoding = true;
+            }
+            Err(_) if encodings.iter().all(|coding| known_coding(coding)) => {
+                return suppressed();
+            }
+            Err(_) => {
+                // Unknown coding: keep the wire bytes so the client can
+                // still decode them. Header secrets are still stripped.
+            }
+        }
+    }
+
     let mut clean_headers = Vec::new();
     for (name, value) in headers {
         if hop_by_hop(&name) || proxy_only(&name) || name.eq_ignore_ascii_case("content-length") {
             continue;
         }
+        if decoded_encoding && name.eq_ignore_ascii_case("content-encoding") {
+            continue;
+        }
         clean_headers.push((name, exeat_core::redact(&value, needles)));
     }
-    let body = String::from_utf8_lossy(&raw[head_len..]);
-    let clean = exeat_core::redact(&body, needles);
+    // Known encodings are decoded first, so secrets in the plaintext are
+    // still caught. Unknown encodings keep the original bytes. Either way
+    // the payload is never rewritten through a lossy UTF-8 conversion.
+    let clean = if encodings.is_empty() || decoded_encoding {
+        redact_bytes(&body, needles)
+    } else {
+        body
+    };
     response_bytes(&HttpResponse {
         status,
         reason,
         headers: clean_headers,
-        body: clean.into_bytes(),
+        body: clean,
     })
+}
+
+fn content_encodings(headers: &[(String, String)]) -> Vec<String> {
+    let Some(value) = header_value(headers, "content-encoding") else {
+        return Vec::new();
+    };
+    value
+        .split(',')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty() && part != "identity")
+        .collect()
+}
+
+fn known_coding(coding: &str) -> bool {
+    matches!(coding, "gzip" | "x-gzip" | "deflate" | "br" | "zstd")
+}
+
+fn decode_content_encodings(body: &[u8], encodings: &[String]) -> Result<Vec<u8>> {
+    let mut current = body.to_vec();
+    for coding in encodings.iter().rev() {
+        current = decode_one_coding(&current, coding)?;
+        if current.len() > MAX_BODY_BYTES {
+            return Err(anyhow!("decoded response exceeded {MAX_BODY_BYTES} bytes"));
+        }
+    }
+    Ok(current)
+}
+
+fn decode_one_coding(body: &[u8], coding: &str) -> Result<Vec<u8>> {
+    match coding {
+        "gzip" | "x-gzip" => read_decoded(flate2::read::GzDecoder::new(body)),
+        "deflate" => {
+            let zlib = read_decoded(flate2::read::ZlibDecoder::new(body));
+            if zlib.is_ok() {
+                zlib
+            } else {
+                read_decoded(flate2::read::DeflateDecoder::new(body))
+            }
+        }
+        "br" => read_decoded(brotli::Decompressor::new(body, 4096)),
+        "zstd" => {
+            let decoder = ruzstd::decoding::StreamingDecoder::new(body)
+                .map_err(|err| anyhow!("zstd: {err}"))?;
+            read_decoded(decoder)
+        }
+        other => Err(anyhow!("unsupported content-encoding {other}")),
+    }
+}
+
+fn read_decoded(mut reader: impl Read) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut tmp)?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > MAX_BODY_BYTES {
+            return Err(anyhow!("decoded response exceeded {MAX_BODY_BYTES} bytes"));
+        }
+        out.extend_from_slice(&tmp[..n]);
+    }
+    Ok(out)
 }
 
 pub(crate) fn parse_response_head(
@@ -385,4 +732,202 @@ pub fn host_header_name(value: &str) -> String {
             .unwrap_or_else(|| value.to_string());
     }
     value.split(':').next().unwrap_or(value).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const SECRET: &str = "demo-real-key-not-in-sandbox";
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn brotli_compress(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut writer = brotli::CompressorWriter::new(&mut out, 4096, 5, 22);
+            writer.write_all(bytes).unwrap();
+        }
+        out
+    }
+
+    fn gunzip(bytes: &[u8]) -> Vec<u8> {
+        let mut decoder = flate2::read::GzDecoder::new(bytes);
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    fn unbrotli(bytes: &[u8]) -> Vec<u8> {
+        let mut decoder = brotli::Decompressor::new(bytes, 4096);
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    fn body_of(raw: &[u8]) -> &[u8] {
+        let end = find_header_end(raw).unwrap();
+        &raw[end..]
+    }
+
+    fn head_of(raw: &[u8]) -> String {
+        let end = find_header_end(raw).unwrap();
+        String::from_utf8_lossy(&raw[..end]).into_owned()
+    }
+
+    #[test]
+    fn uncompressed_secrets_are_redacted() {
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\necho:{SECRET}",
+            format!("echo:{SECRET}").len()
+        );
+        let clean = redact_http_response(raw.as_bytes(), &[SECRET.to_string()]);
+        let text = String::from_utf8(clean.clone()).unwrap();
+        assert!(text.contains("[redacted]"), "{text}");
+        assert!(!text.contains(SECRET), "{text}");
+    }
+
+    #[test]
+    fn gzip_and_brotli_bodies_stay_decodable_and_lose_secrets() {
+        let plain = format!("{{\"auth\":\"{SECRET}\",\"ok\":true}}");
+        for (coding, encoded) in [
+            ("gzip", gzip(plain.as_bytes())),
+            ("br", brotli_compress(plain.as_bytes())),
+        ] {
+            let mut raw = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: {coding}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                encoded.len()
+            )
+            .into_bytes();
+            raw.extend_from_slice(&encoded);
+            let clean = redact_http_response(&raw, &[SECRET.to_string()]);
+            let head = head_of(&clean);
+            assert!(
+                !head.to_ascii_lowercase().contains("content-encoding"),
+                "{head}"
+            );
+            let body = body_of(&clean);
+            assert!(
+                !body.starts_with(&[0x1f, 0x8b]),
+                "{coding} body was left compressed"
+            );
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            assert!(text.contains("[redacted]"), "{coding}: {text}");
+            assert!(!text.contains(SECRET), "{coding}: {text}");
+            assert!(text.contains("\"ok\":true"), "{coding}: {text}");
+            if coding == "gzip" {
+                assert_eq!(gunzip(&encoded), plain.as_bytes());
+            } else {
+                assert_eq!(unbrotli(&encoded), plain.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn chunked_gzip_is_decoded_before_redaction() {
+        let plain = format!("token={SECRET}");
+        let encoded = gzip(plain.as_bytes());
+        let mut chunked = format!("{:x}\r\n", encoded.len()).into_bytes();
+        chunked.extend_from_slice(&encoded);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        let mut raw =
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .to_vec();
+        raw.extend_from_slice(&chunked);
+        let clean = redact_http_response(&raw, &[SECRET.to_string()]);
+        let text = String::from_utf8(body_of(&clean).to_vec()).unwrap();
+        assert_eq!(text, "token=[redacted]");
+        let head = head_of(&clean);
+        assert!(
+            !head.to_ascii_lowercase().contains("transfer-encoding"),
+            "{head}"
+        );
+        assert!(
+            head.contains(&format!("Content-Length: {}", text.len()))
+                || head
+                    .to_ascii_lowercase()
+                    .contains(&format!("content-length: {}", text.len())),
+            "{head}"
+        );
+    }
+
+    #[test]
+    fn binary_bodies_are_not_rewritten_as_lossy_utf8() {
+        let payload = [0xff, 0xfe, 0x00, 0x80, b'o', b'k'];
+        let mut raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(&payload);
+        let clean = redact_http_response(&raw, &[]);
+        assert_eq!(body_of(&clean), payload);
+        assert!(!body_of(&clean).windows(3).any(|w| w == [0xef, 0xbf, 0xbd]));
+    }
+
+    struct CloseWithoutNotify {
+        data: Cursor<Vec<u8>>,
+    }
+
+    impl Read for CloseWithoutNotify {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.data.read(buf)?;
+            if n == 0 {
+                Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "peer closed connection without sending TLS close_notify",
+                ))
+            } else {
+                Ok(n)
+            }
+        }
+    }
+
+    #[test]
+    fn complete_response_survives_close_without_tls_close_notify() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec();
+        let mut stream = CloseWithoutNotify {
+            data: Cursor::new(raw.clone()),
+        };
+        let got = read_http_message(&mut stream, 1024, "GET").unwrap();
+        assert_eq!(got, raw);
+    }
+
+    #[test]
+    fn chunked_response_survives_close_without_tls_close_notify() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+            .to_vec();
+        let mut stream = CloseWithoutNotify {
+            data: Cursor::new(raw.clone()),
+        };
+        let got = read_http_message(&mut stream, 1024, "GET").unwrap();
+        assert_eq!(got, raw);
+    }
+
+    #[test]
+    fn truncated_content_length_still_fails_after_unclean_close() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello".to_vec();
+        let mut stream = CloseWithoutNotify {
+            data: Cursor::new(raw),
+        };
+        let err = read_http_message(&mut stream, 1024, "GET").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("mid-body") || format!("{err:#}").contains("closed"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn truncated_chunked_body_still_fails() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel".to_vec();
+        let mut stream = CloseWithoutNotify {
+            data: Cursor::new(raw),
+        };
+        assert!(read_http_message(&mut stream, 1024, "GET").is_err());
+    }
 }

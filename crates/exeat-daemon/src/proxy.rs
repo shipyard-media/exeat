@@ -1,6 +1,6 @@
 use crate::ca::install_crypto;
 use crate::httpx::{
-    encode_request, hop_by_hop, host_header_name, read_http_response, redact_http_response,
+    encode_request, hop_by_hop, host_header_name, read_http_message, redact_http_response,
     response_bytes, split_absolute_url, split_host_port, text_response, write_response,
     HttpRequest, IoBuf, MAX_BODY_BYTES,
 };
@@ -977,6 +977,10 @@ fn forward(
                 .map(Reply::Bytes)
         }
         Upstream::Mock(addr) => exchange_clear(&payload, addr).map(Reply::Bytes),
+        #[cfg(feature = "test-harness")]
+        Upstream::TlsLoopback { addr, roots } => {
+            exchange_tls_loopback(host, addr, &payload, &roots).map(Reply::Bytes)
+        }
         // Ollama and other host services named by a loopback hint: stream
         // the response and wait as long as a model load takes.
         Upstream::Loopback(addr) => crate::relay::open(
@@ -1017,7 +1021,27 @@ fn upstream_for(ctx: &Shared, host: &str, hint: Option<&str>) -> Result<Upstream
     if let Some(existing) = ctx.upstreams.get(host) {
         return Ok(existing.clone());
     }
+    #[cfg(feature = "test-harness")]
+    if let Some((addr, roots)) = ctx
+        .test_tls_upstreams
+        .lock()
+        .expect("test tls upstreams")
+        .get(&host.to_ascii_lowercase())
+        .cloned()
+    {
+        return Ok(Upstream::TlsLoopback { addr, roots });
+    }
     Ok(Upstream::Dial)
+}
+
+/// Point `host` at a loopback HTTPS server for tests. `roots` are DER
+/// certificates the proxy should trust for that upstream.
+#[cfg(feature = "test-harness")]
+pub fn set_tls_upstream_for_tests(ctx: &Shared, host: &str, addr: SocketAddr, roots: Vec<Vec<u8>>) {
+    ctx.test_tls_upstreams
+        .lock()
+        .expect("test tls upstreams")
+        .insert(host.to_ascii_lowercase(), (addr, roots));
 }
 
 fn loopback_hint(hint: &str) -> Option<SocketAddr> {
@@ -1039,19 +1063,66 @@ fn exchange_clear(payload: &[u8], addr: SocketAddr) -> Result<Vec<u8>> {
     // No half-close: the request carries Content-Length and
     // `Connection: close`, and some servers (Go's net/http) cancel a
     // request whose client shuts down its write side.
-    read_http_response(&mut stream, MAX_BODY_BYTES)
+    read_http_message(&mut stream, MAX_BODY_BYTES, payload_method(payload))
+}
+
+fn payload_method(payload: &[u8]) -> &str {
+    std::str::from_utf8(payload)
+        .ok()
+        .and_then(|text| text.split_whitespace().next())
+        .unwrap_or("GET")
 }
 
 pub(crate) fn exchange_tls(host: &str, port: u16, payload: &[u8]) -> Result<Vec<u8>> {
     let stream = TcpStream::connect_timeout(&public_addr(host, port)?, Duration::from_secs(10))?;
+    exchange_tls_on(stream, host, payload, tls_client_config())
+}
+
+fn exchange_tls_on(
+    stream: TcpStream,
+    host: &str,
+    payload: &[u8],
+    config: Arc<ClientConfig>,
+) -> Result<Vec<u8>> {
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     install_crypto();
     let name = ServerName::try_from(host.to_string()).map_err(|_| anyhow!("bad server name"))?;
-    let conn = ClientConnection::new(tls_client_config(), name)
-        .map_err(|err| anyhow!("tls client: {err}"))?;
+    let conn = ClientConnection::new(config, name).map_err(|err| anyhow!("tls client: {err}"))?;
     let mut tls = StreamOwned::new(conn, stream);
     tls.write_all(payload)?;
     tls.flush()?;
-    read_http_response(&mut tls, MAX_BODY_BYTES)
+    read_http_message(&mut tls, MAX_BODY_BYTES, payload_method(payload))
+}
+
+#[cfg(feature = "test-harness")]
+fn exchange_tls_loopback(
+    host: &str,
+    addr: SocketAddr,
+    payload: &[u8],
+    roots: &[Vec<u8>],
+) -> Result<Vec<u8>> {
+    if !addr.ip().is_loopback() {
+        return Err(anyhow!("refusing TLS test upstream that is not loopback"));
+    }
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
+    exchange_tls_on(stream, host, payload, tls_client_config_with_roots(roots)?)
+}
+
+#[cfg(feature = "test-harness")]
+fn tls_client_config_with_roots(roots: &[Vec<u8>]) -> Result<Arc<ClientConfig>> {
+    install_crypto();
+    let mut store = RootCertStore::empty();
+    store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for der in roots {
+        store
+            .add(rustls::pki_types::CertificateDer::from(der.clone()))
+            .map_err(|err| anyhow!("test tls root: {err}"))?;
+    }
+    Ok(Arc::new(
+        ClientConfig::builder()
+            .with_root_certificates(store)
+            .with_no_client_auth(),
+    ))
 }
 
 fn connect_public(host: &str, port: u16) -> Result<TcpStream> {
@@ -1456,5 +1527,111 @@ mod tests {
             "an address that no longer belongs to a run is not given the other run's id"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rustls_read_survives_a_peer_that_skips_close_notify() {
+        use crate::httpx::read_http_message;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+        use rustls::StreamOwned;
+        use rustls::{
+            ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection,
+        };
+        use std::io::Read;
+
+        crate::ca::install_crypto();
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let leaf_params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
+        let ca_der = CertificateDer::from(ca.der().to_vec());
+        let cert_der = CertificateDer::from(leaf.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+        let server = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der, ca_der.clone()], key_der)
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let conn = ServerConnection::new(Arc::clone(&server)).unwrap();
+                let mut tls = StreamOwned::new(conn, stream);
+                let mut buf = [0u8; 1024];
+                let _ = tls.read(&mut buf);
+                let body = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+                tls.write_all(body).unwrap();
+                tls.flush().unwrap();
+                // Drop the TCP socket without close_notify.
+            }
+        });
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_der.clone()).unwrap();
+        let config = Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let stream = TcpStream::connect(addr).unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let conn = ClientConnection::new(config, name).unwrap();
+        let mut tls = StreamOwned::new(conn, stream);
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        tls.flush().unwrap();
+        let raw = read_http_message(&mut tls, 1024, "GET").unwrap();
+        assert!(
+            String::from_utf8_lossy(&raw).ends_with("hello"),
+            "{}",
+            String::from_utf8_lossy(&raw)
+        );
+
+        // A reader that waits for a clean TLS shutdown still sees the
+        // unexpected EOF this server produces.
+        let stream = TcpStream::connect(addr).unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let conn = ClientConnection::new(
+            Arc::new(
+                ClientConfig::builder()
+                    .with_root_certificates({
+                        let mut roots = RootCertStore::empty();
+                        roots.add(ca_der).unwrap();
+                        roots
+                    })
+                    .with_no_client_auth(),
+            ),
+            name,
+        )
+        .unwrap();
+        let mut tls = StreamOwned::new(conn, stream);
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        tls.flush().unwrap();
+        let mut naive = Vec::new();
+        let mut tmp = [0u8; 256];
+        let naive_err = loop {
+            match tls.read(&mut tmp) {
+                Ok(0) => break None,
+                Ok(n) => naive.extend_from_slice(&tmp[..n]),
+                Err(err) => break Some(err),
+            }
+        };
+        let err = naive_err.expect("rustls reports a close without close_notify");
+        assert!(
+            err.kind() == std::io::ErrorKind::UnexpectedEof
+                || err.to_string().contains("close_notify"),
+            "{err}"
+        );
+        assert!(
+            String::from_utf8_lossy(&naive).contains("hello"),
+            "the body arrived before the unclean close"
+        );
     }
 }

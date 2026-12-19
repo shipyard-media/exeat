@@ -160,7 +160,7 @@ pub trait Transport: Send + Sync {
         body: &[u8],
     ) -> Result<(u16, Vec<u8>)> {
         let mut stream = self.open(method, host, path, headers, body)?;
-        let raw = crate::httpx::read_http_response(&mut stream, 16 * 1024 * 1024)?;
+        let raw = crate::httpx::read_http_message(&mut stream, 16 * 1024 * 1024, method)?;
         split_response(&raw)
     }
 

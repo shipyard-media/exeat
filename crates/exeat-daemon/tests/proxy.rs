@@ -1071,3 +1071,125 @@ fn an_unlisted_site_asks_once_per_run_and_always_allow_is_kept() {
     );
     assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
 }
+
+#[test]
+fn compressed_mitm_responses_stay_decodable_and_redact_secrets() {
+    let harness = start(include_str!("../../../policies/demo.yaml"), &demo_secrets()).unwrap();
+    for path in [
+        "/v1/echo",
+        "/v1/gzip-echo",
+        "/v1/br-echo",
+        "/v1/chunked-gzip-echo",
+    ] {
+        let body = curl_https(&harness, &format!("https://api.demo.exeat.test{path}"));
+        assert!(body.contains("[redacted]"), "{path}: {body}");
+        assert!(!body.contains(REAL_KEY), "{path}: {body}");
+        assert!(
+            !body.as_bytes().windows(3).any(|w| w == [0xef, 0xbf, 0xbd]),
+            "{path} was corrupted: {body:?}"
+        );
+        assert!(body.starts_with("echo:"), "{path}: {body}");
+    }
+}
+
+const TLS_POLICY: &str = r#"
+version: 1
+default: deny
+secrets:
+  - id: demo
+    env: DEMO_API_KEY
+    header: authorization
+    prefix: "Bearer "
+    placeholder: exeat-placeholder-demo
+    hosts: ["tls.demo.exeat.test"]
+hosts:
+  - host: tls.demo.exeat.test
+    action: allow
+    secret: demo
+"#;
+
+fn curl_tls(harness: &exeat_daemon::harness::Harness, url: &str) -> std::process::Output {
+    Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "20",
+            "--proxy",
+            &format!("http://{}", harness.proxy),
+            "--cacert",
+            harness.ca_cert.to_str().unwrap(),
+            url,
+            "-H",
+            "Authorization: Bearer exeat-placeholder-demo",
+        ])
+        .output()
+        .expect("curl")
+}
+
+#[test]
+fn tls_upstream_close_without_close_notify_succeeds_through_the_proxy() {
+    let body = format!("token:{REAL_KEY}");
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let upstream = exeat_daemon::harness::spawn_tls_upstream(
+        "tls.demo.exeat.test",
+        response.into_bytes(),
+        None,
+    )
+    .unwrap();
+    let harness = start(TLS_POLICY, &demo_secrets()).unwrap();
+    exeat_daemon::proxy::set_tls_upstream_for_tests(
+        &harness.ctx,
+        "tls.demo.exeat.test",
+        upstream.addr,
+        vec![upstream.ca_der.clone()],
+    );
+    let output = curl_tls(&harness, "https://tls.demo.exeat.test/v1/ping");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout} {stderr}");
+    assert!(stdout.contains("token:[redacted]"), "{stdout}");
+    assert!(!stdout.contains(REAL_KEY), "{stdout}");
+    assert!(!stdout.contains("upstream request failed"), "{stdout}");
+
+    let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    let upstream =
+        exeat_daemon::harness::spawn_tls_upstream("tls.demo.exeat.test", chunked.to_vec(), None)
+            .unwrap();
+    exeat_daemon::proxy::set_tls_upstream_for_tests(
+        &harness.ctx,
+        "tls.demo.exeat.test",
+        upstream.addr,
+        vec![upstream.ca_der.clone()],
+    );
+    let output = curl_tls(&harness, "https://tls.demo.exeat.test/v1/chunked");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout} {stderr}");
+    assert_eq!(stdout.trim(), "hello");
+}
+
+#[test]
+fn truncated_tls_upstream_response_fails_safely() {
+    let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nshort".to_vec();
+    let truncate_to = Some(raw.len());
+    let upstream =
+        exeat_daemon::harness::spawn_tls_upstream("tls.demo.exeat.test", raw, truncate_to).unwrap();
+    let harness = start(TLS_POLICY, &demo_secrets()).unwrap();
+    exeat_daemon::proxy::set_tls_upstream_for_tests(
+        &harness.ctx,
+        "tls.demo.exeat.test",
+        upstream.addr,
+        vec![upstream.ca_der.clone()],
+    );
+    let output = curl_tls(&harness, "https://tls.demo.exeat.test/v1/cut");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("upstream request failed") || !output.status.success(),
+        "truncated body must not look like a complete success: {stdout} {stderr}"
+    );
+    assert!(!stdout.contains("short\nextra"), "{stdout}");
+}

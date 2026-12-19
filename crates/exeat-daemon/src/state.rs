@@ -17,6 +17,12 @@ pub enum Upstream {
     Mock(SocketAddr),
     Git,
     Loopback(SocketAddr),
+    /// Test-only HTTPS upstream on loopback, with extra trust roots.
+    #[cfg(feature = "test-harness")]
+    TlsLoopback {
+        addr: SocketAddr,
+        roots: Vec<Vec<u8>>,
+    },
     Dial,
 }
 
@@ -174,6 +180,9 @@ pub struct Shared {
     pub audit: Arc<AuditLog>,
     pub ca: CertificateAuthority,
     pub upstreams: BTreeMap<String, Upstream>,
+    /// HTTPS test upstreams keyed by destination host. Empty outside tests.
+    #[cfg(feature = "test-harness")]
+    pub test_tls_upstreams: Mutex<BTreeMap<String, (SocketAddr, Vec<Vec<u8>>)>>,
     pub git_root: PathBuf,
     pub approval_timeout: Duration,
     pub events: Events,
