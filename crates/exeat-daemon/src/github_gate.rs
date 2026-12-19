@@ -12,7 +12,7 @@ use exeat_core::github::{classify, repo_from_path, GithubCall};
 use exeat_core::{Decision, PullRequestDetails};
 
 /// What the gate adds to the approval card and the push check.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Gate {
     /// The card shows this pull request.
     pub pull_request: Option<PullRequestDetails>,
@@ -20,32 +20,42 @@ pub struct Gate {
     pub refuse_rewrites: bool,
     /// Ask even if the human chose "always allow" for this host.
     pub always_ask: bool,
+    connection_generation: Option<u64>,
 }
 
 pub const NOT_CHOSEN: &str = "Kip can't reach that repository on GitHub. Choose it for Kip on GitHub, then refresh the list in Settings.";
 
-/// The inspector named by the exact host rule for `host`, if any.
-pub fn inspector<'a>(policy: &'a exeat_core::Policy, host: &str) -> Option<&'a str> {
-    policy
-        .hosts
-        .iter()
-        .find(|rule| rule.host.eq_ignore_ascii_case(host) && !rule.inspect.is_empty())
-        .map(|rule| rule.inspect.as_str())
-}
-
 pub fn apply(
     ctx: &Shared,
+    policy: &exeat_core::Policy,
     host: &str,
     method: &str,
     path: &str,
     body: &[u8],
     decision: Decision,
 ) -> (Decision, Gate) {
-    let Some(inspect) = inspector(&ctx.policy, host) else {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let Some(rule) = exeat_core::decide::best_host_rule(policy, &host) else {
         return (decision, Gate::default());
     };
-    let allowed = |repo: &str| ctx.github.repo_allowed(repo);
-    gate(inspect, method, path, body, decision, &allowed)
+    if rule.inspect.is_empty() {
+        return (decision, Gate::default());
+    }
+    let generation = ctx.github.generation();
+    let (decision, mut extra) = gate(
+        &rule.inspect,
+        method,
+        path,
+        body,
+        decision,
+        &|repo| ctx.github.repo_allowed(repo),
+        &|id| ctx.github.chosen_repo_by_node(id),
+    );
+    if matches!(&decision, Decision::Ask {injections, ..} if injections.iter().any(|i| policy.secret(&i.secret_id).is_some_and(|s| s.kind == "github-app")))
+    {
+        extra.connection_generation = Some(generation);
+    }
+    (decision, extra)
 }
 
 /// The gate without the daemon, for tests.
@@ -56,6 +66,7 @@ pub fn gate(
     body: &[u8],
     decision: Decision,
     repo_allowed: &dyn Fn(&str) -> Option<bool>,
+    repo_by_node: &dyn Fn(&str) -> Option<String>,
 ) -> (Decision, Gate) {
     let mut extra = Gate::default();
     let (injections, upstream, mitm) = match &decision {
@@ -105,14 +116,19 @@ pub fn gate(
             (decision, extra)
         }
         GithubCall::OpenPullRequest(mut details) => {
-            if details.repo.is_empty() {
-                details.repo = repo_from_path(inspect, path).unwrap_or_default();
+            if let Some(id) = &details.repository_id {
+                let Some(repo) = repo_by_node(id).filter(|repo| repo_allowed(repo) == Some(true))
+                else {
+                    return (
+                        Decision::Deny {
+                            reason: NOT_CHOSEN.into(),
+                        },
+                        extra,
+                    );
+                };
+                details.repo = repo;
             }
-            let label = if details.repo.is_empty() {
-                "open a pull request".to_string()
-            } else {
-                format!("open a pull request in {}", details.repo)
-            };
+            let label = format!("open a pull request in {}", details.repo);
             extra.pull_request = Some(details);
             extra.always_ask = true;
             (ask(label, "opening a pull request asks first"), extra)
@@ -126,11 +142,16 @@ pub fn gate(
 }
 
 /// A push the card would refuse outright: a forced update or a deletion.
-pub fn rewrite_reason(push: &exeat_core::PushDetails) -> Option<&'static str> {
+pub fn rewrite_reason(push: Option<&exeat_core::PushDetails>) -> Option<&'static str> {
+    let Some(push) = push else {
+        return Some("The push ref updates could not be verified.");
+    };
     if push.delete {
         Some("Deleting a branch on GitHub is yours to do.")
     } else if push.forced == Some(true) {
         Some("A force push would rewrite history on GitHub, so it isn't allowed from here.")
+    } else if push.forced != Some(false) || push.refs.is_empty() {
+        Some("The push could not be verified as a fast-forward or a new ref.")
     } else {
         None
     }
@@ -173,6 +194,7 @@ mod tests {
             b"",
             allow(),
             &chosen,
+            &|_| None,
         );
         assert!(matches!(decision, Decision::Allow { .. }));
         assert!(gate.pull_request.is_none());
@@ -189,6 +211,7 @@ mod tests {
             body,
             allow(),
             &chosen,
+            &|_| None,
         );
         match decision {
             Decision::Ask {
@@ -206,6 +229,35 @@ mod tests {
     }
 
     #[test]
+    fn graphql_uses_the_chosen_repository_for_the_bound_input() {
+        let inspect = |id: &str| {
+            let request = serde_json::json!({
+                "query":"mutation Open($pr:CreatePullRequestInput!) { ...Create } fragment Create on Mutation {alias:createPullRequest(input:$pr) {pullRequest {url}}}",
+                "variables":{"a":{"title":"decoy","repositoryId":"R_ok"}, "pr":{"title":"actual","repositoryId":id,"headRefName":"topic","baseRefName":"main"}}
+            });
+            gate(
+                "github-api",
+                "POST",
+                "/graphql",
+                &serde_json::to_vec(&request).unwrap(),
+                allow(),
+                &chosen,
+                &|key| (key == "R_ok").then(|| "shipyard-media/kip".to_string()),
+            )
+        };
+        let (ok, card) = inspect("R_ok");
+        assert!(matches!(ok, Decision::Ask { .. }));
+        let pr = card.pull_request.unwrap();
+        assert_eq!(
+            (pr.repo.as_str(), pr.title.as_str()),
+            ("shipyard-media/kip", "actual")
+        );
+        let (denied, card) = inspect("R_other");
+        assert!(matches!(denied, Decision::Deny {reason} if reason == NOT_CHOSEN));
+        assert!(card.pull_request.is_none());
+    }
+
+    #[test]
     fn merging_is_refused() {
         let (decision, _) = gate(
             "github-api",
@@ -214,6 +266,7 @@ mod tests {
             b"{}",
             allow(),
             &chosen,
+            &|_| None,
         );
         assert!(matches!(decision, Decision::Deny { .. }));
     }
@@ -227,6 +280,7 @@ mod tests {
             b"",
             allow(),
             &chosen,
+            &|_| None,
         );
         match decision {
             Decision::Deny { reason } => assert_eq!(reason, NOT_CHOSEN),
@@ -247,6 +301,7 @@ mod tests {
             b"",
             anonymous,
             &chosen,
+            &|_| None,
         );
         assert!(matches!(decision, Decision::Allow { .. }));
     }
@@ -260,15 +315,20 @@ mod tests {
             b"",
             allow(),
             &chosen,
+            &|_| None,
         );
         assert!(matches!(decision, Decision::Ask { .. }));
         assert!(gate.refuse_rewrites);
         let mut push = exeat_core::PushDetails::default();
-        assert_eq!(rewrite_reason(&push), None);
+        assert!(rewrite_reason(None).is_some());
+        assert!(rewrite_reason(Some(&push)).is_some());
+        push.refs.push("refs/heads/main".into());
+        push.forced = Some(false);
+        assert_eq!(rewrite_reason(Some(&push)), None);
         push.forced = Some(true);
-        assert!(rewrite_reason(&push).is_some());
+        assert!(rewrite_reason(Some(&push)).is_some());
         push.forced = None;
         push.delete = true;
-        assert!(rewrite_reason(&push).is_some());
+        assert!(rewrite_reason(Some(&push)).is_some());
     }
 }

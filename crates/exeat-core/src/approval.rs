@@ -83,10 +83,11 @@ pub struct InstallDetails {
 /// what the agent wrote; the body is cut to a preview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct PullRequestDetails {
-    /// `owner/repo`, when the request names it (REST). GraphQL names the
-    /// repository by node id only, so it is empty there.
+    /// `owner/repo`, resolved by the gate for GraphQL.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub repo: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository_id: Option<String>,
     pub title: String,
     /// The first part of the description.
     pub body: String,

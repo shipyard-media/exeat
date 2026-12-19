@@ -351,31 +351,16 @@ fn dispatch_absolute(
             return response_bytes(&text_response(400, "Bad Request", &err.to_string())).into()
         }
     };
-    let header_name = request.header("host").map(host_header_name);
-    let headers = request.lower_headers();
-    let policy = policy_for(ctx, source);
-    let decision = decide_network(
-        &policy,
-        &ctx.session,
-        &NetworkRequest {
-            destination_host: &host,
-            destination_port: port,
-            method: &request.method,
-            path: &path,
-            host_header: header_name.as_deref(),
-            headers: &headers,
-        },
-    );
     finish(
         ctx,
-        decision,
+        source,
         &host,
         port,
         &path,
         &query,
         https,
         &request.method,
-        headers,
+        request.lower_headers(),
         &request.body,
     )
 }
@@ -391,38 +376,23 @@ fn dispatch_origin(
         Some((path, query)) => (path.to_string(), query.to_string()),
         None => (request.target.clone(), String::new()),
     };
-    let header_name = request.header("host").map(host_header_name);
-    let headers = request.lower_headers();
-    let policy = policy_for(ctx, source);
-    let decision = decide_network(
-        &policy,
-        &ctx.session,
-        &NetworkRequest {
-            destination_host: host,
-            destination_port: port,
-            method: &request.method,
-            path: &path,
-            host_header: header_name.as_deref(),
-            headers: &headers,
-        },
-    );
     finish(
         ctx,
-        decision,
+        source,
         host,
         port,
         &path,
         &query,
         true,
         &request.method,
-        headers,
+        request.lower_headers(),
         &request.body,
     )
 }
 
 fn finish(
     ctx: &Shared,
-    decision: Decision,
+    source: Option<IpAddr>,
     host: &str,
     port: u16,
     path: &str,
@@ -432,11 +402,31 @@ fn finish(
     headers: Vec<(String, String)>,
     body: &[u8],
 ) -> Reply {
-    let (decision, gate) = crate::github_gate::apply(ctx, host, method, path, body, decision);
-    match decision {
+    let host_header = headers
+        .iter()
+        .find(|(name, _)| name == "host")
+        .map(|(_, value)| host_header_name(value));
+    let authorize = || {
+        let policy = policy_for(ctx, source);
+        let decision = decide_network(
+            &policy,
+            &ctx.session,
+            &NetworkRequest {
+                destination_host: host,
+                destination_port: port,
+                method,
+                path,
+                host_header: host_header.as_deref(),
+                headers: &headers,
+            },
+        );
+        crate::github_gate::apply(ctx, &policy, host, method, path, body, decision)
+    };
+    let (decision, gate) = authorize();
+    let (injections, upstream, label, approval_id) = match &decision {
         Decision::Deny { reason } => {
-            record(ctx, "deny", host, path, method, &reason, None, None, None);
-            response_bytes(&text_response(403, "Forbidden", &reason)).into()
+            record(ctx, "deny", host, path, method, reason, None, None, None);
+            return response_bytes(&text_response(403, "Forbidden", reason)).into();
         }
         Decision::Ask {
             label,
@@ -444,62 +434,8 @@ fn finish(
             upstream,
             site: Some(site),
             ..
-        } => match ask_site(ctx, &site, &label, &reason, host, path, method) {
-            Ok(id) => forward_and_audit(
-                ctx,
-                host,
-                port,
-                path,
-                query,
-                https,
-                method,
-                headers,
-                body,
-                upstream,
-                None,
-                id,
-                Some(label),
-            ),
-            Err(response) => response_bytes(&response).into(),
-        },
-        Decision::Ask {
-            label,
-            reason,
-            upstream,
-            injections,
-            ..
-        } => {
-            // A credential host's ask carries the injection to make once
-            // the human says yes, such as the GitHub token on a push.
-            let injected = injections.first().map(|plan| plan.secret_id.clone());
-            let headers = if injections.is_empty() {
-                headers
-            } else {
-                let lookup = |id: &str| ctx.secrets.get(id);
-                match rewrite_headers(&headers, &injections, &lookup) {
-                    Ok(headers) => headers,
-                    Err(err) => {
-                        record(
-                            ctx,
-                            "deny",
-                            host,
-                            path,
-                            method,
-                            &err.to_string(),
-                            None,
-                            None,
-                            Some(label.clone()),
-                        );
-                        return response_bytes(&text_response(
-                            502,
-                            "Bad Gateway",
-                            "credential injection failed",
-                        ))
-                        .into();
-                    }
-                }
-            };
-            if ctx.allows_host(host) && !gate.always_ask {
+        } => match ask_site(ctx, site, label, reason, host, path, method) {
+            Ok(id) => {
                 return forward_and_audit(
                     ctx,
                     host,
@@ -510,76 +446,134 @@ fn finish(
                     method,
                     headers,
                     body,
-                    upstream,
-                    injected,
+                    upstream.clone(),
                     None,
-                    Some(label),
-                );
-            }
-            match wait_approval(ctx, &label, &reason, host, path, method, body, &gate) {
-                Ok(id) => forward_and_audit(
-                    ctx,
-                    host,
-                    port,
-                    path,
-                    query,
-                    https,
-                    method,
-                    headers,
-                    body,
-                    upstream,
-                    injected,
                     id,
-                    Some(label),
-                ),
-                Err(response) => response_bytes(&response).into(),
+                    Some(label.clone()),
+                )
             }
+            Err(response) => return response_bytes(&response).into(),
+        },
+        Decision::Ask {
+            label,
+            reason,
+            injections,
+            upstream,
+            ..
+        } => {
+            let id = if ctx.allows_host(host) && !gate.always_ask {
+                None
+            } else {
+                if injections
+                    .iter()
+                    .any(|plan| !ctx.secrets.has(&plan.secret_id))
+                {
+                    let reason = "The credential is no longer available.";
+                    record(
+                        ctx,
+                        "deny",
+                        host,
+                        path,
+                        method,
+                        reason,
+                        None,
+                        None,
+                        Some(label.clone()),
+                    );
+                    return response_bytes(&rejection(path, body, reason)).into();
+                }
+                let id = match wait_approval(ctx, label, reason, host, path, method, body, &gate) {
+                    Ok(id) => id,
+                    Err(response) => return response_bytes(&response).into(),
+                };
+                let (current, current_gate) = authorize();
+                if current != decision
+                    || current_gate != gate
+                    || source.and_then(|ip| ctx.sandbox_for_ip(&ip.to_string()))
+                        != crate::source::current()
+                {
+                    let reason = "Authorization changed while this request was awaiting approval.";
+                    record(
+                        ctx,
+                        "deny",
+                        host,
+                        path,
+                        method,
+                        reason,
+                        None,
+                        id,
+                        Some(label.clone()),
+                    );
+                    return response_bytes(&rejection(path, body, reason)).into();
+                }
+                id
+            };
+            (injections, upstream, Some(label.clone()), id)
         }
         Decision::Allow {
             injections,
             upstream,
             label,
             ..
-        } => {
-            if crate::ollama::body_requests_cloud_model(body) && local_upstream(&upstream) {
-                let reason = "an Ollama cloud model would send the prompt off this Mac";
-                record(ctx, "deny", host, path, method, reason, None, None, None);
-                return response_bytes(&text_response(403, "Forbidden", reason)).into();
-            }
-            let injected = injections.first().map(|plan| plan.secret_id.clone());
-            let headers = if injections.is_empty() {
-                headers
-            } else {
-                let lookup = |id: &str| ctx.secrets.get(id);
-                match rewrite_headers(&headers, &injections, &lookup) {
-                    Ok(headers) => headers,
-                    Err(err) => {
-                        record(
-                            ctx,
-                            "deny",
-                            host,
-                            path,
-                            method,
-                            &err.to_string(),
-                            None,
-                            None,
-                            label.clone(),
-                        );
-                        return response_bytes(&text_response(
-                            502,
-                            "Bad Gateway",
-                            "credential injection failed",
-                        ))
-                        .into();
-                    }
-                }
-            };
-            forward_and_audit(
-                ctx, host, port, path, query, https, method, headers, body, upstream, injected,
-                None, label,
-            )
-        }
+        } => (injections, upstream, label.clone(), None),
+    };
+    if crate::ollama::body_requests_cloud_model(body) && local_upstream(upstream) {
+        let reason = "an Ollama cloud model would send the prompt off this Mac";
+        record(
+            ctx,
+            "deny",
+            host,
+            path,
+            method,
+            reason,
+            None,
+            approval_id,
+            label,
+        );
+        return response_bytes(&text_response(403, "Forbidden", reason)).into();
     }
+    let injected = injections.first().map(|plan| plan.secret_id.clone());
+    let headers = if injections.is_empty() {
+        headers
+    } else {
+        match rewrite_headers(&headers, injections, &|id| ctx.secrets.get(id)) {
+            Ok(headers) => headers,
+            Err(err) => {
+                record(
+                    ctx,
+                    "deny",
+                    host,
+                    path,
+                    method,
+                    &err.to_string(),
+                    None,
+                    approval_id,
+                    label,
+                );
+                return response_bytes(&rejection(
+                    path,
+                    body,
+                    "The credential is no longer available.",
+                ))
+                .into();
+            }
+        }
+    };
+    forward_and_audit(
+        ctx,
+        host,
+        port,
+        path,
+        query,
+        https,
+        method,
+        headers,
+        body,
+        upstream.clone(),
+        injected,
+        approval_id,
+        label,
+    )
 }
 
 fn forward_and_audit(
@@ -670,7 +664,7 @@ fn wait_approval(
         None
     };
     if gate.refuse_rewrites {
-        if let Some(reason) = push.as_ref().and_then(crate::github_gate::rewrite_reason) {
+        if let Some(reason) = crate::github_gate::rewrite_reason(push.as_ref()) {
             record(
                 ctx,
                 "deny",
@@ -1205,6 +1199,108 @@ mod tests {
         let secrets = SecretStore::load(&policy, None).unwrap();
         let ctx = assemble(policy, secrets, dir.clone(), Duration::from_secs(5)).unwrap();
         (ctx, dir)
+    }
+
+    fn github_context() -> (Arc<Shared>, std::path::PathBuf) {
+        let state = std::env::temp_dir().join(exeat_core::policy::random_token(16).unwrap());
+        std::fs::create_dir_all(state.join("connections")).unwrap();
+        std::fs::write(state.join("connections/github.json"), br#"{"login":"fixture","access_token":"fixture-token","repos":["o/r"],"repo_nodes":{"R_chosen":"o/r"},"repos_checked":"today"}"#).unwrap();
+        let policy = load_policy_str(include_str!("../../../policies/grok.yaml")).unwrap();
+        let secrets = SecretStore::load(&policy, None).unwrap();
+        let ctx = assemble(policy, secrets, state.clone(), Duration::from_secs(5)).unwrap();
+        ctx.bind_run("sandbox", crate::state::RunEgress::Hosted);
+        ctx.bind_client("sandbox", "192.0.2.2");
+        (ctx, state)
+    }
+
+    fn github_request(ctx: &Shared, host: &str, path: &str, body: Vec<u8>) -> String {
+        let req = crate::httpx::HttpRequest {
+            method: "POST".into(),
+            target: path.into(),
+            headers: vec![(
+                "authorization".into(),
+                format!("token {}", ctx.session.placeholder("github").unwrap()),
+            )],
+            body,
+        };
+        crate::source::set(Some("sandbox".into()));
+        let reply = super::dispatch_origin(ctx, host, 443, &req, "192.0.2.2".parse().ok());
+        crate::source::set(None);
+        let super::Reply::Bytes(bytes) = reply else {
+            panic!("unexpected upstream stream")
+        };
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[test]
+    fn github_requests_are_inspected_before_any_approval() {
+        let (ctx, dir) = github_context();
+        let wrong_repo = serde_json::json!({
+            "query":"mutation Open($pr:CreatePullRequestInput!){...Open} fragment Open on Mutation {alias:createPullRequest(input:$pr){clientMutationId}}",
+            "variables":{"unused":{"title":"decoy","repositoryId":"R_chosen"},"pr":{"title":"actual","repositoryId":"R_other","headRefName":"topic","baseRefName":"main"}}
+        });
+        let bad_op = serde_json::json!({"query":"query Read {viewer {login}} # end\rmutation Change { alias:mergePullRequest {clientMutationId} }","operationName":"Change"});
+        for (path, request) in [
+            ("/graphql", wrong_repo),
+            ("/graphql", bad_op),
+            (
+                "/repos/o/r/pulls",
+                serde_json::json!({"issue":2,"head":"topic","base":"main"}),
+            ),
+        ] {
+            let reply = github_request(
+                &ctx,
+                "API.GITHUB.COM.",
+                path,
+                serde_json::to_vec(&request).unwrap(),
+            );
+            assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+        }
+        let cmd = format!("{} {} refs/heads/topic", "a".repeat(40), "b".repeat(40));
+        for body in [
+            b"0000".to_vec(),
+            format!("{:04x}{cmd}0000", cmd.len() + 4).into_bytes(),
+        ] {
+            let reply = github_request(&ctx, "github.com", "/o/r.git/git-receive-pack", body);
+            assert!(reply.contains("could not be verified"), "{reply}");
+        }
+        assert!(ctx.broker.pending().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disconnecting_while_approval_is_pending_prevents_forwarding() {
+        let (ctx, dir) = github_context();
+        let thread_ctx = Arc::clone(&ctx);
+        let request = thread::spawn(move || {
+            github_request(
+                &thread_ctx,
+                "api.github.com",
+                "/repos/o/r/pulls",
+                br#"{"title":"actual","head":"topic","base":"main"}"#.to_vec(),
+            )
+        });
+        let start = std::time::Instant::now();
+        let approval = loop {
+            if let Some(card) = ctx.broker.pending().pop() {
+                break card;
+            }
+            assert!(start.elapsed() < Duration::from_secs(4), "missing approval");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(ctx.secrets.has("github"));
+        ctx.github.disconnect().unwrap();
+        assert!(ctx.broker.resolve(&approval.id, true).is_ok());
+        let reply = request.join().unwrap();
+        assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+        let audit = std::fs::read_to_string(ctx.audit.path()).unwrap();
+        assert!(audit.contains("\"decision\":\"deny\""));
+        assert!(
+            !audit.contains("forward failed")
+                && !audit.contains("\"decision\":\"allow\"")
+                && !audit.contains("fixture-token")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn deny(ctx: &Arc<Shared>, ip: &str, path: &str) {
