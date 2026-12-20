@@ -16,6 +16,23 @@ const OAUTH: &str = "sk-ant-oat01-credhealth-oauth-secret";
 const API_KEY: &str = "sk-ant-api03-credhealth-api-secret";
 const OPENAI_KEY: &str = "sk-credhealth-openai-secret";
 
+/// A short state directory so the harness Unix socket stays under macOS
+/// `SUN_LEN` (104). `/var/folders/.../T/` plus a long test name does not.
+fn short_state_dir() -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let base = if std::path::Path::new("/tmp").is_dir() {
+        std::path::PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let dir = base.join(format!("ex{:x}{:x}", std::process::id() & 0xffff, n));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 fn http(addr: std::net::SocketAddr, request: &str) -> String {
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
@@ -442,14 +459,7 @@ secrets:
 
 #[test]
 fn a_refreshable_grok_session_stays_signed_in_until_refresh_fails() {
-    let dir = std::env::temp_dir().join(format!(
-        "exeat-credhealth-grok-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = short_state_dir();
     std::fs::create_dir_all(dir.join("grok")).unwrap();
     std::fs::write(
         dir.join("grok/auth.json"),
@@ -505,14 +515,7 @@ fn a_refreshable_grok_session_stays_signed_in_until_refresh_fails() {
 
 #[test]
 fn an_expired_grok_session_falls_back_to_an_api_key() {
-    let dir = std::env::temp_dir().join(format!(
-        "exeat-credhealth-grok-fallback-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = short_state_dir();
     std::fs::create_dir_all(dir.join("grok")).unwrap();
     std::fs::write(
         dir.join("grok/auth.json"),
@@ -579,14 +582,7 @@ fn install_fake_grok(harness: &exeat_daemon::harness::Harness, status: u16, body
 
 #[test]
 fn a_transient_grok_refresh_error_does_not_lock_out_grok() {
-    let dir = std::env::temp_dir().join(format!(
-        "exeat-credhealth-grok-transient-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = short_state_dir();
     std::fs::create_dir_all(dir.join("grok")).unwrap();
     std::fs::write(
         dir.join("grok/auth.json"),
@@ -622,14 +618,7 @@ fn a_transient_grok_refresh_error_does_not_lock_out_grok() {
 
 #[test]
 fn a_permanent_grok_refresh_rejection_marks_the_session_unusable() {
-    let dir = std::env::temp_dir().join(format!(
-        "exeat-credhealth-grok-permanent-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = short_state_dir();
     std::fs::create_dir_all(dir.join("grok")).unwrap();
     std::fs::write(
         dir.join("grok/auth.json"),
@@ -665,15 +654,7 @@ fn a_permanent_grok_refresh_rejection_marks_the_session_unusable() {
 
 #[test]
 fn replacing_a_rejected_key_across_restart_makes_it_usable() {
-    let dir = std::env::temp_dir().join(format!(
-        "exeat-credhealth-restart-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = short_state_dir();
     let policy = r#"
 version: 1
 default: deny
