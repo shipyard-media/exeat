@@ -86,6 +86,25 @@ pub fn start_with_backend(
     )
 }
 
+/// Like [`start_with_backend`], in `dir`. Keep `dir` short: macOS rejects a
+/// Unix socket path longer than 104 bytes.
+#[cfg(feature = "test-harness")]
+pub fn start_with_backend_in(
+    dir: &Path,
+    policy_yaml: &str,
+    secrets_env: &str,
+    backend: Arc<dyn Backend>,
+) -> Result<Harness> {
+    std::fs::create_dir_all(dir)?;
+    start_full(
+        policy_yaml,
+        secrets_env,
+        Duration::from_secs(20),
+        Some(backend),
+        Some(dir.to_path_buf()),
+    )
+}
+
 /// Start in an existing state directory so egress counters on disk survive
 /// a daemon restart. The directory is created if it is missing.
 #[cfg(feature = "test-harness")]

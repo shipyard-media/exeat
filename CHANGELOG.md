@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Headless Claude Code can edit the sandbox workspace
+
+- `POST /v1/runs` starts Claude Code with `--permission-mode acceptEdits -p`, so a headless sandbox can write files. The sandbox still decides network egress and git push.
+- Container runs get `TZ` from the request (`tz` or `TZ`) or from the host zone. Claude Code runs also get `CLAUDE_CODE_DISABLE_CRON=1`.
+
 ### Stale credentials are not reported as signed in
 
 - `/v1/setup`, `/v1/addons`, and `/v1/sign-in/{agent}` no longer treat a stored key or sign-in as healthy just because the file exists. When the proxy or frontier egress sees HTTP 401 on a request that carried an injected credential, that credential is marked rejected. A later 2xx, or saving or removing the credential, clears the mark. Status reads stay local: they do not call the provider.

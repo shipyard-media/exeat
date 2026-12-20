@@ -31,10 +31,13 @@ agents:
   claude:
     image: exeat-claude:local
     command: ["claude"]
-    # A task from the Mac app or `exeat run claude -p "task"` follows these
-    # arguments as one argv element: claude -p "Fix the failing tests".
-    # The sandbox has no terminal, so Claude Code needs a task to run.
-    prompt_args: ["-p"]
+    # A task from the Mac app or `POST /v1/runs` follows these arguments as
+    # one argv element:
+    #   claude --permission-mode acceptEdits -p "Fix the failing tests".
+    # The sandbox has no terminal, so Claude Code cannot ask. acceptEdits
+    # lets it write files in the workspace; exeat still decides network
+    # egress and git push. `-p` stays last so the task is its argument.
+    prompt_args: ["--permission-mode", "acceptEdits", "-p"]
     auth: ["claude-subscription", "anthropic"]
     description: Claude Code CLI
 secrets:

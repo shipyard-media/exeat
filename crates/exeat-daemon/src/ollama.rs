@@ -730,7 +730,15 @@ mod tests {
         assert_eq!(claude.image, "exeat-claude:local");
         assert_eq!(
             claude.command,
-            ["claude", "--model", "llama3.2", "-p", "fix it"]
+            [
+                "claude",
+                "--model",
+                "llama3.2",
+                "--permission-mode",
+                "acceptEdits",
+                "-p",
+                "fix it"
+            ]
         );
         assert_eq!(
             env(&claude, "ANTHROPIC_BASE_URL").as_deref(),

@@ -613,6 +613,10 @@ struct SessionBody {
     /// `ollama`, `lmstudio`, or `openai`. Empty infers from the port.
     #[serde(default)]
     server_kind: String,
+    /// IANA timezone for the sandbox (`America/Los_Angeles`). Empty uses
+    /// the host zone. `TZ` is accepted as an alias.
+    #[serde(default, alias = "TZ")]
+    tz: String,
 }
 
 /// Where the project folder appears inside the sandbox. It is also the
@@ -793,6 +797,10 @@ struct RunBody {
     local_server: String,
     #[serde(default)]
     server_kind: String,
+    /// IANA timezone for the sandbox. Empty uses the host zone. `TZ` is
+    /// accepted as an alias.
+    #[serde(default, alias = "TZ")]
+    tz: String,
 }
 
 /// `POST /v1/runs`: what the Mac app's Start button sends. Same launch path
@@ -859,6 +867,7 @@ fn start_run(
         model: body.model,
         prompt: body.prompt,
         auth: body.auth,
+        tz: body.tz,
         ..SessionBody::default()
     };
     match launch(ctx, session, backend) {
@@ -1630,6 +1639,7 @@ fn launch(
     if !body.model.is_empty() {
         validate_model(&body.model).map_err(|err| (400, err))?;
     }
+    let run_tz = crate::timezone::resolve_run_timezone(&body.tz).map_err(|err| (400, err))?;
     let prompt = body.prompt.trim().to_string();
     if !body.prompt.is_empty() {
         validate_prompt(&prompt, &ctx.secrets.needles()).map_err(|err| (400, err))?;
@@ -1995,6 +2005,14 @@ fn launch(
     }
     env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
     env.extend(local_env);
+    if let Some(tz) = run_tz {
+        crate::timezone::set_env(&mut env, "TZ", tz);
+    }
+    // Claude Code's built-in cron is session-only and dies with the turn.
+    // Disable it even when a custom policy omits the variable.
+    if crate::timezone::is_claude_run(&body.agent, &command) {
+        crate::timezone::set_env(&mut env, "CLAUDE_CODE_DISABLE_CRON", "1".into());
+    }
     if let Some(recipe) = &addon {
         let needles = ctx.secrets.needles();
         for (key, value) in &recipe.run.env {

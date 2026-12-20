@@ -520,7 +520,7 @@ fn a_run_with_a_task_passes_it_as_one_argument() {
     assert_eq!(
         run["command"],
         format!(
-            "exeat run --project {} claude -p 'Fix the failing tests; don'\\''t touch $HOME'",
+            "exeat run --project {} claude --permission-mode acceptEdits -p 'Fix the failing tests; don'\\''t touch $HOME'",
             project.display()
         )
     );
@@ -530,8 +530,14 @@ fn a_run_with_a_task_passes_it_as_one_argument() {
         // The wrapper is `sh -c <script> exeat-run <agent command…>`; the
         // agent's argv follows unchanged.
         assert_eq!(
-            &command[command.len() - 3..],
-            &["claude".to_string(), "-p".to_string(), task.to_string()]
+            &command[command.len() - 5..],
+            &[
+                "claude".to_string(),
+                "--permission-mode".to_string(),
+                "acceptEdits".to_string(),
+                "-p".to_string(),
+                task.to_string()
+            ]
         );
     }
 
@@ -2210,4 +2216,241 @@ fn an_install_waits_for_the_person_and_always_allow_covers_its_kind() {
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     assert!(!harness.ctx.installs.is_allowed("npm"));
     let _ = std::fs::remove_dir_all(&project);
+}
+
+/// Unix sockets must stay under macOS `SUN_LEN` (104). `/var/folders/.../T/`
+/// plus a long test name does not.
+fn short_state_dir() -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let base = if std::path::Path::new("/tmp").is_dir() {
+        std::path::PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let dir = base.join(format!("ex{:x}{:x}", std::process::id() & 0xffff, n));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn spec_env(spec: &exeat_daemon::backend::SandboxSpec, key: &str) -> Option<String> {
+    spec.env
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.clone())
+}
+
+#[test]
+fn claude_runs_accept_edits_and_disable_session_cron() {
+    let policy = include_str!("../../../policies/claude.yaml");
+    let backend = FakeBackend::new();
+    let state = short_state_dir();
+    let harness =
+        exeat_daemon::harness::start_with_backend_in(&state, policy, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("claude-perm");
+    let started = post(
+        harness.api,
+        "/v1/runs",
+        &serde_json::json!({"project": project, "agent": "claude", "prompt": "write a file"})
+            .to_string(),
+    );
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+    let command = json_body(&started)["command"].as_str().unwrap().to_string();
+    assert!(
+        command.contains("--permission-mode acceptEdits -p"),
+        "{command}"
+    );
+    assert!(
+        !command.contains("--dangerously-skip-permissions"),
+        "{command}"
+    );
+    {
+        let specs = backend.specs.lock().unwrap();
+        let spec = &specs[0];
+        assert!(
+            spec.command
+                .windows(4)
+                .any(|window| { window == ["claude", "--permission-mode", "acceptEdits", "-p",] }),
+            "{:?}",
+            spec.command
+        );
+        assert_eq!(
+            spec_env(spec, "CLAUDE_CODE_DISABLE_CRON").as_deref(),
+            Some("1")
+        );
+    }
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[test]
+fn a_custom_claude_policy_still_disables_session_cron() {
+    let backend = FakeBackend::new();
+    let state = short_state_dir();
+    let harness = exeat_daemon::harness::start_with_backend_in(
+        &state,
+        RUN_POLICY,
+        RUN_SECRETS,
+        backend.clone(),
+    )
+    .expect("harness");
+    let project = temp_project("claude-cron");
+    let started = post(
+        harness.api,
+        "/v1/runs",
+        &serde_json::json!({"project": project, "agent": "claude", "prompt": "hi"}).to_string(),
+    );
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+    {
+        let specs = backend.specs.lock().unwrap();
+        assert_eq!(
+            spec_env(&specs[0], "CLAUDE_CODE_DISABLE_CRON").as_deref(),
+            Some("1")
+        );
+        assert!(
+            specs[0]
+                .command
+                .windows(3)
+                .any(|window| { window == ["--permission-mode", "acceptEdits", "-p"] }),
+            "{:?}",
+            specs[0].command
+        );
+    }
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[test]
+fn runs_forward_request_tz_or_the_host_zone() {
+    let backend = FakeBackend::new();
+    let state = short_state_dir();
+    let harness = exeat_daemon::harness::start_with_backend_in(
+        &state,
+        RUN_POLICY,
+        RUN_SECRETS,
+        backend.clone(),
+    )
+    .expect("harness");
+    let project = temp_project("tz");
+
+    let requested = post(
+        harness.api,
+        "/v1/runs",
+        &serde_json::json!({
+            "project": project,
+            "agent": "claude",
+            "prompt": "hi",
+            "tz": "America/Los_Angeles"
+        })
+        .to_string(),
+    );
+    assert!(requested.starts_with("HTTP/1.1 200"), "{requested}");
+    {
+        let specs = backend.specs.lock().unwrap();
+        assert_eq!(
+            spec_env(specs.last().unwrap(), "TZ").as_deref(),
+            Some("America/Los_Angeles")
+        );
+    }
+
+    let alias = post(
+        harness.api,
+        "/v1/runs",
+        &serde_json::json!({
+            "project": project,
+            "agent": "claude",
+            "prompt": "hi",
+            "TZ": "Europe/Paris"
+        })
+        .to_string(),
+    );
+    assert!(alias.starts_with("HTTP/1.1 200"), "{alias}");
+    {
+        let specs = backend.specs.lock().unwrap();
+        assert_eq!(
+            spec_env(specs.last().unwrap(), "TZ").as_deref(),
+            Some("Europe/Paris")
+        );
+    }
+
+    let fallback = post(
+        harness.api,
+        "/v1/runs",
+        &serde_json::json!({"project": project, "agent": "claude", "prompt": "hi"}).to_string(),
+    );
+    assert!(fallback.starts_with("HTTP/1.1 200"), "{fallback}");
+    {
+        let specs = backend.specs.lock().unwrap();
+        let got = spec_env(specs.last().unwrap(), "TZ");
+        match exeat_daemon::timezone::host_timezone() {
+            Some(host) => assert_eq!(got.as_deref(), Some(host.as_str())),
+            None => assert!(got.is_none(), "{got:?}"),
+        }
+    }
+
+    for bad in [
+        "America/Los_Angeles\n",
+        "../etc/passwd",
+        "/etc/localtime",
+        "America/../UTC",
+        "UTC\u{0}",
+    ] {
+        let refused = post(
+            harness.api,
+            "/v1/runs",
+            &serde_json::json!({
+                "project": project,
+                "agent": "claude",
+                "prompt": "hi",
+                "tz": bad
+            })
+            .to_string(),
+        );
+        assert!(refused.starts_with("HTTP/1.1 400"), "{bad:?} {refused}");
+    }
+
+    let helper_policy = r#"
+version: 1
+default: deny
+agents:
+  helper:
+    image: exeat-tools:local
+    command: ["sleep", "infinity"]
+"#;
+    let helper_backend = FakeBackend::new();
+    let helper_state = short_state_dir();
+    let helper = exeat_daemon::harness::start_with_backend_in(
+        &helper_state,
+        helper_policy,
+        "",
+        helper_backend.clone(),
+    )
+    .expect("harness");
+    let helper_started = post(
+        helper.api,
+        "/v1/runs",
+        &serde_json::json!({"project": project, "agent": "helper"}).to_string(),
+    );
+    assert!(
+        helper_started.starts_with("HTTP/1.1 200"),
+        "{helper_started}"
+    );
+    {
+        let specs = helper_backend.specs.lock().unwrap();
+        assert!(
+            spec_env(&specs[0], "CLAUDE_CODE_DISABLE_CRON").is_none(),
+            "non-Claude runs must not get Claude's cron flag"
+        );
+        match exeat_daemon::timezone::host_timezone() {
+            Some(host) => assert_eq!(spec_env(&specs[0], "TZ").as_deref(), Some(host.as_str())),
+            None => assert!(spec_env(&specs[0], "TZ").is_none()),
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state);
+    let _ = std::fs::remove_dir_all(&helper_state);
 }

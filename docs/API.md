@@ -238,7 +238,7 @@ The session records `model` and `"ollama": true` (the field name is historical; 
 
 `auth` picks one of the agent's credentials by secret id (`"auth": "anthropic"`, or `exeat run --auth anthropic claude`). An agent profile can list alternatives in `auth`, most preferred first; Claude's are `claude-subscription` (your Claude sign-in) and `anthropic` (an API key). A run gets the placeholder of exactly one: the one asked for, else the first the host has. The others get no placeholder at all, because Claude Code prefers `ANTHROPIC_API_KEY` over `CLAUDE_CODE_OAUTH_TOKEN`. Asking for one the agent does not list, or the host does not have, is `400`; `auth` without an agent is `400`.
 
-`prompt` is the task for the agent. `task` is accepted as an alias and used only when `prompt` is empty; if both are set, `prompt` wins. `task` is not a second field the daemon stores. The sandbox has no terminal, so an interactive agent needs one: Claude Code without a task exits at once ("Input must be provided … when using --print"). The task is appended to the agent command after the profile's `prompt_args`, as a single argument, never through a shell: `claude -p "Fix the failing tests"`, `codex exec "…"`, `codex --oss exec "…" --model llama3.1`. A profile without `prompt_args` gets `["-p"]` when its program is `claude`, `["exec"]` when it is `codex`, and none otherwise. Without an agent, the task is appended to `command`. A task is at most 8 KiB, has no NUL, does not start with `-`, and may not contain one of the real keys; any of those is `400`. From a terminal, the same run is `exeat run --project DIR claude -p 'task'`; `exeat run` passes arguments after the agent through.
+`prompt` is the task for the agent. `task` is accepted as an alias and used only when `prompt` is empty; if both are set, `prompt` wins. `task` is not a second field the daemon stores. The sandbox has no terminal, so an interactive agent needs one: Claude Code without a task exits at once ("Input must be provided … when using --print"). The task is appended to the agent command after the profile's `prompt_args`, as a single argument, never through a shell: `claude --permission-mode acceptEdits -p "Fix the failing tests"`, `codex exec "…"`, `codex --oss exec "…" --model llama3.1`. A profile without `prompt_args` gets `["--permission-mode", "acceptEdits", "-p"]` when its program is `claude`, `["exec"]` when it is `codex`, and none otherwise. Without an agent, the task is appended to `command`. A task is at most 8 KiB, has no NUL, does not start with `-`, and may not contain one of the real keys; any of those is `400`. From a terminal, the same run is `exeat run --project DIR claude -p 'task'`; `exeat run` passes arguments after the agent through.
 
 A project folder must be an absolute path to an existing directory. `/`, your home folder, and any folder that holds or sits inside the exeat state directory (which holds `secrets.env`) are refused with `400`. A model name is letters, digits, and `._:/@-`, up to 128 characters.
 
@@ -250,7 +250,7 @@ What the Mac app's Start button sends. The same launch path as `exeat run --proj
 { "project": "/Users/me/code/app", "agent": "claude", "prompt": "Fix the failing tests" }
 ```
 
-`model` is optional, for the `ollama` agent. The response is the session record plus the equivalent terminal command:
+`model` is optional, for the `ollama` agent. `tz` (alias `TZ`) is an optional IANA timezone for the sandbox; omitted, the daemon forwards the host zone when it can resolve one. A name with a control character, newline, NUL, or path traversal is `400`. Claude Code runs also get `CLAUDE_CODE_DISABLE_CRON=1`. The response is the session record plus the equivalent terminal command:
 
 ```json
 {
@@ -259,7 +259,7 @@ What the Mac app's Start button sends. The same launch path as `exeat run --proj
   "agent": "claude",
   "project": "/Users/me/code/app",
   "started": "2026-12-10T09:12:03Z",
-  "command": "exeat run --project /Users/me/code/app claude -p 'Fix the failing tests'"
+  "command": "exeat run --project /Users/me/code/app claude --permission-mode acceptEdits -p 'Fix the failing tests'"
 }
 ```
 
