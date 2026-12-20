@@ -389,7 +389,7 @@ fn injected_headers(
     };
     let lookup = |id: &str| {
         let value = ctx.secrets.get(id);
-        if value.is_none() && ctx.secrets.has(id) {
+        if value.is_none() && ctx.secrets.has(id) && ctx.secrets.refresh_permanently_failed(id) {
             ctx.creds.mark_refresh_failed(ctx, id);
         }
         value

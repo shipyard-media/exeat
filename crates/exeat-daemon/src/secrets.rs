@@ -177,6 +177,50 @@ impl SecretStore {
         value
     }
 
+    /// Bytes that identify the current credential for `id`, without
+    /// refreshing a Grok session. Used only to HMAC a health fingerprint.
+    pub fn credential_material(&self, id: &str) -> Option<Zeroizing<Vec<u8>>> {
+        if let Some(source) = self.source(id) {
+            return source
+                .current()
+                .map(|value| Zeroizing::new(value.into_bytes()));
+        }
+        let loaded = self.inner.read().expect("secrets");
+        if let Some(session) = loaded.sessions.get(id) {
+            return Some(session.credential_material());
+        }
+        loaded
+            .by_id
+            .get(id)
+            .map(|value| Zeroizing::new(value.as_bytes().to_vec()))
+    }
+
+    /// True when the last Grok refresh failed with a permanent auth rejection.
+    pub fn refresh_permanently_failed(&self, id: &str) -> bool {
+        let loaded = self.inner.read().expect("secrets");
+        loaded.sessions.get(id).is_some_and(|session| {
+            session.last_refresh_failure() == Some(crate::grok_session::RefreshFailure::Permanent)
+        })
+    }
+
+    /// Replace a loaded Grok session. Tests use this to inject a fake xAI.
+    #[cfg(any(test, feature = "test-harness"))]
+    pub fn set_session_for_tests(&self, id: &str, session: std::sync::Arc<GrokSession>) {
+        let mut loaded = self.inner.write().expect("secrets");
+        loaded.by_id.remove(id);
+        loaded.sessions.insert(id.to_string(), session);
+    }
+
+    /// Replace a loaded key. Tests use this to simulate an environment change.
+    #[cfg(any(test, feature = "test-harness"))]
+    pub fn set_value_for_tests(&self, id: &str, value: &str) {
+        let mut loaded = self.inner.write().expect("secrets");
+        loaded.sessions.remove(id);
+        loaded
+            .by_id
+            .insert(id.to_string(), Zeroizing::new(value.to_string()));
+    }
+
     pub fn needles(&self) -> Vec<String> {
         let loaded = self.inner.read().expect("secrets");
         let mut out: Vec<String> = loaded

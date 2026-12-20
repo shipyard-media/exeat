@@ -543,3 +543,165 @@ fn an_expired_grok_session_falls_back_to_an_api_key() {
     assert!(!setup.to_string().contains("xai-credhealth-fallback"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn grok_http(status: u16, body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn fake_xai(token_status: u16, token_body: &str) -> Box<exeat_daemon::grok_session::Exchange> {
+    let token_body = token_body.to_string();
+    Box::new(move |_host: &str, payload: &[u8]| {
+        let text = String::from_utf8_lossy(payload);
+        if text.starts_with("GET /.well-known/openid-configuration ") {
+            return Ok(grok_http(
+                200,
+                r#"{"issuer":"https://auth.x.ai","token_endpoint":"https://auth.x.ai/oauth2/token"}"#,
+            ));
+        }
+        Ok(grok_http(token_status, &token_body))
+    })
+}
+
+fn install_fake_grok(harness: &exeat_daemon::harness::Harness, status: u16, body: &str) {
+    let path = harness.state.join("grok/auth.json");
+    let session = exeat_daemon::grok_session::GrokSession::load_with(&path, fake_xai(status, body))
+        .unwrap()
+        .unwrap();
+    harness
+        .ctx
+        .secrets
+        .set_session_for_tests("grok-subscription", std::sync::Arc::new(session));
+}
+
+#[test]
+fn a_transient_grok_refresh_error_does_not_lock_out_grok() {
+    let dir = std::env::temp_dir().join(format!(
+        "exeat-credhealth-grok-transient-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("grok")).unwrap();
+    std::fs::write(
+        dir.join("grok/auth.json"),
+        grok_auth("2020-01-01T00:00:00Z"),
+    )
+    .unwrap();
+    let harness = start_in(&dir, grok_policy(), "").unwrap();
+    install_fake_grok(&harness, 503, r#"{"error":"unavailable"}"#);
+    assert!(harness.ctx.secrets.get("grok-subscription").is_none());
+    assert!(!harness
+        .ctx
+        .secrets
+        .refresh_permanently_failed("grok-subscription"));
+    if harness.ctx.secrets.has("grok-subscription")
+        && harness
+            .ctx
+            .secrets
+            .refresh_permanently_failed("grok-subscription")
+    {
+        harness
+            .ctx
+            .creds
+            .mark_refresh_failed(&harness.ctx, "grok-subscription");
+    }
+    let signin = json_body(&get(harness.api, "/v1/sign-in/grok"));
+    assert_eq!(signin["signed_in"], true, "{signin}");
+    assert!(exeat_daemon::credhealth::usable(
+        &harness.ctx,
+        "grok-subscription"
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_permanent_grok_refresh_rejection_marks_the_session_unusable() {
+    let dir = std::env::temp_dir().join(format!(
+        "exeat-credhealth-grok-permanent-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("grok")).unwrap();
+    std::fs::write(
+        dir.join("grok/auth.json"),
+        grok_auth("2020-01-01T00:00:00Z"),
+    )
+    .unwrap();
+    let harness = start_in(&dir, grok_policy(), "").unwrap();
+    install_fake_grok(
+        &harness,
+        400,
+        r#"{"error":"invalid_grant","error_description":"spent"}"#,
+    );
+    assert!(harness.ctx.secrets.get("grok-subscription").is_none());
+    assert!(harness
+        .ctx
+        .secrets
+        .refresh_permanently_failed("grok-subscription"));
+    harness
+        .ctx
+        .creds
+        .mark_refresh_failed(&harness.ctx, "grok-subscription");
+    let signin = json_body(&get(harness.api, "/v1/sign-in/grok"));
+    assert_eq!(signin["signed_in"], false, "{signin}");
+    let method = signin["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|method| method["id"] == "grok-account")
+        .unwrap();
+    assert_eq!(method["signed_in"], false);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replacing_a_rejected_key_across_restart_makes_it_usable() {
+    let dir = std::env::temp_dir().join(format!(
+        "exeat-credhealth-restart-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let policy = r#"
+version: 1
+default: deny
+agents:
+  codex:
+    image: exeat-codex:local
+    command: ["codex"]
+    auth: ["openai"]
+secrets:
+  - id: openai
+    env: OPENAI_API_KEY
+    header: authorization
+    prefix: "Bearer "
+    hosts: ["api.openai.com"]
+    optional: true
+"#;
+    {
+        let harness = start_in(&dir, policy, "OPENAI_API_KEY=sk-openai-old-restart\n").unwrap();
+        exeat_daemon::credhealth::observe_status(&harness.ctx, "openai", 401);
+        assert!(!exeat_daemon::credhealth::usable(&harness.ctx, "openai"));
+    }
+    let harness = start_in(&dir, policy, "OPENAI_API_KEY=sk-openai-new-restart\n").unwrap();
+    assert!(exeat_daemon::credhealth::usable(&harness.ctx, "openai"));
+    let signin = json_body(&get(harness.api, "/v1/sign-in/codex"));
+    assert_eq!(signin["signed_in"], true, "{signin}");
+    assert!(!signin.to_string().contains("sk-openai-new-restart"));
+    let health = std::fs::read_to_string(dir.join("credential-health.json")).unwrap_or_default();
+    assert!(!health.contains("sk-openai-old-restart"), "{health}");
+    assert!(!health.contains("sk-openai-new-restart"), "{health}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

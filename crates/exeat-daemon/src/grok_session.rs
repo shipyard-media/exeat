@@ -66,6 +66,18 @@ struct Inner {
     /// Earlier access and refresh tokens, kept so logs and responses that
     /// still carry one are redacted.
     retired: Vec<Zeroizing<String>>,
+    /// Last refresh outcome after the access token expired. Transient
+    /// errors stay retryable; only a permanent rejection is recorded.
+    refresh_failure: Option<RefreshFailure>,
+}
+
+/// Whether a failed Grok refresh is worth retrying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshFailure {
+    /// xAI rejected the refresh token (`400`/`401`, `invalid_grant`, …).
+    Permanent,
+    /// Network, discovery, `5xx`, or `429`. The next request may retry.
+    Transient,
 }
 
 pub struct GrokSession {
@@ -158,6 +170,7 @@ impl GrokSession {
                 entry,
                 token_endpoint: None,
                 retired: Vec::new(),
+                refresh_failure: None,
             }),
         }))
     }
@@ -181,7 +194,10 @@ impl GrokSession {
             return Ok(inner.entry.access.to_string());
         }
         match self.refresh_locked(&mut inner, now) {
-            Ok(()) => Ok(inner.entry.access.to_string()),
+            Ok(()) => {
+                inner.refresh_failure = None;
+                Ok(inner.entry.access.to_string())
+            }
             Err(err) if fresh(&inner.entry, 0) => {
                 eprintln!(
                     "{}: the Grok sign-in could not be refreshed yet ({err:#}); using the current token until it expires",
@@ -189,11 +205,32 @@ impl GrokSession {
                 );
                 Ok(inner.entry.access.to_string())
             }
-            Err(err) => Err(err.context(format!(
-                "the Grok sign-in has expired and could not be refreshed. Run `{} login grok --subscription` again",
-                exeat_core::NAME
-            ))),
+            Err(err) => {
+                if inner.refresh_failure.is_none() {
+                    inner.refresh_failure = Some(RefreshFailure::Transient);
+                }
+                Err(err.context(format!(
+                    "the Grok sign-in has expired and could not be refreshed. Run `{} login grok --subscription` again",
+                    exeat_core::NAME
+                )))
+            }
         }
+    }
+
+    /// The last expired-token refresh failure, if the latest attempt failed.
+    pub fn last_refresh_failure(&self) -> Option<RefreshFailure> {
+        self.inner.lock().expect("grok session").refresh_failure
+    }
+
+    /// Access and refresh material for a health fingerprint. Does not refresh
+    /// and is never logged.
+    pub fn credential_material(&self) -> Zeroizing<Vec<u8>> {
+        let inner = self.inner.lock().expect("grok session");
+        let mut out = Vec::with_capacity(inner.entry.access.len() + inner.entry.refresh.len() + 1);
+        out.extend_from_slice(inner.entry.access.as_bytes());
+        out.push(0);
+        out.extend_from_slice(inner.entry.refresh.as_bytes());
+        Zeroizing::new(out)
     }
 
     /// True when `expires_at` is in the past. A token with no expiry is
@@ -304,6 +341,7 @@ impl GrokSession {
                 .and_then(Value::as_str)
                 .filter(|code| code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
                 .unwrap_or("unknown");
+            inner.refresh_failure = Some(classify_refresh_status(status, code));
             return Err(anyhow!("xAI refused the refresh (HTTP {status}, {code})"));
         }
         let access = reply
@@ -371,6 +409,21 @@ impl GrokSession {
         }
         let out = Zeroizing::new(serde_json::to_string_pretty(&store)?);
         write_private(&self.path, out.as_bytes())
+    }
+}
+
+/// Permanent when xAI rejected the grant; otherwise the next request may retry.
+pub fn classify_refresh_status(status: u16, code: &str) -> RefreshFailure {
+    if status == 400
+        || status == 401
+        || matches!(
+            code,
+            "invalid_grant" | "invalid_token" | "unauthorized_client"
+        )
+    {
+        RefreshFailure::Permanent
+    } else {
+        RefreshFailure::Transient
     }
 }
 
@@ -666,6 +719,10 @@ mod tests {
         assert!(err.contains("invalid_grant"), "{err}");
         assert!(err.contains("login grok --subscription"), "{err}");
         assert!(!err.contains("refresh-old"), "{err}");
+        assert_eq!(
+            session.last_refresh_failure(),
+            Some(RefreshFailure::Permanent)
+        );
         // Nothing was rewritten.
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
@@ -690,6 +747,37 @@ mod tests {
         ] {
             assert_eq!(xai_https_url(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_transient_refresh_error_is_not_a_permanent_rejection() {
+        assert_eq!(
+            classify_refresh_status(500, "unknown"),
+            RefreshFailure::Transient
+        );
+        assert_eq!(
+            classify_refresh_status(429, "unknown"),
+            RefreshFailure::Transient
+        );
+        assert_eq!(
+            classify_refresh_status(400, "invalid_grant"),
+            RefreshFailure::Permanent
+        );
+        assert_eq!(
+            classify_refresh_status(401, "invalid_token"),
+            RefreshFailure::Permanent
+        );
+        let dir = temp_dir("transient");
+        let path = dir.join("auth.json");
+        fs::write(&path, auth_json("2020-01-01T00:00:00Z")).unwrap();
+        let (exchange, _) = fake_xai((503, r#"{"error":"unavailable"}"#.into()));
+        let session = GrokSession::load_with(&path, exchange).unwrap().unwrap();
+        assert!(session.token().is_err());
+        assert_eq!(
+            session.last_refresh_failure(),
+            Some(RefreshFailure::Transient)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

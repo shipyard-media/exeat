@@ -870,6 +870,34 @@ fn claude_gets_the_subscription_or_the_key_never_both() {
         "{claude}"
     );
 
+    // A rejected subscription falls back to the still-valid API key.
+    {
+        let backend = FakeBackend::new();
+        let harness = exeat_daemon::harness::start_with_backend(policy, &both, backend.clone())
+            .expect("harness");
+        exeat_daemon::credhealth::observe_status(&harness.ctx, "claude-subscription", 401);
+        let project = temp_project("auth-fallback");
+        let reply = post(
+            harness.api,
+            "/v1/runs",
+            &serde_json::json!({"project": project, "agent": "claude", "prompt": "hi"}).to_string(),
+        );
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        let names: Vec<String> = backend
+            .specs
+            .lock()
+            .unwrap()
+            .first()
+            .map(|spec| spec.env.iter().map(|(name, _)| name.clone()).collect())
+            .unwrap_or_default();
+        assert!(
+            has(&names, "ANTHROPIC_API_KEY") && !has(&names, "CLAUDE_CODE_OAUTH_TOKEN"),
+            "fallback after a rejected subscription: {names:?}"
+        );
+        assert_eq!(json_body(&reply)["credential"], "api-key");
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
     let (reply, names, _) = run(&both, "anthropic");
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     assert!(
