@@ -538,7 +538,8 @@ fn finish(
     } else {
         match rewrite_headers(&headers, injections, &|id| {
             let value = ctx.secrets.get(id);
-            if value.is_none() && ctx.secrets.has(id) {
+            if value.is_none() && ctx.secrets.has(id) && ctx.secrets.refresh_permanently_failed(id)
+            {
                 ctx.creds.mark_refresh_failed(ctx, id);
             }
             value

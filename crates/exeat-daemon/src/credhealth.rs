@@ -3,26 +3,31 @@
 //! A key or sign-in on disk is not the same as one the upstream API still
 //! accepts. The proxy and frontier egress watch responses for a credential
 //! they injected: HTTP 401 marks it rejected, and a later 2xx clears that.
-//! Grok's host-side refresh records a failure when the access token is
-//! already expired. Status reads (`/v1/setup`, `/v1/addons`,
+//! Grok's host-side refresh records a failure only when xAI permanently
+//! rejects the refresh. Status reads (`/v1/setup`, `/v1/addons`,
 //! `/v1/sign-in/{agent}`) only look at this record and at local expiry
 //! metadata; they never call the upstream API.
 //!
-//! The file under the state directory holds secret ids, a short reason,
-//! and a timestamp. It never holds a key, token, or hash of one.
+//! Marks are tied to a keyed fingerprint of the current credential, not to
+//! a secrets-file mtime. Replacing one key leaves every other mark in
+//! place. The health file never holds a raw secret, a token prefix, or an
+//! unsalted hash.
 
 use crate::state::Shared;
 use chrono::{SecondsFormat, Utc};
+use ring::hmac;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
 
 /// File name under the state directory.
 pub const FILE_NAME: &str = "credential-health.json";
+/// HMAC key for credential fingerprints. Mode 0600.
+pub const KEY_FILE_NAME: &str = "credential-health.key";
 
 /// Why a stored credential is not treated as signed in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,10 +49,9 @@ pub struct Record {
     pub reason: String,
     /// RFC3339 time this was recorded.
     pub at: String,
-    /// Source-file mtime when this was recorded, seconds since the epoch.
-    /// A newer file means the person saved a credential again.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_mtime: Option<u64>,
+    /// HMAC-SHA256 of the credential that was marked, hex encoded.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fingerprint: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -59,7 +63,8 @@ struct FileBody {
 /// In-memory view of [`FILE_NAME`], shared by status reads and the proxy.
 pub struct CredentialHealth {
     path: PathBuf,
-    state_dir: PathBuf,
+    key_path: PathBuf,
+    key: Mutex<Option<Vec<u8>>>,
     inner: Mutex<BTreeMap<String, Record>>,
 }
 
@@ -76,15 +81,16 @@ impl CredentialHealth {
             .unwrap_or_default();
         Self {
             path,
-            state_dir: state_dir.to_path_buf(),
+            key_path: state_dir.join(KEY_FILE_NAME),
+            key: Mutex::new(None),
             inner: Mutex::new(credentials),
         }
     }
 
     /// The stored record for `id`, if the credential is still marked bad
-    /// and the source file has not been rewritten since.
-    pub fn record(&self, id: &str) -> Option<Record> {
-        self.drop_if_source_replaced(id);
+    /// and the current credential still matches the fingerprint.
+    pub fn record(&self, ctx: &Shared, id: &str) -> Option<Record> {
+        self.drop_if_credential_replaced(ctx, id);
         self.inner
             .lock()
             .expect("credential health")
@@ -93,8 +99,8 @@ impl CredentialHealth {
     }
 
     /// True when `id` is stored and not known to be expired or rejected.
-    pub fn is_marked(&self, id: &str) -> bool {
-        self.record(id).is_some()
+    pub fn is_marked(&self, ctx: &Shared, id: &str) -> bool {
+        self.record(ctx, id).is_some()
     }
 
     /// Record that the upstream API rejected this credential.
@@ -128,7 +134,7 @@ impl CredentialHealth {
     pub fn clear(&self, id: &str) {
         let mut inner = self.inner.lock().expect("credential health");
         if inner.remove(id).is_some() {
-            let _ = save(&self.path, &inner);
+            let _ = save_json(&self.path, &inner);
         }
     }
 
@@ -139,35 +145,56 @@ impl CredentialHealth {
             return;
         }
         inner.clear();
-        let _ = save(&self.path, &inner);
+        let _ = save_json(&self.path, &inner);
     }
 
     fn mark(&self, ctx: &Shared, id: &str, cause: Cause, reason: String) {
+        let Some(fingerprint) = self.fingerprint(ctx, id) else {
+            return;
+        };
         let record = Record {
             cause,
             reason,
             at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
-            source_mtime: source_mtime(ctx, id),
+            fingerprint,
         };
         let mut inner = self.inner.lock().expect("credential health");
         inner.insert(id.to_string(), record);
-        let _ = save(&self.path, &inner);
+        let _ = save_json(&self.path, &inner);
     }
 
-    fn drop_if_source_replaced(&self, id: &str) {
+    fn drop_if_credential_replaced(&self, ctx: &Shared, id: &str) {
         let recorded = {
             let inner = self.inner.lock().expect("credential health");
-            inner.get(id).and_then(|record| record.source_mtime)
+            inner.get(id).map(|record| record.fingerprint.clone())
         };
         let Some(recorded) = recorded else {
             return;
         };
-        let Some(current) = source_mtime_for_state(&self.state_dir, id) else {
-            return;
-        };
-        if current > recorded {
+        if recorded.is_empty() {
             self.clear(id);
+            return;
         }
+        match self.fingerprint(ctx, id) {
+            Some(current) if current == recorded => {}
+            _ => self.clear(id),
+        }
+    }
+
+    fn fingerprint(&self, ctx: &Shared, id: &str) -> Option<String> {
+        let material = ctx.secrets.credential_material(id)?;
+        let key = self.hmac_key().ok()?;
+        Some(hmac_hex(&key, id, &material))
+    }
+
+    fn hmac_key(&self) -> std::io::Result<Vec<u8>> {
+        let mut slot = self.key.lock().expect("credential health key");
+        if let Some(key) = slot.as_ref() {
+            return Ok(key.clone());
+        }
+        let key = load_or_create_key(&self.key_path)?;
+        *slot = Some(key.clone());
+        Ok(key)
     }
 }
 
@@ -192,12 +219,12 @@ pub fn usable(ctx: &Shared, id: &str) -> bool {
         return false;
     }
     if grok_locally_expired(ctx, id) {
-        if ctx.creds.record(id).is_none() {
+        if ctx.creds.record(ctx, id).is_none() {
             ctx.creds.mark_local_expiry(ctx, id);
         }
         return false;
     }
-    if let Some(record) = ctx.creds.record(id) {
+    if let Some(record) = ctx.creds.record(ctx, id) {
         // A Grok refresh that later succeeded writes a live access token.
         // A 401 mark stays until a 2xx or a new sign-in: the token can
         // still be unexpired and yet rejected.
@@ -236,7 +263,7 @@ pub fn unusable_reason(ctx: &Shared, id: &str) -> Option<String> {
         return None;
     }
     ctx.creds
-        .record(id)
+        .record(ctx, id)
         .map(|record| record.reason)
         .or_else(|| grok_locally_expired(ctx, id).then(|| local_reason(ctx, id)))
 }
@@ -265,11 +292,14 @@ fn tracked(ctx: &Shared, id: &str) -> bool {
         .is_some_and(|secret| secret.kind != "github-app")
 }
 
+fn is_grok_oauth(ctx: &Shared, id: &str) -> bool {
+    ctx.policy
+        .secret(id)
+        .is_some_and(|secret| secret.credential_kind() == "grok-subscription")
+}
+
 fn grok_locally_expired(ctx: &Shared, id: &str) -> bool {
-    let Some(secret) = ctx.policy.secret(id) else {
-        return false;
-    };
-    if secret.credential_kind() != "grok-subscription" {
+    if !is_grok_oauth(ctx, id) {
         return false;
     }
     match crate::grok_session::GrokSession::load(&crate::grok_session::auth_path(&ctx.state_dir)) {
@@ -279,10 +309,7 @@ fn grok_locally_expired(ctx: &Shared, id: &str) -> bool {
 }
 
 fn grok_access_live(ctx: &Shared, id: &str) -> bool {
-    let Some(secret) = ctx.policy.secret(id) else {
-        return false;
-    };
-    if secret.credential_kind() != "grok-subscription" {
+    if !is_grok_oauth(ctx, id) {
         return false;
     }
     match crate::grok_session::GrokSession::load(&crate::grok_session::auth_path(&ctx.state_dir)) {
@@ -319,56 +346,80 @@ fn label(ctx: &Shared, id: &str) -> String {
     }
 }
 
-fn source_mtime(ctx: &Shared, id: &str) -> Option<u64> {
-    source_mtime_for_state(&ctx.state_dir, id).or_else(|| {
-        ctx.policy.secret(id).and_then(|secret| {
-            if secret.credential_kind() == "grok-subscription" {
-                mtime_secs(&crate::grok_session::auth_path(&ctx.state_dir))
-            } else {
-                ctx.secrets
-                    .file_for_saving()
-                    .as_deref()
-                    .and_then(mtime_secs)
-            }
-        })
-    })
+fn hmac_hex(key: &[u8], secret_id: &str, material: &[u8]) -> String {
+    let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let mut message = Vec::with_capacity(secret_id.len() + 1 + material.len());
+    message.extend_from_slice(secret_id.as_bytes());
+    message.push(0);
+    message.extend_from_slice(material);
+    let tag = hmac::sign(&hmac_key, &message);
+    hex(tag.as_ref())
 }
 
-fn source_mtime_for_state(state_dir: &Path, id: &str) -> Option<u64> {
-    if id.contains("grok") {
-        if let Some(mtime) = mtime_secs(&crate::grok_session::auth_path(state_dir)) {
-            return Some(mtime);
+fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn load_or_create_key(path: &Path) -> std::io::Result<Vec<u8>> {
+    match fs::read(path) {
+        Ok(bytes) if bytes.len() == 32 => Ok(bytes),
+        Ok(_) | Err(_) => {
+            let mut key = vec![0u8; 32];
+            SystemRandom::new()
+                .fill(&mut key)
+                .map_err(|_| std::io::Error::other("generate credential-health key"))?;
+            write_private(path, &key)?;
+            Ok(key)
         }
     }
-    mtime_secs(&state_dir.join("secrets.env"))
 }
 
-fn mtime_secs(path: &Path) -> Option<u64> {
-    let modified = fs::metadata(path).ok()?.modified().ok()?;
-    modified
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .ok()
-        .map(|duration| duration.as_secs())
-}
-
-fn save(path: &Path, credentials: &BTreeMap<String, Record>) -> std::io::Result<()> {
-    let body = serde_json::to_vec_pretty(&FileBody {
+fn save_json(path: &Path, credentials: &BTreeMap<String, Record>) -> std::io::Result<()> {
+    let mut body = serde_json::to_vec_pretty(&FileBody {
         credentials: credentials.clone(),
     })
     .unwrap_or_else(|_| b"{\"credentials\":{}}".to_vec());
-    let tmp = path.with_extension("json.tmp");
+    body.push(b'\n');
+    write_private(path, &body)
+}
+
+/// Replace `path` with `bytes`, mode 0600 from the first byte.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("credential health path has no parent"))?;
+    fs::create_dir_all(dir)?;
+    let temp = dir.join(format!(
+        ".credential-health.{}.{}",
+        std::process::id(),
+        exeat_core::policy::random_token(4).unwrap_or_else(|_| "tmp".into())
+    ));
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&tmp)?;
-    file.write_all(&body)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    fs::rename(&tmp, path)?;
+    let mut file = options.open(&temp)?;
+    let written = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(err) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
+    fs::rename(&temp, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
     Ok(())
 }
 
@@ -387,22 +438,15 @@ mod tests {
         dir
     }
 
-    const POLICY: &str = "version: 1\ndefault: deny\nsecrets:\n  - id: anthropic\n    env: ANTHROPIC_API_KEY\n    header: x-api-key\n    hosts: [api.anthropic.com]\n    optional: true\n  - id: grok-subscription\n    kind: grok-subscription\n    env: EXEAT_GROK_SESSION\n    header: authorization\n    prefix: \"Bearer \"\n    hosts: [cli-chat-proxy.grok.com]\n    optional: true\n";
+    const POLICY: &str = "version: 1\ndefault: deny\nsecrets:\n  - id: anthropic\n    env: ANTHROPIC_API_KEY\n    header: x-api-key\n    hosts: [api.anthropic.com]\n    optional: true\n  - id: openai\n    env: OPENAI_API_KEY\n    header: authorization\n    prefix: \"Bearer \"\n    hosts: [api.openai.com]\n    optional: true\n  - id: my_grok_custom_key\n    env: MY_GROK_CUSTOM_KEY\n    header: authorization\n    prefix: \"Bearer \"\n    hosts: [api.x.ai]\n    optional: true\n  - id: grok-subscription\n    kind: grok-subscription\n    env: EXEAT_GROK_SESSION\n    header: authorization\n    prefix: \"Bearer \"\n    hosts: [cli-chat-proxy.grok.com]\n    optional: true\n";
 
-    fn ctx_with_key(tag: &str, key: &str) -> (std::sync::Arc<Shared>, PathBuf) {
+    fn ctx_with_secrets(tag: &str, secrets_text: &str) -> (std::sync::Arc<Shared>, PathBuf) {
         let dir = temp_dir(tag);
-        fs::write(
-            dir.join("secrets.env"),
-            format!("ANTHROPIC_API_KEY={key}\n"),
-        )
-        .unwrap();
+        let file = dir.join("secrets.env");
+        fs::write(&file, secrets_text).unwrap();
         let policy = exeat_core::load_policy_str(POLICY).unwrap();
-        let secrets = crate::secrets::SecretStore::load_with_state(
-            &policy,
-            Some(&dir.join("secrets.env")),
-            Some(&dir),
-        )
-        .unwrap();
+        let secrets =
+            crate::secrets::SecretStore::load_with_state(&policy, Some(&file), Some(&dir)).unwrap();
         let ctx =
             crate::harness::assemble(policy, secrets, dir.clone(), Duration::from_secs(5)).unwrap();
         (ctx, dir)
@@ -411,7 +455,7 @@ mod tests {
     #[test]
     fn a_401_marks_the_credential_and_a_200_clears_it() {
         let key = "sk-ant-api03-health-test-secret";
-        let (ctx, dir) = ctx_with_key("observe", key);
+        let (ctx, dir) = ctx_with_secrets("observe", &format!("ANTHROPIC_API_KEY={key}\n"));
         assert!(usable(&ctx, "anthropic"));
         observe_status(&ctx, "anthropic", 401);
         assert!(!usable(&ctx, "anthropic"));
@@ -421,10 +465,82 @@ mod tests {
         let saved = fs::read_to_string(dir.join(FILE_NAME)).unwrap();
         assert!(!saved.contains(key), "{saved}");
         assert!(saved.contains("anthropic"), "{saved}");
+        assert!(saved.contains("fingerprint"), "{saved}");
+        let key_bytes = fs::read(dir.join(KEY_FILE_NAME)).unwrap();
+        assert_eq!(key_bytes.len(), 32);
         observe_status(&ctx, "anthropic", 500);
         assert!(!usable(&ctx, "anthropic"), "a 500 does not clear a 401");
         observe_status(&ctx, "anthropic", 200);
         assert!(usable(&ctx, "anthropic"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacing_an_env_inherited_key_clears_the_mark_across_reload() {
+        let old = "sk-openai-old-env-secret";
+        let new = "sk-openai-new-env-secret";
+        let (ctx, dir) = ctx_with_secrets("env", &format!("OPENAI_API_KEY={old}\n"));
+        observe_status(&ctx, "openai", 401);
+        assert!(!usable(&ctx, "openai"));
+        // The key lived outside secrets.env, as an inherited environment
+        // value would: replacing it and reloading the store is enough.
+        let _ = fs::remove_file(dir.join("secrets.env"));
+        ctx.secrets.set_value_for_tests("openai", new);
+        assert!(usable(&ctx, "openai"));
+        let saved = fs::read_to_string(dir.join(FILE_NAME)).unwrap_or_default();
+        assert!(!saved.contains(old), "{saved}");
+        assert!(!saved.contains(new), "{saved}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_an_unrelated_key_keeps_another_keys_401_mark() {
+        let anthropic = "sk-ant-api03-keep-mark";
+        let openai = "sk-openai-unrelated";
+        let (ctx, dir) = ctx_with_secrets(
+            "unrelated",
+            &format!("ANTHROPIC_API_KEY={anthropic}\nOPENAI_API_KEY={openai}\n"),
+        );
+        observe_status(&ctx, "anthropic", 401);
+        assert!(!usable(&ctx, "anthropic"));
+        crate::signin::save_secret(
+            &dir.join("secrets.env"),
+            "OPENAI_API_KEY",
+            "sk-openai-replaced",
+        )
+        .unwrap();
+        ctx.secrets.reload(&ctx.policy, &ctx.session).unwrap();
+        assert!(
+            !usable(&ctx, "anthropic"),
+            "an unrelated save must not clear the mark"
+        );
+        crate::signin::save_secret(
+            &dir.join("secrets.env"),
+            "ANTHROPIC_API_KEY",
+            "sk-ant-api03-new-mark",
+        )
+        .unwrap();
+        ctx.secrets.reload(&ctx.policy, &ctx.session).unwrap();
+        assert!(usable(&ctx, "anthropic"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_custom_secret_id_containing_grok_is_not_grok_oauth() {
+        let key = "xai-custom-not-oauth";
+        let (ctx, dir) = ctx_with_secrets("custom-grok", &format!("MY_GROK_CUSTOM_KEY={key}\n"));
+        assert!(usable(&ctx, "my_grok_custom_key"));
+        observe_status(&ctx, "my_grok_custom_key", 401);
+        assert!(!usable(&ctx, "my_grok_custom_key"));
+        assert!(!is_grok_oauth(&ctx, "my_grok_custom_key"));
+        crate::signin::save_secret(
+            &dir.join("secrets.env"),
+            "MY_GROK_CUSTOM_KEY",
+            "xai-custom-new",
+        )
+        .unwrap();
+        ctx.secrets.reload(&ctx.policy, &ctx.session).unwrap();
+        assert!(usable(&ctx, "my_grok_custom_key"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -440,7 +556,7 @@ mod tests {
         let ctx =
             crate::harness::assemble(policy, secrets, dir.clone(), Duration::from_secs(5)).unwrap();
         observe_status(&ctx, "github", 401);
-        assert!(ctx.creds.record("github").is_none());
+        assert!(ctx.creds.record(&ctx, "github").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }
