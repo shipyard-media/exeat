@@ -180,9 +180,9 @@ pub struct AgentProfile {
     #[serde(default)]
     pub description: String,
     /// Arguments placed before a task prompt so the agent runs it without a
-    /// terminal: `claude -p "task"`, `codex exec "task"`. When absent the
-    /// default comes from the command's program name; see
-    /// [`default_prompt_args`].
+    /// terminal: `claude --permission-mode acceptEdits -p "task"`,
+    /// `codex exec "task"`. When absent the default comes from the
+    /// command's program name; see [`default_prompt_args`].
     #[serde(default)]
     pub prompt_args: Option<Vec<String>>,
     /// Alternative credentials, most preferred first. A run gets the
@@ -276,12 +276,19 @@ fn valid_env_name(name: &str) -> bool {
 }
 
 /// Non-interactive task arguments for the agents exeat knows: Claude Code
-/// prints one answer with `-p`, Codex CLI (also under `--oss` for Ollama)
-/// runs one task with `exec`, Grok Build runs one with `-p`. Anything else
-/// gets none.
+/// accepts workspace edits and prints one answer with
+/// `--permission-mode acceptEdits -p`, Codex CLI (also under `--oss` for
+/// Ollama) runs one task with `exec`, Grok Build runs one with `-p`.
+/// Anything else gets none.
 pub fn default_prompt_args(program_or_agent: &str) -> Vec<String> {
     match program_or_agent {
-        "claude" | "claude-code" => vec!["-p".into()],
+        "claude" | "claude-code" => {
+            vec![
+                "--permission-mode".into(),
+                "acceptEdits".into(),
+                "-p".into(),
+            ]
+        }
         "codex" | "codex-cli" | "ollama" => vec!["exec".into()],
         "grok" => vec!["-p".into()],
         "agy" => vec!["-p".into()],
@@ -814,11 +821,36 @@ mod tests {
         )
         .unwrap();
         let args = |name: &str| policy.agent(name).unwrap().effective_prompt_args(name);
-        assert_eq!(args("claude"), vec!["-p"]);
+        assert_eq!(
+            args("claude"),
+            vec!["--permission-mode", "acceptEdits", "-p"]
+        );
         assert_eq!(args("ollama"), vec!["exec"]);
         assert_eq!(args("mine"), vec!["--message"]);
         assert!(args("other").is_empty());
         assert_eq!(default_prompt_args("codex"), vec!["exec"]);
+        assert_eq!(
+            default_prompt_args("claude"),
+            vec!["--permission-mode", "acceptEdits", "-p"]
+        );
+        assert_eq!(
+            default_prompt_args("claude-code"),
+            vec!["--permission-mode", "acceptEdits", "-p"]
+        );
+    }
+
+    #[test]
+    fn claude_policy_accepts_edits_in_headless_runs() {
+        let policy = load_policy_str(include_str!("../../../policies/claude.yaml")).unwrap();
+        let args = policy
+            .agent("claude")
+            .unwrap()
+            .effective_prompt_args("claude");
+        assert_eq!(args, vec!["--permission-mode", "acceptEdits", "-p"]);
+        assert!(
+            !args.iter().any(|arg| arg == "--dangerously-skip-permissions"),
+            "Claude keeps its other permission checks; the sandbox already gates egress and git push"
+        );
     }
 
     #[test]
