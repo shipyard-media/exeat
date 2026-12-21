@@ -8,16 +8,25 @@
 # agy's update host.
 FROM debian:bookworm-slim
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates git curl \
+  && apt-get install -y --no-install-recommends ca-certificates git curl gcc libc6-dev \
   && rm -rf /var/lib/apt/lists/*
 # https://antigravity.google/docs/cli/install
 RUN curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin \
   && test -x /usr/local/bin/agy
+COPY images/exeat-mcp-relay.c /tmp/exeat-mcp-relay.c
+RUN gcc -O2 -s -o /usr/local/bin/exeat-mcp-relay /tmp/exeat-mcp-relay.c \
+  && rm /tmp/exeat-mcp-relay.c \
+  && apt-get purge -y gcc libc6-dev \
+  && apt-get autoremove -y \
+  && rm -rf /var/lib/apt/lists/*
 COPY demo/entrypoint.sh /entrypoint.sh
 COPY images/agy/settings.json /etc/exeat/agy-settings.json
+COPY images/agy/settings-subscription.json /etc/exeat/agy-settings-subscription.json
 COPY images/agy/entrypoint.sh /agy-entrypoint.sh
-RUN chmod 755 /entrypoint.sh /agy-entrypoint.sh && chmod 644 /etc/exeat/agy-settings.json
+RUN chmod 755 /entrypoint.sh /agy-entrypoint.sh /usr/local/bin/exeat-mcp-relay \
+  && chmod 644 /etc/exeat/agy-settings.json /etc/exeat/agy-settings-subscription.json
 # The sandbox runs as uid 65534 with a read-only root; /tmp is writable.
+# Subscription runs mount a persistent home at /tmp/agy-home.
 ENV HOME=/tmp/agy-home
 ENTRYPOINT ["/agy-entrypoint.sh"]
 CMD ["agy"]

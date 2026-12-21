@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Subscription CLIs and the MCP bridge
+
+- Unmodified `agy` and `claude` can sign in with a consumer subscription inside the sandbox (`auth: "subscription"`, `exeat login agy --subscription`, `exeat login claude --subscription`). Each CLI keeps its own auth files in a persistent per-agent volume. exeat never reads, copies, stores, or proxies those tokens. API-key runs stay the default when `auth` is omitted, and they still do not open consumer OAuth hosts.
+- Subscription `agy` omits `"modelProvider": "gemini"`. Subscription egress allows only the vendor OAuth and model hosts, with `default: deny`.
+- `GET /v1/health` lists `mcp_bridge` in `capabilities`. `GET /v1/setup` reports `"mcp_bridge": true` and `subscription_signed_in` on `agy` and `claude` (file metadata only). `POST /v1/sessions` and `POST /v1/runs` accept `mcp_bridge_socket` and `mcp_bridge_name`. The `agy` and `claude` images ship `/usr/local/bin/exeat-mcp-relay`.
+
 ### Claude and Antigravity proxying uses API keys only
 
 - `exeat` no longer extracts, stores, or proxies Claude.ai / Claude Code consumer OAuth tokens (`CLAUDE_CODE_OAUTH_TOKEN`, `claude setup-token`) or Antigravity OAuth tokens. Hosted Claude and Anthropic egress use `ANTHROPIC_API_KEY`. `agy` stays on `GEMINI_API_KEY`. `/v1/sign-in/claude` offers the API key only. A leftover consumer OAuth line in `secrets.env` is ignored: it is not injected, and `/v1/setup`, `/v1/addons`, and `/v1/sign-in/{agent}` keep their JSON shapes. A Claude consumer OAuth token written as `ANTHROPIC_API_KEY` (`sk-ant-oat…`) is not loaded, reported as signed in, or forwarded.

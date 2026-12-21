@@ -115,8 +115,11 @@ fn print_usage() {
   {NAME} policy check [--policy FILE]             (print dollar-cap warnings)
   {NAME} mcp [--project ~/code/app] [--profile tools]   (agent tools over MCP on stdio, run in a sandbox)
   {NAME} run --auth anthropic claude -p 'task'    (use the Anthropic API key)
+  {NAME} run --auth subscription claude -p 'task' (Claude Pro/Max inside the sandbox)
+  {NAME} run --auth subscription agy -p 'task'    (Google AI Ultra inside the sandbox)
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
   {NAME} login claude [--api-key] [--stdin]     (an Anthropic API key)
+  {NAME} login claude --subscription           (Claude Pro/Max, inside the sandbox)
   {NAME} logout claude
   {NAME} login codex [--stdin]
   {NAME} login codex --access-token [--stdin]     (a ChatGPT Business or Enterprise Codex token)
@@ -125,6 +128,7 @@ fn print_usage() {
   {NAME} login grok --subscription [--device-auth]   (your Grok subscription sign-in)
   {NAME} logout grok
   {NAME} login agy [--stdin]                     (a Gemini API key for the Antigravity CLI)
+  {NAME} login agy --subscription                (Google AI Ultra, inside the sandbox)
   {NAME} --version
   {NAME} inbox
   {NAME} setup-firewall [--iface bridge100] [--print | --print-conf]
@@ -349,6 +353,7 @@ fn cmd_login(state: &std::path::Path, args: &[String]) -> Result<()> {
     let access_token = args.iter().any(|arg| arg == "--access-token");
     let running = daemon_running(state);
     match args.first().map(String::as_str) {
+        Some("claude") if subscription => login_cli_subscription(state, "claude", running),
         Some("claude") => {
             let _ = api_key;
             login::login_claude(state, &options, running)
@@ -374,6 +379,9 @@ fn cmd_login(state: &std::path::Path, args: &[String]) -> Result<()> {
             }
             login::login_key(state, &login::XAI_KEY, false, running).map(|_| ())
         }
+        Some("agy") | Some("gemini") if subscription => {
+            login_cli_subscription(state, "agy", running)
+        }
         Some("agy") | Some("gemini") => {
             if !options.stdin {
                 eprintln!("{}\n", login::AGY_DECISION);
@@ -381,8 +389,101 @@ fn cmd_login(state: &std::path::Path, args: &[String]) -> Result<()> {
             login::login_key(state, &login::GEMINI_KEY, false, running).map(|_| ())
         }
         _ => Err(anyhow!(
-            "usage: {NAME} login claude [--api-key] [--stdin] | {NAME} login codex [--stdin] | {NAME} login codex --access-token [--stdin] | {NAME} login grok [--stdin] | {NAME} login grok --subscription [--device-auth] | {NAME} login agy [--stdin]"
+            "usage: {NAME} login claude [--api-key] [--stdin] | {NAME} login claude --subscription | {NAME} login codex [--stdin] | {NAME} login codex --access-token [--stdin] | {NAME} login grok [--stdin] | {NAME} login grok --subscription [--device-auth] | {NAME} login agy [--stdin] | {NAME} login agy --subscription"
         )),
+    }
+}
+
+/// Headless consumer-subscription login inside an exeat sandbox. The
+/// official CLI prints its own OAuth URL and reads a pasted code. exeat
+/// never reads the resulting auth files.
+fn login_cli_subscription(state: &std::path::Path, agent: &str, running: bool) -> Result<()> {
+    if !running {
+        return Err(anyhow!(
+            "start `{NAME} daemon` first, then `{NAME} login {agent} --subscription`"
+        ));
+    }
+    let note = if agent == "agy" {
+        "Sign in the Antigravity CLI with your Google account inside the sandbox.\n\
+         The CLI prints a URL. Open it on this Mac, then paste the authorization code.\n\
+         exeat does not read or store the resulting tokens; they stay in the CLI's own files."
+    } else {
+        "Sign in Claude Code with your Claude Pro or Max account inside the sandbox.\n\
+         The CLI prints a URL. Open it on this Mac, then paste the authorization code.\n\
+         exeat does not read or store the resulting tokens; they stay in the CLI's own files."
+    };
+    eprintln!("{note}\n");
+    let body = serde_json::json!({
+        "agent": agent,
+        "auth": "subscription",
+        "login": true,
+    });
+    let value = api(state, "POST", "/v1/sessions", Some(&body.to_string()))?;
+    let parsed: Value = serde_json::from_str(&value)?;
+    if parsed.get("error").is_some() {
+        return Err(anyhow!("{value}"));
+    }
+    let id = parsed
+        .get("id")
+        .and_then(|item| item.as_str())
+        .ok_or_else(|| anyhow!("session response missing id: {value}"))?;
+    let container = parsed
+        .get("container_id")
+        .and_then(|item| item.as_str())
+        .unwrap_or("");
+    let backend = parsed
+        .get("backend")
+        .and_then(|item| item.as_str())
+        .unwrap_or("");
+    eprintln!("{NAME}: session {id}");
+    if let Err(err) = attach_login(backend, container) {
+        // Fall back to the log so the URL is still visible; the person can
+        // paste the code only when attach works.
+        let log_path = parsed
+            .get("log_path")
+            .and_then(|item| item.as_str())
+            .unwrap_or("");
+        eprintln!("{NAME}: could not attach to the login sandbox ({err}); log: {log_path}");
+    }
+    let _ = api(
+        state,
+        "POST",
+        &format!("/v1/sessions/{id}/stop"),
+        Some("{}"),
+    );
+    if exeat_daemon::subscription::subscription_signed_in(state, agent) {
+        println!("Signed in {agent} inside the sandbox.");
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "{agent} login did not leave a sign-in in the sandbox auth volume. Run `{NAME} login {agent} --subscription` again."
+        ))
+    }
+}
+
+fn attach_login(backend: &str, container: &str) -> Result<()> {
+    if container.is_empty() {
+        return Err(anyhow!("session has no container id"));
+    }
+    let mut cmd = if backend == "apple" || backend == "container" {
+        let mut c = std::process::Command::new("container");
+        c.args(["attach", container]);
+        c
+    } else {
+        let mut c = std::process::Command::new("docker");
+        c.args(["attach", "--sig-proxy=true", container]);
+        c
+    };
+    let status = cmd
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .context("attach to the login sandbox")?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(anyhow!("login attach exited with {status}"))
     }
 }
 

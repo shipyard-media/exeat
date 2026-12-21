@@ -296,6 +296,7 @@ pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
     let mut args = vec![
         "run".into(),
         "-d".into(),
+        "-i".into(),
         "--name".into(),
         spec.name.clone(),
         "--network".into(),

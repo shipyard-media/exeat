@@ -6,9 +6,13 @@
 # proxy swaps it for the real key only on requests to api.anthropic.com.
 #
 # A Claude Pro or Max subscription is used only by running the official
-# `claude` CLI signed in through Anthropic's own first-party flow. exeat
+# `claude` CLI signed in through Anthropic's own first-party flow
+# (`exeat login claude --subscription`, or `auth: "subscription"`). The
+# CLI keeps its own auth files in a persistent per-agent volume. exeat
 # does not extract, store, or proxy Claude.ai OAuth tokens, including
-# `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`.
+# `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`. API-key runs keep
+# `claude.ai` and `platform.claude.com` denied; a subscription run opens
+# only those hosts plus `api.anthropic.com` with no key injection.
 version: 1
 default: deny
 # A host this file does not list: ask the person whether the sandbox may open

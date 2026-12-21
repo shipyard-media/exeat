@@ -676,6 +676,7 @@ pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
         "container".into(),
         "run".into(),
         "--detach".into(),
+        "--interactive".into(),
         "--name".into(),
         spec.name.clone(),
         "--network".into(),
