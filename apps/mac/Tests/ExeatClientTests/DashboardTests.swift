@@ -342,7 +342,7 @@ final class FeedPhrasingTests: XCTestCase {
             XCTAssertFalse(row.title.contains("`"), row.title)
         }
         let claude = rows.first { $0.id == "claude" }!
-        XCTAssertEqual(claude.detail, "Opens your browser to sign in to Claude, then keeps the sign-in on this Mac, never in the sandbox.")
+        XCTAssertEqual(claude.detail, "Stores an Anthropic API key on this Mac, never in the sandbox.")
         let keys = rows.first { $0.id == "keys" }!
         XCTAssertEqual(keys.status, .neutral)
         XCTAssertFalse(SetupChecklist.allClear(snapshot.setup!), "the sign-in is still missing")
@@ -794,7 +794,7 @@ final class StateTests: XCTestCase {
         // Claude's sign-in row already says what to do: the keys row is a note.
         let keys = bad.first { $0.id == "keys" }
         XCTAssertEqual(keys?.status, .neutral)
-        XCTAssertEqual(keys?.detail, "No API keys. Optional if you sign in with Claude; a local Ollama model needs none.")
+        XCTAssertEqual(keys?.detail, "No API keys. Optional if you add an Anthropic API key; a local Ollama model needs none.")
         XCTAssertNil(keys?.fix)
 
         let docker = SetupReport(
