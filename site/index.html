@@ -44,7 +44,7 @@ ollama pull llama3.2
 exeat daemon</code></pre>
       <p>Then, from the project the agent may edit, with a harness image built:</p>
       <pre class="cmd"><code>exeat run --project . --ollama llama3.2 claude</code></pre>
-      <p>No API key. The sandbox reaches Ollama at <code>127.0.0.1:11434</code> and nothing else on this machine. Small models are weaker at agent work. Verified so far: llama3.2 and qwen3:14b with Claude Code and Grok Build. A sign-in, if you want a hosted model, is <code>exeat login claude</code>. <code>exeat inbox</code> approves a push. <code>install.sh</code> installs the same CLI as Homebrew. It checks the release checksum before it copies the binary.</p>
+      <p>No API key. The sandbox reaches Ollama at <code>127.0.0.1:11434</code> and nothing else on this machine. Small models are weaker at agent work. Verified so far: llama3.2 and qwen3:14b with Claude Code and Grok Build. A hosted Claude run uses an Anthropic API key from <code>exeat login claude</code>. <code>exeat inbox</code> approves a push. <code>install.sh</code> installs the same CLI as Homebrew. It checks the release checksum before it copies the binary.</p>
     </section>
 
     <section id="how" class="block">

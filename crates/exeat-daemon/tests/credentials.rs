@@ -124,8 +124,34 @@ agents:
   claude:
     image: exeat-claude:local
     command: ["claude"]
-    auth: ["claude-subscription", "anthropic"]
+    auth: ["anthropic"]
     description: Claude Code CLI
+secrets:
+  - id: anthropic
+    env: ANTHROPIC_API_KEY
+    header: x-api-key
+    placeholder: exeat-placeholder-key
+    hosts: ["api.anthropic.com"]
+    optional: true
+hosts:
+  - host: api.anthropic.com
+    action: allow
+    secret: anthropic
+    upstream: http://127.0.0.1:{port}
+"#
+    )
+}
+
+fn leftover_oauth_policy(port: u16) -> String {
+    format!(
+        r#"
+version: 1
+default: deny
+agents:
+  claude:
+    image: exeat-claude:local
+    command: ["claude"]
+    auth: ["claude-subscription", "anthropic"]
 secrets:
   - id: claude-subscription
     kind: claude-subscription
@@ -170,9 +196,11 @@ fn claude_signed_in(setup: &serde_json::Value) -> bool {
 fn proxy_401_marks_the_injected_credential_and_200_restores_it() {
     let status = Arc::new(AtomicU16::new(401));
     let port = recorder(status.clone());
-    let harness = start(
+    let dir = short_state_dir();
+    let harness = start_in(
+        &dir,
         &claude_policy(port),
-        &format!("CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\n"),
+        &format!("ANTHROPIC_API_KEY={API_KEY}\n"),
     )
     .unwrap();
 
@@ -188,7 +216,7 @@ fn proxy_401_marks_the_injected_credential_and_200_restores_it() {
     let rejected = curl_https(
         &harness,
         "https://api.anthropic.com/v1/messages",
-        "Authorization: Bearer exeat-placeholder-oauth",
+        "x-api-key: exeat-placeholder-key",
     );
     assert!(
         rejected.contains("invalid") || rejected.contains("error"),
@@ -214,7 +242,7 @@ fn proxy_401_marks_the_injected_credential_and_200_restores_it() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|key| key["secret"] == "claude-subscription")
+        .find(|key| key["secret"] == "anthropic")
         .unwrap();
     assert_eq!(key["configured"], true);
     assert_eq!(key["usable"], false);
@@ -238,20 +266,28 @@ fn proxy_401_marks_the_injected_credential_and_200_restores_it() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|method| method["id"] == "claude-account")
+        .find(|method| method["id"] == "anthropic")
         .unwrap();
     assert_eq!(method["signed_in"], false);
     assert!(method["detail"].as_str().unwrap_or("").contains("rejected"));
+    assert!(
+        signin_json["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|method| method["id"] != "claude-account"),
+        "{signin_json}"
+    );
 
     let health = std::fs::read_to_string(harness.state.join("credential-health.json")).unwrap();
     assert_no_secrets(&health);
-    assert!(health.contains("claude-subscription"), "{health}");
+    assert!(health.contains("anthropic"), "{health}");
 
     status.store(200, Ordering::SeqCst);
     let ok = curl_https(
         &harness,
         "https://api.anthropic.com/v1/messages",
-        "Authorization: Bearer exeat-placeholder-oauth",
+        "x-api-key: exeat-placeholder-key",
     );
     assert!(ok.contains("\"ok\":true"), "{ok}");
 
@@ -272,15 +308,17 @@ fn proxy_401_marks_the_injected_credential_and_200_restores_it() {
 fn saving_the_credential_again_clears_the_rejected_state() {
     let status = Arc::new(AtomicU16::new(401));
     let port = recorder(status);
-    let harness = start(
+    let dir = short_state_dir();
+    let harness = start_in(
+        &dir,
         &claude_policy(port),
-        &format!("CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\n"),
+        &format!("ANTHROPIC_API_KEY={API_KEY}\n"),
     )
     .unwrap();
     let _ = curl_https(
         &harness,
         "https://api.anthropic.com/v1/messages",
-        "Authorization: Bearer exeat-placeholder-oauth",
+        "x-api-key: exeat-placeholder-key",
     );
     assert_eq!(
         json_body(&get(harness.api, "/v1/sign-in/claude"))["signed_in"],
@@ -289,19 +327,86 @@ fn saving_the_credential_again_clears_the_rejected_state() {
     let saved = post(
         harness.api,
         "/v1/sign-in/claude",
-        &format!(r#"{{"method":"claude-account","value":"{OAUTH}"}}"#),
+        &format!(r#"{{"method":"anthropic","value":"{API_KEY}"}}"#),
     );
     assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
     assert_no_secrets(&saved);
     let body = json_body(&saved);
     assert_eq!(body["status"]["signed_in"], true, "{body}");
+    let refused = post(
+        harness.api,
+        "/v1/sign-in/claude",
+        &format!(r#"{{"method":"claude-account","value":"{OAUTH}"}}"#),
+    );
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
 }
 
 #[test]
-fn a_broken_subscription_falls_back_to_a_valid_api_key() {
+fn a_leftover_oauth_token_is_not_a_usable_claude_sign_in() {
+    let status = Arc::new(AtomicU16::new(200));
+    let port = recorder(status);
+    let dir = short_state_dir();
+    let harness = start_in(
+        &dir,
+        &leftover_oauth_policy(port),
+        &format!("CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\n"),
+    )
+    .unwrap();
+    let setup = get(harness.api, "/v1/setup");
+    assert!(setup.starts_with("HTTP/1.1 200"), "{setup}");
+    assert_no_secrets(&setup);
+    let setup_json = json_body(&setup);
+    assert!(!claude_signed_in(&setup_json), "{setup_json}");
+    assert!(
+        setup_json["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|key| key["secret"] != "claude-subscription"
+                && key["env"] != "CLAUDE_CODE_OAUTH_TOKEN"),
+        "{setup_json}"
+    );
+    let addons = get(harness.api, "/v1/addons");
+    assert!(addons.starts_with("HTTP/1.1 200"), "{addons}");
+    let addons_json = json_body(&addons);
+    let claude = addons_json["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["name"] == "claude")
+        .unwrap();
+    assert_eq!(claude["signed_in"], false, "{addons_json}");
+    let signin = get(harness.api, "/v1/sign-in/claude");
+    assert!(signin.starts_with("HTTP/1.1 200"), "{signin}");
+    let signin_json = json_body(&signin);
+    assert_eq!(signin_json["signed_in"], false, "{signin_json}");
+    let methods = signin_json["methods"].as_array().unwrap();
+    assert_eq!(methods.len(), 1, "{signin_json}");
+    assert_eq!(methods[0]["id"], "anthropic");
+    let refused = post(
+        harness.api,
+        "/v1/sign-in/claude",
+        &format!(r#"{{"method":"claude-account","value":"{OAUTH}"}}"#),
+    );
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+    let injected = curl_https(
+        &harness,
+        "https://api.anthropic.com/v1/messages",
+        "Authorization: Bearer exeat-placeholder-oauth",
+    );
+    assert!(!injected.contains("\"ok\":true"), "{injected}");
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    assert!(!audit.contains(OAUTH), "{audit}");
+    assert!(!audit.contains("claude-subscription"), "{audit}");
+}
+
+#[test]
+fn a_rejected_api_key_is_not_reported_as_signed_in() {
     let status = Arc::new(AtomicU16::new(401));
     let port = recorder(status.clone());
-    let harness = start(
+    let dir = short_state_dir();
+    let harness = start_in(
+        &dir,
         &claude_policy(port),
         &format!("CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\nANTHROPIC_API_KEY={API_KEY}\n"),
     )
@@ -313,12 +418,12 @@ fn a_broken_subscription_falls_back_to_a_valid_api_key() {
         .iter()
         .find(|agent| agent["name"] == "claude")
         .unwrap();
-    assert_eq!(claude["auth"], "subscription", "{setup}");
+    assert_eq!(claude["auth"], "api-key", "{setup}");
 
     let _ = curl_https(
         &harness,
         "https://api.anthropic.com/v1/messages",
-        "Authorization: Bearer exeat-placeholder-oauth",
+        "x-api-key: exeat-placeholder-key",
     );
 
     let setup = json_body(&get(harness.api, "/v1/setup"));
@@ -329,7 +434,7 @@ fn a_broken_subscription_falls_back_to_a_valid_api_key() {
         .iter()
         .find(|agent| agent["name"] == "claude")
         .unwrap();
-    assert_eq!(claude["auth"], "api-key", "{setup}");
+    assert_eq!(claude["auth"], "none", "{setup}");
     let addons = json_body(&get(harness.api, "/v1/addons"));
     let claude = addons["agents"]
         .as_array()
@@ -337,23 +442,9 @@ fn a_broken_subscription_falls_back_to_a_valid_api_key() {
         .iter()
         .find(|agent| agent["name"] == "claude")
         .unwrap();
-    assert_eq!(claude["signed_in"], true, "{addons}");
+    assert_eq!(claude["signed_in"], false, "{addons}");
     let signin = json_body(&get(harness.api, "/v1/sign-in/claude"));
-    assert_eq!(signin["signed_in"], true, "{signin}");
-    let account = signin["methods"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|method| method["id"] == "claude-account")
-        .unwrap();
-    let key = signin["methods"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|method| method["id"] == "anthropic")
-        .unwrap();
-    assert_eq!(account["signed_in"], false, "{signin}");
-    assert_eq!(key["signed_in"], true, "{signin}");
+    assert_eq!(signin["signed_in"], false, "{signin}");
 }
 
 #[test]
@@ -684,5 +775,44 @@ secrets:
     let health = std::fs::read_to_string(dir.join("credential-health.json")).unwrap_or_default();
     assert!(!health.contains("sk-openai-old-restart"), "{health}");
     assert!(!health.contains("sk-openai-new-restart"), "{health}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn agy_sign_in_offers_only_the_gemini_api_key() {
+    let dir = short_state_dir();
+    let policy = include_str!("../../../policies/agy.yaml");
+    let harness = start_in(
+        &dir,
+        policy,
+        "AGY_OAUTH_TOKEN=agy-oauth-leftover\nGEMINI_API_KEY=\n",
+    )
+    .unwrap();
+    let setup = get(harness.api, "/v1/setup");
+    assert!(setup.starts_with("HTTP/1.1 200"), "{setup}");
+    let setup_json = json_body(&setup);
+    assert!(
+        setup_json["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|key| key["env"] != "AGY_OAUTH_TOKEN"),
+        "{setup_json}"
+    );
+    let addons = get(harness.api, "/v1/addons");
+    assert!(addons.starts_with("HTTP/1.1 200"), "{addons}");
+    let signin = get(harness.api, "/v1/sign-in/agy");
+    assert!(signin.starts_with("HTTP/1.1 200"), "{signin}");
+    let signin_json = json_body(&signin);
+    assert_eq!(signin_json["signed_in"], false, "{signin_json}");
+    let methods = signin_json["methods"].as_array().unwrap();
+    assert_eq!(methods.len(), 1, "{signin_json}");
+    assert_eq!(methods[0]["id"], "gemini");
+    let refused = post(
+        harness.api,
+        "/v1/sign-in/agy",
+        r#"{"method":"agy-account","value":"agy-oauth-leftover"}"#,
+    );
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -62,8 +62,8 @@ pub struct SandboxRecord {
     /// whose `.git` is a worktree pointer or a `.git` the guard lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    /// The kind of credential this run's agent got (`claude-subscription`,
-    /// `api-key`). Never the value.
+    /// The kind of credential this run's agent got (`api-key`,
+    /// `grok-subscription`, `codex-access-token`). Never the value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
     /// The policy secret id behind `credential`.

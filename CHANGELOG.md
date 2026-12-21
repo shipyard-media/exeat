@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Claude and Antigravity proxying uses API keys only
+
+- `exeat` no longer extracts, stores, or proxies Claude.ai / Claude Code consumer OAuth tokens (`CLAUDE_CODE_OAUTH_TOKEN`, `claude setup-token`) or Antigravity OAuth tokens. Hosted Claude and Anthropic egress use `ANTHROPIC_API_KEY`. `agy` stays on `GEMINI_API_KEY`. `/v1/sign-in/claude` offers the API key only. A leftover consumer OAuth line in `secrets.env` is ignored: it is not injected, and `/v1/setup`, `/v1/addons`, and `/v1/sign-in/{agent}` keep their JSON shapes.
+- `exeat login claude` stores the Anthropic API key. `--api-key` is the same path. `exeat logout claude` removes the key and any leftover consumer OAuth token.
+
 ### Headless Claude Code can edit the sandbox workspace
 
 - `POST /v1/runs` starts Claude Code with `--permission-mode acceptEdits -p`, so a headless sandbox can write files. The sandbox still decides network egress and git push.

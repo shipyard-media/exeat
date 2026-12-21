@@ -52,7 +52,7 @@ Groq and OpenRouter use the same chat-completions request, response, and usage f
 
 The placeholder must match exactly. The daemon strips it and injects the real API credential from the same secrets file and the same header rewrite the sandbox proxy uses. For Anthropic, egress sends `ANTHROPIC_API_KEY` as `x-api-key`.
 
-A Claude subscription token is not sent. `exeat login claude` stores the value `claude setup-token` prints (`sk-ant-oat…`) as `CLAUDE_CODE_OAUTH_TOKEN`. That string is a one-year bearer token with no refresh token; exeat trims it on the way in and does not refresh it. The sandbox proxy still injects it as `Authorization: Bearer` into Claude Code's own requests to `api.anthropic.com`. Anthropic does not accept it on raw `/v1/messages`. The API returns HTTP 401 `OAuth access token is invalid`, including when the client adds `anthropic-beta: oauth-2025-04-20`. Egress does not add Claude Code headers or a Claude Code system prompt to get around that. With only the subscription token stored, the call is `403 subscription_token` and the daemon does not connect. Store an API key with `exeat login claude --api-key`. When both are stored, egress uses the API key.
+A leftover Claude consumer OAuth token is not sent. `exeat login claude` stores `ANTHROPIC_API_KEY`. Egress injects that key as `x-api-key`. With only a leftover `CLAUDE_CODE_OAUTH_TOKEN` in `secrets.env`, the call is `403 subscription_token` and the daemon does not connect.
 
 | provider | header the client sends |
 | --- | --- |
@@ -119,7 +119,7 @@ clients:
 `code` is one of `bad_credential`, `unknown_provider`, `client_not_allowed`, `provider_not_allowed`, `model_not_allowed`, `path_not_allowed`, `no_upstream_key`, `subscription_token`. `message` is human text and never contains a key. `subscription_token` means Anthropic egress has a Claude subscription token and no API key:
 
 ```json
-{"error":{"type":"egress_denied","code":"subscription_token","message":"Anthropic does not accept a Claude subscription token on raw /v1/messages (HTTP 401, OAuth access token is invalid, including with anthropic-beta: oauth-2025-04-20). Use an API key: `exeat login claude --api-key`."}}
+{"error":{"type":"egress_denied","code":"subscription_token","message":"exeat does not proxy a Claude consumer OAuth token. Store an Anthropic API key: `exeat login claude`."}}
 ```
 
 Caps are per client, per UTC day, and are stored under the state directory in `egress-usage.json` (mode `0600`) so they survive a daemon restart. An app can change the token limit, or raise it for today, with `PUT /v1/usage/limit` and `POST /v1/usage/raise`; that replaces `daily_token_cap` without editing the policy. The check happens before the request is forwarded. When `used >= limit`, the response is `429` with `Retry-After` set to the seconds until the next UTC midnight:
@@ -207,7 +207,7 @@ Running and recently exited sandboxes started by this daemon.
 }
 ```
 
-`started`, `project` (the host folder mounted at `/work`), `model` (an Ollama run), and `backend` are present for sandboxes started by this version. `credential` is the kind of credential the agent got (`claude-subscription`, `grok-subscription`, `codex-access-token`, or `api-key`) and `auth` the policy secret id behind it; both are absent when the run got none. Never a value.
+`started`, `project` (the host folder mounted at `/work`), `model` (an Ollama run), and `backend` are present for sandboxes started by this version. `credential` is the kind of credential the agent got (`grok-subscription`, `codex-access-token`, or `api-key`) and `auth` the policy secret id behind it; both are absent when the run got none. Never a value.
 
 `warnings` lists things to know about this sandbox, for example "git inside this sandbox can't use this worktree; its git dir is outside the project" for a project whose `.git` is a pointer file, or that the git guard could not find a moved `.git`. It is absent when empty.
 
@@ -236,7 +236,7 @@ If Ollama's `/api/show` lists capabilities without `tools`, or the name is a kno
 
 The session records `model` and `"ollama": true` (the field name is historical; it means a local model), and its start line reads `started codex with llama3.2 (local) in app`.
 
-`auth` picks one of the agent's credentials by secret id (`"auth": "anthropic"`, or `exeat run --auth anthropic claude`). An agent profile can list alternatives in `auth`, most preferred first; Claude's are `claude-subscription` (your Claude sign-in) and `anthropic` (an API key). A run gets the placeholder of exactly one: the one asked for, else the first the host has. The others get no placeholder at all, because Claude Code prefers `ANTHROPIC_API_KEY` over `CLAUDE_CODE_OAUTH_TOKEN`. Asking for one the agent does not list, or the host does not have, is `400`; `auth` without an agent is `400`.
+`auth` picks one of the agent's credentials by secret id (`"auth": "anthropic"`, or `exeat run --auth anthropic claude`). An agent profile can list alternatives in `auth`, most preferred first; Claude's is `anthropic` (an API key). A run gets the placeholder of exactly one: the one asked for, else the first the host has. Asking for one the agent does not list, or the host does not have, is `400`; `auth` without an agent is `400`.
 
 `prompt` is the task for the agent. `task` is accepted as an alias and used only when `prompt` is empty; if both are set, `prompt` wins. `task` is not a second field the daemon stores. The sandbox has no terminal, so an interactive agent needs one: Claude Code without a task exits at once ("Input must be provided … when using --print"). The task is appended to the agent command after the profile's `prompt_args`, as a single argument, never through a shell: `claude --permission-mode acceptEdits -p "Fix the failing tests"`, `codex exec "…"`, `codex --oss exec "…" --model llama3.1`. A profile without `prompt_args` gets `["--permission-mode", "acceptEdits", "-p"]` when its program is `claude`, `["exec"]` when it is `codex`, and none otherwise. Without an agent, the task is appended to `command`. A task is at most 8 KiB, has no NUL, does not start with `-`, and may not contain one of the real keys; any of those is `400`. From a terminal, the same run is `exeat run --project DIR claude -p 'task'`; `exeat run` passes arguments after the agent through.
 
@@ -417,8 +417,8 @@ Whether this Mac can start an agent now. Key values are never returned, only pro
 
 - `backend.running` comes from `container system status` or `docker info`, with a 3 second limit. `fix` is `container system start` or `open -a Docker`.
 - `firewall.state` is `active`, `stale` (installed but not protecting the bridge in use: pf disabled, a different bridge, or a restart since setup), `missing` (no anchor), or `not_needed` when the backend is Docker. It is the same check every Apple sandbox start runs.
-- `keys` lists the policy's secrets (`configured` is false for an optional one the host does not have; `kind` is `api-key`, `claude-subscription`, `grok-subscription`, or `codex-access-token`), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`, by provider and variable name, never a value. `also_env` lists the other names the sandbox sees the same placeholder under (`CODEX_API_KEY` for Codex); a `CODEX_API_KEY` line in `secrets.env` is not listed as a second key. `usable` is false when the credential is stored but known to be expired or rejected; `detail` then says to sign in again. Status reads do not call the provider.
-- Each agent the policy defines has `auth`: `subscription`, `api-key`, `none` (nothing configured, or the stored credential is expired or rejected), or `not-needed` (a local model), and `auth_detail`, the same as a sentence: "Claude: signed in with your subscription", "Claude: API key. `exeat login claude` signs in with your subscription instead.", "Claude: not signed in. Run `exeat login claude`, or add an API key to ~/.exeat/secrets.env." When both are configured, the subscription wins and the sentence says how to use the key instead. A subscription the API rejected falls back to a still-valid API key.
+- `keys` lists the policy's secrets (`configured` is false for an optional one the host does not have; `kind` is `api-key`, `grok-subscription`, or `codex-access-token`), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`, by provider and variable name, never a value. A leftover `CLAUDE_CODE_OAUTH_TOKEN` is not listed. `also_env` lists the other names the sandbox sees the same placeholder under (`CODEX_API_KEY` for Codex); a `CODEX_API_KEY` line in `secrets.env` is not listed as a second key. `usable` is false when the credential is stored but known to be expired or rejected; `detail` then says to sign in again. Status reads do not call the provider.
+- Each agent the policy defines has `auth`: `subscription`, `api-key`, `none` (nothing configured, or the stored credential is expired or rejected), or `not-needed` (a local model), and `auth_detail`, the same as a sentence: "Claude: API key", "Claude: not signed in. Run `exeat login claude`, or add an API key to ~/.exeat/secrets.env."
 - `agents` always includes `claude`, `codex`, and `ollama`, plus any other profile in the policy.
 
 `agent` is present when the session was started with `exeat run claude`. `exit_code` appears after the container exits.
@@ -491,14 +491,15 @@ and `code`), `signed-in`, `failed` (with `error`) or `cancelled`.
 | Agent | Ways to sign in |
 | --- | --- |
 | `grok` | `grok-account` (account), `xai` |
-| `claude` | `claude-account` (token from `claude setup-token`), `anthropic` |
+| `claude` | `anthropic` |
 | `codex` | `codex-account` (Codex access token, must start `at-`), `openai` |
 | `agy` | `gemini` |
 | an add-on | one key per provider in its recipe |
 
-Not offered, for the reasons in SECURITY.md: the ChatGPT browser login for
-Codex and agy's Google account sign-in. Both renew themselves, so the
-sandbox would hold a self-renewing sign-in.
+Not offered, for the reasons in SECURITY.md: Claude consumer OAuth tokens,
+the ChatGPT browser login for Codex, and agy's Google account sign-in.
+exeat does not extract, store, or proxy those consumer subscription
+tokens.
 
 ### `POST /v1/sign-in/{agent}`
 
@@ -716,7 +717,7 @@ The most recent audit records, oldest first inside the returned window. `limit` 
 }
 ```
 
-A line with `secret_injected` also has `credential`, the kind of credential the proxy added (`api-key` or `claude-subscription`), and `secret`, the policy secret id. The value is never in the log.
+A line with `secret_injected` also has `credential`, the kind of credential the proxy added (`api-key`, `grok-subscription`, or `codex-access-token`), and `secret`, the policy secret id. The value is never in the log.
 
 `decision` is `allow`, `deny`, `ask`, or `approve`; on the `session` channel `start` or `exit`; and on the `gitguard` channel `tamper` (the guard put something back; `path` is `.git`, `.git/config`, or the hook, and `reason` says what, such as "restored .git/config after the sandbox added core.fsmonitor") or `warn`. A `session` or `gitguard` line has the sandbox in `sandbox`, because that line is about one sandbox the daemon started. A `proxy`, `dns`, `firewall`, or `approval` line has `sandbox` only when the source address matched exactly one running sandbox; otherwise the field is omitted. `session` on every line stays the daemon's `ses_…` id. A `session` line also has the agent in `command`, and a reason such as `started claude in app`, `claude exited with code 0`, or `claude stopped by you`.
 
@@ -752,7 +753,7 @@ The sandbox control port accepts `POST /v1/sandbox/approvals` and `GET /v1/sandb
 
 A secret in the policy is `id`, `env` (the host variable with the real value, also the sandbox variable that gets the placeholder), `header`, optional `prefix` (`"Bearer "` for a bearer token), `hosts`, and:
 
-- `kind`: `api-key` (the default), `claude-subscription`, or `github-app` (the GitHub connection's token, never read from `secrets.env`).
+- `kind`: `api-key` (the default), `grok-subscription`, `codex-access-token`, or `github-app` (the GitHub connection's token, never read from `secrets.env`). An older policy may still name `claude-subscription`; that secret is dropped at load and never injected.
 - `also_prefixes`: other prefixes the sandbox may send the placeholder with (`gh` sends `token `, others `Bearer `).
 - `basic_user`: also accept `Authorization: Basic base64(<user>:<placeholder>)`, as git sends; the real value goes out the same way.
 - `optional: true`: the daemon starts without it; a missing optional secret gets no placeholder and is never injected.

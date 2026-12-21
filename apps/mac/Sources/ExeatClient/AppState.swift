@@ -351,7 +351,7 @@ public enum SetupFix: Equatable {
     case run(arguments: [String], label: String, display: String)
     /// A button that opens a file (`~/.exeat/secrets.env`).
     case openFile(path: String, label: String)
-    /// "Sign in with Claude": copy the login command to run in Terminal,
+    /// "Add Claude API key": copy the login command to run in Terminal,
     /// with an API key file as the second choice.
     case signIn(command: String, alternativePath: String)
     /// A button that opens a web page (`Download Ollama`).
@@ -432,21 +432,21 @@ public enum SetupChecklist {
             rows.append(claude)
         }
 
-        // API keys. The Claude sign-in has its own row above.
+        // API keys. The Claude key has its own row above.
         let configured = report.keys.filter { $0.configured && !$0.isClaudeSubscription }
-        let claudeSignedIn = report.agent(.claude)?.auth == "subscription"
+        let claudeSignedIn = report.agent(.claude)?.auth == "api-key"
         let keyDetail: String
         let keyStatus: CheckStatus
-        // The sign-in row is shown (as a problem, or as optional because a
+        // The Claude row is shown (as a problem, or as optional because a
         // local model works): a missing key is not a second warning.
         let claudeNeedsSignIn = claudeRow(report).map { $0.status != .ok } ?? false
         let localUsable = report.localRuntimeUp
         if configured.isEmpty && claudeSignedIn {
-            keyDetail = "No API keys; Claude uses your sign-in. Codex needs OPENAI_API_KEY in \(secretsPath)."
+            keyDetail = "Claude uses an Anthropic API key. Codex needs OPENAI_API_KEY in \(secretsPath)."
             keyStatus = .ok
         } else if configured.isEmpty && (claudeNeedsSignIn || localUsable) {
-            // The sign-in row above is the thing to do; no second warning.
-            keyDetail = "No API keys. Optional if you sign in with Claude; a local Ollama model needs none."
+            // The Claude row above is the thing to do; no second warning.
+            keyDetail = "No API keys. Optional if you add an Anthropic API key; a local Ollama model needs none."
             keyStatus = .neutral
         } else if configured.isEmpty {
             keyDetail = "No provider keys. Add one to \(secretsPath); a local Ollama model needs none."
@@ -469,7 +469,7 @@ public enum SetupChecklist {
 
     public static let claudeLoginCommand = "exeat login claude"
 
-    /// How Claude Code signs in: the subscription is the default path.
+    /// How Claude Code signs in: an Anthropic API key.
     /// Nil when the daemon's policy has no Claude agent or does not say.
     public static func claudeRow(_ report: SetupReport) -> SetupRow? {
         guard let claude = report.agent(.claude), claude.available, let auth = claude.auth else {
@@ -477,16 +477,10 @@ public enum SetupChecklist {
         }
         let title = "Claude sign-in"
         switch auth {
-        case "subscription":
-            return SetupRow(
-                id: "claude", title: title, status: .ok,
-                detail: "Claude: signed in with your subscription",
-                symbolName: "person.badge.key"
-            )
         case "api-key":
             return SetupRow(
                 id: "claude", title: title, status: .ok,
-                detail: "Claude: API key. Sign in with Claude to use your subscription instead.",
+                detail: "Claude: API key",
                 symbolName: "person.badge.key"
             )
         default:
@@ -495,8 +489,8 @@ public enum SetupChecklist {
             return SetupRow(
                 id: "claude", title: title, status: localUsable ? .neutral : .problem,
                 detail: localUsable
-                    ? "Optional. Sign in to use Claude Code with Anthropic's models; local models need no sign-in."
-                    : "Opens your browser to sign in to Claude, then keeps the sign-in on this Mac, never in the sandbox.",
+                    ? "Optional. Add an Anthropic API key to use Claude Code with Anthropic's models; local models need no key."
+                    : "Stores an Anthropic API key on this Mac, never in the sandbox.",
                 symbolName: "person.badge.key",
                 fix: .signIn(command: claudeLoginCommand, alternativePath: secretsPath)
             )

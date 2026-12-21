@@ -1582,9 +1582,7 @@ fn unknown_agent(ctx: &Shared, agent: &str) -> String {
 }
 
 /// A hosted run whose agent lists secrets or `auth` alternatives, and the
-/// host has none of them. Local runs never call this. An `auth` list with a
-/// Claude sign-in is not checked here: a missing sign-in is reported by
-/// setup, and the run still starts, so Claude Code can say so itself.
+/// host has none of them. Local runs never call this.
 fn hosted_credential_error(ctx: &Shared, agent_name: &str) -> Option<String> {
     let agent = ctx.policy.agent(agent_name)?;
     let ids = if agent.auth.is_empty() {
@@ -1593,13 +1591,6 @@ fn hosted_credential_error(ctx: &Shared, agent_name: &str) -> Option<String> {
         &agent.auth
     };
     if ids.is_empty() {
-        return None;
-    }
-    if agent.auth.iter().any(|id| {
-        ctx.policy
-            .secret(id)
-            .is_some_and(|rule| rule.credential_kind() == "claude-subscription")
-    }) {
         return None;
     }
     if ids.iter().any(|id| crate::credhealth::usable(ctx, id)) {
@@ -1944,8 +1935,7 @@ fn launch(
     let control = format!("http://{}:{}", network.gateway, network.control_port);
     let ca_file = format!("/tmp/{NAME}-ca.crt");
     // No placeholder for a credential the host does not have, nor for an
-    // agent credential this run did not select: Claude Code prefers
-    // ANTHROPIC_API_KEY over CLAUDE_CODE_OAUTH_TOKEN, so it must not see both.
+    // agent credential this run did not select.
     // Nor does a sandbox that only runs commands for `exeat mcp`: a tool
     // call could otherwise spend a hosted credential.
     let exec_only = !body.agent.is_empty()

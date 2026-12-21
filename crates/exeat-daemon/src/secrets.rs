@@ -315,6 +315,13 @@ fn read_all(policy: &Policy, file: Option<&Path>, state_dir: Option<&Path>) -> R
             // environment. See `SecretStore::attach`.
             continue;
         }
+        if exeat_core::is_forbidden_consumer_oauth(secret)
+            || exeat_core::is_forbidden_consumer_oauth_env(&secret.env)
+        {
+            // Consumer Claude / Antigravity OAuth tokens are never loaded,
+            // even if an older policy or secrets.env still names them.
+            continue;
+        }
         if secret.credential_kind() == "grok-subscription" {
             let loaded = match state_dir {
                 Some(dir) => GrokSession::load(&crate::grok_session::auth_path(dir)),

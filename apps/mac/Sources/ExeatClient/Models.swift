@@ -403,7 +403,7 @@ public struct DecisionEvent: Codable, Equatable, Identifiable {
     public var command: String?
     public var channel: String
     public var sandbox: String?
-    /// With `secretInjected`: `api-key` or `claude-subscription`.
+    /// With `secretInjected`: `api-key`, or a leftover kind from an older daemon.
     public var credential: String?
     /// With `secretInjected`: the policy secret id.
     public var secret: String?

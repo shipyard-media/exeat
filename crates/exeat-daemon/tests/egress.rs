@@ -594,13 +594,10 @@ fn anthropic_egress_sends_the_api_key_and_refuses_a_subscription_token() {
     assert_eq!(value["error"]["type"], "egress_denied");
     let message = value["error"]["message"].as_str().unwrap();
     assert!(
-        message.contains(&format!("{} login claude --api-key", exeat_core::NAME)),
+        message.contains(&format!("{} login claude", exeat_core::NAME)),
         "{message}"
     );
-    assert!(
-        message.contains("OAuth access token is invalid"),
-        "{message}"
-    );
+    assert!(message.contains("does not proxy"), "{message}");
     assert!(!message.contains(OAUTH));
     assert!(!refused.contains(OAUTH));
     assert_eq!(

@@ -7,9 +7,9 @@ final class FixtureTests: XCTestCase {
         let ready = try DaemonDecoding.setup(Data(ExeatFixtures.setupReady.utf8))
         XCTAssertTrue(ready.ready)
         XCTAssertEqual(ready.firewall.firewallState, .active)
-        XCTAssertEqual(ready.keys.map(\.provider), ["Claude subscription", "Anthropic", "OpenAI"])
-        XCTAssertTrue(ready.keys[0].isClaudeSubscription)
-        XCTAssertEqual(ready.agent(.claude)?.auth, "subscription")
+        XCTAssertEqual(ready.keys.map(\.provider), ["Anthropic", "OpenAI"])
+        XCTAssertFalse(ready.keys[0].isClaudeSubscription)
+        XCTAssertEqual(ready.agent(.claude)?.auth, "api-key")
         XCTAssertEqual(try DaemonDecoding.setup(Data(ExeatFixtures.setupSignedOut.utf8)).agent(.claude)?.auth, "none")
         XCTAssertEqual(ready.agent(.codex)?.available, false)
         let problems = try DaemonDecoding.setup(Data(ExeatFixtures.setupProblems.utf8))
@@ -378,26 +378,23 @@ final class FeedPhrasingTests: XCTestCase {
                 agents: [AgentOption(name: "claude", available: true, auth: auth)]
             )
         }
-        XCTAssertEqual(SetupChecklist.claudeRow(report("subscription"))?.detail, "Claude: signed in with your subscription")
-        XCTAssertEqual(SetupChecklist.claudeRow(report("subscription"))?.status, .ok)
         let key = SetupChecklist.claudeRow(report("api-key"))!
         XCTAssertEqual(key.status, .ok)
-        XCTAssertTrue(key.detail.hasPrefix("Claude: API key."))
+        XCTAssertEqual(key.detail, "Claude: API key")
         XCTAssertNil(key.fix)
         let none = SetupChecklist.claudeRow(report("none"))!
         XCTAssertEqual(none.status, .problem)
         XCTAssertEqual(none.fix, .signIn(command: "exeat login claude", alternativePath: "~/.exeat/secrets.env"))
         XCTAssertNil(SetupChecklist.claudeRow(report(nil)), "an older daemon says nothing")
         var form = StartRunForm(projectPath: "/p", agent: .claude, task: "hi")
-        XCTAssertTrue(form.problem(setup: report("none"))?.hasPrefix("Sign in with Claude first") ?? false)
-        XCTAssertNil(form.problem(setup: report("subscription")))
+        XCTAssertTrue(form.problem(setup: report("none"))?.hasPrefix("Add an Anthropic API key first") ?? false)
         XCTAssertNil(form.problem(setup: report("api-key")))
         form.agent = .codex
-        XCTAssertFalse(form.problem(setup: report("none"))?.hasPrefix("Sign in with Claude") ?? false)
-        // Keys row when Claude is signed in and there are no API keys.
-        let rows = SetupChecklist.rows(report("subscription"))
+        XCTAssertFalse(form.problem(setup: report("none"))?.hasPrefix("Add an Anthropic API key") ?? false)
+        // Keys row when Claude has an API key.
+        let rows = SetupChecklist.rows(report("api-key"))
         XCTAssertEqual(rows.last?.status, .ok)
-        XCTAssertTrue(rows.last!.detail.contains("Claude uses your sign-in"))
+        XCTAssertTrue(rows.last!.detail.contains("Anthropic API key"))
 
         func injected(_ credential: String?) -> String {
             FeedPhrasing.line(for: DecisionEvent(
@@ -406,11 +403,10 @@ final class FeedPhrasingTests: XCTestCase {
                 channel: "proxy", sandbox: nil, credential: credential, secret: credential
             )).text
         }
-        XCTAssertEqual(injected("claude-subscription"), "Added your Claude sign-in for api.anthropic.com — never visible to the agent")
         XCTAssertEqual(injected("api-key"), "Added your Anthropic key for api.anthropic.com — never visible to the agent")
         XCTAssertEqual(injected(nil), "Added your Anthropic key for api.anthropic.com — never visible to the agent")
         let decoded = try! DaemonDecoding.decisions(Data(ExeatFixtures.decisionsLive.utf8))
-        XCTAssertEqual(decoded.first { $0.keyWasInjected }?.credential, "claude-subscription")
+        XCTAssertEqual(decoded.first { $0.keyWasInjected }?.credential, "api-key")
     }
 
     func testSessionLines() {
@@ -778,8 +774,8 @@ final class StateTests: XCTestCase {
         let rows = SetupChecklist.rows(ready)
         XCTAssertEqual(rows.map(\.id), ["backend", "firewall", "ollama-installed", "ollama-running", "ollama-models", "claude", "keys"])
         XCTAssertTrue(rows.allSatisfy { $0.status == .ok && $0.fix == nil })
-        XCTAssertEqual(rows.first { $0.id == "claude" }?.detail, "Claude: signed in with your subscription")
-        XCTAssertEqual(rows.first { $0.id == "keys" }?.detail, "OpenAI key on this Mac, never in the sandbox")
+        XCTAssertEqual(rows.first { $0.id == "claude" }?.detail, "Claude: API key")
+        XCTAssertEqual(rows.first { $0.id == "keys" }?.detail, "Anthropic, OpenAI keys on this Mac, never in the sandbox")
         XCTAssertEqual(rows.first { $0.id == "ollama-models" }?.detail, "2 models available")
         XCTAssertFalse(rows.map(\.detail).joined().contains("sk-"))
 

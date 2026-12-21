@@ -11,11 +11,12 @@
 # agy's Google account sign-in (OAuth, kept in the OS keyring and refreshed
 # by agy itself), Application Default Credentials (AGY_ADC_AUTH) and
 # Advanced SSO are not supported: each would put a refreshable Google
-# credential, or the means to mint one, inside the sandbox. Google's
-# sign-in hosts (accounts.google.com, oauth2.googleapis.com) are not
-# listed, so they are denied. agy updates itself in the background; its
-# update host is not listed either, so the image's version is the one
-# that runs. Rebuild the image to update agy.
+# credential, or the means to mint one, inside the sandbox. exeat does not
+# extract, store, or proxy Antigravity OAuth tokens. Google's sign-in
+# hosts (accounts.google.com, oauth2.googleapis.com) are not listed, so
+# they are denied. agy updates itself in the background; its update host
+# is not listed either, so the image's version is the one that runs.
+# Rebuild the image to update agy.
 version: 1
 default: deny
 agents:

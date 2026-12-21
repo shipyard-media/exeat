@@ -787,14 +787,16 @@ fn codex_gets_its_key_placeholder_under_codex_api_key_too() {
 }
 
 #[test]
-fn claude_gets_the_subscription_or_the_key_never_both() {
+fn claude_gets_the_api_key_and_ignores_a_leftover_oauth_token() {
     let policy = include_str!("../../../policies/claude.yaml");
     let oauth = "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-fake-real-token-for-tests\n";
     let key = "ANTHROPIC_API_KEY=sk-ant-api03-fake-real-key-for-tests\n";
     let run = |secrets: &str, auth: &str| {
         let backend = FakeBackend::new();
-        let harness = exeat_daemon::harness::start_with_backend(policy, secrets, backend.clone())
-            .expect("harness");
+        let state = short_state_dir();
+        let harness =
+            exeat_daemon::harness::start_with_backend_in(&state, policy, secrets, backend.clone())
+                .expect("harness");
         let project = temp_project(&format!("auth-{}", secrets.len() + auth.len()));
         let mut body = serde_json::json!({"project": project, "agent": "claude", "prompt": "hi"});
         if !auth.is_empty() {
@@ -815,18 +817,19 @@ fn claude_gets_the_subscription_or_the_key_never_both() {
             })
             .unwrap_or_default();
         let setup = json_body(&get(harness.api, "/v1/setup"));
+        let signin = json_body(&get(harness.api, "/v1/sign-in/claude"));
+        let addons = json_body(&get(harness.api, "/v1/addons"));
         let _ = std::fs::remove_dir_all(&project);
-        (reply, names, setup)
+        (reply, names, setup, signin, addons)
     };
     let has = |names: &[String], name: &str| names.iter().any(|n| n == name);
 
-    let (reply, names, setup) = run(oauth, "");
-    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let (reply, names, setup, signin, addons) = run(oauth, "");
     assert!(
-        has(&names, "CLAUDE_CODE_OAUTH_TOKEN") && !has(&names, "ANTHROPIC_API_KEY"),
-        "{names:?}"
+        reply.starts_with("HTTP/1.1 400"),
+        "a leftover OAuth token is not a hosted credential: {reply}"
     );
-    assert_eq!(json_body(&reply)["credential"], "claude-subscription");
+    assert!(!has(&names, "CLAUDE_CODE_OAUTH_TOKEN"), "{names:?}");
     let claude = setup["agents"]
         .as_array()
         .unwrap()
@@ -834,17 +837,57 @@ fn claude_gets_the_subscription_or_the_key_never_both() {
         .find(|a| a["name"] == "claude")
         .unwrap()
         .clone();
-    assert_eq!(claude["auth"], "subscription");
-    assert_eq!(
-        claude["auth_detail"],
-        "Claude: signed in with your subscription"
-    );
+    assert_eq!(claude["auth"], "none");
     assert!(!setup.to_string().contains("fake-real"));
+    assert!(
+        setup["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|key| key["env"] != "CLAUDE_CODE_OAUTH_TOKEN"),
+        "{setup}"
+    );
+    assert_eq!(signin["signed_in"], false, "{signin}");
+    assert!(
+        signin["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|method| method["id"] == "anthropic"),
+        "{signin}"
+    );
+    let addon = addons["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "claude")
+        .unwrap();
+    assert_eq!(addon["signed_in"], false, "{addons}");
 
-    let (_, names, setup) = run(key, "");
+    let (reply, names, setup, signin, _) = run(key, "");
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     assert!(
         has(&names, "ANTHROPIC_API_KEY") && !has(&names, "CLAUDE_CODE_OAUTH_TOKEN"),
         "{names:?}"
+    );
+    assert_eq!(json_body(&reply)["credential"], "api-key");
+    let claude = setup["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "claude")
+        .unwrap()
+        .clone();
+    assert_eq!(claude["auth"], "api-key");
+    assert_eq!(claude["auth_detail"], "Claude: API key");
+    assert_eq!(signin["signed_in"], true, "{signin}");
+
+    let both = format!("{oauth}{key}");
+    let (reply, names, setup, _, _) = run(&both, "");
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(
+        has(&names, "ANTHROPIC_API_KEY") && !has(&names, "CLAUDE_CODE_OAUTH_TOKEN"),
+        "leftover OAuth is ignored: {names:?}"
     );
     let claude = setup["agents"]
         .as_array()
@@ -855,76 +898,26 @@ fn claude_gets_the_subscription_or_the_key_never_both() {
         .clone();
     assert_eq!(claude["auth"], "api-key");
 
-    let both = format!("{oauth}{key}");
-    let (_, names, setup) = run(&both, "");
-    assert!(
-        has(&names, "CLAUDE_CODE_OAUTH_TOKEN") && !has(&names, "ANTHROPIC_API_KEY"),
-        "subscription preferred: {names:?}"
-    );
-    let claude = setup["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["name"] == "claude")
-        .unwrap()
-        .clone();
-    assert!(
-        claude["auth_detail"]
-            .as_str()
-            .unwrap()
-            .contains("--auth anthropic"),
-        "{claude}"
-    );
-
-    // A rejected subscription falls back to the still-valid API key.
-    {
-        let backend = FakeBackend::new();
-        let harness = exeat_daemon::harness::start_with_backend(policy, &both, backend.clone())
-            .expect("harness");
-        exeat_daemon::credhealth::observe_status(&harness.ctx, "claude-subscription", 401);
-        let project = temp_project("auth-fallback");
-        let reply = post(
-            harness.api,
-            "/v1/runs",
-            &serde_json::json!({"project": project, "agent": "claude", "prompt": "hi"}).to_string(),
-        );
-        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
-        let names: Vec<String> = backend
-            .specs
-            .lock()
-            .unwrap()
-            .first()
-            .map(|spec| spec.env.iter().map(|(name, _)| name.clone()).collect())
-            .unwrap_or_default();
-        assert!(
-            has(&names, "ANTHROPIC_API_KEY") && !has(&names, "CLAUDE_CODE_OAUTH_TOKEN"),
-            "fallback after a rejected subscription: {names:?}"
-        );
-        assert_eq!(json_body(&reply)["credential"], "api-key");
-        let _ = std::fs::remove_dir_all(&project);
-    }
-
-    let (reply, names, _) = run(&both, "anthropic");
+    let (reply, names, _) = {
+        let (reply, names, _, _, _) = run(&both, "anthropic");
+        (reply, names, ())
+    };
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     assert!(
         has(&names, "ANTHROPIC_API_KEY") && !has(&names, "CLAUDE_CODE_OAUTH_TOKEN"),
         "forced key: {names:?}"
     );
-    assert!(json_body(&reply)["command"]
-        .as_str()
-        .unwrap()
-        .contains("--auth anthropic claude"));
 
-    let (reply, _, _) = run(oauth, "anthropic");
+    let (reply, _, _, _, _) = run(oauth, "anthropic");
     assert!(
         reply.starts_with("HTTP/1.1 400"),
         "the key is not configured: {reply}"
     );
 
-    let (reply, names, setup) = run("", "");
+    let (reply, names, setup, _, _) = run("", "");
     assert!(
-        reply.starts_with("HTTP/1.1 200"),
-        "starts, and setup says why it will not sign in: {reply}"
+        reply.starts_with("HTTP/1.1 400"),
+        "a hosted Claude run needs the API key: {reply}"
     );
     assert!(!has(&names, "CLAUDE_CODE_OAUTH_TOKEN") && !has(&names, "ANTHROPIC_API_KEY"));
     let claude = setup["agents"]
@@ -981,7 +974,7 @@ fn local_model_runs_get_their_harness_setup_and_no_credentials() {
         policy.contains(&format!("ollama://127.0.0.1:{port}")),
         "claude.yaml has the Ollama route"
     );
-    let secrets = "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-fake-real-token-for-tests\nANTHROPIC_API_KEY=sk-ant-api03-fake-real-key-for-tests\n";
+    let secrets = "ANTHROPIC_API_KEY=sk-ant-api03-fake-real-key-for-tests\n";
     let backend = FakeBackend::new();
     let harness = exeat_daemon::harness::start_with_backend(&policy, secrets, backend.clone())
         .expect("harness");

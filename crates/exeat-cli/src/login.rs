@@ -2,11 +2,10 @@
 //! `exeat login grok [--subscription]`, `exeat logout grok`,
 //! `exeat login agy`.
 //!
-//! The Claude sign-in is the one-year OAuth token `claude setup-token`
-//! prints. It is stored like an API key, as `CLAUDE_CODE_OAUTH_TOKEN=…` in
-//! the private secrets file (0600), and never printed. The daemon reads it
-//! on start; the sandbox only ever sees a placeholder. Frontier egress does
-//! not attach it: Anthropic rejects that token on raw `/v1/messages`.
+//! Claude Code signs in with an Anthropic API key, stored as
+//! `ANTHROPIC_API_KEY=…` in the private secrets file (0600) and never
+//! printed. A leftover `CLAUDE_CODE_OAUTH_TOKEN` from an older install is
+//! ignored by the daemon and can be removed with `exeat logout claude`.
 
 use anyhow::{anyhow, Context, Result};
 use exeat_core::NAME;
@@ -15,10 +14,8 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// Host variable for the Claude subscription token, as Claude Code reads it.
+/// Leftover host variable from older installs. Never loaded or injected.
 pub const CLAUDE_TOKEN_ENV: &str = exeat_daemon::signin::CLAUDE_TOKEN_ENV;
-/// What `claude setup-token` tokens start with.
-pub const CLAUDE_TOKEN_PREFIX: &str = exeat_daemon::signin::CLAUDE_TOKEN_PREFIX;
 
 /// Why exeat does not offer a ChatGPT login for Codex in V1.
 pub const CODEX_DECISION: &str = "\
@@ -121,29 +118,14 @@ pub const ANTHROPIC_KEY: KeyKind = KeyKind {
     prefix: "sk-ant-api",
 };
 
-/// A pasted token, cleaned, with a warning when it does not look like one
-/// from `claude setup-token`. The error never contains the input.
-pub fn check_token(raw: &str) -> std::result::Result<(String, Option<String>), String> {
-    check_secret(
-        raw,
-        CLAUDE_TOKEN_PREFIX,
-        "the tokens `claude setup-token` prints",
-    )
-}
-
 pub use exeat_daemon::signin::{check_secret, remove_secret, save_secret};
 #[cfg(test)]
 use exeat_daemon::signin::{remove, upsert};
 
-/// Store the Claude token in `secrets`.
-pub fn save_claude_token(secrets: &Path, token: &str) -> Result<()> {
-    save_secret(secrets, CLAUDE_TOKEN_ENV, token)
-}
-
-/// Remove the Claude token from `secrets`. True when there was one. Like
-/// every change to the file it holds the secrets lock, so it can't undo a
-/// sign-in the daemon saves meanwhile, and a file that can't be read is an
-/// error, not "no token".
+/// Remove a leftover Claude consumer OAuth token from `secrets`. True when
+/// there was one. Like every change to the file it holds the secrets lock,
+/// so it can't undo a sign-in the daemon saves meanwhile, and a file that
+/// can't be read is an error, not "no token".
 pub fn remove_claude_token(secrets: &Path) -> Result<bool> {
     remove_secret(secrets, CLAUDE_TOKEN_ENV)
 }
@@ -197,73 +179,30 @@ fn read_secret_line(prompt: &str) -> Result<String> {
     Ok(line)
 }
 
-/// Run `claude setup-token` with this terminal. False when `claude` is not
-/// on PATH.
-fn run_setup_token() -> Result<bool> {
-    match Command::new("claude").arg("setup-token").status() {
-        Ok(status) => {
-            if !status.success() {
-                eprintln!(
-                    "{NAME}: `claude setup-token` exited with {status}. If it printed a token, paste it below anyway."
-                );
-            }
-            Ok(true)
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err).context("run `claude setup-token`"),
-    }
-}
-
 pub struct LoginOptions {
-    /// Read the token from stdin without running `claude setup-token`.
+    /// Read the key from stdin.
     pub stdin: bool,
 }
 
-/// `exeat login claude`.
+/// How Claude Code signs in to exeat, shown before `exeat login claude`.
+pub const CLAUDE_DECISION: &str = "\
+Claude Code signs in to exeat with an Anthropic API key.
+
+Create one at console.anthropic.com. exeat keeps it in
+~/.exeat/secrets.env (mode 0600) as ANTHROPIC_API_KEY; the sandbox sees a
+placeholder and the proxy adds the real key only on requests to
+api.anthropic.com.
+
+A Claude Pro or Max subscription is used only by running the official
+`claude` CLI signed in through Anthropic's own first-party flow. exeat
+does not extract, store, or proxy Claude.ai OAuth tokens.";
+
+/// `exeat login claude`. `--api-key` is accepted as the same path.
 pub fn login_claude(state: &Path, options: &LoginOptions, daemon_running: bool) -> Result<()> {
-    let secrets = state.join("secrets.env");
     if !options.stdin {
-        eprintln!(
-            "\
-Sign in Claude Code with your Claude subscription.
-
-1. `claude setup-token` opens your browser to sign in to Claude, then prints a
-   token that lasts a year.
-2. Paste that token here. It is not shown while you type.
-3. {NAME} keeps it in {} (mode 0600) on this Mac. Agents in the sandbox only
-   ever see a placeholder; the proxy adds the real token on the way to
-   api.anthropic.com.
-
-This token is for Claude Code in the sandbox. Anthropic does not accept it on
-a raw /v1/messages call, so {NAME} does not send it on /v1/egress. For that,
-run `{NAME} login claude --api-key`.
-",
-            secrets.display()
-        );
-        if !run_setup_token()? {
-            eprintln!(
-                "\
-`claude` is not on PATH. Install Claude Code on this Mac:
-    npm install -g @anthropic-ai/claude-code
-then run `claude setup-token` in another terminal and paste the token here.
-"
-            );
-        }
+        eprintln!("{CLAUDE_DECISION}\n");
     }
-    let line = read_secret_line("Paste the token from `claude setup-token`: ")?;
-    let (token, warning) = check_token(&line).map_err(|err| anyhow!(err))?;
-    if let Some(warning) = warning {
-        eprintln!("{NAME}: warning: {warning}");
-    }
-    save_claude_token(&secrets, &token)?;
-    drop(token);
-    println!("Saved your Claude sign-in.");
-    if daemon_running {
-        println!(
-            "A daemon is running. Restart it so it picks up your sign-in: stop it and run `{NAME} daemon` again, or `launchctl kickstart -k gui/$(id -u)/com.exeat.daemon` if it runs as a launch agent."
-        );
-    }
-    Ok(())
+    login_key(state, &ANTHROPIC_KEY, false, daemon_running).map(|_| ())
 }
 
 fn restart_note(daemon_running: bool) {
@@ -365,19 +304,27 @@ pub fn logout_codex(state: &Path, daemon_running: bool) -> Result<()> {
     Ok(())
 }
 
-/// `exeat logout claude`.
+/// `exeat logout claude`: removes the API key and any leftover consumer
+/// OAuth token from older installs.
 pub fn logout_claude(state: &Path, daemon_running: bool) -> Result<()> {
     let secrets = state.join("secrets.env");
-    if remove_claude_token(&secrets)? {
-        println!(
-            "Removed your Claude sign-in from {}. The token itself stays valid until it expires or you revoke it in your Claude account settings (claude.ai → Settings).",
-            secrets.display()
-        );
+    let removed_key = remove_secret(&secrets, ANTHROPIC_KEY.env)?;
+    let removed_oauth = remove_claude_token(&secrets)?;
+    if removed_key || removed_oauth {
+        if removed_key {
+            println!("Removed your Anthropic API key from {}.", secrets.display());
+        }
+        if removed_oauth {
+            println!(
+                "Removed a leftover Claude consumer OAuth token from {}. exeat does not use that token.",
+                secrets.display()
+            );
+        }
         if daemon_running {
             println!("Restart the daemon so it stops using it.");
         }
     } else {
-        println!("No Claude sign-in was stored in {}.", secrets.display());
+        println!("No Claude credential was stored in {}.", secrets.display());
     }
     Ok(())
 }
@@ -473,29 +420,6 @@ mod tests {
     const FAKE: &str = "sk-ant-oat01-fake-token-for-tests_AbC-123";
 
     #[test]
-    fn tokens_are_checked_without_echoing_them() {
-        assert_eq!(
-            check_token(&format!("  {FAKE}\n")).unwrap(),
-            (FAKE.to_string(), None)
-        );
-        let (token, warning) = check_token("sk-ant-api03-not-a-subscription").unwrap();
-        assert_eq!(token, "sk-ant-api03-not-a-subscription");
-        assert!(warning.unwrap().contains("sk-ant-oat"));
-        for bad in [
-            "",
-            "   \n",
-            "sk-ant-oat01 two parts",
-            "sk-ant-oat01\u{7}bell",
-        ] {
-            let err = check_token(bad).unwrap_err();
-            assert!(
-                !err.contains("sk-ant-oat01"),
-                "the input is not repeated: {err}"
-            );
-        }
-    }
-
-    #[test]
     fn upsert_and_remove_keep_other_lines() {
         let text =
             "# keys\nANTHROPIC_API_KEY=sk-ant-api03-placeholder\nCLAUDE_CODE_OAUTH_TOKEN=old\n";
@@ -528,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn the_token_is_stored_private_and_removed_cleanly() {
+    fn a_leftover_oauth_token_is_removed_cleanly() {
         let dir = std::env::temp_dir().join(format!(
             "exeat-login-{}-{}",
             std::process::id(),
@@ -536,46 +460,24 @@ mod tests {
         ));
         let secrets = dir.join("secrets.env");
         fs::create_dir_all(&dir).unwrap();
-        fs::write(&secrets, "OPENAI_API_KEY=sk-placeholder\n").unwrap();
+        fs::write(
+            &secrets,
+            format!("OPENAI_API_KEY=sk-placeholder\nCLAUDE_CODE_OAUTH_TOKEN={FAKE}\n"),
+        )
+        .unwrap();
         fs::set_permissions(&secrets, fs::Permissions::from_mode(0o644)).unwrap();
-
-        save_claude_token(&secrets, FAKE).unwrap();
-        let text = fs::read_to_string(&secrets).unwrap();
-        assert_eq!(
-            text,
-            format!("OPENAI_API_KEY=sk-placeholder\nCLAUDE_CODE_OAUTH_TOKEN={FAKE}\n")
-        );
-        assert_eq!(
-            fs::metadata(&secrets).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        // Saved twice: still one line.
-        save_claude_token(&secrets, FAKE).unwrap();
-        assert_eq!(
-            fs::read_to_string(&secrets)
-                .unwrap()
-                .matches(CLAUDE_TOKEN_ENV)
-                .count(),
-            1
-        );
-        // No temp files left behind.
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 
         assert!(remove_claude_token(&secrets).unwrap());
         assert_eq!(
             fs::read_to_string(&secrets).unwrap(),
             "OPENAI_API_KEY=sk-placeholder\n"
         );
-        assert!(!remove_claude_token(&secrets).unwrap());
-        assert!(!remove_claude_token(&dir.join("missing.env")).unwrap());
-
-        // A fresh state directory: the file is created 0600.
-        let fresh = dir.join("fresh/secrets.env");
-        save_claude_token(&fresh, FAKE).unwrap();
         assert_eq!(
-            fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&secrets).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        assert!(!remove_claude_token(&secrets).unwrap());
+        assert!(!remove_claude_token(&dir.join("missing.env")).unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -624,7 +526,6 @@ mod tests {
             exeat_core::policy::random_token(4).unwrap()
         ));
         let secrets = dir.join("secrets.env");
-        save_secret(&secrets, CLAUDE_TOKEN_ENV, FAKE).unwrap();
         save_secret(&secrets, XAI_KEY.env, "xai-placeholder-key").unwrap();
         save_secret(&secrets, OPENAI_KEY.env, "sk-placeholder-openai").unwrap();
         save_secret(&secrets, ANTHROPIC_KEY.env, "sk-ant-api03-placeholder").unwrap();
@@ -632,7 +533,7 @@ mod tests {
         let text = fs::read_to_string(&secrets).unwrap();
         assert_eq!(
             text,
-            format!("CLAUDE_CODE_OAUTH_TOKEN={FAKE}\nOPENAI_API_KEY=sk-placeholder-openai\nANTHROPIC_API_KEY=sk-ant-api03-placeholder\nXAI_API_KEY=xai-placeholder-key-2\n")
+            "OPENAI_API_KEY=sk-placeholder-openai\nANTHROPIC_API_KEY=sk-ant-api03-placeholder\nXAI_API_KEY=xai-placeholder-key-2\n"
         );
         assert_eq!(
             fs::metadata(&secrets).unwrap().permissions().mode() & 0o777,
@@ -681,6 +582,14 @@ mod tests {
         ] {
             assert!(AGY_DECISION.contains(needle), "{needle}");
         }
+        for needle in [
+            "Anthropic API key",
+            "ANTHROPIC_API_KEY",
+            "does not extract, store, or proxy",
+        ] {
+            assert!(CLAUDE_DECISION.contains(needle), "{needle}");
+        }
+        assert!(!CLAUDE_DECISION.contains("setup-token"));
     }
 
     #[test]

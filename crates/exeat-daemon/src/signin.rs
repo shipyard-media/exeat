@@ -12,16 +12,15 @@
 //!   Premium). The account sign-in runs `grok login --device-auth` on this
 //!   Mac with exeat's own Grok home; the daemon refreshes it here and the
 //!   sandbox only gets a placeholder.
-//! - Claude Code: an Anthropic API key, or the one-year token that
-//!   `claude setup-token` prints. That command needs a terminal of its own,
-//!   so the app asks for the token it prints rather than running it.
+//! - Claude Code: an Anthropic API key. A Claude.ai / Claude Code consumer
+//!   OAuth token is not captured, stored, or proxied.
 //! - Codex: an OpenAI API key, or a Codex access token from a ChatGPT
 //!   workspace. The ChatGPT browser login is not offered: Codex refreshes it
 //!   itself with single-use refresh tokens, so the sandbox would hold a
 //!   self-renewing sign-in.
 //! - agy: a Gemini API key. agy's Google account sign-in is not offered:
 //!   agy refreshes it itself, so the sandbox would hold a long-lived Google
-//!   credential.
+//!   credential. Antigravity OAuth tokens are not extracted or proxied.
 //! - Add-ons: an API key for each provider their recipe lists.
 
 use crate::httpx::{json_response, HttpRequest, HttpResponse};
@@ -38,10 +37,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-/// Host variable for the Claude subscription token, as Claude Code reads it.
+/// Leftover host variable from older installs. Never loaded or injected.
 pub const CLAUDE_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
-/// What `claude setup-token` tokens start with.
-pub const CLAUDE_TOKEN_PREFIX: &str = "sk-ant-oat";
 /// Host variable for a Codex access token.
 pub const CODEX_TOKEN_ENV: &str = "CODEX_ACCESS_TOKEN";
 /// What Codex access tokens start with. Anything else is refused.
@@ -329,17 +326,6 @@ pub fn methods(state_dir: &Path, agent: &str) -> Option<(String, Vec<Method>)> {
             "grok".to_string()
         }
         Some("claude") => {
-            out.push(Method {
-                id: "claude-account".into(),
-                kind: "token",
-                title: "Claude account".into(),
-                help: "For a Claude Pro or Max plan. In Terminal, run claude setup-token, sign in, then paste the token it shows. It lasts a year.".into(),
-                prefix: CLAUDE_TOKEN_PREFIX,
-                env: CLAUDE_TOKEN_ENV,
-                strict: false,
-                signed_in: false,
-                detail: None,
-            });
             out.extend(key_method("anthropic"));
             "claude".to_string()
         }
@@ -1185,7 +1171,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(ids("grok"), ["grok-account", "xai"]);
-        assert_eq!(ids("claude"), ["claude-account", "anthropic"]);
+        assert_eq!(ids("claude"), ["anthropic"]);
         assert_eq!(ids("codex"), ["codex-account", "openai"]);
         assert_eq!(ids("agy"), ["gemini"]);
         assert!(methods(&dir, "nobody").is_none());

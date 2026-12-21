@@ -4,8 +4,8 @@
 //! holding the real keys. The upstream host comes from a fixed table. The
 //! placeholder the client sends is checked, stripped, and replaced with the
 //! real API credential through the same secret store and [`rewrite_headers`]
-//! path the sandbox proxy uses. A Claude subscription token is not one of
-//! those credentials: Anthropic rejects it on raw `/v1/messages`.
+//! path the sandbox proxy uses. A leftover Claude consumer OAuth token is
+//! never one of those credentials.
 //!
 //! The `x-exeat-client` header is advisory: the socket is mode 0600, so only
 //! the same user can connect.
@@ -215,7 +215,7 @@ fn prepare(
     };
     let credential_ok = credential_matches(provider, &request.headers);
     let secret = upstream_secret(&ctx.policy, &ctx.secrets, provider);
-    let subscription_only = anthropic_subscription_only(&ctx.policy, &ctx.secrets, provider);
+    let subscription_only = anthropic_subscription_only(ctx, provider);
     let decision = egress::decide(
         &ctx.policy,
         &EgressDecisionInput {
@@ -399,14 +399,8 @@ fn injected_headers(
 
 /// The API credential egress will attach.
 ///
-/// For Anthropic this is an API key (`x-api-key`), never a Claude
-/// subscription token. `login claude` stores the one-year
-/// `claude setup-token` value (`sk-ant-oat…`, no refresh token) as
-/// `CLAUDE_CODE_OAUTH_TOKEN`. The sandbox proxy injects it as
-/// `Authorization: Bearer` into Claude Code's own requests. Anthropic
-/// rejects that same token on raw `/v1/messages` (HTTP 401, "OAuth access
-/// token is invalid"), including when `anthropic-beta: oauth-2025-04-20`
-/// is present. Egress does not imitate Claude Code to get around that.
+/// For Anthropic this is an API key (`x-api-key`). A leftover Claude
+/// consumer OAuth token in `secrets.env` is never attached.
 pub fn upstream_secret<'a>(
     policy: &'a exeat_core::Policy,
     secrets: &crate::secrets::SecretStore,
@@ -414,9 +408,10 @@ pub fn upstream_secret<'a>(
 ) -> Option<&'a SecretRule> {
     let matched = secrets_for_host(policy, secrets, provider);
     if provider == "anthropic" {
-        return matched
-            .into_iter()
-            .find(|secret| secret.credential_kind() != "claude-subscription");
+        return matched.into_iter().find(|secret| {
+            secret.credential_kind() != "claude-subscription"
+                && !exeat_core::is_forbidden_consumer_oauth(secret)
+        });
     }
     matched.into_iter().next()
 }
@@ -442,20 +437,28 @@ fn secrets_for_host<'a>(
         .collect()
 }
 
-/// Anthropic egress has a subscription token and no API key.
-fn anthropic_subscription_only(
-    policy: &exeat_core::Policy,
-    secrets: &crate::secrets::SecretStore,
-    provider: &str,
-) -> bool {
+/// Anthropic egress has a leftover consumer OAuth token and no API key.
+/// The leftover is not loaded or injected; the 403 tells the caller to
+/// store an API key.
+fn anthropic_subscription_only(ctx: &Shared, provider: &str) -> bool {
     if provider != "anthropic" {
         return false;
     }
-    let matched = secrets_for_host(policy, secrets, provider);
-    !matched.is_empty()
-        && matched
-            .iter()
-            .all(|secret| secret.credential_kind() == "claude-subscription")
+    if upstream_secret(&ctx.policy, &ctx.secrets, provider).is_some() {
+        return false;
+    }
+    leftover_consumer_oauth(ctx)
+}
+
+fn leftover_consumer_oauth(ctx: &Shared) -> bool {
+    let path = ctx
+        .secrets
+        .file_for_saving()
+        .unwrap_or_else(|| ctx.state_dir.join("secrets.env"));
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    crate::setup::configured_names(&text)
+        .iter()
+        .any(|name| exeat_core::is_forbidden_consumer_oauth_env(name))
 }
 
 fn reject(
