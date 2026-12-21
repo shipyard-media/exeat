@@ -446,7 +446,7 @@ fn login_cli_subscription(state: &std::path::Path, agent: &str, running: bool) -
     wait_and_print_login_log(&log_path);
     if let Err(err) = attach_login(backend, container) {
         eprintln!("{NAME}: could not attach to the login sandbox ({err}); log: {log_path}");
-        wait_and_print_login_log(&log_path);
+        print_login_log_now(&log_path);
     }
     let _ = api(
         state,
@@ -464,6 +464,17 @@ fn login_cli_subscription(state: &std::path::Path, agent: &str, running: bool) -
     }
 }
 
+fn print_login_log_now(log_path: &str) {
+    if log_path.is_empty() {
+        return;
+    }
+    if let Ok(bytes) = fs::read(log_path) {
+        let mut out = std::io::stdout();
+        let _ = std::io::Write::write_all(&mut out, &bytes);
+        let _ = std::io::Write::flush(&mut out);
+    }
+}
+
 fn wait_and_print_login_log(log_path: &str) {
     if log_path.is_empty() {
         return;
@@ -473,7 +484,9 @@ fn wait_and_print_login_log(log_path: &str) {
     while std::time::Instant::now() < deadline {
         if let Ok(bytes) = fs::read(log_path) {
             if bytes.len() > printed {
-                let _ = std::io::Write::write_all(&mut std::io::stdout(), &bytes[printed..]);
+                let mut out = std::io::stdout();
+                let _ = std::io::Write::write_all(&mut out, &bytes[printed..]);
+                let _ = std::io::Write::flush(&mut out);
                 printed = bytes.len();
                 let text = String::from_utf8_lossy(&bytes);
                 if text.contains("http://") || text.contains("https://") {

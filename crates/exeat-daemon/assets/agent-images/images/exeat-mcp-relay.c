@@ -145,6 +145,7 @@ int main(int argc, char **argv) {
     struct buf to_out = {0};
     int stdin_open = 1;
     int sock_read_open = 1;
+    int sock_wr_shutdown = 0;
     int rc = 0;
 
     while (stdin_open || sock_read_open || to_sock.len > 0 || to_out.len > 0) {
@@ -206,8 +207,9 @@ int main(int argc, char **argv) {
                 break;
             }
         }
-        if (!stdin_open && to_sock.len == 0) {
+        if (!stdin_open && to_sock.len == 0 && !sock_wr_shutdown) {
             shutdown(sock, SHUT_WR);
+            sock_wr_shutdown = 1;
         }
         if (i_sock >= 0 && (fds[i_sock].revents & (POLLIN | POLLHUP | POLLERR))) {
             int r = buf_read(&to_out, sock);
@@ -219,7 +221,7 @@ int main(int argc, char **argv) {
                 sock_read_open = 0;
             }
         }
-        if (i_out >= 0 && (fds[i_out].revents & (POLLOUT | POLLERR))) {
+        if (i_out >= 0 && (fds[i_out].revents & (POLLOUT | POLLERR | POLLHUP))) {
             if (buf_write(&to_out, STDOUT_FILENO) < 0) {
                 rc = 1;
                 break;

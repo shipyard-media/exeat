@@ -138,7 +138,8 @@ fn short_sock_dir(tag: &str) -> PathBuf {
     let dir = PathBuf::from(format!("/tmp/exs{}{tag}", std::process::id() % 100000));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    // macOS maps /tmp to /private/tmp; compare mounts against the real path.
+    dir.canonicalize().unwrap()
 }
 
 #[test]
@@ -345,10 +346,11 @@ fn mcp_bridge_socket_is_validated_and_mounted() {
         env_of(&spec, "EXEAT_MCP_BRIDGE_SOCK").as_deref(),
         Some("/run/exeat/mcp-bridge.sock")
     );
+    let sock_canon = sock.canonicalize().unwrap();
     assert!(spec
         .mounts
         .iter()
-        .any(|m| m.target == "/run/exeat/mcp-bridge.sock" && m.source == sock));
+        .any(|m| { m.target == "/run/exeat/mcp-bridge.sock" && m.source == sock_canon }));
     assert!(spec
         .mounts
         .iter()

@@ -9,8 +9,8 @@
 use crate::backend::Mount;
 use anyhow::{anyhow, Context, Result};
 use exeat_core::policy::{Action, HostRule, Policy};
-use std::fs;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 /// Forced `auth` value that selects a consumer-subscription run.
@@ -64,7 +64,21 @@ fn nofollow_meta(path: &Path) -> Result<fs::Metadata> {
     Ok(meta)
 }
 
-/// Create `path` as a real directory (not a symlink) and set `mode`.
+/// `O_NOFOLLOW | O_DIRECTORY` so chmod cannot race onto a replaced symlink.
+fn nofollow_dir_flags() -> i32 {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        0x0100 | 0x0010_0000
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        0o400000 | 0o200000
+    }
+}
+
+/// Create `path` as a real directory (not a symlink) and set `mode` on the
+/// opened directory fd, so a concurrent swap to a symlink cannot redirect
+/// the chmod onto a host path.
 fn ensure_dir(path: &Path, mode: u32) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -80,11 +94,21 @@ fn ensure_dir(path: &Path, mode: u32) -> Result<()> {
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir(path).with_context(|| format!("create {}", path.display()))?;
-            nofollow_meta(path)?;
         }
         Err(err) => return Err(err).with_context(|| format!("stat {}", path.display())),
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(nofollow_dir_flags())
+        .open(path)
+        .with_context(|| format!("open {} without following symlinks", path.display()))?;
+    let meta = dir
+        .metadata()
+        .with_context(|| format!("stat opened {}", path.display()))?;
+    if !meta.is_dir() {
+        return Err(anyhow!("{} is not a directory", path.display()));
+    }
+    dir.set_permissions(fs::Permissions::from_mode(mode))
         .with_context(|| format!("chmod {:o} {}", mode, path.display()))?;
     Ok(())
 }
@@ -245,8 +269,15 @@ fn sensitive_socket(path: &Path) -> bool {
         return true;
     }
     if let Ok(ssh) = std::env::var("SSH_AUTH_SOCK") {
-        if !ssh.is_empty() && (display == ssh || path == Path::new(&ssh)) {
-            return true;
+        if !ssh.is_empty() {
+            if display == ssh || path == Path::new(&ssh) {
+                return true;
+            }
+            if let Ok(canon) = Path::new(&ssh).canonicalize() {
+                if path == canon || display == canon.display().to_string() {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -301,6 +332,14 @@ pub fn validate_mcp_bridge_socket(path: &str, state_dir: &Path) -> Result<PathBu
     let canonical = path
         .canonicalize()
         .map_err(|_| format!("mcp_bridge_socket {raw} cannot be resolved"))?;
+    let canon_display = canonical.display().to_string();
+    if canon_display.contains(':')
+        || canon_display.contains(',')
+        || canon_display.contains('\r')
+        || canon_display.contains('\n')
+    {
+        return Err("mcp_bridge_socket must not contain ':', ',', CR, or LF".into());
+    }
     // Re-check the canonical path so a swap between the two stats fails closed.
     check_socket_meta(&canonical, raw, uid)?;
     let state = state_dir
