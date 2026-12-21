@@ -19,10 +19,11 @@ pub const AGY_POLICY: &str = include_str!("../assets/policies/agy.yaml");
 const SECRETS_TEMPLATE: &str = "\
 # Real keys stay in this file. The sandbox only sees a placeholder.
 # One KEY=value per line. Keep the mode at 0600.
-# `exeat login claude` writes CLAUDE_CODE_OAUTH_TOKEN; `exeat login codex`,
-# `exeat login grok` and `exeat login agy` write the API keys below. A local
-# Ollama model needs none. `exeat login grok --subscription` keeps its
-# sign-in in grok/auth.json beside this file, not here.
+# `exeat login claude`, `exeat login codex`, `exeat login grok` and
+# `exeat login agy` write the API keys below. A local Ollama model needs
+# none. `exeat login grok --subscription` keeps its sign-in in
+# grok/auth.json beside this file, not here. A leftover
+# CLAUDE_CODE_OAUTH_TOKEN from an older install is ignored.
 # ANTHROPIC_API_KEY=
 # OPENAI_API_KEY=
 # XAI_API_KEY=
@@ -79,8 +80,8 @@ pub struct Snapshot {
     pub secrets_exists: bool,
     pub secrets_mode: u32,
     pub secrets_has_assignment: bool,
-    /// A Claude subscription token (`CLAUDE_CODE_OAUTH_TOKEN`) is set, in
-    /// secrets.env or the environment. Names only; values are not read.
+    /// A leftover Claude consumer OAuth token (`CLAUDE_CODE_OAUTH_TOKEN`)
+    /// is set. It is ignored; names only, values are not read.
     pub claude_subscription: bool,
     /// An Anthropic API key (`ANTHROPIC_API_KEY`) is set.
     pub anthropic_key: bool,
@@ -540,21 +541,16 @@ fn state_hint() -> String {
 /// How Claude Code will sign in, from which names are set.
 pub fn claude_sign_in(snapshot: &Snapshot) -> Finding {
     let (status, detail, fix) = match (snapshot.claude_subscription, snapshot.anthropic_key) {
-        (true, false) => (Status::Ok, "Claude: signed in with your subscription".to_string(), None),
-        (true, true) => (
-            Status::Ok,
-            "Claude: signed in with your subscription (an API key is also set; `exeat run --auth anthropic claude` uses it)".to_string(),
-            None,
-        ),
-        (false, true) => (
-            Status::Ok,
-            "Claude: API key".to_string(),
-            Some("`exeat login claude` signs in with your Claude subscription instead.".to_string()),
+        (_, true) => (Status::Ok, "Claude: API key".to_string(), None),
+        (true, false) => (
+            Status::Warn,
+            "Claude: a leftover consumer OAuth token is ignored".to_string(),
+            Some("Run `exeat login claude` to store an Anthropic API key. exeat does not proxy Claude.ai OAuth tokens.".to_string()),
         ),
         (false, false) => (
             Status::Warn,
             "Claude: not signed in".to_string(),
-            Some("Run `exeat login claude` to sign in with your Claude subscription, or add ANTHROPIC_API_KEY= to secrets.env.".to_string()),
+            Some("Run `exeat login claude` to store an Anthropic API key, or add ANTHROPIC_API_KEY= to secrets.env.".to_string()),
         ),
     };
     Finding {
@@ -908,7 +904,7 @@ mod tests {
         snapshot.secrets_exists = true;
         snapshot.secrets_mode = 0o600;
         snapshot.secrets_has_assignment = true;
-        snapshot.claude_subscription = true;
+        snapshot.anthropic_key = true;
         snapshot.policy_claude = true;
         snapshot.policy_codex = true;
         snapshot.socket_exists = true;
@@ -930,13 +926,13 @@ mod tests {
         snapshot.anthropic_key = true;
         assert_eq!(detail(&snapshot), "Claude: API key");
         snapshot.claude_subscription = true;
-        assert!(detail(&snapshot).starts_with("Claude: signed in with your subscription ("));
+        assert_eq!(detail(&snapshot), "Claude: API key");
         snapshot.anthropic_key = false;
         assert_eq!(
             detail(&snapshot),
-            "Claude: signed in with your subscription"
+            "Claude: a leftover consumer OAuth token is ignored"
         );
-        assert!(matches!(claude_sign_in(&snapshot).status, Status::Ok));
+        assert!(matches!(claude_sign_in(&snapshot).status, Status::Warn));
     }
 
     #[test]

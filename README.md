@@ -28,7 +28,7 @@ Policies are YAML with `default: deny`. `exeat init` writes these under `~/.exea
 | --- | --- |
 | `default.yaml` | No hosts. `git push` asks. |
 | `ollama.yaml` | `127.0.0.1` through the proxy, one port, for a local model. |
-| `claude.yaml` | That local port, `api.anthropic.com`, package registries, and GitHub. A push to GitHub asks. |
+| `claude.yaml` | That local port, `api.anthropic.com`, package registries, and GitHub. A push to GitHub asks. Hosted Claude uses `ANTHROPIC_API_KEY`. |
 | `codex.yaml` | The same shape, with `api.openai.com`. |
 | `grok.yaml` | The same shape, with `api.x.ai`, and `cli-chat-proxy.grok.com` for a Grok subscription. |
 | `agy.yaml` | Google's Antigravity CLI (`agy`), with `generativelanguage.googleapis.com`, package registries, and GitHub. No local model. |
@@ -95,9 +95,7 @@ exeat run --project . claude
 exeat run --project . agy -p 'fix the failing test'
 ```
 
-Codex on Ollama is `codex --oss --local-provider ollama`. A hosted Claude run uses a sign-in or an API key, and gets the placeholder for exactly one of them. `exeat login claude` runs `claude setup-token` and stores `CLAUDE_CODE_OAUTH_TOKEN`. The proxy adds that token only on `api.anthropic.com`. An API key is `ANTHROPIC_API_KEY` in the same file. When both are set, the sign-in wins. `exeat run --auth anthropic claude` uses the key for one run.
-
-That sign-in is for Claude Code in the sandbox. Frontier egress to Anthropic needs an API key: `exeat login claude --api-key`. Egress with only the sign-in returns 403 `subscription_token`.
+Codex on Ollama is `codex --oss --local-provider ollama`. A hosted Claude run uses an Anthropic API key. `exeat login claude` stores `ANTHROPIC_API_KEY`. The proxy adds that key only on `api.anthropic.com`. A leftover Claude consumer OAuth token in `secrets.env` is ignored and never injected. Frontier egress to Anthropic uses the same API key.
 
 Codex takes an API key (`exeat login codex`) or a Codex access token from a ChatGPT Business or Enterprise workspace (`exeat login codex --access-token`). Codex reads `CODEX_API_KEY`; `policies/codex.yaml` puts the same placeholder in `OPENAI_API_KEY` and `CODEX_API_KEY` (`also_env`), and the proxy swaps it only on `api.openai.com`. The access token is injected only on the Codex paths of `chatgpt.com` and the one lookup Codex makes on `auth.openai.com`. When both are stored, the access token wins; `exeat run --auth openai codex` uses the key. `exeat logout codex` removes the token. The ChatGPT browser sign-in is not offered; `SECURITY.md` says why.
 

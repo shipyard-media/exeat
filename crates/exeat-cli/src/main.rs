@@ -114,11 +114,10 @@ fn print_usage() {
   {NAME} egress status                            (today's tokens and reported upstream cost)
   {NAME} policy check [--policy FILE]             (print dollar-cap warnings)
   {NAME} mcp [--project ~/code/app] [--profile tools]   (agent tools over MCP on stdio, run in a sandbox)
-  {NAME} run --auth anthropic claude -p 'task'    (use the API key, not your sign-in)
+  {NAME} run --auth anthropic claude -p 'task'    (use the Anthropic API key)
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
-  {NAME} login claude [--stdin]
+  {NAME} login claude [--api-key] [--stdin]     (an Anthropic API key)
   {NAME} logout claude
-  {NAME} login claude --api-key [--stdin]
   {NAME} login codex [--stdin]
   {NAME} login codex --access-token [--stdin]     (a ChatGPT Business or Enterprise Codex token)
   {NAME} logout codex
@@ -350,10 +349,10 @@ fn cmd_login(state: &std::path::Path, args: &[String]) -> Result<()> {
     let access_token = args.iter().any(|arg| arg == "--access-token");
     let running = daemon_running(state);
     match args.first().map(String::as_str) {
-        Some("claude") if api_key => {
-            login::login_key(state, &login::ANTHROPIC_KEY, false, running).map(|_| ())
+        Some("claude") => {
+            let _ = api_key;
+            login::login_claude(state, &options, running)
         }
-        Some("claude") => login::login_claude(state, &options, running),
         Some("codex") if access_token => {
             if !options.stdin {
                 eprintln!("{}\n", login::CODEX_ACCESS_DECISION);

@@ -42,8 +42,9 @@ pub use guest::{
     guest_environment_excluding, GuestEndpoints,
 };
 pub use policy::{
-    default_prompt_args, load_policy_str, select_auth, Action, AgentProfile, Policy, SecretRule,
-    Session, CREDENTIAL_KINDS,
+    default_prompt_args, is_forbidden_consumer_oauth, is_forbidden_consumer_oauth_env,
+    load_policy_str, select_auth, Action, AgentProfile, Policy, SecretRule, Session,
+    CREDENTIAL_KINDS, FORBIDDEN_CONSUMER_OAUTH_ENV,
 };
 pub use recipe::Recipe;
 pub use redact::redact;

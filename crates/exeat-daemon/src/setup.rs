@@ -55,7 +55,7 @@ pub struct KeyStatus {
     pub detail: Option<String>,
     /// The loaded policy injects this key.
     pub in_policy: bool,
-    /// `api-key`, `claude-subscription` or `grok-subscription`.
+    /// `api-key`, `grok-subscription` or `codex-access-token`.
     pub kind: String,
 }
 
@@ -161,7 +161,6 @@ pub fn firewall_not_needed(backend: &str) -> FirewallStatus {
 pub fn provider_name(env: &str, fallback: &str) -> String {
     let upper = env.to_ascii_uppercase();
     let known = [
-        ("CLAUDE_CODE_OAUTH", "Claude subscription"),
         ("EXEAT_GROK_SESSION", "Grok subscription"),
         ("CODEX_ACCESS_TOKEN", "Codex access token"),
         ("ANTHROPIC", "Anthropic"),
@@ -220,7 +219,9 @@ pub fn key_statuses(
     let mut keys: Vec<KeyStatus> = policy
         .secrets
         .iter()
-        .filter(|secret| secret.kind != "github-app")
+        .filter(|secret| {
+            secret.kind != "github-app" && !exeat_core::is_forbidden_consumer_oauth(secret)
+        })
         .map(|secret| KeyStatus {
             provider: provider_name(&secret.env, &secret.id),
             env: secret.env.clone(),
@@ -239,6 +240,9 @@ pub fn key_statuses(
             continue;
         }
         if connection_env.contains(&&name) {
+            continue;
+        }
+        if exeat_core::is_forbidden_consumer_oauth_env(&name) {
             continue;
         }
         if keys
@@ -618,35 +622,29 @@ mod tests {
     #[test]
     fn claude_reports_how_it_signs_in() {
         let policy = exeat_core::load_policy_str(
-            "version: 1\nagents:\n  claude:\n    image: i\n    command: [claude]\n    auth: [claude-subscription, anthropic]\n  ollama:\n    image: i\n    command: [codex]\nsecrets:\n  - id: claude-subscription\n    kind: claude-subscription\n    env: CLAUDE_CODE_OAUTH_TOKEN\n    header: authorization\n    prefix: \"Bearer \"\n    hosts: [api.anthropic.com]\n    optional: true\n  - id: anthropic\n    env: ANTHROPIC_API_KEY\n    header: x-api-key\n    hosts: [api.anthropic.com]\n    optional: true\n",
+            "version: 1\nagents:\n  claude:\n    image: i\n    command: [claude]\n    auth: [anthropic]\n  ollama:\n    image: i\n    command: [codex]\nsecrets:\n  - id: anthropic\n    env: ANTHROPIC_API_KEY\n    header: x-api-key\n    hosts: [api.anthropic.com]\n    optional: true\n",
         )
         .unwrap();
         let claude = policy.agent("claude").unwrap();
-        let both = |_: &str| true;
         let key = |id: &str| id == "anthropic";
-        let sub = |id: &str| id == "claude-subscription";
         let none = |_: &str| false;
-        let (auth, detail) = agent_auth(&policy, "claude", claude, &sub);
-        assert_eq!(
-            (auth.as_str(), detail.as_str()),
-            ("subscription", "Claude: signed in with your subscription")
-        );
-        let (auth, detail) = agent_auth(&policy, "claude", claude, &both);
-        assert_eq!(auth, "subscription");
-        assert!(detail.contains("--auth anthropic claude"), "{detail}");
         let (auth, detail) = agent_auth(&policy, "claude", claude, &key);
         assert_eq!(auth, "api-key");
-        assert!(detail.contains("exeat login claude"), "{detail}");
+        assert_eq!(detail, "Claude: API key");
         let (auth, detail) = agent_auth(&policy, "claude", claude, &none);
         assert_eq!(auth, "none");
         assert!(detail.starts_with("Claude: not signed in"), "{detail}");
         let (auth, _) = agent_auth(&policy, "ollama", policy.agent("ollama").unwrap(), &none);
         assert_eq!(auth, "not-needed");
-        let keys = key_statuses(&policy, "", &sub);
-        assert_eq!(keys[0].provider, "Claude subscription");
-        assert_eq!(keys[0].kind, "claude-subscription");
-        assert!(keys[0].configured);
-        assert!(!keys[1].configured, "the optional API key is missing");
+        let keys = key_statuses(&policy, "CLAUDE_CODE_OAUTH_TOKEN=leftover\n", &none);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].provider, "Anthropic");
+        assert_eq!(keys[0].kind, "api-key");
+        assert!(!keys[0].configured, "the optional API key is missing");
+        assert!(
+            !keys.iter().any(|key| key.env == "CLAUDE_CODE_OAUTH_TOKEN"),
+            "a leftover consumer OAuth token is not a usable sign-in"
+        );
     }
 
     #[test]

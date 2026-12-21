@@ -129,8 +129,8 @@ pub enum EgressCode {
     ModelNotAllowed,
     PathNotAllowed,
     NoUpstreamKey,
-    /// A Claude subscription or setup token is configured, and no API key is.
-    /// Anthropic does not accept that token on raw `/v1/messages`.
+    /// A leftover Claude consumer OAuth token is in secrets.env, and no
+    /// API key is. The token is not injected.
     SubscriptionToken,
 }
 
@@ -170,7 +170,7 @@ impl EgressCode {
             EgressCode::SubscriptionToken => {
                 let name = crate::NAME;
                 format!(
-                    "Anthropic does not accept a Claude subscription token on raw /v1/messages (HTTP 401, OAuth access token is invalid, including with anthropic-beta: oauth-2025-04-20). Use an API key: `{name} login claude --api-key`"
+                    "exeat does not proxy a Claude consumer OAuth token. Store an Anthropic API key: `{name} login claude`"
                 )
             }
         }
@@ -1441,10 +1441,10 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\
         let text = EgressCode::SubscriptionToken.message("planloopd", "anthropic");
         assert_eq!(EgressCode::SubscriptionToken.as_str(), "subscription_token");
         assert!(
-            text.contains(&format!("`{} login claude --api-key`", crate::NAME)),
+            text.contains(&format!("`{} login claude`", crate::NAME)),
             "{text}"
         );
-        assert!(text.contains("OAuth access token is invalid"), "{text}");
+        assert!(text.contains("does not proxy"), "{text}");
         assert!(!text.contains("sk-ant"));
         assert!(!text.contains("Bearer"));
     }

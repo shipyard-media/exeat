@@ -60,7 +60,7 @@ pub const AGENTS: &[AgentImage] = &[
     AgentImage {
         name: "claude",
         title: "Claude Code",
-        description: "Anthropic's coding agent. Signs in with your Claude subscription or an Anthropic API key.",
+        description: "Anthropic's coding agent. Signs in with an Anthropic API key.",
         image: "exeat-claude:local",
         dockerfile: "images/Dockerfile.claude",
         files: &[

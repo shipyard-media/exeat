@@ -789,11 +789,11 @@ agents:
   claude:
     image: exeat-claude:local
     command: ["claude"]
-    auth: ["claude-subscription", "anthropic"]
+    auth: ["anthropic-alt", "anthropic"]
 secrets:
-  - id: claude-subscription
-    kind: claude-subscription
-    env: CLAUDE_CODE_OAUTH_TOKEN
+  - id: anthropic-alt
+    kind: api-key
+    env: ANTHROPIC_ALT_KEY
     header: authorization
     prefix: "Bearer "
     hosts: ["api.anthropic.com"]
@@ -806,7 +806,7 @@ secrets:
 hosts:
   - host: api.anthropic.com
     action: allow
-    secrets: ["claude-subscription", "anthropic"]
+    secrets: ["anthropic-alt", "anthropic"]
   - host: platform.claude.com
     action: allow
   - host: claude.ai
@@ -1073,24 +1073,18 @@ hosts:
     fn a_host_can_take_either_of_two_credentials() {
         let policy = load_policy_str(CLAUDE).unwrap();
         let session = Session::materialize(&policy, "ses_t").unwrap();
-        let oauth = session
-            .placeholder("claude-subscription")
-            .unwrap()
-            .to_string();
+        let oauth = session.placeholder("anthropic-alt").unwrap().to_string();
         let key = session.placeholder("anthropic").unwrap().to_string();
         assert_eq!(
-            policy
-                .secret("claude-subscription")
-                .unwrap()
-                .credential_kind(),
-            "claude-subscription"
+            policy.secret("anthropic-alt").unwrap().credential_kind(),
+            "api-key"
         );
         assert_eq!(
             policy.secret("anthropic").unwrap().credential_kind(),
             "api-key"
         );
 
-        // The subscription token as a bearer, with Claude Code's beta header.
+        // The alternate key as a bearer.
         match ask(
             &policy,
             &session,
@@ -1102,7 +1096,7 @@ hosts:
         ) {
             Decision::Allow { injections, .. } => {
                 assert_eq!(injections.len(), 1);
-                assert_eq!(injections[0].secret_id, "claude-subscription");
+                assert_eq!(injections[0].secret_id, "anthropic-alt");
                 assert_eq!(injections[0].header, "authorization");
                 assert_eq!(injections[0].prefix, "Bearer ");
             }
@@ -1177,7 +1171,7 @@ hosts:
             crate::policy::select_auth(agent, both, None)
                 .unwrap()
                 .as_deref(),
-            Some("claude-subscription")
+            Some("anthropic-alt")
         );
         assert_eq!(
             crate::policy::select_auth(agent, key_only, None)
@@ -1192,13 +1186,11 @@ hosts:
                 .as_deref(),
             Some("anthropic")
         );
-        assert!(crate::policy::select_auth(agent, key_only, Some("claude-subscription")).is_err());
+        assert!(crate::policy::select_auth(agent, key_only, Some("anthropic-alt")).is_err());
         assert!(crate::policy::select_auth(agent, both, Some("openai")).is_err());
-        assert!(
-            load_policy_str(&CLAUDE.replace("kind: claude-subscription", "kind: magic")).is_err()
-        );
+        assert!(load_policy_str(&CLAUDE.replace("kind: api-key", "kind: magic")).is_err());
         assert!(load_policy_str(&CLAUDE.replace(
-            "auth: [\"claude-subscription\", \"anthropic\"]",
+            "auth: [\"anthropic-alt\", \"anthropic\"]",
             "auth: [\"nope\"]"
         ))
         .is_err());

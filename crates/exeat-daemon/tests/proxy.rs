@@ -550,7 +550,7 @@ fn recorder() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
 }
 
 #[test]
-fn a_claude_subscription_token_is_injected_as_a_bearer_only_where_it_belongs() {
+fn a_leftover_claude_oauth_token_is_not_injected() {
     let (port, seen) = recorder();
     let policy = format!(
         r#"
@@ -582,7 +582,11 @@ hosts:
     upstream: http://127.0.0.1:{port}
 "#
     );
-    let harness = start(&policy, &format!("CLAUDE_CODE_OAUTH_TOKEN={FAKE_OAUTH}\n")).unwrap();
+    let harness = start(
+        &policy,
+        &format!("CLAUDE_CODE_OAUTH_TOKEN={FAKE_OAUTH}\nANTHROPIC_API_KEY={REAL_KEY}\n"),
+    )
+    .unwrap();
     let curl = |url: &str, headers: &[&str]| {
         let mut args: Vec<String> = vec![
             "-sS".into(),
@@ -604,12 +608,27 @@ hosts:
         String::from_utf8_lossy(&output.stdout).to_string()
     };
 
-    let ok = curl(
+    let leftover = curl(
         "https://api.claude.exeat.test/v1/messages",
         &[
             "Authorization: Bearer exeat-placeholder-oauth",
             "anthropic-beta: oauth-2025-04-20",
         ],
+    );
+    assert!(!leftover.contains("\"ok\":true"), "{leftover}");
+    {
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().all(|request| !request
+                .to_ascii_lowercase()
+                .contains(&FAKE_OAUTH.to_ascii_lowercase())),
+            "{seen:?}"
+        );
+    }
+
+    let ok = curl(
+        "https://api.claude.exeat.test/v1/messages",
+        &["x-api-key: exeat-placeholder-key"],
     );
     assert!(ok.contains("\"ok\":true"), "{ok}");
     {
@@ -617,71 +636,29 @@ hosts:
         assert_eq!(seen.len(), 1, "{seen:?}");
         let request = seen[0].to_ascii_lowercase();
         assert!(
-            request.contains(&format!(
-                "authorization: bearer {}",
-                FAKE_OAUTH.to_ascii_lowercase()
-            )),
+            request.contains(&format!("x-api-key: {}", REAL_KEY.to_ascii_lowercase())),
             "{}",
             seen[0]
         );
-        assert!(
-            request.contains("anthropic-beta: oauth-2025-04-20"),
-            "{}",
-            seen[0]
-        );
-        assert!(!request.contains("exeat-placeholder-oauth"));
+        assert!(!request.contains(FAKE_OAUTH.to_ascii_lowercase().as_str()));
+        assert!(!request.contains("exeat-placeholder-key"));
     }
-
-    // No placeholder: refused, nothing reaches the upstream.
-    let bare = curl(
-        "https://api.claude.exeat.test/v1/messages",
-        &["anthropic-beta: oauth-2025-04-20"],
-    );
-    assert!(!bare.contains("\"ok\":true"), "{bare}");
-    // The placeholder on another host (the token refresh host): refused.
-    let elsewhere = curl(
-        "https://platform.claude.exeat.test/v1/oauth/token",
-        &["Authorization: Bearer exeat-placeholder-oauth"],
-    );
-    assert!(!elsewhere.contains("\"ok\":true"), "{elsewhere}");
-    // That host without a placeholder is reached, with no credential added.
-    let plain = curl("https://platform.claude.exeat.test/v1/oauth/token", &[]);
-    assert!(plain.contains("\"ok\":true"), "{plain}");
-    {
-        let seen = seen.lock().unwrap();
-        assert_eq!(
-            seen.len(),
-            2,
-            "only the two allowed requests arrived: {seen:?}"
-        );
-        assert!(
-            !seen[1].to_ascii_lowercase().contains("authorization"),
-            "{}",
-            seen[1]
-        );
-    }
-    // The key placeholder has no real key behind it (optional, not set):
-    // refused rather than sent on.
-    let keyless = curl(
-        "https://api.claude.exeat.test/v1/messages",
-        &["x-api-key: exeat-placeholder-key"],
-    );
-    assert!(!keyless.contains("\"ok\":true"), "{keyless}");
 
     let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
     assert!(!audit.contains(FAKE_OAUTH), "{audit}");
+    assert!(!audit.contains(REAL_KEY), "{audit}");
     let injected: Vec<&str> = audit
         .lines()
         .filter(|l| l.contains("\"secret_injected\":true"))
         .collect();
     assert_eq!(injected.len(), 1, "{audit}");
     assert!(
-        injected[0].contains("\"credential\":\"claude-subscription\""),
+        injected[0].contains("\"credential\":\"api-key\""),
         "{}",
         injected[0]
     );
     assert!(
-        injected[0].contains("\"secret\":\"claude-subscription\""),
+        injected[0].contains("\"secret\":\"anthropic\""),
         "{}",
         injected[0]
     );

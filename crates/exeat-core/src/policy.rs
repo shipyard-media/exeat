@@ -48,10 +48,11 @@ pub struct SecretRule {
     pub placeholder: String,
     pub hosts: Vec<String>,
     /// What the credential is, for the audit log and the setup check:
-    /// `api-key` (the default), `claude-subscription` (the one-year OAuth
-    /// token from `claude setup-token`) or `grok-subscription` (an
-    /// exeat-owned Grok sign-in whose access token the daemon refreshes on
-    /// the host; see `exeat login grok --subscription`).
+    /// `api-key` (the default), `grok-subscription` (an exeat-owned Grok
+    /// sign-in whose access token the daemon refreshes on the host; see
+    /// `exeat login grok --subscription`), or `codex-access-token`.
+    /// `claude-subscription` still parses so an older policy file loads;
+    /// that secret is then dropped and never injected.
     #[serde(default)]
     pub kind: String,
     /// The daemon starts without it. A missing optional secret gets no
@@ -63,6 +64,8 @@ pub struct SecretRule {
 /// Credential kinds a secret may declare.
 /// `github-app` is the user token of the GitHub connection: the daemon reads
 /// it from the connection it keeps on this Mac, never from `secrets.env`.
+/// `claude-subscription` is accepted only so an older policy still loads;
+/// [`Policy::normalize_and_validate`] then drops that secret.
 pub const CREDENTIAL_KINDS: &[&str] = &[
     "api-key",
     "claude-subscription",
@@ -71,15 +74,45 @@ pub const CREDENTIAL_KINDS: &[&str] = &[
     "github-app",
 ];
 
+/// Host variable names that hold a consumer Claude or Antigravity OAuth
+/// token. exeat never loads, stores, or injects these.
+pub const FORBIDDEN_CONSUMER_OAUTH_ENV: &[&str] = &[
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_OAUTH_TOKEN",
+    "CLAUDE_SUBSCRIPTION",
+    "ANTIGRAVITY_OAUTH_TOKEN",
+    "AGY_OAUTH_TOKEN",
+    "GOOGLE_ANTIGRAVITY_TOKEN",
+];
+
+/// True when `env` names a consumer subscription OAuth token that exeat
+/// must not proxy.
+pub fn is_forbidden_consumer_oauth_env(env: &str) -> bool {
+    let upper = env.to_ascii_uppercase();
+    FORBIDDEN_CONSUMER_OAUTH_ENV
+        .iter()
+        .any(|name| upper == *name)
+}
+
+/// True when this policy secret is a consumer Claude or Antigravity OAuth
+/// token. Those secrets are dropped at load and never injected.
+pub fn is_forbidden_consumer_oauth(secret: &SecretRule) -> bool {
+    secret.credential_kind() == "claude-subscription"
+        || secret.id.eq_ignore_ascii_case("claude-subscription")
+        || is_forbidden_consumer_oauth_env(&secret.env)
+        || secret
+            .also_env
+            .iter()
+            .any(|name| is_forbidden_consumer_oauth_env(name))
+}
+
 /// Request inspectors a host rule may name.
 pub const INSPECTORS: &[&str] = &["github-git", "github-api"];
 
 /// A sign-in with a subscription account rather than an API key.
+/// Claude consumer OAuth is not a usable kind: it is dropped at load.
 pub fn is_subscription_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "claude-subscription" | "grok-subscription" | "codex-access-token"
-    )
+    matches!(kind, "grok-subscription" | "codex-access-token")
 }
 
 /// What a kind's placeholder must start with for the agent to accept it.
@@ -605,7 +638,36 @@ impl Policy {
                 }
             }
         }
+        self.drop_forbidden_consumer_oauth();
         Ok(())
+    }
+
+    /// Drop Claude and Antigravity consumer OAuth secrets after the file
+    /// has been validated, so an older policy still loads and the daemon
+    /// never injects those tokens.
+    fn drop_forbidden_consumer_oauth(&mut self) {
+        let dropped: BTreeSet<String> = self
+            .secrets
+            .iter()
+            .filter(|secret| is_forbidden_consumer_oauth(secret))
+            .map(|secret| secret.id.clone())
+            .collect();
+        if dropped.is_empty() {
+            return;
+        }
+        self.secrets.retain(|secret| !dropped.contains(&secret.id));
+        for host in &mut self.hosts {
+            host.secrets.retain(|id| !dropped.contains(id));
+            if host.secret.as_ref().is_none_or(|id| {
+                dropped.contains(id) || !host.secrets.iter().any(|keep| keep == id)
+            }) {
+                host.secret = host.secrets.first().cloned();
+            }
+        }
+        for agent in self.agents.values_mut() {
+            agent.auth.retain(|id| !dropped.contains(id));
+            agent.secrets.retain(|id| !dropped.contains(id));
+        }
     }
 }
 
@@ -851,6 +913,66 @@ mod tests {
             !args.iter().any(|arg| arg == "--dangerously-skip-permissions"),
             "Claude keeps its other permission checks; the sandbox already gates egress and git push"
         );
+        assert!(policy.secret("claude-subscription").is_none());
+        assert!(policy.secret("anthropic").is_some());
+        assert_eq!(
+            policy.agent("claude").unwrap().auth,
+            vec!["anthropic".to_string()]
+        );
+        let yaml = include_str!("../../../policies/claude.yaml");
+        assert!(!yaml.contains("kind: claude-subscription"));
+        assert!(!yaml.contains("env: CLAUDE_CODE_OAUTH_TOKEN"));
+        assert!(!yaml.contains("id: claude-subscription"));
+        let packaged = include_str!("../../exeat-cli/assets/policies/claude.yaml");
+        assert_eq!(yaml, packaged);
+        let agy = include_str!("../../../policies/agy.yaml");
+        assert!(!agy.contains("kind: claude-subscription"));
+        assert!(!agy.to_ascii_lowercase().contains("oauth_token"));
+        assert!(agy.contains("GEMINI_API_KEY"));
+        assert!(!agy.contains("secret: agy") && !agy.contains("id: agy-oauth"));
+        let packaged_agy = include_str!("../../exeat-cli/assets/policies/agy.yaml");
+        assert_eq!(agy, packaged_agy);
+    }
+
+    #[test]
+    fn an_older_claude_oauth_policy_loads_and_drops_the_token() {
+        let policy = load_policy_str(
+            r#"
+version: 1
+default: deny
+agents:
+  claude:
+    image: i
+    command: [claude]
+    auth: [claude-subscription, anthropic]
+secrets:
+  - id: claude-subscription
+    kind: claude-subscription
+    env: CLAUDE_CODE_OAUTH_TOKEN
+    header: authorization
+    prefix: "Bearer "
+    hosts: [api.anthropic.com]
+    optional: true
+  - id: anthropic
+    env: ANTHROPIC_API_KEY
+    header: x-api-key
+    hosts: [api.anthropic.com]
+    optional: true
+hosts:
+  - host: api.anthropic.com
+    action: allow
+    secrets: [claude-subscription, anthropic]
+"#,
+        )
+        .unwrap();
+        assert!(policy.secret("claude-subscription").is_none());
+        assert!(policy.secret("anthropic").is_some());
+        assert_eq!(
+            policy.agent("claude").unwrap().auth,
+            vec!["anthropic".to_string()]
+        );
+        assert_eq!(policy.hosts[0].secrets, vec!["anthropic".to_string()]);
+        assert_eq!(policy.hosts[0].secret.as_deref(), Some("anthropic"));
     }
 
     #[test]

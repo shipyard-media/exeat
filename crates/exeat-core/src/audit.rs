@@ -21,7 +21,7 @@ pub struct AuditEvent {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub secret_injected: bool,
     /// With `secret_injected`: the kind of credential (`api-key`,
-    /// `claude-subscription`). Never the value.
+    /// `grok-subscription`, `codex-access-token`). Never the value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
     /// With `secret_injected`: the policy secret id. Never the value.

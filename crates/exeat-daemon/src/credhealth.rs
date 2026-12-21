@@ -335,7 +335,6 @@ fn local_reason(ctx: &Shared, id: &str) -> String {
 
 fn label(ctx: &Shared, id: &str) -> String {
     match ctx.policy.secret(id).map(|secret| secret.credential_kind()) {
-        Some("claude-subscription") => "The Claude subscription token".into(),
         Some("grok-subscription") => "The Grok subscription sign-in".into(),
         Some("codex-access-token") => "The Codex access token".into(),
         Some(_) => match ctx.policy.secret(id) {
