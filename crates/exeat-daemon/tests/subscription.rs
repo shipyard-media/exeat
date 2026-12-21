@@ -206,22 +206,24 @@ fn subscription_runs_skip_api_keys_and_mount_isolated_homes() {
     assert!(mount_targets(&spec).iter().any(|t| t == "/tmp/agy-home"));
     let agy_home = harness.state.join("agent-auth/agy");
     assert_ne!(agy_home, home);
-    let settings =
-        std::fs::read_to_string(agy_home.join(".gemini/antigravity-cli/mcp_config.json"));
-    // mcp config is written even without a socket so a previous bridge is removed.
-    let _ = settings;
+    assert!(
+        !agy_home
+            .join(".gemini/antigravity-cli/mcp_config.json")
+            .exists(),
+        "the host must not write mcp_config.json into the auth volume"
+    );
 
     // API-key path still injects a placeholder and does not mount the volume.
     let reply = post(harness.api, "/v1/sessions", r#"{"agent":"claude"}"#);
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     let spec = last();
     assert_eq!(env_of(&spec, "HOME").as_deref(), Some("/tmp"));
+    let key = env_of(&spec, "ANTHROPIC_API_KEY").expect("API-key run gets a placeholder");
     assert!(
-        env_of(&spec, "ANTHROPIC_API_KEY")
-            .unwrap()
-            .contains("placeholder")
-            || env_of(&spec, "ANTHROPIC_API_KEY").is_some()
+        key.contains("placeholder") || key.starts_with("exeat-"),
+        "{key}"
     );
+    assert_ne!(key, "sk-ant-api03-test");
     assert!(!mount_targets(&spec).iter().any(|t| t == "/tmp/claude-home"));
     assert!(!format!("{:?}", spec.env).contains("sk-ant-api03-test"));
 }
@@ -367,15 +369,25 @@ fn mcp_bridge_socket_is_validated_and_mounted() {
         .to_string(),
     );
     assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
-    let cfg = std::fs::read_to_string(
-        harness
-            .state
-            .join("agent-auth/agy/.gemini/antigravity-cli/mcp_config.json"),
-    )
-    .unwrap();
+    let spec = backend.specs.lock().unwrap().last().cloned().unwrap();
+    let mount = spec
+        .mounts
+        .iter()
+        .find(|m| m.target == "/tmp/agy-home/.gemini/antigravity-cli/mcp_config.json")
+        .expect("agy mcp_config.json is a per-run read-only mount");
+    assert!(mount.readonly);
+    assert!(mount.source.ends_with("agy-mcp.json"));
+    let cfg = std::fs::read_to_string(&mount.source).unwrap();
     assert!(cfg.contains("planloop"), "{cfg}");
     assert!(cfg.contains("/usr/local/bin/exeat-mcp-relay"), "{cfg}");
     assert!(!cfg.contains("settings.json"));
+    assert!(
+        !harness
+            .state
+            .join("agent-auth/agy/.gemini/antigravity-cli/mcp_config.json")
+            .exists(),
+        "auth volume must not hold a host-written mcp_config.json"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -424,9 +436,20 @@ fn docker_and_apple_mount_args_include_auth_and_bridge() {
         ],
         command: vec!["agy".into()],
         forbidden_substrings: vec![],
+        interactive: false,
     };
     let docker = exeat_daemon::backend::docker::run_args(&spec).join(" ");
     let apple = exeat_daemon::backend::apple::run_args(&spec).join(" ");
+    assert!(
+        !docker
+            .split_whitespace()
+            .any(|arg| arg == "-i" || arg == "-t"),
+        "headless docker run must not keep stdin open: {docker}"
+    );
+    assert!(
+        !apple.contains("--interactive") && !apple.contains("--tty"),
+        "headless apple run must not keep stdin open: {apple}"
+    );
     assert!(
         docker.contains("/tmp/ex-auth-agy:/tmp/agy-home"),
         "{docker}"
@@ -490,7 +513,7 @@ fn relay_pumps_stdio_to_a_unix_socket() {
 #[test]
 fn subscription_policy_default_deny_holds() {
     let base = exeat_core::load_policy_str(include_str!("../../../policies/agy.yaml")).unwrap();
-    let sub = exeat_daemon::subscription::subscription_policy(&base, "agy");
+    let sub = exeat_daemon::subscription::subscription_policy(&base, "agy").unwrap();
     assert_eq!(sub.fallback, exeat_core::Action::Deny);
     let session = exeat_core::Session::materialize(&sub, "ses_sub").unwrap();
     let ask = |host: &str| {
@@ -523,7 +546,7 @@ fn subscription_policy_default_deny_holds() {
     let base = exeat_core::load_policy_str(include_str!("../../../policies/claude.yaml")).unwrap();
     let api = base.hosts.iter().find(|h| h.host == "claude.ai").unwrap();
     assert_eq!(api.action, exeat_core::Action::Deny);
-    let sub = exeat_daemon::subscription::subscription_policy(&base, "claude");
+    let sub = exeat_daemon::subscription::subscription_policy(&base, "claude").unwrap();
     let session = exeat_core::Session::materialize(&sub, "ses_sub").unwrap();
     let ask = |host: &str| {
         exeat_core::decide_network(
@@ -556,4 +579,153 @@ fn subscription_policy_default_deny_holds() {
         ask("evil.example"),
         exeat_core::Decision::Allow { .. }
     ));
+}
+
+#[test]
+fn login_and_mcp_edge_cases() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(POLICY, "", backend.clone()).expect("harness");
+    let missing_agent = post(
+        harness.api,
+        "/v1/sessions",
+        r#"{"auth":"subscription","login":true}"#,
+    );
+    assert!(missing_agent.starts_with("HTTP/1.1 400"), "{missing_agent}");
+
+    let dir = short_sock_dir("e");
+    let sock = dir.join("b.sock");
+    let _listener = UnixListener::bind(&sock).unwrap();
+    let login_mcp = post(
+        harness.api,
+        "/v1/sessions",
+        &serde_json::json!({
+            "agent": "claude",
+            "auth": "subscription",
+            "login": true,
+            "mcp_bridge_socket": sock,
+        })
+        .to_string(),
+    );
+    assert!(login_mcp.starts_with("HTTP/1.1 400"), "{login_mcp}");
+
+    let login = post(
+        harness.api,
+        "/v1/sessions",
+        r#"{"agent":"claude","auth":"subscription","login":true}"#,
+    );
+    assert!(login.starts_with("HTTP/1.1 200"), "{login}");
+    let spec = backend.specs.lock().unwrap().last().cloned().unwrap();
+    assert!(spec.interactive, "login keeps stdin open for attach");
+    let joined = spec.command.join(" ");
+    assert!(joined.contains("auth login --claudeai"), "{joined}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn interactive_flag_is_gated_on_login() {
+    let spec = exeat_daemon::backend::SandboxSpec {
+        name: "exeat-sbx".into(),
+        image: "exeat-claude:local".into(),
+        network: "exeat-net".into(),
+        dns: None,
+        env: vec![],
+        mounts: vec![],
+        command: vec!["claude".into()],
+        forbidden_substrings: vec![],
+        interactive: true,
+    };
+    let docker = exeat_daemon::backend::docker::run_args(&spec).join(" ");
+    let apple = exeat_daemon::backend::apple::run_args(&spec).join(" ");
+    assert!(docker.contains(" -i "), "{docker}");
+    assert!(apple.contains("--interactive"), "{apple}");
+}
+
+#[test]
+fn relay_handles_large_bidirectional_traffic_and_server_eof() {
+    let dir = short_sock_dir("L");
+    let sock = dir.join("r.sock");
+    let bin = dir.join("relay");
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../images/exeat-mcp-relay.c");
+    assert!(Command::new("gcc")
+        .args(["-O2", "-o"])
+        .arg(&bin)
+        .arg(&src)
+        .status()
+        .unwrap()
+        .success());
+
+    let listener = UnixListener::bind(&sock).unwrap();
+    let payload = vec![b'a'; 32 * 1024];
+    let expect = payload.clone();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut got = vec![0u8; expect.len()];
+        stream.read_exact(&mut got).unwrap();
+        assert_eq!(got, expect);
+        stream.write_all(&got).unwrap();
+        // EOF: close the socket so the relay must exit instead of hanging.
+    });
+
+    let mut child = Command::new(&bin)
+        .args(["--socket", sock.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(&payload).unwrap();
+    drop(child.stdin.take());
+    let mut out = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    let status = child.wait().unwrap();
+    server.join().unwrap();
+    assert!(status.success(), "{status}");
+    assert_eq!(out, payload);
+
+    let missing = Command::new(&bin)
+        .args(["--socket", "/tmp/ex-no-such.sock"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!missing.success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn agy_entrypoint_keeps_existing_subscription_settings() {
+    let dir = short_sock_dir("p");
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+    let settings = home.join(".gemini/antigravity-cli/settings.json");
+    std::fs::write(&settings, b"{\"keep\":true}\n").unwrap();
+    let etc = dir.join("etc");
+    std::fs::create_dir_all(&etc).unwrap();
+    std::fs::write(etc.join("agy-settings-subscription.json"), b"{}\n").unwrap();
+    std::fs::write(
+        etc.join("agy-settings.json"),
+        b"{\"modelProvider\":\"gemini\"}\n",
+    )
+    .unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../images/agy/entrypoint.sh");
+    let text = std::fs::read_to_string(&script).unwrap();
+    let rewritten = text
+        .replace("/etc/exeat", etc.to_str().unwrap())
+        .replace("exec /entrypoint.sh \"$@\"", "exit 0");
+    let local = dir.join("entrypoint.sh");
+    std::fs::write(&local, rewritten).unwrap();
+    let status = Command::new("sh")
+        .arg(&local)
+        .env("HOME", &home)
+        .env("EXEAT_AGY_AUTH", "subscription")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(
+        std::fs::read_to_string(&settings).unwrap(),
+        "{\"keep\":true}\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

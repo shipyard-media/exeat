@@ -293,10 +293,12 @@ impl Backend for DockerBackend {
 }
 
 pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
-    let mut args = vec![
-        "run".into(),
-        "-d".into(),
-        "-i".into(),
+    let mut args = vec!["run".into(), "-d".into()];
+    if spec.interactive {
+        args.push("-i".into());
+        args.push("-t".into());
+    }
+    args.extend([
         "--name".into(),
         spec.name.clone(),
         "--network".into(),
@@ -318,7 +320,7 @@ pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
         "/work".into(),
         "--sysctl".into(),
         "net.ipv6.conf.all.disable_ipv6=1".into(),
-    ];
+    ]);
     if !spec.work_is_mounted() {
         args.push("--tmpfs".into());
         args.push("/work:rw,nosuid,mode=1777,size=128m".into());
@@ -440,6 +442,7 @@ mod tests {
             mounts: vec![],
             command: vec!["true".into()],
             forbidden_substrings: vec!["demo-real-key-not-in-sandbox".into()],
+            interactive: false,
         };
         assert!(validate_spec(&spec).is_err());
         let args = run_args(&SandboxSpec {
@@ -464,6 +467,7 @@ mod tests {
             mounts: vec![],
             command: vec!["true".into()],
             forbidden_substrings: vec![],
+            interactive: false,
         };
         assert!(run_args(&spec).join(" ").contains("--tmpfs /work:"));
         let mounted = SandboxSpec {
@@ -504,6 +508,7 @@ mod tests {
             ],
             command: vec!["true".into()],
             forbidden_substrings: vec![],
+            interactive: false,
         };
         assert!(validate_spec(&spec).is_ok());
         let volumes = |args: Vec<String>| -> Vec<String> {

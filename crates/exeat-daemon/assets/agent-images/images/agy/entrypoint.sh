@@ -6,22 +6,28 @@
 # MCP bridge registration lives in mcp_config.json, not settings.json.
 set -e
 mkdir -p "$HOME/.gemini/antigravity-cli"
+settings="$HOME/.gemini/antigravity-cli/settings.json"
 if [ "${EXEAT_AGY_AUTH:-}" = "subscription" ]; then
-  cp /etc/exeat/agy-settings-subscription.json "$HOME/.gemini/antigravity-cli/settings.json"
+  if [ ! -f "$settings" ]; then
+    cp /etc/exeat/agy-settings-subscription.json "$settings"
+  fi
 else
-  if [ ! -f "$HOME/.gemini/antigravity-cli/settings.json" ] || [ "${EXEAT_AGY_AUTH:-}" = "api-key" ]; then
-    cp /etc/exeat/agy-settings.json "$HOME/.gemini/antigravity-cli/settings.json"
+  if [ ! -f "$settings" ] || [ "${EXEAT_AGY_AUTH:-}" = "api-key" ]; then
+    cp /etc/exeat/agy-settings.json "$settings"
   fi
 fi
-# mcp_config.json is written by the daemon for a persistent home. For an
-# ephemeral HOME the daemon still sets EXEAT_MCP_BRIDGE_NAME when a socket
-# is mounted; write the same file here so API-key runs can use the bridge.
+# A subscription run mounts a per-run mcp_config.json read-only. Do not
+# overwrite that mount. For an ephemeral API-key HOME, write the file here
+# when a socket is present. The name is letters, digits, '_' or '-'.
 cfg="$HOME/.gemini/antigravity-cli/mcp_config.json"
-if [ -n "${EXEAT_MCP_BRIDGE_SOCK:-}" ]; then
+if [ -n "${EXEAT_MCP_BRIDGE_SOCK:-}" ] && [ ! -f "$cfg" ]; then
   name="${EXEAT_MCP_BRIDGE_NAME:-mcp_bridge}"
+  case "$name" in
+    *[!A-Za-z0-9_-]* | "")
+      echo "exeat: invalid EXEAT_MCP_BRIDGE_NAME" >&2
+      exit 1
+      ;;
+  esac
   printf '%s\n' "{\"mcpServers\":{\"$name\":{\"command\":\"/usr/local/bin/exeat-mcp-relay\",\"args\":[]}}}" > "$cfg"
-elif [ -f "$cfg" ]; then
-  # Leave other servers; drop only the default bridge name if present.
-  :
 fi
 exec /entrypoint.sh "$@"

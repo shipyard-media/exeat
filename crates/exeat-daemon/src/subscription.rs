@@ -3,15 +3,15 @@
 //! The official CLI signs in with its own headless OAuth flow inside the
 //! sandbox. exeat never reads, copies, stores, or proxies those tokens.
 //! Auth files stay in a persistent per-agent directory mounted as the
-//! CLI's home. Status uses `fs::metadata` only: existence and a non-zero
-//! length, never the file bytes.
+//! CLI's home. Status uses `symlink_metadata` only: existence and a
+//! non-zero length, never the file bytes, and never following a symlink.
 
 use crate::backend::Mount;
 use anyhow::{anyhow, Context, Result};
 use exeat_core::policy::{Action, HostRule, Policy};
 use std::fs;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 
 /// Forced `auth` value that selects a consumer-subscription run.
 pub const AUTH_SUBSCRIPTION: &str = "subscription";
@@ -52,9 +52,47 @@ pub fn guest_home(agent: &str) -> &'static str {
     }
 }
 
+/// `symlink_metadata` that refuses a symlink at `path`.
+fn nofollow_meta(path: &Path) -> Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(anyhow!(
+            "{} is a symlink; refusing to follow it",
+            path.display()
+        ));
+    }
+    Ok(meta)
+}
+
+/// Create `path` as a real directory (not a symlink) and set `mode`.
+fn ensure_dir(path: &Path, mode: u32) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(anyhow!(
+                    "{} is a symlink; refusing to use it as an auth directory",
+                    path.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(anyhow!("{} is not a directory", path.display()));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(path).with_context(|| format!("create {}", path.display()))?;
+            nofollow_meta(path)?;
+        }
+        Err(err) => return Err(err).with_context(|| format!("stat {}", path.display())),
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .with_context(|| format!("chmod {:o} {}", mode, path.display()))?;
+    Ok(())
+}
+
 /// Create the per-agent auth directory. Parent dirs are 0700. The mounted
 /// home is 0777 so uid 65534 can write through the bind mount; other host
-/// users cannot traverse the 0700 parents.
+/// users cannot traverse the 0700 parents. Every component is checked with
+/// `symlink_metadata` so a container cannot redirect chmod onto the host.
 pub fn prepare_auth_home(state_dir: &Path, agent: &str) -> Result<PathBuf> {
     if !supports_subscription(agent) {
         return Err(anyhow!(
@@ -62,24 +100,16 @@ pub fn prepare_auth_home(state_dir: &Path, agent: &str) -> Result<PathBuf> {
         ));
     }
     let root = state_dir.join(AUTH_DIR);
-    fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
-    let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+    ensure_dir(&root, 0o700)?;
     let home = root.join(agent);
-    fs::create_dir_all(&home).with_context(|| format!("create {}", home.display()))?;
-    // The sandbox user writes the CLI's own auth files here. Isolation is
-    // the 0700 parents, matching the run `out` directory.
-    let _ = fs::set_permissions(&home, fs::Permissions::from_mode(0o777));
+    ensure_dir(&home, 0o777)?;
     if agent == "agy" {
-        let settings_dir = home.join(".gemini").join("antigravity-cli");
-        fs::create_dir_all(&settings_dir)
-            .with_context(|| format!("create {}", settings_dir.display()))?;
-        let _ = fs::set_permissions(&settings_dir, fs::Permissions::from_mode(0o777));
+        let gemini = home.join(".gemini");
+        ensure_dir(&gemini, 0o777)?;
+        ensure_dir(&gemini.join("antigravity-cli"), 0o777)?;
     }
     if agent == "claude" {
-        let claude_dir = home.join(".claude");
-        fs::create_dir_all(&claude_dir)
-            .with_context(|| format!("create {}", claude_dir.display()))?;
-        let _ = fs::set_permissions(&claude_dir, fs::Permissions::from_mode(0o777));
+        ensure_dir(&home.join(".claude"), 0o777)?;
     }
     Ok(home)
 }
@@ -101,23 +131,51 @@ fn auth_markers(agent: &str) -> &'static [&'static str] {
             ".gemini/antigravity-cli/antigravity-oauth-token",
             ".gemini/antigravity-cli/antigravity-oauth-token-unified-session",
         ],
-        "claude" => &[".claude/.credentials.json", ".claude.json"],
+        "claude" => &[".claude/.credentials.json"],
         _ => &[],
     }
 }
 
+/// Walk `home`/`rel` without following any symlink. True only when the
+/// final component is a non-empty regular file.
+fn marker_present(home: &Path, rel: &str) -> bool {
+    let mut current = home.to_path_buf();
+    if nofollow_meta(&current).ok().is_none_or(|m| !m.is_dir()) {
+        return false;
+    }
+    let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+    for (i, part) in parts.iter().enumerate() {
+        if *part == "." || *part == ".." {
+            return false;
+        }
+        current.push(part);
+        let Ok(meta) = fs::symlink_metadata(&current) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        let last = i + 1 == parts.len();
+        if last {
+            return meta.is_file() && meta.len() > 0;
+        }
+        if !meta.is_dir() {
+            return false;
+        }
+    }
+    false
+}
+
 /// True when the CLI's own auth file exists and is non-empty. Never opens
-/// the file or reads token bytes.
+/// the file or reads token bytes, and never follows a symlink.
 pub fn subscription_signed_in(state_dir: &Path, agent: &str) -> bool {
     if !supports_subscription(agent) {
         return false;
     }
     let home = auth_home(state_dir, agent);
-    auth_markers(agent).iter().any(|rel| {
-        fs::metadata(home.join(rel))
-            .map(|meta| meta.is_file() && meta.len() > 0)
-            .unwrap_or(false)
-    })
+    auth_markers(agent)
+        .iter()
+        .any(|rel| marker_present(&home, rel))
 }
 
 /// Headless login argv for the unmodified CLI.
@@ -152,6 +210,69 @@ pub fn validate_mcp_bridge_name(name: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
+fn sensitive_socket(path: &Path) -> bool {
+    let display = path.display().to_string();
+    let lower = display.to_ascii_lowercase();
+    if display.starts_with("/var/run/")
+        || display.starts_with("/run/")
+        || display.starts_with("/private/var/run/")
+        || display.starts_with("/var/run")
+        || display == "/run"
+        || display.starts_with("/private/var/run")
+    {
+        return true;
+    }
+    const NEEDLES: &[&str] = &[
+        "secrets.env",
+        "ca.key",
+        "docker.sock",
+        "podman.sock",
+        "containerd.sock",
+        "ssh-agent",
+        "ssh_auth_sock",
+        "s.gpg-agent",
+        "gnupg",
+        "tmux-",
+        "/tmux/",
+        "orbstack",
+        "lima",
+        "com.apple.launchd",
+        "launchd",
+        "docker.desktop",
+        "docker-desktop",
+    ];
+    if NEEDLES.iter().any(|n| lower.contains(n)) {
+        return true;
+    }
+    if let Ok(ssh) = std::env::var("SSH_AUTH_SOCK") {
+        if !ssh.is_empty() && (display == ssh || path == Path::new(&ssh)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn daemon_uid(state_dir: &Path) -> Result<u32, String> {
+    fs::metadata(state_dir)
+        .map(|meta| meta.uid())
+        .map_err(|_| "cannot read the state directory owner".into())
+}
+
+fn check_socket_meta(path: &Path, raw: &str, uid: u32) -> Result<fs::Metadata, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|_| format!("mcp_bridge_socket {raw} does not exist"))?;
+    if meta.file_type().is_symlink() {
+        return Err("mcp_bridge_socket must not be a symlink".into());
+    }
+    if !meta.file_type().is_socket() {
+        return Err(format!("mcp_bridge_socket {raw} is not a Unix socket"));
+    }
+    if meta.uid() != uid {
+        return Err("mcp_bridge_socket must be owned by the current user".into());
+    }
+    Ok(meta)
+}
+
 /// Validate a host Unix socket path for the MCP bridge.
 pub fn validate_mcp_bridge_socket(path: &str, state_dir: &Path) -> Result<PathBuf, String> {
     let raw = path.trim();
@@ -161,98 +282,66 @@ pub fn validate_mcp_bridge_socket(path: &str, state_dir: &Path) -> Result<PathBu
     if raw.contains('\0') {
         return Err("mcp_bridge_socket contains a NUL".into());
     }
+    if raw.contains(':') || raw.contains(',') || raw.contains('\r') || raw.contains('\n') {
+        return Err("mcp_bridge_socket must not contain ':', ',', CR, or LF".into());
+    }
     let path = PathBuf::from(raw);
     if !path.is_absolute() {
         return Err(format!("mcp_bridge_socket {raw} is not an absolute path"));
     }
-    if raw.split('/').any(|part| part == "..") {
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        || raw.split('/').any(|part| part == "..")
+    {
         return Err("mcp_bridge_socket must not contain '..'".into());
     }
-    let meta = fs::symlink_metadata(&path)
-        .map_err(|_| format!("mcp_bridge_socket {raw} does not exist"))?;
-    if meta.file_type().is_symlink() {
-        return Err("mcp_bridge_socket must not be a symlink".into());
-    }
-    if !meta.file_type().is_socket() {
-        return Err(format!("mcp_bridge_socket {raw} is not a Unix socket"));
-    }
+    let uid = daemon_uid(state_dir)?;
+    check_socket_meta(&path, raw, uid)?;
     let canonical = path
         .canonicalize()
         .map_err(|_| format!("mcp_bridge_socket {raw} cannot be resolved"))?;
+    // Re-check the canonical path so a swap between the two stats fails closed.
+    check_socket_meta(&canonical, raw, uid)?;
     let state = state_dir
         .canonicalize()
         .unwrap_or_else(|_| state_dir.to_path_buf());
     if canonical.starts_with(&state) || state.starts_with(&canonical) {
         return Err("mcp_bridge_socket must sit outside the exeat state directory".into());
     }
-    let display = canonical.display().to_string();
-    if display.ends_with("secrets.env")
-        || display.ends_with("ca.key")
-        || display.contains("docker.sock")
-        || display.contains("podman.sock")
-    {
+    if sensitive_socket(&canonical) || sensitive_socket(&path) {
         return Err("mcp_bridge_socket names a sensitive path".into());
     }
     Ok(canonical)
 }
 
-/// Register or remove the MCP relay in agy's `mcp_config.json`. Does not
-/// touch auth files.
-pub fn write_agy_mcp_config(home: &Path, name: Option<&str>) -> Result<()> {
-    let dir = home.join(".gemini").join("antigravity-cli");
-    fs::create_dir_all(&dir)?;
-    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o777));
-    let path = dir.join("mcp_config.json");
-    let mut root = if path.exists() {
-        let text = fs::read_to_string(&path).unwrap_or_else(|_| "{}".into());
-        serde_json::from_str::<serde_json::Value>(&text).unwrap_or_else(|_| serde_json::json!({}))
+/// MCP config JSON for the relay. `agy` uses empty args (env fallback);
+/// Claude is given `--socket`.
+pub fn mcp_config_json(name: &str, with_socket_arg: bool) -> String {
+    let args = if with_socket_arg {
+        serde_json::json!(["--socket", MCP_BRIDGE_SOCK])
     } else {
-        serde_json::json!({})
+        serde_json::json!([])
     };
-    if !root.is_object() {
-        root = serde_json::json!({});
-    }
-    let servers = root
-        .as_object_mut()
-        .unwrap()
-        .entry("mcpServers")
-        .or_insert_with(|| serde_json::json!({}));
-    if !servers.is_object() {
-        *servers = serde_json::json!({});
-    }
-    let map = servers.as_object_mut().unwrap();
-    // Drop a previous bridge entry (any name that points at the relay),
-    // then add the current one. Other MCP servers stay.
-    map.retain(|_, value| value.get("command").and_then(|c| c.as_str()) != Some(MCP_RELAY));
-    if let Some(name) = name {
-        map.insert(
-            name.to_string(),
-            serde_json::json!({
-                "command": MCP_RELAY,
-                "args": []
-            }),
-        );
-    }
-    if map.is_empty() {
-        root.as_object_mut().unwrap().remove("mcpServers");
-    }
-    let body = serde_json::to_vec_pretty(&root)?;
-    fs::write(&path, body)?;
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o666));
-    Ok(())
-}
-
-/// Claude Code `--mcp-config` JSON for the relay.
-pub fn claude_mcp_config(name: &str) -> String {
     serde_json::json!({
         "mcpServers": {
             name: {
                 "command": MCP_RELAY,
-                "args": ["--socket", MCP_BRIDGE_SOCK]
+                "args": args
             }
         }
     })
     .to_string()
+}
+
+/// Claude Code `--mcp-config` JSON for the relay.
+pub fn claude_mcp_config(name: &str) -> String {
+    mcp_config_json(name, true)
+}
+
+/// agy `mcp_config.json` contents for the relay.
+pub fn agy_mcp_config(name: &str) -> String {
+    mcp_config_json(name, false)
 }
 
 fn allow_host(host: &str) -> HostRule {
@@ -272,17 +361,27 @@ fn allow_host(host: &str) -> HostRule {
     }
 }
 
-fn upsert_allow(policy: &mut Policy, host: &str) {
-    if let Some(rule) = policy.hosts.iter_mut().find(|rule| rule.host == host) {
-        rule.action = Action::Allow;
-        rule.secret = None;
-        rule.secrets.clear();
-        rule.mitm = false;
-        rule.credential_optional = false;
-        rule.inspect.clear();
-    } else {
-        policy.hosts.push(allow_host(host));
+fn deny_host(host: &str) -> HostRule {
+    HostRule {
+        action: Action::Deny,
+        ..allow_host(host)
     }
+}
+
+fn replace_rule(policy: &mut Policy, rule: HostRule) {
+    if let Some(existing) = policy.hosts.iter_mut().find(|item| item.host == rule.host) {
+        *existing = rule;
+    } else {
+        policy.hosts.push(rule);
+    }
+}
+
+fn strip_credentials(rule: &mut HostRule) {
+    rule.secret = None;
+    rule.secrets.clear();
+    rule.mitm = false;
+    rule.credential_optional = false;
+    rule.inspect.clear();
 }
 
 /// Hosts a subscription `agy` run may reach for Google sign-in, refresh,
@@ -300,40 +399,74 @@ pub const AGY_SUBSCRIPTION_HOSTS: &[&str] = &[
 pub const CLAUDE_SUBSCRIPTION_HOSTS: &[&str] =
     &["claude.ai", "platform.claude.com", "api.anthropic.com"];
 
-/// Overlay subscription egress onto a hosted policy. `default: deny` stays.
-/// API-key secret bindings on the model host are removed so the unmodified
-/// CLI can present its own credential. exeat does not inject or read it.
-pub fn subscription_policy(base: &Policy, agent: &str) -> Policy {
-    let mut policy = base.clone();
+fn other_provider_hosts(agent: &str) -> &'static [&'static str] {
     match agent {
-        "agy" => {
-            for host in AGY_SUBSCRIPTION_HOSTS {
-                upsert_allow(&mut policy, host);
-            }
-            // Subscription model traffic does not use the Gemini API key.
-            if let Some(rule) = policy
-                .hosts
-                .iter_mut()
-                .find(|rule| rule.host == "generativelanguage.googleapis.com")
-            {
-                rule.action = Action::Deny;
-                rule.secret = None;
-                rule.secrets.clear();
-            }
-        }
-        "claude" => {
-            for host in CLAUDE_SUBSCRIPTION_HOSTS {
-                upsert_allow(&mut policy, host);
-            }
-        }
-        _ => {}
+        "agy" => &[
+            "api.anthropic.com",
+            "claude.ai",
+            "platform.claude.com",
+            "api.openai.com",
+            "api.x.ai",
+            "cli-chat-proxy.grok.com",
+        ],
+        "claude" => &[
+            "generativelanguage.googleapis.com",
+            "accounts.google.com",
+            "oauth2.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "api.openai.com",
+            "api.x.ai",
+            "cli-chat-proxy.grok.com",
+        ],
+        _ => &[],
     }
-    policy
+}
+
+/// Overlay subscription egress onto a hosted policy. `default: deny` stays.
+/// Every API-key secret binding is stripped. Other providers' model hosts
+/// are denied. Unknown agents fail closed.
+pub fn subscription_policy(base: &Policy, agent: &str) -> Result<Policy, String> {
+    if !supports_subscription(agent) {
+        return Err(format!(
+            "subscription egress is only for agy and claude, not '{agent}'"
+        ));
+    }
+    let mut policy = base.clone();
+    for rule in &mut policy.hosts {
+        let had_secret = rule.secret.is_some() || !rule.secrets.is_empty();
+        strip_credentials(rule);
+        if had_secret {
+            // A host that only existed to inject a key is not a subscription
+            // model endpoint. Vendor hosts are re-allowed below.
+            rule.action = Action::Deny;
+            rule.routes.clear();
+            rule.methods.clear();
+            rule.upstream = None;
+            rule.allow_private = false;
+        }
+    }
+    for host in other_provider_hosts(agent) {
+        replace_rule(&mut policy, deny_host(host));
+    }
+    let vendor = match agent {
+        "agy" => AGY_SUBSCRIPTION_HOSTS,
+        "claude" => CLAUDE_SUBSCRIPTION_HOSTS,
+        _ => &[],
+    };
+    for host in vendor {
+        replace_rule(&mut policy, allow_host(host));
+    }
+    if agent == "agy" {
+        replace_rule(&mut policy, deny_host("generativelanguage.googleapis.com"));
+    }
+    Ok(policy)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener;
 
     fn short_dir(tag: &str) -> PathBuf {
@@ -351,11 +484,24 @@ mod tests {
         assert_ne!(agy, claude);
         assert!(agy.ends_with("agent-auth/agy"));
         assert!(claude.ends_with("agent-auth/claude"));
-        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&state.join(AUTH_DIR)), 0o700);
         assert_eq!(mode(&agy), 0o777);
         assert_eq!(mode(&claude), 0o777);
+        assert_eq!(mode(&agy.join(".gemini")), 0o777);
         assert!(prepare_auth_home(&state, "codex").is_err());
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn prepare_auth_home_rejects_symlinks() {
+        let state = short_dir("sl");
+        fs::create_dir_all(state.join(AUTH_DIR)).unwrap();
+        let target = state.join("outside");
+        fs::create_dir_all(&target).unwrap();
+        symlink(&target, state.join(AUTH_DIR).join("agy")).unwrap();
+        let err = prepare_auth_home(&state, "agy").unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
         let _ = fs::remove_dir_all(&state);
     }
 
@@ -370,8 +516,24 @@ mod tests {
         fs::write(&token, b"").unwrap();
         assert!(!subscription_signed_in(&state, "agy"));
         let home = prepare_auth_home(&state, "claude").unwrap();
+        fs::write(home.join(".claude.json"), b"{}").unwrap();
+        assert!(
+            !subscription_signed_in(&state, "claude"),
+            ".claude.json is not an auth marker"
+        );
         fs::write(home.join(".claude/.credentials.json"), b"{}").unwrap();
         assert!(subscription_signed_in(&state, "claude"));
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn signed_in_does_not_follow_symlinks() {
+        let state = short_dir("ss");
+        let home = prepare_auth_home(&state, "claude").unwrap();
+        let real = state.join("secret");
+        fs::write(&real, b"not-a-token").unwrap();
+        symlink(&real, home.join(".claude/.credentials.json")).unwrap();
+        assert!(!subscription_signed_in(&state, "claude"));
         let _ = fs::remove_dir_all(&state);
     }
 
@@ -411,37 +573,30 @@ mod tests {
         assert!(validate_mcp_bridge_socket(&traversal, &state)
             .unwrap_err()
             .contains(".."));
+        assert!(
+            validate_mcp_bridge_socket(&format!("{}:rw", sock.display()), &state)
+                .unwrap_err()
+                .contains(':')
+        );
+        assert!(validate_mcp_bridge_socket("/var/run/docker.sock", &state).is_err());
+        assert!(validate_mcp_bridge_socket("/tmp/tmux-1000/default", &state).is_err());
 
         let _ = fs::remove_dir_all(&state);
         let _ = fs::remove_dir_all(&sock_dir);
     }
 
     #[test]
-    fn agy_mcp_config_adds_and_removes_the_bridge() {
-        let state = short_dir("mc");
-        let home = prepare_auth_home(&state, "agy").unwrap();
-        write_agy_mcp_config(&home, Some("planloop")).unwrap();
-        let path = home.join(".gemini/antigravity-cli/mcp_config.json");
-        let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("planloop"));
-        assert!(text.contains(MCP_RELAY));
-        write_agy_mcp_config(&home, None).unwrap();
-        let text = fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("planloop"));
-        assert!(!text.contains(MCP_RELAY));
-        let _ = fs::remove_dir_all(&state);
-    }
-
-    #[test]
     fn subscription_policy_opens_only_vendor_hosts() {
         let base =
             exeat_core::load_policy_str(include_str!("../../../policies/claude.yaml")).unwrap();
-        let sub = subscription_policy(&base, "claude");
+        let sub = subscription_policy(&base, "claude").unwrap();
         assert_eq!(sub.fallback, Action::Deny);
         for host in CLAUDE_SUBSCRIPTION_HOSTS {
             let rule = sub.hosts.iter().find(|rule| rule.host == *host).unwrap();
             assert_eq!(rule.action, Action::Allow, "{host}");
             assert!(rule.secrets.is_empty(), "{host} must not inject a key");
+            assert!(rule.secret.is_none());
+            assert!(!rule.mitm);
         }
         let api = base
             .hosts
@@ -460,7 +615,7 @@ mod tests {
         assert_eq!(deny_ai.action, Action::Deny);
 
         let base = exeat_core::load_policy_str(include_str!("../../../policies/agy.yaml")).unwrap();
-        let sub = subscription_policy(&base, "agy");
+        let sub = subscription_policy(&base, "agy").unwrap();
         assert_eq!(sub.fallback, Action::Deny);
         for host in AGY_SUBSCRIPTION_HOSTS {
             let rule = sub.hosts.iter().find(|rule| rule.host == *host).unwrap();
@@ -478,5 +633,68 @@ mod tests {
             .find(|rule| rule.host == "generativelanguage.googleapis.com")
             .unwrap();
         assert_eq!(gemini.action, Action::Deny);
+        assert!(subscription_policy(&base, "codex").is_err());
+    }
+
+    #[test]
+    fn multi_agent_subscription_policy_strips_other_provider_secrets() {
+        let yaml = r#"
+version: 1
+default: deny
+secrets:
+  - id: anthropic
+    env: ANTHROPIC_API_KEY
+    header: x-api-key
+    hosts: ["api.anthropic.com"]
+    optional: true
+  - id: gemini
+    env: GEMINI_API_KEY
+    header: x-goog-api-key
+    hosts: ["generativelanguage.googleapis.com"]
+    optional: true
+hosts:
+  - host: api.anthropic.com
+    action: allow
+    secret: anthropic
+  - host: generativelanguage.googleapis.com
+    action: allow
+    secret: gemini
+  - host: github.com
+    action: allow
+"#;
+        let base = exeat_core::load_policy_str(yaml).unwrap();
+        let claude = subscription_policy(&base, "claude").unwrap();
+        let gemini = claude
+            .hosts
+            .iter()
+            .find(|h| h.host == "generativelanguage.googleapis.com")
+            .unwrap();
+        assert_eq!(gemini.action, Action::Deny);
+        assert!(gemini.secrets.is_empty());
+        let anthropic = claude
+            .hosts
+            .iter()
+            .find(|h| h.host == "api.anthropic.com")
+            .unwrap();
+        assert_eq!(anthropic.action, Action::Allow);
+        assert!(anthropic.secrets.is_empty());
+        assert!(claude
+            .hosts
+            .iter()
+            .all(|h| h.secrets.is_empty() && h.secret.is_none()));
+
+        let agy = subscription_policy(&base, "agy").unwrap();
+        let anthropic = agy
+            .hosts
+            .iter()
+            .find(|h| h.host == "api.anthropic.com")
+            .unwrap();
+        assert_eq!(anthropic.action, Action::Deny);
+        assert!(agy
+            .hosts
+            .iter()
+            .all(|h| h.secrets.is_empty() && h.secret.is_none()));
+        let github = agy.hosts.iter().find(|h| h.host == "github.com").unwrap();
+        assert_eq!(github.action, Action::Allow);
     }
 }

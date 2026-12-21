@@ -10,12 +10,21 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#define BUF_CAP 65536
+
+struct buf {
+    unsigned char data[BUF_CAP];
+    size_t len;
+    size_t off;
+};
 
 static const char *socket_path(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
@@ -74,48 +83,52 @@ static int set_nonblock(int fd) {
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-/* Copy available bytes from `from` to `to`. Returns 0 on EOF of `from`,
- * 1 if more may remain, -1 on error. */
-static int pump(int from, int to) {
-    char buf[8192];
-    for (;;) {
-        ssize_t n = read(from, buf, sizeof(buf));
-        if (n == 0) {
-            return 0;
+static size_t buf_space(const struct buf *b) {
+    return BUF_CAP - b->len;
+}
+
+static int buf_read(struct buf *b, int fd) {
+    if (b->off > 0 && b->len > 0) {
+        memmove(b->data, b->data + b->off, b->len);
+        b->off = 0;
+    } else if (b->len == 0) {
+        b->off = 0;
+    }
+    if (buf_space(b) == 0) {
+        return 1;
+    }
+    ssize_t n = read(fd, b->data + b->len, buf_space(b));
+    if (n == 0) {
+        return 0;
+    }
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            return 1;
         }
+        return -1;
+    }
+    b->len += (size_t)n;
+    return 1;
+}
+
+static int buf_write(struct buf *b, int fd) {
+    while (b->len > 0) {
+        ssize_t n = write(fd, b->data + b->off, b->len);
         if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
                 return 1;
-            }
-            if (errno == EINTR) {
-                continue;
             }
             return -1;
         }
-        char *p = buf;
-        ssize_t left = n;
-        while (left > 0) {
-            ssize_t w = write(to, p, (size_t)left);
-            if (w < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    struct pollfd out = {.fd = to, .events = POLLOUT};
-                    if (poll(&out, 1, -1) < 0 && errno != EINTR) {
-                        return -1;
-                    }
-                    continue;
-                }
-                return -1;
-            }
-            p += w;
-            left -= w;
-        }
+        b->off += (size_t)n;
+        b->len -= (size_t)n;
     }
+    b->off = 0;
+    return 1;
 }
 
 int main(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
     const char *path = socket_path(argc, argv);
     int sock = connect_unix(path);
     if (sock < 0) {
@@ -128,26 +141,38 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    struct buf to_sock = {0};
+    struct buf to_out = {0};
     int stdin_open = 1;
-    int sock_open = 1;
-    while (stdin_open || sock_open) {
-        struct pollfd fds[2];
+    int sock_read_open = 1;
+    int rc = 0;
+
+    while (stdin_open || sock_read_open || to_sock.len > 0 || to_out.len > 0) {
+        struct pollfd fds[4];
         int nfd = 0;
-        int stdin_idx = -1;
-        int sock_idx = -1;
-        if (stdin_open) {
-            stdin_idx = nfd;
-            fds[nfd].fd = STDIN_FILENO;
-            fds[nfd].events = POLLIN;
-            fds[nfd].revents = 0;
-            nfd++;
+        int i_in = -1, i_out = -1, i_sock = -1;
+
+        if (stdin_open && buf_space(&to_sock) > 0) {
+            i_in = nfd;
+            fds[nfd++] = (struct pollfd){.fd = STDIN_FILENO, .events = POLLIN};
         }
-        if (sock_open) {
-            sock_idx = nfd;
-            fds[nfd].fd = sock;
-            fds[nfd].events = POLLIN;
-            fds[nfd].revents = 0;
-            nfd++;
+        if (to_out.len > 0) {
+            i_out = nfd;
+            fds[nfd++] = (struct pollfd){.fd = STDOUT_FILENO, .events = POLLOUT};
+        }
+        short sock_ev = 0;
+        if (sock_read_open && buf_space(&to_out) > 0) {
+            sock_ev |= POLLIN;
+        }
+        if (to_sock.len > 0) {
+            sock_ev |= POLLOUT;
+        }
+        if (sock_ev) {
+            i_sock = nfd;
+            fds[nfd++] = (struct pollfd){.fd = sock, .events = sock_ev};
+        }
+        if (nfd == 0) {
+            break;
         }
         int pr = poll(fds, (nfds_t)nfd, -1);
         if (pr < 0) {
@@ -155,23 +180,67 @@ int main(int argc, char **argv) {
                 continue;
             }
             perror("exeat-mcp-relay: poll");
-            close(sock);
-            return 1;
+            rc = 1;
+            break;
         }
-        if (stdin_idx >= 0 && (fds[stdin_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-            int r = pump(STDIN_FILENO, sock);
-            if (r <= 0) {
+        for (int i = 0; i < nfd; i++) {
+            if (fds[i].revents & POLLNVAL) {
+                fprintf(stderr, "exeat-mcp-relay: invalid fd\n");
+                rc = 1;
+                goto done;
+            }
+        }
+        if (i_in >= 0 && (fds[i_in].revents & (POLLIN | POLLHUP | POLLERR))) {
+            int r = buf_read(&to_sock, STDIN_FILENO);
+            if (r < 0) {
+                rc = 1;
+                break;
+            }
+            if (r == 0) {
                 stdin_open = 0;
-                shutdown(sock, SHUT_WR);
             }
         }
-        if (sock_idx >= 0 && (fds[sock_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-            int r = pump(sock, STDOUT_FILENO);
-            if (r <= 0) {
-                sock_open = 0;
+        if (i_sock >= 0 && (fds[i_sock].revents & POLLOUT) && to_sock.len > 0) {
+            if (buf_write(&to_sock, sock) < 0) {
+                rc = 1;
+                break;
             }
+        }
+        if (!stdin_open && to_sock.len == 0) {
+            shutdown(sock, SHUT_WR);
+        }
+        if (i_sock >= 0 && (fds[i_sock].revents & (POLLIN | POLLHUP | POLLERR))) {
+            int r = buf_read(&to_out, sock);
+            if (r < 0) {
+                rc = 1;
+                break;
+            }
+            if (r == 0) {
+                sock_read_open = 0;
+            }
+        }
+        if (i_out >= 0 && (fds[i_out].revents & (POLLOUT | POLLERR))) {
+            if (buf_write(&to_out, STDOUT_FILENO) < 0) {
+                rc = 1;
+                break;
+            }
+        } else if (to_out.len > 0 && i_out < 0) {
+            if (buf_write(&to_out, STDOUT_FILENO) < 0) {
+                rc = 1;
+                break;
+            }
+        }
+        if (!sock_read_open && to_out.len == 0) {
+            break;
+        }
+        if (i_sock >= 0 && (fds[i_sock].revents & POLLERR) &&
+            !(fds[i_sock].revents & (POLLIN | POLLOUT | POLLHUP))) {
+            rc = 1;
+            break;
         }
     }
+
+done:
     close(sock);
-    return 0;
+    return rc;
 }

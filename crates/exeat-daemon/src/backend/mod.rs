@@ -212,6 +212,10 @@ pub struct SandboxSpec {
     pub mounts: Vec<Mount>,
     pub command: Vec<String>,
     pub forbidden_substrings: Vec<String>,
+    /// Keep stdin open (`docker run -i`). Set only for a subscription login
+    /// so a later attach can paste the OAuth code. Headless runs leave this
+    /// false so tools that read stdin see EOF.
+    pub interactive: bool,
 }
 
 impl SandboxSpec {
