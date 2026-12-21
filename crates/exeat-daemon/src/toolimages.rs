@@ -60,7 +60,7 @@ pub const AGENTS: &[AgentImage] = &[
     AgentImage {
         name: "claude",
         title: "Claude Code",
-        description: "Anthropic's coding agent. Signs in with an Anthropic API key.",
+        description: "Anthropic's coding agent. Signs in with an Anthropic API key or a Claude Pro/Max subscription.",
         image: "exeat-claude:local",
         dockerfile: "images/Dockerfile.claude",
         files: &[
@@ -69,6 +69,10 @@ pub const AGENTS: &[AgentImage] = &[
                 include_str!("../assets/agent-images/images/Dockerfile.claude"),
             ),
             ENTRYPOINT,
+            (
+                "images/exeat-mcp-relay.c",
+                include_str!("../assets/agent-images/images/exeat-mcp-relay.c"),
+            ),
         ],
     },
     AgentImage {
@@ -88,7 +92,7 @@ pub const AGENTS: &[AgentImage] = &[
     AgentImage {
         name: "agy",
         title: "Antigravity",
-        description: "Google's coding agent. Signs in with a Gemini API key.",
+        description: "Google's coding agent. Signs in with a Gemini API key or a Google account subscription.",
         image: "exeat-agy:local",
         dockerfile: "images/Dockerfile.agy",
         files: &[
@@ -104,6 +108,14 @@ pub const AGENTS: &[AgentImage] = &[
             (
                 "images/agy/settings.json",
                 include_str!("../assets/agent-images/images/agy/settings.json"),
+            ),
+            (
+                "images/agy/settings-subscription.json",
+                include_str!("../assets/agent-images/images/agy/settings-subscription.json"),
+            ),
+            (
+                "images/exeat-mcp-relay.c",
+                include_str!("../assets/agent-images/images/exeat-mcp-relay.c"),
             ),
         ],
     },
@@ -144,7 +156,10 @@ pub fn build_image(program: &Path, agent: &AgentImage, fresh: bool) -> Result<()
             }
             fs::write(&target, text).map_err(|e| e.to_string())?;
             #[cfg(unix)]
-            if !path.starts_with("images/Dockerfile") && !path.ends_with(".json") {
+            if !path.starts_with("images/Dockerfile")
+                && !path.ends_with(".json")
+                && !path.ends_with(".c")
+            {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
             }

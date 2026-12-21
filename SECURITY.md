@@ -37,7 +37,7 @@ These are real gaps. They are not blocked by the current code.
 
 `exeat login claude` stores an Anthropic API key as `ANTHROPIC_API_KEY` in `~/.exeat/secrets.env` (mode 0600). The sandbox gets a placeholder. The proxy inserts the real key only on `api.anthropic.com` as `x-api-key`. Frontier egress uses the same key.
 
-exeat does not extract, store, or proxy Claude.ai / Claude Code consumer OAuth tokens, including a leftover `CLAUDE_CODE_OAUTH_TOKEN` from an older install. A Claude Pro or Max subscription is used only by running the official `claude` CLI signed in through Anthropic's own first-party flow. `/v1/sign-in/claude` offers the API key only. With only a leftover OAuth token stored, Anthropic egress returns 403 `subscription_token` and does not open a connection.
+exeat does not extract, store, or proxy Claude.ai / Claude Code consumer OAuth tokens, including a leftover `CLAUDE_CODE_OAUTH_TOKEN` from an older install. A Claude Pro or Max subscription is used only by running the official `claude` CLI signed in through Anthropic's own first-party flow (`claude auth login --claudeai`) inside the sandbox. The CLI's auth files live in `~/.exeat/agent-auth/claude`, mounted as the sandbox home. Status checks use file metadata only. `/v1/sign-in/claude` offers the API key only. With only a leftover OAuth token stored, Anthropic egress returns 403 `subscription_token` and does not open a connection. API-key runs still deny `claude.ai` and `platform.claude.com`.
 
 `exeat logout claude` removes the API key and any leftover consumer OAuth token from this Mac.
 
@@ -73,14 +73,11 @@ The sandbox never sees the token. Its image sets `GROK_AUTH_PROVIDER_COMMAND` to
 
 `exeat login grok` stores an xAI API key as `XAI_API_KEY` in `~/.exeat/secrets.env` (0600) without printing it; the proxy adds it only on `api.x.ai`. The image runs Grok with `--no-auto-update`, so it needs no install or update hosts.
 
-## Antigravity (agy): a Gemini API key only
+## Antigravity (agy): a Gemini API key or a Google account in the sandbox
 
-Google's Antigravity CLI (`agy`) runs with a Gemini API key. `exeat login agy` stores it as `GEMINI_API_KEY`. The image sets `"modelProvider": "gemini"` in agy's settings, which Google's documentation says makes agy use `GEMINI_API_KEY` (https://antigravity.google/docs/install). The proxy adds the key as `x-goog-api-key` only on `generativelanguage.googleapis.com`.
+Google's Antigravity CLI (`agy`) runs with a Gemini API key. `exeat login agy` stores it as `GEMINI_API_KEY`. The image sets `"modelProvider": "gemini"` in agy's settings, which Google's documentation says makes agy use `GEMINI_API_KEY` (https://antigravity.google/docs/install). The proxy adds the key as `x-goog-api-key` only on `generativelanguage.googleapis.com`. API-key runs leave Google sign-in hosts denied.
 
-The other ways agy signs in are not offered:
-
-- Google account sign-in keeps an OAuth refresh token in the OS keyring, and agy refreshes it itself. In a sandbox that refresh token would have to sit inside the container, which is what exeat exists to prevent. agy is closed source, so the endpoints and headers a host-side refresh would need cannot be checked.
-- Application Default Credentials (`AGY_ADC_AUTH=true`) and Advanced SSO have the same problem: a refreshable Google credential inside the sandbox.
+A Google account subscription uses the unmodified CLI inside the sandbox (`agy login --no-browser`). Auth files stay in `~/.exeat/agent-auth/agy`. exeat never reads, copies, or proxies those tokens. Subscription settings omit `modelProvider`. Application Default Credentials (`AGY_ADC_AUTH=true`) and Advanced SSO are still not offered.
 
 agy runs with `--dangerously-skip-permissions` in the sandbox, because nobody is there to answer its prompts; the sandbox, proxy, and approvals are the limits. The image downloads `agy` from Google's installer when it is built, and agy may try to update itself; the update host is not in the policy, so that is denied.
 

@@ -81,6 +81,11 @@ pub struct AgentStatus {
     /// The same as a sentence: "Claude: signed in with your subscription".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_detail: Option<String>,
+    /// For `agy` and `claude`: the CLI's own auth file exists and is
+    /// non-empty in the persistent subscription home. Checked with
+    /// metadata only; token bytes are never read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription_signed_in: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -99,6 +104,8 @@ pub struct SetupReport {
     pub local_server: crate::localserver::LocalServerStatus,
     /// `mlx_lm.server` on the host, if it is installed or running.
     pub mlx: crate::mlx::MlxStatus,
+    /// The daemon can mount an MCP bridge Unix socket into agent sandboxes.
+    pub mcp_bridge: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -398,6 +405,8 @@ pub fn agent_statuses(
                     fix: None,
                     auth: Some(auth),
                     auth_detail: Some(detail),
+                    subscription_signed_in: crate::subscription::supports_subscription(&name)
+                        .then(|| crate::subscription::subscription_signed_in(state_dir, &name)),
                     name,
                 }
             }
@@ -413,6 +422,8 @@ pub fn agent_statuses(
                     policy: found.map(|path| path.display().to_string()),
                     auth: None,
                     auth_detail: None,
+                    subscription_signed_in: crate::subscription::supports_subscription(&name)
+                        .then(|| crate::subscription::subscription_signed_in(state_dir, &name)),
                     name,
                 }
             }
@@ -604,6 +615,7 @@ pub fn report(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> SetupReport {
         },
         local_server: crate::localserver::status(ctx),
         mlx: crate::mlx::status_of(&ctx.mlx),
+        mcp_bridge: true,
     }
 }
 

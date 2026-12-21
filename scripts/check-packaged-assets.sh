@@ -35,6 +35,8 @@ check images/grok/entrypoint.sh crates/exeat-daemon/assets/agent-images/images/g
 check images/grok/exeat-grok-token crates/exeat-daemon/assets/agent-images/images/grok/exeat-grok-token
 check images/agy/entrypoint.sh crates/exeat-daemon/assets/agent-images/images/agy/entrypoint.sh
 check images/agy/settings.json crates/exeat-daemon/assets/agent-images/images/agy/settings.json
+check images/agy/settings-subscription.json crates/exeat-daemon/assets/agent-images/images/agy/settings-subscription.json
+check images/exeat-mcp-relay.c crates/exeat-daemon/assets/agent-images/images/exeat-mcp-relay.c
 check demo/entrypoint.sh crates/exeat-daemon/assets/agent-images/demo/entrypoint.sh
 check recipes/opencode.yaml crates/exeat-core/assets/recipes/opencode.yaml
 

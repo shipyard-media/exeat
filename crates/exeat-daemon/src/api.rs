@@ -357,7 +357,7 @@ fn health(ctx: &Shared) -> crate::httpx::HttpResponse {
             "net_mode": ctx.net_mode.lock().expect("mode").clone(),
             "backend": ctx.backend_name.lock().expect("backend").clone(),
             "warnings": ctx.warnings.lock().expect("warnings").clone(),
-            "capabilities": ["egress.v1"],
+            "capabilities": ["egress.v1", "mcp_bridge"],
             "egress": {
                 "providers": crate::egress::configured_providers(ctx),
             },
@@ -617,6 +617,16 @@ struct SessionBody {
     /// the host zone. `TZ` is accepted as an alias.
     #[serde(default, alias = "TZ")]
     tz: String,
+    /// Host Unix socket mounted at `/run/exeat/mcp-bridge.sock`.
+    #[serde(default)]
+    mcp_bridge_socket: String,
+    /// MCP server name registered for `agy`. Empty means `mcp_bridge`.
+    #[serde(default)]
+    mcp_bridge_name: String,
+    /// Start the unmodified CLI's headless subscription login instead of a
+    /// coding turn (`agy login --no-browser`, `claude auth login --claudeai`).
+    #[serde(default)]
+    login: bool,
 }
 
 /// Where the project folder appears inside the sandbox. It is also the
@@ -801,6 +811,12 @@ struct RunBody {
     /// accepted as an alias.
     #[serde(default, alias = "TZ")]
     tz: String,
+    /// Host Unix socket mounted at `/run/exeat/mcp-bridge.sock`.
+    #[serde(default)]
+    mcp_bridge_socket: String,
+    /// MCP server name registered for `agy`. Empty means `mcp_bridge`.
+    #[serde(default)]
+    mcp_bridge_name: String,
 }
 
 /// `POST /v1/runs`: what the Mac app's Start button sends. Same launch path
@@ -868,6 +884,8 @@ fn start_run(
         prompt: body.prompt,
         auth: body.auth,
         tz: body.tz,
+        mcp_bridge_socket: body.mcp_bridge_socket,
+        mcp_bridge_name: body.mcp_bridge_name,
         ..SessionBody::default()
     };
     match launch(ctx, session, backend) {
@@ -1853,10 +1871,25 @@ fn launch(
         if agent.image.is_empty() || agent.command.is_empty() {
             return Err((400, "agent profile needs image and command".into()));
         }
-        if let Some(err) = hosted_credential_error(ctx, &body.agent) {
-            return Err((400, err));
+        let subscription = crate::subscription::wants_subscription(&body.auth);
+        if subscription && !crate::subscription::supports_subscription(&body.agent) {
+            return Err((
+                400,
+                "auth \"subscription\" is only for agy and claude".into(),
+            ));
         }
-        let forced = (!body.auth.is_empty()).then_some(body.auth.as_str());
+        if body.login && !subscription {
+            return Err((
+                400,
+                "login needs auth \"subscription\" for agy or claude".into(),
+            ));
+        }
+        if !subscription {
+            if let Some(err) = hosted_credential_error(ctx, &body.agent) {
+                return Err((400, err));
+            }
+        }
+        let forced = (!body.auth.is_empty() && !subscription).then_some(body.auth.as_str());
         if let Some(id) = forced {
             if ctx.secrets.has(id) && !crate::credhealth::usable(ctx, id) {
                 let reason = crate::credhealth::unusable_reason(ctx, id).unwrap_or_else(|| {
@@ -1865,16 +1898,26 @@ fn launch(
                 return Err((400, reason));
             }
         }
-        run_auth = exeat_core::select_auth(agent, |id| crate::credhealth::usable(ctx, id), forced)
-            .map_err(|err| (400, err))?;
-        selected_auth.extend(run_auth.clone());
-        let mut command = agent.command.clone();
-        command.extend(body.command);
-        if !prompt.is_empty() {
-            // One argv element each; nothing goes through a shell.
-            command.extend(agent.effective_prompt_args(&body.agent));
-            command.push(prompt.clone());
+        if subscription {
+            run_auth = Some(crate::subscription::AUTH_SUBSCRIPTION.into());
+        } else {
+            run_auth =
+                exeat_core::select_auth(agent, |id| crate::credhealth::usable(ctx, id), forced)
+                    .map_err(|err| (400, err))?;
+            selected_auth.extend(run_auth.clone());
         }
+        let command = if body.login {
+            crate::subscription::login_command(&body.agent).map_err(|err| (400, err.to_string()))?
+        } else {
+            let mut command = agent.command.clone();
+            command.extend(body.command);
+            if !prompt.is_empty() {
+                // One argv element each; nothing goes through a shell.
+                command.extend(agent.effective_prompt_args(&body.agent));
+                command.push(prompt.clone());
+            }
+            command
+        };
         (agent.image.clone(), command)
     } else {
         if !body.auth.is_empty() {
@@ -1896,6 +1939,20 @@ fn launch(
         }
         (body.image, command)
     };
+    if crate::subscription::wants_subscription(&body.auth) && local.is_some() {
+        return Err((
+            400,
+            "a local model needs no credential; leave out auth and model".into(),
+        ));
+    }
+    if !body.mcp_bridge_socket.trim().is_empty() {
+        crate::subscription::validate_mcp_bridge_socket(&body.mcp_bridge_socket, &ctx.state_dir)
+            .map_err(|err| (400, err))?;
+        crate::subscription::validate_mcp_bridge_name(&body.mcp_bridge_name)
+            .map_err(|err| (400, err))?;
+    } else if !body.mcp_bridge_name.trim().is_empty() {
+        return Err((400, "mcp_bridge_name needs mcp_bridge_socket".into()));
+    }
     if image.is_empty() || command.is_empty() {
         return Err((400, "image and command are required".into()));
     }
@@ -1948,7 +2005,12 @@ fn launch(
         .secrets
         .iter()
         // A local-model run gets no credential placeholder at all.
-        .filter(|secret| local.is_some() || exec_only || !ctx.secrets.has(&secret.id))
+        .filter(|secret| {
+            local.is_some()
+                || exec_only
+                || crate::subscription::wants_subscription(&body.auth)
+                || !ctx.secrets.has(&secret.id)
+        })
         .map(|secret| secret.id.clone())
         .collect();
     for agent in ctx.policy.agents.values() {
@@ -1986,7 +2048,36 @@ fn launch(
         }
     }
     let mut env: Vec<(String, String)> = guest.into_iter().collect();
-    env.push(("HOME".into(), "/tmp".into()));
+    let subscription = crate::subscription::wants_subscription(&body.auth);
+    if subscription {
+        env.push((
+            "HOME".into(),
+            crate::subscription::guest_home(&body.agent).into(),
+        ));
+        if body.agent == "agy" {
+            env.push(("EXEAT_AGY_AUTH".into(), "subscription".into()));
+        }
+        if body.agent == "claude" {
+            env.push((
+                "CLAUDE_CONFIG_DIR".into(),
+                format!("{}/.claude", crate::subscription::guest_home("claude")),
+            ));
+        }
+    } else {
+        env.push(("HOME".into(), "/tmp".into()));
+        if body.agent == "agy" {
+            env.push(("EXEAT_AGY_AUTH".into(), "api-key".into()));
+        }
+    }
+    if !body.mcp_bridge_socket.trim().is_empty() {
+        env.push((
+            crate::subscription::MCP_BRIDGE_ENV.into(),
+            crate::subscription::MCP_BRIDGE_SOCK.into(),
+        ));
+        let name = crate::subscription::validate_mcp_bridge_name(&body.mcp_bridge_name)
+            .unwrap_or_else(|_| crate::subscription::DEFAULT_MCP_BRIDGE_NAME.into());
+        env.push(("EXEAT_MCP_BRIDGE_NAME".into(), name));
+    }
     // A sandbox that runs commands for `exeat mcp` keeps installed software
     // in /toolbox, the one writable place for it. The folder is mounted
     // below, once the run has its folder.
@@ -2062,6 +2153,16 @@ fn launch(
         target: format!("/run/{NAME}/ca.crt"),
         readonly: true,
     }];
+    if !body.mcp_bridge_socket.trim().is_empty()
+        && body.agent == "claude"
+        && !command.iter().any(|arg| arg == "--mcp-config")
+    {
+        // `claude --mcp-config PATH …`
+        if command.first().map(String::as_str) == Some("claude") {
+            command.insert(1, "/tmp/exeat-claude-mcp.json".into());
+            command.insert(1, "--mcp-config".into());
+        }
+    }
     let command = wrap_command(&command, GUEST_STATUS_PATH);
     for mount in body.mounts {
         mounts.push(Mount {
@@ -2069,6 +2170,74 @@ fn launch(
             target: mount.target,
             readonly: mount.readonly,
         });
+    }
+    if subscription {
+        match crate::subscription::auth_mount(&ctx.state_dir, &body.agent) {
+            Ok(mount) => {
+                if body.agent == "agy" {
+                    let name = if body.mcp_bridge_socket.trim().is_empty() {
+                        None
+                    } else {
+                        Some(
+                            crate::subscription::validate_mcp_bridge_name(&body.mcp_bridge_name)
+                                .unwrap_or_else(|_| {
+                                    crate::subscription::DEFAULT_MCP_BRIDGE_NAME.into()
+                                }),
+                        )
+                    };
+                    if let Err(err) =
+                        crate::subscription::write_agy_mcp_config(&mount.source, name.as_deref())
+                    {
+                        let _ = std::fs::remove_dir_all(&run_dir.dir);
+                        return Err((500, format!("write agy mcp_config.json: {err}")));
+                    }
+                }
+                mounts.push(mount);
+            }
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&run_dir.dir);
+                return Err((500, format!("{err:#}")));
+            }
+        }
+    } else if body.agent == "agy" {
+        // Ephemeral HOME: still drop a leftover bridge registration by
+        // letting the entrypoint rewrite mcp_config.json from the env.
+    }
+    if !body.mcp_bridge_socket.trim().is_empty() {
+        let sock = match crate::subscription::validate_mcp_bridge_socket(
+            &body.mcp_bridge_socket,
+            &ctx.state_dir,
+        ) {
+            Ok(path) => path,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&run_dir.dir);
+                return Err((400, err));
+            }
+        };
+        mounts.push(Mount {
+            source: sock,
+            target: crate::subscription::MCP_BRIDGE_SOCK.into(),
+            readonly: false,
+        });
+        if body.agent == "claude" {
+            let name = crate::subscription::validate_mcp_bridge_name(&body.mcp_bridge_name)
+                .unwrap_or_else(|_| crate::subscription::DEFAULT_MCP_BRIDGE_NAME.into());
+            let cfg = run_dir.dir.join("claude-mcp.json");
+            if let Err(err) = std::fs::write(&cfg, crate::subscription::claude_mcp_config(&name)) {
+                let _ = std::fs::remove_dir_all(&run_dir.dir);
+                return Err((500, format!("write Claude MCP config: {err}")));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644));
+            }
+            mounts.push(Mount {
+                source: cfg,
+                target: "/tmp/exeat-claude-mcp.json".into(),
+                readonly: true,
+            });
+        }
     }
     let mut warnings = Vec::new();
     let mut guard = None;
@@ -2160,6 +2329,11 @@ fn launch(
         Some((_, _, endpoint)) => crate::state::RunEgress::Local {
             port: endpoint.port,
         },
+        None if crate::subscription::wants_subscription(&body.auth) => {
+            crate::state::RunEgress::Subscription {
+                agent: body.agent.clone(),
+            }
+        }
         None => crate::state::RunEgress::Hosted,
     };
     // Before the container exists, so a packet cannot see another run's
@@ -2231,9 +2405,13 @@ fn launch(
             all
         },
         credential: run_auth.as_ref().and_then(|id| {
-            ctx.policy
-                .secret(id)
-                .map(|secret| secret.credential_kind().to_string())
+            if id == crate::subscription::AUTH_SUBSCRIPTION {
+                Some(crate::subscription::AUTH_SUBSCRIPTION.into())
+            } else {
+                ctx.policy
+                    .secret(id)
+                    .map(|secret| secret.credential_kind().to_string())
+            }
         }),
         auth: run_auth.clone(),
     };

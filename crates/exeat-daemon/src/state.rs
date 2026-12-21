@@ -98,8 +98,12 @@ pub enum RunEgress {
     Local { port: u16 },
     /// The loaded policy with every local-model route removed.
     Hosted,
+    /// A consumer-subscription run of `agy` or `claude`: the hosted policy
+    /// plus that vendor's OAuth and model hosts, with API-key injection
+    /// removed. `default: deny` still holds.
+    Subscription { agent: String },
     /// The loaded policy, including a rewritten local port. The test harness
-    /// client uses this. A real sandbox is `Local` or `Hosted`.
+    /// client uses this. A real sandbox is `Local`, `Hosted`, or `Subscription`.
     Inherit,
 }
 
