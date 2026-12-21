@@ -458,7 +458,7 @@ fn leftover_consumer_oauth(ctx: &Shared) -> bool {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     crate::setup::configured_names(&text)
         .iter()
-        .any(|name| exeat_core::is_forbidden_consumer_oauth_env(name))
+        .any(|name| exeat_core::is_claude_consumer_oauth_env(name))
 }
 
 fn reject(

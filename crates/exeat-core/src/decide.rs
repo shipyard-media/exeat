@@ -1204,6 +1204,52 @@ hosts:
     }
 
     #[test]
+    fn a_claude_oauth_only_host_denies_raw_tokens_on_any_port() {
+        let policy = load_policy_str(
+            r#"
+version: 1
+default: deny
+secrets:
+  - id: claude-subscription
+    kind: claude-subscription
+    env: CLAUDE_CODE_OAUTH_TOKEN
+    header: authorization
+    prefix: "Bearer "
+    hosts: [api.anthropic.com]
+    optional: true
+hosts:
+  - host: api.anthropic.com
+    action: allow
+    secret: claude-subscription
+"#,
+        )
+        .unwrap();
+        let session = Session::materialize(&policy, "ses_oauth").unwrap();
+        let headers = [(
+            "authorization".into(),
+            "Bearer sk-ant-oat01-sandbox-supplied".into(),
+        )];
+        for port in [443, 8443] {
+            let decision = decide_network(
+                &policy,
+                &session,
+                &NetworkRequest {
+                    destination_host: "api.anthropic.com",
+                    destination_port: port,
+                    method: "POST",
+                    path: "/v1/messages",
+                    host_header: Some("api.anthropic.com"),
+                    headers: &headers,
+                },
+            );
+            assert!(
+                matches!(decision, Decision::Deny { .. }),
+                "port {port}: {decision:?}"
+            );
+        }
+    }
+
+    #[test]
     fn ollama_is_only_one_loopback_port() {
         let policy = load_policy_str(
             r#"

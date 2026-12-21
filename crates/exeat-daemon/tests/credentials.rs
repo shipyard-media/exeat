@@ -339,6 +339,14 @@ fn saving_the_credential_again_clears_the_rejected_state() {
         &format!(r#"{{"method":"claude-account","value":"{OAUTH}"}}"#),
     );
     assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+    let refused = post(
+        harness.api,
+        "/v1/sign-in/claude",
+        &format!(r#"{{"method":"anthropic","value":"{OAUTH}"}}"#),
+    );
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+    assert!(refused.contains("sk-ant-api"), "{refused}");
+    assert!(!refused.contains(OAUTH), "{refused}");
 }
 
 #[test]

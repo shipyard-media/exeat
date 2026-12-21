@@ -446,7 +446,7 @@ public enum SetupChecklist {
             keyStatus = .ok
         } else if configured.isEmpty && (claudeNeedsSignIn || localUsable) {
             // The Claude row above is the thing to do; no second warning.
-            keyDetail = "No API keys. Optional if you add an Anthropic API key; a local Ollama model needs none."
+            keyDetail = "No API keys. Add one if you want a hosted model; a local Ollama model needs none."
             keyStatus = .neutral
         } else if configured.isEmpty {
             keyDetail = "No provider keys. Add one to \(secretsPath); a local Ollama model needs none."

@@ -794,7 +794,7 @@ final class StateTests: XCTestCase {
         // Claude's sign-in row already says what to do: the keys row is a note.
         let keys = bad.first { $0.id == "keys" }
         XCTAssertEqual(keys?.status, .neutral)
-        XCTAssertEqual(keys?.detail, "No API keys. Optional if you add an Anthropic API key; a local Ollama model needs none.")
+        XCTAssertEqual(keys?.detail, "No API keys. Add one if you want a hosted model; a local Ollama model needs none.")
         XCTAssertNil(keys?.fix)
 
         let docker = SetupReport(

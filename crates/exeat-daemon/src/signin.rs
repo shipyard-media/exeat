@@ -936,6 +936,12 @@ fn sign_in_with(
             ),
         );
     }
+    if method.env == "ANTHROPIC_API_KEY" && exeat_core::is_claude_consumer_oauth_token(&value) {
+        return error(
+            400,
+            "That is a Claude subscription OAuth token (sk-ant-oat…). Paste an Anthropic API key (sk-ant-api…) instead.",
+        );
+    }
     let Some(file) = ctx.secrets.file_for_saving() else {
         return error(500, "this daemon has no secrets file to save to");
     };
@@ -1129,6 +1135,17 @@ mod tests {
                 assert!(!body.contains(value), "{body}");
             }
         }
+        let oat = "sk-ant-oat01-not-an-api-key";
+        let response = sign_in_with(
+            &ctx,
+            &post(json!({"method": "anthropic", "value": oat})),
+            "claude",
+            || None,
+        );
+        let body = String::from_utf8(response.body).unwrap();
+        assert_eq!(response.status, 400, "{body}");
+        assert!(body.contains("sk-ant-api"), "{body}");
+        assert!(!body.contains(oat), "{body}");
         let response = sign_in_with(
             &ctx,
             &post(json!({"method": "gemini", "value": "AIza123456"})),

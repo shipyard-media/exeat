@@ -790,7 +790,13 @@ pub fn collect(state: &Path) -> Snapshot {
                 .map(|v| !v.trim().is_empty())
                 .unwrap_or(false)
     };
-    snapshot.claude_subscription = set("CLAUDE_CODE_OAUTH_TOKEN");
+    snapshot.claude_subscription = [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_OAUTH_TOKEN",
+        "CLAUDE_SUBSCRIPTION",
+    ]
+    .iter()
+    .any(|name| set(name));
     snapshot.anthropic_key = set("ANTHROPIC_API_KEY");
     snapshot.policy_claude = state.join("policies/claude.yaml").is_file();
     snapshot.policy_codex = state.join("policies/codex.yaml").is_file();

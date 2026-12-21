@@ -213,6 +213,19 @@ fn restart_note(daemon_running: bool) {
     }
 }
 
+/// An Anthropic API key, or why a pasted Claude consumer OAuth token was
+/// refused. The error never contains the input.
+pub fn check_anthropic_api_key(raw: &str) -> std::result::Result<(String, Option<String>), String> {
+    let (key, warning) = check_secret(raw, ANTHROPIC_KEY.prefix, "Anthropic API keys")?;
+    if exeat_core::is_claude_consumer_oauth_token(&key) {
+        return Err(
+            "that is a Claude subscription OAuth token (sk-ant-oat…). Paste an Anthropic API key (sk-ant-api…) instead."
+                .into(),
+        );
+    }
+    Ok((key, warning))
+}
+
 /// Read and store an API key. With `optional`, an empty answer skips
 /// without an error (`exeat login codex` explains first, then offers).
 pub fn login_key(
@@ -233,7 +246,11 @@ pub fn login_key(
         return Ok(false);
     }
     let like = format!("{} keys", kind.what.trim_end_matches(" API key"));
-    let (key, warning) = check_secret(&line, kind.prefix, &like).map_err(|err| anyhow!(err))?;
+    let (key, warning) = if kind.env == ANTHROPIC_KEY.env {
+        check_anthropic_api_key(&line).map_err(|err| anyhow!(err))?
+    } else {
+        check_secret(&line, kind.prefix, &like).map_err(|err| anyhow!(err))?
+    };
     if let Some(warning) = warning {
         eprintln!("{NAME}: warning: {warning}");
     }
@@ -309,7 +326,10 @@ pub fn logout_codex(state: &Path, daemon_running: bool) -> Result<()> {
 pub fn logout_claude(state: &Path, daemon_running: bool) -> Result<()> {
     let secrets = state.join("secrets.env");
     let removed_key = remove_secret(&secrets, ANTHROPIC_KEY.env)?;
-    let removed_oauth = remove_claude_token(&secrets)?;
+    let mut removed_oauth = remove_claude_token(&secrets)?;
+    for name in ["CLAUDE_OAUTH_TOKEN", "CLAUDE_SUBSCRIPTION"] {
+        removed_oauth |= remove_secret(&secrets, name)?;
+    }
     if removed_key || removed_oauth {
         if removed_key {
             println!("Removed your Anthropic API key from {}.", secrets.display());
@@ -418,6 +438,16 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     const FAKE: &str = "sk-ant-oat01-fake-token-for-tests_AbC-123";
+
+    #[test]
+    fn a_claude_oauth_token_is_refused_as_an_api_key() {
+        let err = check_anthropic_api_key(FAKE).unwrap_err();
+        assert!(err.contains("sk-ant-api"), "{err}");
+        assert!(!err.contains(FAKE), "{err}");
+        let (key, warning) = check_anthropic_api_key("sk-ant-api03-placeholder").unwrap();
+        assert_eq!(key, "sk-ant-api03-placeholder");
+        assert!(warning.is_none());
+    }
 
     #[test]
     fn upsert_and_remove_keep_other_lines() {

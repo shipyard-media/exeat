@@ -665,6 +665,66 @@ hosts:
 }
 
 #[test]
+fn a_host_bound_only_to_claude_oauth_denies_raw_tokens() {
+    let (port, seen) = recorder();
+    let policy = format!(
+        r#"
+version: 1
+default: deny
+secrets:
+  - id: claude-subscription
+    kind: claude-subscription
+    env: CLAUDE_CODE_OAUTH_TOKEN
+    header: authorization
+    prefix: "Bearer "
+    hosts: ["api.claude.exeat.test"]
+    optional: true
+hosts:
+  - host: api.claude.exeat.test
+    action: allow
+    secret: claude-subscription
+    upstream: http://127.0.0.1:{port}
+"#
+    );
+    let harness = start(&policy, &format!("CLAUDE_CODE_OAUTH_TOKEN={FAKE_OAUTH}\n")).unwrap();
+    let curl = |url: &str| {
+        let output = Command::new("curl")
+            .args([
+                "-sS",
+                "--max-time",
+                "20",
+                "--proxy",
+                &format!("http://{}", harness.proxy),
+                "--cacert",
+                harness.ca_cert.to_str().unwrap(),
+                "-X",
+                "POST",
+                url,
+                "-H",
+                &format!("Authorization: Bearer {FAKE_OAUTH}"),
+            ])
+            .output()
+            .expect("curl");
+        String::from_utf8_lossy(&output.stdout).to_string()
+            + &String::from_utf8_lossy(&output.stderr)
+    };
+    for url in [
+        "https://api.claude.exeat.test/v1/messages",
+        "https://api.claude.exeat.test:8443/v1/messages",
+    ] {
+        let refused = curl(url);
+        assert!(!refused.contains("\"ok\":true"), "{url}: {refused}");
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "{:?}",
+        seen.lock().unwrap()
+    );
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    assert!(!audit.contains(FAKE_OAUTH), "{audit}");
+}
+
+#[test]
 fn a_local_server_allows_exactly_one_host_port_and_is_audited() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

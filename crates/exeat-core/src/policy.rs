@@ -94,6 +94,20 @@ pub fn is_forbidden_consumer_oauth_env(env: &str) -> bool {
         .any(|name| upper == *name)
 }
 
+/// True when `env` is a leftover Claude consumer OAuth variable.
+pub fn is_claude_consumer_oauth_env(env: &str) -> bool {
+    matches!(
+        env.to_ascii_uppercase().as_str(),
+        "CLAUDE_CODE_OAUTH_TOKEN" | "CLAUDE_OAUTH_TOKEN" | "CLAUDE_SUBSCRIPTION"
+    )
+}
+
+/// True when `value` looks like a Claude consumer OAuth token
+/// (`sk-ant-oat…`), not an Anthropic API key (`sk-ant-api…`).
+pub fn is_claude_consumer_oauth_token(value: &str) -> bool {
+    value.trim().starts_with("sk-ant-oat")
+}
+
 /// True when this policy secret is a consumer Claude or Antigravity OAuth
 /// token. Those secrets are dropped at load and never injected.
 pub fn is_forbidden_consumer_oauth(secret: &SecretRule) -> bool {
@@ -657,11 +671,20 @@ impl Policy {
         }
         self.secrets.retain(|secret| !dropped.contains(&secret.id));
         for host in &mut self.hosts {
+            let had_secrets = !host.secrets.is_empty() || host.secret.is_some();
             host.secrets.retain(|id| !dropped.contains(id));
             if host.secret.as_ref().is_none_or(|id| {
                 dropped.contains(id) || !host.secrets.iter().any(|keep| keep == id)
             }) {
                 host.secret = host.secrets.first().cloned();
+            }
+            // A host whose only credential was a dropped consumer OAuth
+            // token must not become an open pass-through.
+            if had_secrets && host.secrets.is_empty() {
+                host.action = Action::Deny;
+                host.secret = None;
+                host.routes.clear();
+                host.credential_optional = false;
             }
         }
         for agent in self.agents.values_mut() {
@@ -973,6 +996,39 @@ hosts:
         );
         assert_eq!(policy.hosts[0].secrets, vec!["anthropic".to_string()]);
         assert_eq!(policy.hosts[0].secret.as_deref(), Some("anthropic"));
+        assert_eq!(policy.hosts[0].action, Action::Allow);
+    }
+
+    #[test]
+    fn a_host_bound_only_to_claude_oauth_fails_closed() {
+        let policy = load_policy_str(
+            r#"
+version: 1
+default: deny
+secrets:
+  - id: claude-subscription
+    kind: claude-subscription
+    env: CLAUDE_CODE_OAUTH_TOKEN
+    header: authorization
+    prefix: "Bearer "
+    hosts: [api.anthropic.com]
+    optional: true
+hosts:
+  - host: api.anthropic.com
+    action: allow
+    secret: claude-subscription
+    methods: [GET, POST]
+    routes:
+      - prefix_path: /v1
+        action: allow
+"#,
+        )
+        .unwrap();
+        assert!(policy.secret("claude-subscription").is_none());
+        assert!(policy.hosts[0].secrets.is_empty());
+        assert!(policy.hosts[0].secret.is_none());
+        assert_eq!(policy.hosts[0].action, Action::Deny);
+        assert!(policy.hosts[0].routes.is_empty());
     }
 
     #[test]
