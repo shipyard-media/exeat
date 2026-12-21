@@ -621,6 +621,23 @@ fn anthropic_egress_sends_the_api_key_and_refuses_a_subscription_token() {
 }
 
 #[test]
+fn leftover_antigravity_oauth_does_not_look_like_a_claude_subscription() {
+    let body = r#"{"model":"claude-opus-5-5"}"#;
+    let request = format!(
+        "POST /v1/egress/anthropic/v1/messages HTTP/1.1\r\nHost: evil.example\r\nx-exeat-client: planloopd\r\nx-api-key: {ANTHROPIC_PLACEHOLDER}\r\nanthropic-version: 2023-06-01\r\ncontent-type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let harness = start(
+        policy(),
+        "AGY_OAUTH_TOKEN=agy-oauth-leftover\nANTHROPIC_API_KEY=\nOPENAI_API_KEY=\nXAI_API_KEY=\nGROQ_API_KEY=\nOPENROUTER_API_KEY=\nGEMINI_API_KEY=\n",
+    )
+    .unwrap();
+    let refused = unix(&harness.socket, &request);
+    assert_eq!(status_of(&refused), 403, "{refused}");
+    assert_eq!(error_code(&refused), "no_upstream_key");
+}
+
+#[test]
 fn caps_return_retry_after_and_survive_restart() {
     let usage = r#"{"prompt_tokens":5,"completion_tokens":0}"#;
     let mock = spawn_mock(json_ok(usage));

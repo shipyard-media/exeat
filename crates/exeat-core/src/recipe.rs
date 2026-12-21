@@ -446,6 +446,11 @@ fn check_env(what: &str, env: &BTreeMap<String, String>) -> Result<()> {
         return Err(bad(format!("{what} has more than {MAX_ITEMS} entries")));
     }
     for (name, value) in env {
+        if crate::policy::is_forbidden_consumer_oauth_env(name) {
+            return Err(bad(format!(
+                "{what} cannot use {name}: consumer subscription OAuth tokens are not proxied"
+            )));
+        }
         if !env_name_allowed(name) {
             return Err(bad(format!(
                 "{what} may not set {name}: keys, proxy and certificate settings, and exeat's own variables are set by exeat"
@@ -590,6 +595,11 @@ impl Recipe {
                     || name.contains("CERT")
                     || ["HOME", "PATH"].contains(&name.as_str())
                     || PROVIDERS.iter().any(|p| p.env == name);
+                if crate::policy::is_forbidden_consumer_oauth_env(name) {
+                    return Err(bad(format!(
+                        "models.key_env cannot use {name}: consumer subscription OAuth tokens are not proxied"
+                    )));
+                }
                 if !shape_ok || exeat_owned {
                     return Err(bad(format!("models.key_env cannot use {name}")));
                 }
@@ -967,6 +977,23 @@ mod tests {
         assert!(parse(&text).is_err());
         let text = MINIMAL.replace("install:\n", "install:\n  from: alpine\n");
         assert!(parse(&text).is_err());
+    }
+
+    #[test]
+    fn a_recipe_cannot_name_a_consumer_oauth_env() {
+        for name in [
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_OAUTH_TOKEN",
+            "CLAUDE_SUBSCRIPTION",
+            "AGY_OAUTH_TOKEN",
+        ] {
+            let text = format!("{MINIMAL}  key_env:\n    openrouter: [{name}]\n");
+            let err = parse(&text).unwrap_err().to_string();
+            assert!(
+                err.contains("consumer subscription OAuth") || err.contains("cannot use"),
+                "{name}: {err}"
+            );
+        }
     }
 
     #[test]
