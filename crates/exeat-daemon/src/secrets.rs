@@ -348,11 +348,11 @@ fn read_all(policy: &Policy, file: Option<&Path>, state_dir: Option<&Path>) -> R
             }
             continue;
         }
-        let found = env_values
-            .get(&secret.env)
-            .cloned()
-            .or_else(|| process_env(&secret.env))
-            .filter(|value| !(secret.optional && value.trim().is_empty()));
+        let found = resolve_host_secret(
+            env_values.get(&secret.env).cloned(),
+            process_env(&secret.env),
+        )
+        .filter(|value| !(secret.optional && value.trim().is_empty()));
         if found.is_none() && secret.optional {
             // Optional: the daemon runs without it; no sandbox gets its
             // placeholder and it is never injected.
@@ -408,4 +408,108 @@ pub(crate) fn process_env(name: &str) -> Option<String> {
         return None;
     }
     std::env::var(name).ok()
+}
+
+/// True when `value` can be loaded as a host secret. Empty values and
+/// Claude consumer OAuth tokens (`sk-ant-oat…`) are not usable, even when
+/// they are stored under `ANTHROPIC_API_KEY`.
+pub(crate) fn usable_host_secret(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty() && !exeat_core::is_claude_consumer_oauth_token(trimmed)
+}
+
+/// The secrets file wins over the process environment. A Claude consumer
+/// OAuth token from either source is dropped and never loaded.
+fn resolve_host_secret(file_value: Option<String>, env_value: Option<String>) -> Option<String> {
+    let value = file_value.or(env_value)?;
+    if exeat_core::is_claude_consumer_oauth_token(&value) {
+        eprintln!(
+            "{}: ignoring a Claude consumer OAuth token stored as a host secret. Use an Anthropic API key (sk-ant-api…) instead.",
+            exeat_core::NAME
+        );
+        return None;
+    }
+    Some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    const POLICY: &str = "version: 1\ndefault: deny\nsecrets:\n  - id: anthropic\n    env: ANTHROPIC_API_KEY\n    header: x-api-key\n    hosts: [api.anthropic.com]\n    optional: true\n  - id: openai\n    env: OPENAI_API_KEY\n    header: authorization\n    prefix: \"Bearer \"\n    hosts: [api.openai.com]\n    optional: true\n";
+    const REQUIRED: &str = "version: 1\ndefault: deny\nsecrets:\n  - id: anthropic\n    env: ANTHROPIC_API_KEY\n    header: x-api-key\n    hosts: [api.anthropic.com]\n";
+    const OAT: &str = "sk-ant-oat01-not-an-api-key";
+    const API_KEY: &str = "sk-ant-api03-real-looking-key";
+
+    fn write_secrets(contents: &str) -> (PathBuf, PathBuf) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("exeat-secrets-{}-{}", std::process::id(), n));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secrets.env");
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(contents.as_bytes()).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn an_oauth_token_saved_as_the_anthropic_api_key_is_not_loaded() {
+        let policy = exeat_core::load_policy_str(POLICY).unwrap();
+        let (dir, path) = write_secrets(&format!("ANTHROPIC_API_KEY={OAT}\n"));
+        let store = SecretStore::load(&policy, Some(&path)).unwrap();
+        assert!(!store.has("anthropic"));
+        assert_eq!(store.get("anthropic"), None);
+        assert!(!store.needles().iter().any(|value| value.contains(OAT)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_normal_anthropic_api_key_still_loads() {
+        let policy = exeat_core::load_policy_str(POLICY).unwrap();
+        let (dir, path) = write_secrets(&format!("ANTHROPIC_API_KEY={API_KEY}\n"));
+        let store = SecretStore::load(&policy, Some(&path)).unwrap();
+        assert!(store.has("anthropic"));
+        assert_eq!(store.get("anthropic").as_deref(), Some(API_KEY));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_required_oauth_token_saved_as_the_api_key_is_refused() {
+        let policy = exeat_core::load_policy_str(REQUIRED).unwrap();
+        let (dir, path) = write_secrets(&format!("ANTHROPIC_API_KEY={OAT}\n"));
+        let err = SecretStore::load(&policy, Some(&path)).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("missing host secret"), "{message}");
+        assert!(!message.contains(OAT), "{message}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_env_oauth_tokens_are_not_resolved_as_host_secrets() {
+        assert_eq!(
+            resolve_host_secret(None, Some(OAT.to_string())),
+            None,
+            "an inherited sk-ant-oat token is not a host secret"
+        );
+        assert_eq!(
+            resolve_host_secret(None, Some(format!("  {OAT}  "))),
+            None,
+            "trimmed sk-ant-oat values are rejected"
+        );
+        assert_eq!(
+            resolve_host_secret(Some(OAT.to_string()), Some(API_KEY.to_string())),
+            None,
+            "the secrets file wins, and an OAuth token there is not replaced from the environment"
+        );
+        assert_eq!(
+            resolve_host_secret(None, Some(API_KEY.to_string())).as_deref(),
+            Some(API_KEY)
+        );
+        assert!(!usable_host_secret(OAT));
+        assert!(usable_host_secret(API_KEY));
+        assert!(!usable_host_secret(""));
+    }
 }

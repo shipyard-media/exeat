@@ -621,6 +621,50 @@ fn anthropic_egress_sends_the_api_key_and_refuses_a_subscription_token() {
 }
 
 #[test]
+fn an_oauth_token_saved_as_the_anthropic_api_key_is_not_forwarded() {
+    const OAT_AS_KEY: &str = "sk-ant-oat01-egress-not-an-api-key";
+    let body = r#"{"model":"claude-opus-5-5"}"#;
+    let request = format!(
+        "POST /v1/egress/anthropic/v1/messages HTTP/1.1\r\nHost: evil.example\r\nx-exeat-client: planloopd\r\nx-api-key: {ANTHROPIC_PLACEHOLDER}\r\nanthropic-version: 2023-06-01\r\ncontent-type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mock = spawn_mock(json_ok(r#"{"input_tokens":1,"output_tokens":1}"#));
+    let harness = start(
+        policy(),
+        &format!(
+            "ANTHROPIC_API_KEY={OAT_AS_KEY}\nOPENAI_API_KEY=\nXAI_API_KEY=\nGROQ_API_KEY=\nOPENROUTER_API_KEY=\nGEMINI_API_KEY=\n"
+        ),
+    )
+    .unwrap();
+    arm(&harness, &mock);
+    let refused = unix(&harness.socket, &request);
+    assert_eq!(status_of(&refused), 403, "{refused}");
+    assert_eq!(error_code(&refused), "subscription_token");
+    assert!(!refused.contains(OAT_AS_KEY), "{refused}");
+    assert!(
+        mock.hits.lock().unwrap().is_empty(),
+        "an OAuth token saved as ANTHROPIC_API_KEY was forwarded"
+    );
+
+    let keyed = start(
+        policy(),
+        &format!(
+            "ANTHROPIC_API_KEY={ANTHROPIC_KEY}\nOPENAI_API_KEY=\nXAI_API_KEY=\nGROQ_API_KEY=\nOPENROUTER_API_KEY=\nGEMINI_API_KEY=\n"
+        ),
+    )
+    .unwrap();
+    arm(&keyed, &mock);
+    let response = unix(&keyed.socket, &request);
+    assert_eq!(status_of(&response), 200, "{response}");
+    let hit = mock.hits.lock().unwrap().pop().unwrap();
+    assert!(
+        hit.contains(&format!("x-api-key: {ANTHROPIC_KEY}")),
+        "{hit}"
+    );
+    assert!(!hit.contains(OAT_AS_KEY), "{hit}");
+}
+
+#[test]
 fn leftover_antigravity_oauth_does_not_look_like_a_claude_subscription() {
     let body = r#"{"model":"claude-opus-5-5"}"#;
     let request = format!(

@@ -665,6 +665,96 @@ hosts:
 }
 
 #[test]
+fn an_oauth_token_saved_as_the_anthropic_api_key_is_not_injected() {
+    let (port, seen) = recorder();
+    let policy = format!(
+        r#"
+version: 1
+default: deny
+secrets:
+  - id: anthropic
+    env: ANTHROPIC_API_KEY
+    header: x-api-key
+    placeholder: exeat-placeholder-key
+    hosts: ["api.claude.exeat.test"]
+    optional: true
+hosts:
+  - host: api.claude.exeat.test
+    action: allow
+    secret: anthropic
+    upstream: http://127.0.0.1:{port}
+"#
+    );
+    let harness = start(&policy, &format!("ANTHROPIC_API_KEY={FAKE_OAUTH}\n")).unwrap();
+    let output = Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "20",
+            "--proxy",
+            &format!("http://{}", harness.proxy),
+            "--cacert",
+            harness.ca_cert.to_str().unwrap(),
+            "-X",
+            "POST",
+            "https://api.claude.exeat.test/v1/messages",
+            "-H",
+            "x-api-key: exeat-placeholder-key",
+        ])
+        .output()
+        .expect("curl");
+    let body = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(!body.contains("\"ok\":true"), "{body}");
+    {
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().all(|request| !request
+                .to_ascii_lowercase()
+                .contains(&FAKE_OAUTH.to_ascii_lowercase())),
+            "{seen:?}"
+        );
+        assert!(
+            seen.is_empty(),
+            "the OAuth token must not be forwarded: {seen:?}"
+        );
+    }
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    assert!(!audit.contains(FAKE_OAUTH), "{audit}");
+
+    let ok_harness = start(&policy, &format!("ANTHROPIC_API_KEY={REAL_KEY}\n")).unwrap();
+    let ok = Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "20",
+            "--proxy",
+            &format!("http://{}", ok_harness.proxy),
+            "--cacert",
+            ok_harness.ca_cert.to_str().unwrap(),
+            "-X",
+            "POST",
+            "https://api.claude.exeat.test/v1/messages",
+            "-H",
+            "x-api-key: exeat-placeholder-key",
+        ])
+        .output()
+        .expect("curl");
+    let ok_body = String::from_utf8_lossy(&ok.stdout).to_string();
+    assert!(ok_body.contains("\"ok\":true"), "{ok_body}");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let request = seen[0].to_ascii_lowercase();
+        assert!(
+            request.contains(&format!("x-api-key: {}", REAL_KEY.to_ascii_lowercase())),
+            "{}",
+            seen[0]
+        );
+        assert!(!request.contains(FAKE_OAUTH.to_ascii_lowercase().as_str()));
+    }
+}
+
+#[test]
 fn a_host_bound_only_to_claude_oauth_denies_raw_tokens() {
     let (port, seen) = recorder();
     let policy = format!(
