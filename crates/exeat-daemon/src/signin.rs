@@ -360,25 +360,31 @@ pub fn methods(state_dir: &Path, agent: &str) -> Option<(String, Vec<Method>)> {
     Some((name, out))
 }
 
-fn saved_names(ctx: &Shared) -> Vec<String> {
-    let text = ctx
-        .secrets
-        .file_for_saving()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .map(Zeroizing::new)
-        .unwrap_or_default();
-    crate::setup::configured_names(&text)
+fn file_has_usable_secret(ctx: &Shared, env: &str) -> bool {
+    let Some(path) = ctx.secrets.file_for_saving() else {
+        return false;
+    };
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let text = Zeroizing::new(text);
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| line.split_once('='))
+        .any(|(key, value)| key.trim() == env && crate::secrets::usable_host_secret(value))
 }
 
-/// A value for `env` is in the secrets file this daemon reads, in its
-/// environment, or loaded under a policy secret that uses `env`.
+/// A usable value for `env` is in the secrets file this daemon reads, in
+/// its environment, or loaded under a policy secret that uses `env`. A
+/// Claude consumer OAuth token (`sk-ant-oat…`) is not a saved API key.
 pub fn env_saved(ctx: &Shared, env: &str) -> bool {
-    env_saved_in(ctx, &saved_names(ctx), env)
+    env_saved_in(ctx, env)
 }
 
-fn env_saved_in(ctx: &Shared, saved: &[String], env: &str) -> bool {
-    saved.iter().any(|n| n == env)
-        || crate::secrets::process_env(env).is_some_and(|v| !v.trim().is_empty())
+fn env_saved_in(ctx: &Shared, env: &str) -> bool {
+    file_has_usable_secret(ctx, env)
+        || crate::secrets::process_env(env).is_some_and(|v| crate::secrets::usable_host_secret(&v))
         || ctx.policy.secrets.iter().any(|s| {
             (s.env == env || s.also_env.iter().any(|a| a == env)) && ctx.secrets.has(&s.id)
         })
@@ -403,11 +409,10 @@ fn grok_secret_id(ctx: &Shared) -> Option<&str> {
 /// rejected, or that expired with no way to refresh it, is not signed in.
 fn methods_with_status(ctx: &Shared, agent: &str) -> Option<(String, Vec<Method>)> {
     let (name, mut list) = methods(&ctx.state_dir, agent)?;
-    let saved = saved_names(ctx);
     for method in &mut list {
         let present = match method.kind {
             "account" => grok_account_saved(&ctx.state_dir),
-            _ => env_saved_in(ctx, &saved, method.env),
+            _ => env_saved_in(ctx, method.env),
         };
         if !present {
             method.signed_in = false;

@@ -930,6 +930,66 @@ fn claude_gets_the_api_key_and_ignores_a_leftover_oauth_token() {
     assert_eq!(claude["auth"], "none");
 }
 
+#[test]
+fn an_oauth_token_saved_as_the_anthropic_api_key_is_not_a_claude_sign_in() {
+    let policy = include_str!("../../../policies/claude.yaml");
+    let oat = "ANTHROPIC_API_KEY=sk-ant-oat01-fake-real-token-for-tests\n";
+    let key = "ANTHROPIC_API_KEY=sk-ant-api03-fake-real-key-for-tests\n";
+    let inspect = |secrets: &str| {
+        let backend = FakeBackend::new();
+        let state = short_state_dir();
+        let harness =
+            exeat_daemon::harness::start_with_backend_in(&state, policy, secrets, backend.clone())
+                .expect("harness");
+        let setup = json_body(&get(harness.api, "/v1/setup"));
+        let signin = json_body(&get(harness.api, "/v1/sign-in/claude"));
+        let addons = json_body(&get(harness.api, "/v1/addons"));
+        (setup, signin, addons)
+    };
+
+    let (setup, signin, addons) = inspect(oat);
+    assert!(!setup.to_string().contains("fake-real"));
+    let claude = setup["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "claude")
+        .unwrap();
+    assert_eq!(claude["auth"], "none", "{setup}");
+    let anthropic = setup["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|key| key["env"] == "ANTHROPIC_API_KEY")
+        .unwrap();
+    assert_eq!(anthropic["configured"], false, "{setup}");
+    assert_eq!(signin["signed_in"], false, "{signin}");
+    let addon = addons["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "claude")
+        .unwrap();
+    assert_eq!(addon["signed_in"], false, "{addons}");
+
+    let (setup, signin, addons) = inspect(key);
+    let claude = setup["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "claude")
+        .unwrap();
+    assert_eq!(claude["auth"], "api-key", "{setup}");
+    assert_eq!(signin["signed_in"], true, "{signin}");
+    let addon = addons["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "claude")
+        .unwrap();
+    assert_eq!(addon["signed_in"], true, "{addons}");
+}
+
 const OLLAMA_TAGS: &str = r#"{"models":[{"name":"llama3.2:latest","size":2019393189,"details":{"family":"llama","parameter_size":"3.2B"}},{"name":"qwen3-coder:30b","size":18556701140,"details":{"family":"qwen3moe","parameter_size":"30.5B"}}]}"#;
 
 /// Answers /api/version and /api/tags like a local Ollama.

@@ -824,3 +824,102 @@ fn agy_sign_in_offers_only_the_gemini_api_key() {
     assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_oauth_token_saved_as_the_anthropic_api_key_is_not_signed_in_or_forwarded() {
+    let status = Arc::new(AtomicU16::new(200));
+    let port = recorder(status);
+    let dir = short_state_dir();
+    let harness = start_in(
+        &dir,
+        &claude_policy(port),
+        &format!("ANTHROPIC_API_KEY={OAUTH}\n"),
+    )
+    .unwrap();
+    set_upstream_for_tests(&harness.ctx, &format!("http://127.0.0.1:{port}")).unwrap();
+
+    let setup = get(harness.api, "/v1/setup");
+    assert!(setup.starts_with("HTTP/1.1 200"), "{setup}");
+    assert_no_secrets(&setup);
+    let setup_json = json_body(&setup);
+    assert!(!claude_signed_in(&setup_json), "{setup_json}");
+    let key = setup_json["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|key| key["secret"] == "anthropic")
+        .unwrap();
+    assert_eq!(key["configured"], false, "{setup_json}");
+    assert_eq!(key["usable"], false, "{setup_json}");
+
+    let addons = get(harness.api, "/v1/addons");
+    assert!(addons.starts_with("HTTP/1.1 200"), "{addons}");
+    assert_no_secrets(&addons);
+    let addons_json = json_body(&addons);
+    let claude = addons_json["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["name"] == "claude")
+        .unwrap();
+    assert_eq!(claude["signed_in"], false, "{addons_json}");
+
+    let signin = get(harness.api, "/v1/sign-in/claude");
+    assert!(signin.starts_with("HTTP/1.1 200"), "{signin}");
+    assert_no_secrets(&signin);
+    let signin_json = json_body(&signin);
+    assert_eq!(signin_json["signed_in"], false, "{signin_json}");
+
+    let injected = curl_https(
+        &harness,
+        "https://api.anthropic.com/v1/messages",
+        "x-api-key: exeat-placeholder-key",
+    );
+    assert!(!injected.contains("\"ok\":true"), "{injected}");
+
+    let request = format!(
+        "POST /v1/egress/anthropic/v1/messages HTTP/1.1\r\nHost: localhost\r\nx-exeat-client: planloopd\r\nx-api-key: {}\r\nanthropic-version: 2023-06-01\r\ncontent-type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+        exeat_core::egress::ANTHROPIC_PLACEHOLDER,
+    );
+    let mut stream = std::os::unix::net::UnixStream::connect(&harness.socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    let response = String::from_utf8_lossy(&buf);
+    assert!(
+        response.contains("403") || response.contains("subscription_token"),
+        "{response}"
+    );
+    assert!(!response.contains(OAUTH), "{response}");
+
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    assert!(!audit.contains(OAUTH), "{audit}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_normal_anthropic_api_key_is_still_signed_in() {
+    let status = Arc::new(AtomicU16::new(200));
+    let port = recorder(status);
+    let dir = short_state_dir();
+    let harness = start_in(
+        &dir,
+        &claude_policy(port),
+        &format!("ANTHROPIC_API_KEY={API_KEY}\n"),
+    )
+    .unwrap();
+    let setup_json = json_body(&get(harness.api, "/v1/setup"));
+    assert!(claude_signed_in(&setup_json), "{setup_json}");
+    let signin_json = json_body(&get(harness.api, "/v1/sign-in/claude"));
+    assert_eq!(signin_json["signed_in"], true, "{signin_json}");
+    let ok = curl_https(
+        &harness,
+        "https://api.anthropic.com/v1/messages",
+        "x-api-key: exeat-placeholder-key",
+    );
+    assert!(ok.contains("\"ok\":true"), "{ok}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

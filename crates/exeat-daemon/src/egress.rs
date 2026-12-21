@@ -456,9 +456,19 @@ fn leftover_consumer_oauth(ctx: &Shared) -> bool {
         .file_for_saving()
         .unwrap_or_else(|| ctx.state_dir.join("secrets.env"));
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    crate::setup::configured_names(&text)
+    if crate::setup::configured_names(&text)
         .iter()
         .any(|name| exeat_core::is_claude_consumer_oauth_env(name))
+    {
+        return true;
+    }
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| line.split_once('='))
+        .any(|(key, value)| {
+            key.trim() == "ANTHROPIC_API_KEY" && exeat_core::is_claude_consumer_oauth_token(value)
+        })
 }
 
 fn reject(
