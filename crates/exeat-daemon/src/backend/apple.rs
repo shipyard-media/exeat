@@ -672,11 +672,12 @@ pub fn create_network(backend: &AppleBackend, name: &str) -> Result<()> {
 }
 
 pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
-    let mut args = vec![
-        "container".into(),
-        "run".into(),
-        "--detach".into(),
-        "--interactive".into(),
+    let mut args = vec!["container".into(), "run".into(), "--detach".into()];
+    if spec.interactive {
+        args.push("--interactive".into());
+        args.push("--tty".into());
+    }
+    args.extend([
         "--name".into(),
         spec.name.clone(),
         "--network".into(),
@@ -692,7 +693,7 @@ pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
         "/tmp".into(),
         "--workdir".into(),
         "/work".into(),
-    ];
+    ]);
     if !spec.work_is_mounted() {
         args.push("--tmpfs".into());
         args.push("/work".into());
@@ -1551,6 +1552,7 @@ mod tests {
             }],
             command: vec!["sh".into(), "/demo/inside.sh".into()],
             forbidden_substrings: vec!["demo-real-key".into()],
+            interactive: false,
         };
         let joined = run_args(&spec).join(" ");
         assert!(joined.contains("container run"));
@@ -1649,6 +1651,7 @@ mod tests {
             mounts: vec![],
             command: vec!["true".into()],
             forbidden_substrings: vec![],
+            interactive: false,
         };
         assert_eq!(retry_busy(|| backend.run(&spec)).unwrap(), "exeat-sbx");
         let warnings = backend.take_warnings();

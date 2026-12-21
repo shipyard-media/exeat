@@ -1640,6 +1640,12 @@ fn launch(
     body: SessionBody,
     backend: Option<&Arc<dyn Backend>>,
 ) -> Result<SandboxRecord, (u16, String)> {
+    if body.login && body.agent.trim().is_empty() {
+        return Err((400, "login needs an agent (agy or claude)".into()));
+    }
+    if body.login && !body.mcp_bridge_socket.trim().is_empty() {
+        return Err((400, "login does not take mcp_bridge_socket".into()));
+    }
     let project = if body.project.is_empty() {
         None
     } else {
@@ -1945,14 +1951,20 @@ fn launch(
             "a local model needs no credential; leave out auth and model".into(),
         ));
     }
-    if !body.mcp_bridge_socket.trim().is_empty() {
-        crate::subscription::validate_mcp_bridge_socket(&body.mcp_bridge_socket, &ctx.state_dir)
-            .map_err(|err| (400, err))?;
+    let mcp_socket = if !body.mcp_bridge_socket.trim().is_empty() {
+        let sock = crate::subscription::validate_mcp_bridge_socket(
+            &body.mcp_bridge_socket,
+            &ctx.state_dir,
+        )
+        .map_err(|err| (400, err))?;
         crate::subscription::validate_mcp_bridge_name(&body.mcp_bridge_name)
             .map_err(|err| (400, err))?;
+        Some(sock)
     } else if !body.mcp_bridge_name.trim().is_empty() {
         return Err((400, "mcp_bridge_name needs mcp_bridge_socket".into()));
-    }
+    } else {
+        None
+    };
     if image.is_empty() || command.is_empty() {
         return Err((400, "image and command are required".into()));
     }
@@ -2069,7 +2081,7 @@ fn launch(
             env.push(("EXEAT_AGY_AUTH".into(), "api-key".into()));
         }
     }
-    if !body.mcp_bridge_socket.trim().is_empty() {
+    if mcp_socket.is_some() {
         env.push((
             crate::subscription::MCP_BRIDGE_ENV.into(),
             crate::subscription::MCP_BRIDGE_SOCK.into(),
@@ -2153,9 +2165,12 @@ fn launch(
         target: format!("/run/{NAME}/ca.crt"),
         readonly: true,
     }];
-    if !body.mcp_bridge_socket.trim().is_empty()
+    if mcp_socket.is_some()
         && body.agent == "claude"
-        && !command.iter().any(|arg| arg == "--mcp-config")
+        && !body.login
+        && !command
+            .iter()
+            .any(|arg| arg == "--mcp-config" || arg.starts_with("--mcp-config="))
     {
         // `claude --mcp-config PATH …`
         if command.first().map(String::as_str) == Some("claude") {
@@ -2174,24 +2189,6 @@ fn launch(
     if subscription {
         match crate::subscription::auth_mount(&ctx.state_dir, &body.agent) {
             Ok(mount) => {
-                if body.agent == "agy" {
-                    let name = if body.mcp_bridge_socket.trim().is_empty() {
-                        None
-                    } else {
-                        Some(
-                            crate::subscription::validate_mcp_bridge_name(&body.mcp_bridge_name)
-                                .unwrap_or_else(|_| {
-                                    crate::subscription::DEFAULT_MCP_BRIDGE_NAME.into()
-                                }),
-                        )
-                    };
-                    if let Err(err) =
-                        crate::subscription::write_agy_mcp_config(&mount.source, name.as_deref())
-                    {
-                        let _ = std::fs::remove_dir_all(&run_dir.dir);
-                        return Err((500, format!("write agy mcp_config.json: {err}")));
-                    }
-                }
                 mounts.push(mount);
             }
             Err(err) => {
@@ -2203,25 +2200,15 @@ fn launch(
         // Ephemeral HOME: still drop a leftover bridge registration by
         // letting the entrypoint rewrite mcp_config.json from the env.
     }
-    if !body.mcp_bridge_socket.trim().is_empty() {
-        let sock = match crate::subscription::validate_mcp_bridge_socket(
-            &body.mcp_bridge_socket,
-            &ctx.state_dir,
-        ) {
-            Ok(path) => path,
-            Err(err) => {
-                let _ = std::fs::remove_dir_all(&run_dir.dir);
-                return Err((400, err));
-            }
-        };
+    if let Some(sock) = mcp_socket {
         mounts.push(Mount {
             source: sock,
             target: crate::subscription::MCP_BRIDGE_SOCK.into(),
             readonly: false,
         });
+        let name = crate::subscription::validate_mcp_bridge_name(&body.mcp_bridge_name)
+            .unwrap_or_else(|_| crate::subscription::DEFAULT_MCP_BRIDGE_NAME.into());
         if body.agent == "claude" {
-            let name = crate::subscription::validate_mcp_bridge_name(&body.mcp_bridge_name)
-                .unwrap_or_else(|_| crate::subscription::DEFAULT_MCP_BRIDGE_NAME.into());
             let cfg = run_dir.dir.join("claude-mcp.json");
             if let Err(err) = std::fs::write(&cfg, crate::subscription::claude_mcp_config(&name)) {
                 let _ = std::fs::remove_dir_all(&run_dir.dir);
@@ -2230,11 +2217,38 @@ fn launch(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644));
+                if let Err(err) =
+                    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644))
+                {
+                    let _ = std::fs::remove_dir_all(&run_dir.dir);
+                    return Err((500, format!("chmod Claude MCP config: {err}")));
+                }
             }
             mounts.push(Mount {
                 source: cfg,
                 target: "/tmp/exeat-claude-mcp.json".into(),
+                readonly: true,
+            });
+        }
+        if body.agent == "agy" && subscription {
+            let cfg = run_dir.dir.join("agy-mcp.json");
+            if let Err(err) = std::fs::write(&cfg, crate::subscription::agy_mcp_config(&name)) {
+                let _ = std::fs::remove_dir_all(&run_dir.dir);
+                return Err((500, format!("write agy MCP config: {err}")));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(err) =
+                    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644))
+                {
+                    let _ = std::fs::remove_dir_all(&run_dir.dir);
+                    return Err((500, format!("chmod agy MCP config: {err}")));
+                }
+            }
+            mounts.push(Mount {
+                source: cfg,
+                target: "/tmp/agy-home/.gemini/antigravity-cli/mcp_config.json".into(),
                 readonly: true,
             });
         }
@@ -2324,6 +2338,7 @@ fn launch(
         mounts,
         command,
         forbidden_substrings: ctx.secrets.needles(),
+        interactive: body.login,
     };
     let egress = match &local {
         Some((_, _, endpoint)) => crate::state::RunEgress::Local {

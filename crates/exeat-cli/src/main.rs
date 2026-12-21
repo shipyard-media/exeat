@@ -436,14 +436,17 @@ fn login_cli_subscription(state: &std::path::Path, agent: &str, running: bool) -
         .and_then(|item| item.as_str())
         .unwrap_or("");
     eprintln!("{NAME}: session {id}");
+    let log_path = parsed
+        .get("log_path")
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .to_string();
+    // Replay whatever the CLI already printed so the OAuth URL is visible
+    // even if it landed before attach connected.
+    wait_and_print_login_log(&log_path);
     if let Err(err) = attach_login(backend, container) {
-        // Fall back to the log so the URL is still visible; the person can
-        // paste the code only when attach works.
-        let log_path = parsed
-            .get("log_path")
-            .and_then(|item| item.as_str())
-            .unwrap_or("");
         eprintln!("{NAME}: could not attach to the login sandbox ({err}); log: {log_path}");
+        wait_and_print_login_log(&log_path);
     }
     let _ = api(
         state,
@@ -458,6 +461,27 @@ fn login_cli_subscription(state: &std::path::Path, agent: &str, running: bool) -
         Err(anyhow!(
             "{agent} login did not leave a sign-in in the sandbox auth volume. Run `{NAME} login {agent} --subscription` again."
         ))
+    }
+}
+
+fn wait_and_print_login_log(log_path: &str) {
+    if log_path.is_empty() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let mut printed = 0usize;
+    while std::time::Instant::now() < deadline {
+        if let Ok(bytes) = fs::read(log_path) {
+            if bytes.len() > printed {
+                let _ = std::io::Write::write_all(&mut std::io::stdout(), &bytes[printed..]);
+                printed = bytes.len();
+                let text = String::from_utf8_lossy(&bytes);
+                if text.contains("http://") || text.contains("https://") {
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

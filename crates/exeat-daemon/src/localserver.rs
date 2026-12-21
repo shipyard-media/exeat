@@ -274,10 +274,12 @@ pub fn effective_policy(ctx: &Shared, source: Option<&str>) -> Policy {
     let policy = match ctx.egress_of(&id) {
         Some(crate::state::RunEgress::Local { port }) => local_only_policy(&ctx.policy, port),
         Some(crate::state::RunEgress::Hosted) => with_sites(ctx, hosted_policy(&ctx.policy)),
-        Some(crate::state::RunEgress::Subscription { agent }) => with_sites(
-            ctx,
-            crate::subscription::subscription_policy(&hosted_policy(&ctx.policy), &agent),
-        ),
+        Some(crate::state::RunEgress::Subscription { agent }) => {
+            match crate::subscription::subscription_policy(&hosted_policy(&ctx.policy), &agent) {
+                Ok(policy) => with_sites(ctx, policy),
+                Err(_) => return deny_all(),
+            }
+        }
         Some(crate::state::RunEgress::Inherit) => with_sites(ctx, inherit_policy(ctx)),
         None => return deny_all(),
     };
