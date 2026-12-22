@@ -13,14 +13,18 @@
 # (`exeat login agy --subscription`, or `auth: "subscription"`). The CLI
 # keeps its own auth files in a persistent per-agent volume. exeat does
 # not extract, store, or proxy Antigravity OAuth tokens. API-key runs
-# leave Google's sign-in hosts (accounts.google.com,
-# oauth2.googleapis.com) and the subscription model hosts unlisted, so
-# they are denied. Application Default Credentials (AGY_ADC_AUTH) and
+# deny Google's sign-in hosts (accounts.google.com,
+# oauth2.googleapis.com) and the subscription model hosts. Application
+# Default Credentials (AGY_ADC_AUTH) and
 # Advanced SSO are not offered. agy updates itself in the background; its
 # update host is not listed either, so the image's version is the one
 # that runs. Rebuild the image to update agy.
 version: 1
 default: deny
+# A host this file does not list: ask the person whether the sandbox may open
+# that site (ports 443 and 80), instead of refusing it. Refused at once when
+# no app is there to ask. "Always Allow" is kept in allowed-sites.json.
+unlisted_sites: ask
 agents:
   # Holds a sandbox open for `exeat mcp`, which runs one command at a time
   # in it for another agent loop (read, write, edit, glob, grep, exec,
@@ -53,11 +57,36 @@ secrets:
     hosts: ["generativelanguage.googleapis.com"]
     # The daemon starts without it; a hosted agy run without it is refused.
     optional: true
+  # The GitHub connection's user token. It comes from the sign-in kept on
+  # this Mac (Settings, or POST /v1/connections/github/sign-in), never
+  # from secrets.env. A sandbox gets GH_TOKEN only once GitHub is connected,
+  # and only a placeholder: git (through a credential helper) and gh send
+  # it, and the proxy swaps in the real token on GitHub's hosts.
+  - id: github
+    kind: github-app
+    env: GH_TOKEN
+    also_env: ["GITHUB_TOKEN"]
+    header: authorization
+    prefix: "token "
+    also_prefixes: ["Bearer "]
+    basic_user: x-access-token
+    hosts: ["github.com", "api.github.com"]
+    optional: true
 hosts:
   - host: generativelanguage.googleapis.com
     action: allow
     secret: gemini
     methods: ["GET", "POST", "HEAD"]
+  # API-key runs must not complete a Google account login. A subscription
+  # run re-allows these hosts with no key injection.
+  - host: accounts.google.com
+    action: deny
+  - host: oauth2.googleapis.com
+    action: deny
+  - host: daily-cloudcode-pa.googleapis.com
+    action: deny
+  - host: cloudcode-pa.googleapis.com
+    action: deny
   - host: registry.npmjs.org
     action: allow
     methods: ["GET", "HEAD"]
@@ -67,14 +96,25 @@ hosts:
   - host: files.pythonhosted.org
     action: allow
     methods: ["GET", "HEAD"]
+  # Fetching and reading pass; with GitHub connected they carry the token.
+  # A push asks. Opening a pull request or commenting asks with its own
+  # card. Merging, deleting, force pushing and settings are refused: the
+  # inspectors look at each decrypted request and only ever tighten this.
   - host: github.com
     action: allow
     mitm: true
+    secret: github
+    credential_optional: true
     inspect: github-git
     routes:
       - suffix: /git-receive-pack
         action: ask
         label: git push
+  - host: api.github.com
+    action: allow
+    secret: github
+    credential_optional: true
+    inspect: github-api
   - host: "*.githubusercontent.com"
     action: allow
     methods: ["GET", "HEAD"]

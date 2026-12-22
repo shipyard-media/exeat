@@ -12,15 +12,15 @@
 //!   Premium). The account sign-in runs `grok login --device-auth` on this
 //!   Mac with exeat's own Grok home; the daemon refreshes it here and the
 //!   sandbox only gets a placeholder.
-//! - Claude Code: an Anthropic API key. A Claude.ai / Claude Code consumer
-//!   OAuth token is not captured, stored, or proxied.
-//! - Codex: an OpenAI API key, or a Codex access token from a ChatGPT
-//!   workspace. The ChatGPT browser login is not offered: Codex refreshes it
-//!   itself with single-use refresh tokens, so the sandbox would hold a
-//!   self-renewing sign-in.
-//! - agy: a Gemini API key. agy's Google account sign-in is not offered:
-//!   agy refreshes it itself, so the sandbox would hold a long-lived Google
-//!   credential. Antigravity OAuth tokens are not extracted or proxied.
+//! - Claude Code: an Anthropic API key, or a Claude Pro/Max subscription
+//!   via the official `claude` CLI inside the sandbox.
+//! - Codex: an OpenAI API key, a Codex access token, or a ChatGPT
+//!   subscription via the official `codex` CLI inside the sandbox.
+//! - agy: a Gemini API key, or a Google account subscription via the
+//!   official `agy` CLI inside the sandbox.
+//!
+//! Consumer OAuth tokens stay in the CLI's own files. exeat never extracts,
+//! stores, or proxies them.
 //! - Add-ons: an API key for each provider their recipe lists.
 
 use crate::httpx::{json_response, HttpRequest, HttpResponse};
@@ -281,6 +281,38 @@ pub struct Method {
     pub detail: Option<String>,
 }
 
+fn subscription_method(agent: &str) -> Method {
+    let (title, help) = match agent {
+        "claude" => (
+            "Claude subscription",
+            "Sign in with Claude Pro or Max. The official CLI opens Anthropic's own login.",
+        ),
+        "agy" => (
+            "Google account subscription",
+            "Sign in with a Google AI Ultra account. The official CLI opens Google's own login.",
+        ),
+        "codex" => (
+            "ChatGPT subscription",
+            "Sign in with ChatGPT. The official CLI uses device-code login.",
+        ),
+        _ => (
+            "Subscription",
+            "Sign in with the vendor CLI inside the sandbox.",
+        ),
+    };
+    Method {
+        id: format!("{agent}-subscription"),
+        kind: "subscription",
+        title: title.into(),
+        help: help.into(),
+        prefix: "",
+        env: "",
+        strict: false,
+        signed_in: false,
+        detail: None,
+    }
+}
+
 fn key_method(provider_id: &str) -> Option<Method> {
     let p = exeat_core::recipe::provider(provider_id)?;
     let (help, prefix) = match p.id {
@@ -326,10 +358,12 @@ pub fn methods(state_dir: &Path, agent: &str) -> Option<(String, Vec<Method>)> {
             "grok".to_string()
         }
         Some("claude") => {
+            out.push(subscription_method("claude"));
             out.extend(key_method("anthropic"));
             "claude".to_string()
         }
         Some("codex") => {
+            out.push(subscription_method("codex"));
             out.push(Method {
                 id: "codex-account".into(),
                 kind: "token",
@@ -345,6 +379,7 @@ pub fn methods(state_dir: &Path, agent: &str) -> Option<(String, Vec<Method>)> {
             "codex".to_string()
         }
         Some("agy") => {
+            out.push(subscription_method("agy"));
             out.extend(key_method("gemini"));
             "agy".to_string()
         }
@@ -412,6 +447,7 @@ fn methods_with_status(ctx: &Shared, agent: &str) -> Option<(String, Vec<Method>
     for method in &mut list {
         let present = match method.kind {
             "account" => grok_account_saved(&ctx.state_dir),
+            "subscription" => crate::subscription::subscription_signed_in(&ctx.state_dir, agent),
             _ => env_saved_in(ctx, method.env),
         };
         if !present {
@@ -423,6 +459,7 @@ fn methods_with_status(ctx: &Shared, agent: &str) -> Option<(String, Vec<Method>
             "account" => grok_secret_id(ctx)
                 .map(|id| crate::credhealth::usable(ctx, id))
                 .unwrap_or_else(|| grok_account_locally_usable(&ctx.state_dir)),
+            "subscription" => present,
             _ => crate::credhealth::env_usable(ctx, method.env),
         };
         method.signed_in = usable;
@@ -466,7 +503,15 @@ fn method_detail(ctx: &Shared, method: &Method) -> String {
 
 /// Whether any way of signing `agent` in is saved.
 pub fn signed_in(ctx: &Shared, agent: &str) -> bool {
-    methods_with_status(ctx, agent).is_some_and(|(_, list)| list.iter().any(|m| m.signed_in))
+    methods_with_status(ctx, agent)
+        .is_some_and(|(_, list)| list.iter().any(|m| m.kind != "subscription" && m.signed_in))
+}
+
+/// Metadata-only subscription status. `None` when the agent has no
+/// consumer-subscription path.
+pub fn subscription_signed_in(ctx: &Shared, agent: &str) -> Option<bool> {
+    crate::subscription::supports_subscription(agent)
+        .then(|| crate::subscription::subscription_signed_in(&ctx.state_dir, agent))
 }
 
 /// Where an account sign-in stands.
@@ -841,18 +886,29 @@ fn error(status: u16, message: &str) -> HttpResponse {
 }
 
 fn status_body(ctx: &Shared, agent: &str) -> Option<serde_json::Value> {
+    crate::subscription_login::refresh(ctx, agent);
     let (name, list) = methods_with_status(ctx, agent)?;
-    let account = list
+    let grok_account = list
         .iter()
         .any(|m| m.kind == "account")
         .then(|| account_status(&name))
         .flatten();
-    Some(json!({
+    let subscription_account = crate::subscription_login::account_view(ctx, &name);
+    let account = if grok_account.is_some() {
+        serde_json::to_value(grok_account).unwrap_or(serde_json::Value::Null)
+    } else {
+        serde_json::to_value(subscription_account).unwrap_or(serde_json::Value::Null)
+    };
+    let mut body = json!({
         "agent": name,
-        "signed_in": list.iter().any(|m| m.signed_in),
+        "signed_in": list.iter().any(|m| m.kind != "subscription" && m.signed_in),
         "methods": list,
         "account": account,
-    }))
+    });
+    if let Some(signed) = subscription_signed_in(ctx, &name) {
+        body["subscription_signed_in"] = json!(signed);
+    }
+    Some(body)
 }
 
 /// The agent name in `/v1/sign-in/{agent}` and `/v1/sign-in/{agent}/{method}`.
@@ -884,18 +940,27 @@ struct SignInBody {
     method: String,
     #[serde(default)]
     value: Option<String>,
+    /// Pasted authorization code for a subscription login that asked for one.
+    #[serde(default)]
+    code: Option<String>,
 }
 
 /// `POST /v1/sign-in/{agent}`: `{method, value}` saves a key or token;
 /// `{method}` alone starts an account sign-in.
-pub fn sign_in_response(ctx: &Arc<Shared>, request: &HttpRequest, agent: &str) -> HttpResponse {
-    sign_in_with(ctx, request, agent, find_grok)
+pub fn sign_in_response(
+    ctx: &Arc<Shared>,
+    request: &HttpRequest,
+    agent: &str,
+    backend: Option<&Arc<dyn crate::backend::Backend>>,
+) -> HttpResponse {
+    sign_in_with(ctx, request, agent, backend, find_grok)
 }
 
 fn sign_in_with(
     ctx: &Arc<Shared>,
     request: &HttpRequest,
     agent: &str,
+    backend: Option<&Arc<dyn crate::backend::Backend>>,
     grok: impl Fn() -> Option<PathBuf>,
 ) -> HttpResponse {
     let Some((name, list)) = methods(&ctx.state_dir, agent) else {
@@ -908,6 +973,26 @@ fn sign_in_with(
     let Some(method) = list.into_iter().find(|m| m.id == body.method) else {
         return error(400, "that isn't a way to sign in this agent");
     };
+    if method.kind == "subscription" {
+        if body.value.is_some() {
+            return error(400, "a subscription sign-in takes no value");
+        }
+        if !crate::subscription::supports_subscription(&name) {
+            return error(400, "that agent has no subscription sign-in");
+        }
+        let result = if let Some(code) = body.code.as_deref() {
+            crate::subscription_login::submit_code(ctx, &name, code)
+        } else {
+            crate::subscription_login::start(ctx, backend, &name)
+        };
+        return match result {
+            Ok(_) => match status_body(ctx, &name) {
+                Some(body) => json_response(200, &body.to_string()),
+                None => error(404, "there's no coding agent with that name"),
+            },
+            Err((status, message)) => error(status, &message),
+        };
+    }
     if method.kind == "account" {
         if body.value.is_some() {
             return error(400, "an account sign-in takes no value");
@@ -994,13 +1079,30 @@ fn sign_in_with(
 
 /// `DELETE /v1/sign-in/{agent}/{method}`: removes a saved key or token, or
 /// the account sign-in, and stops one that is waiting.
-pub fn sign_out_response(ctx: &Arc<Shared>, agent: &str, method_id: &str) -> HttpResponse {
+pub fn sign_out_response(
+    ctx: &Arc<Shared>,
+    request: &HttpRequest,
+    agent: &str,
+    method_id: &str,
+) -> HttpResponse {
     let Some((name, list)) = methods(&ctx.state_dir, agent) else {
         return error(404, "there's no coding agent with that name");
     };
     let Some(method) = list.into_iter().find(|m| m.id == method_id) else {
         return error(404, "that isn't a way to sign in this agent");
     };
+    if method.kind == "subscription" {
+        let cancel_only = crate::api::query_value(&request.target, "cancel_only")
+            .is_some_and(|value| value == "true" || value == "1")
+            || request.target.contains("cancel_only=true");
+        return match crate::subscription_login::cancel(ctx, &name, !cancel_only) {
+            Ok(_) => match status_body(ctx, &name) {
+                Some(body) => json_response(200, &body.to_string()),
+                None => error(404, "there's no coding agent with that name"),
+            },
+            Err((status, message)) => error(status, &message),
+        };
+    }
     let _guard = file_lock().lock().expect("secrets file");
     let removed = if method.kind == "account" {
         cancel_account(&name);
@@ -1099,6 +1201,7 @@ mod tests {
             &ctx,
             &post(json!({"method": "xai", "value": format!("  {key}\n")})),
             "grok",
+            None,
             || None,
         );
         let body = String::from_utf8(response.body.clone()).unwrap();
@@ -1114,7 +1217,7 @@ mod tests {
         let status: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(status["status"]["signed_in"], true);
 
-        let response = sign_out_response(&ctx, "grok", "xai");
+        let response = sign_out_response(&ctx, &post(json!({})), "grok", "xai");
         assert_eq!(response.status, 200);
         assert!(!ctx.secrets.has("xai"));
         assert!(!fs::read_to_string(&file).unwrap().contains(key));
@@ -1132,6 +1235,7 @@ mod tests {
                 &ctx,
                 &post(json!({"method": method, "value": value})),
                 agent,
+                None,
                 || None,
             );
             let body = String::from_utf8(response.body).unwrap();
@@ -1145,6 +1249,7 @@ mod tests {
             &ctx,
             &post(json!({"method": "anthropic", "value": oat})),
             "claude",
+            None,
             || None,
         );
         let body = String::from_utf8(response.body).unwrap();
@@ -1155,6 +1260,7 @@ mod tests {
             &ctx,
             &post(json!({"method": "gemini", "value": "AIza123456"})),
             "grok",
+            None,
             || None,
         );
         assert_eq!(response.status, 400, "a key for another agent");
@@ -1162,6 +1268,7 @@ mod tests {
             &ctx,
             &post(json!({"method": "x", "value": "y"})),
             "nobody",
+            None,
             || None,
         );
         assert_eq!(response.status, 404);
@@ -1182,7 +1289,7 @@ mod tests {
     }
 
     #[test]
-    fn no_chatgpt_or_google_account_sign_in_is_offered() {
+    fn subscription_methods_are_listed_beside_api_keys() {
         let dir = temp_dir("methods");
         let ids = |agent: &str| -> Vec<String> {
             methods(&dir, agent)
@@ -1193,9 +1300,12 @@ mod tests {
                 .collect()
         };
         assert_eq!(ids("grok"), ["grok-account", "xai"]);
-        assert_eq!(ids("claude"), ["anthropic"]);
-        assert_eq!(ids("codex"), ["codex-account", "openai"]);
-        assert_eq!(ids("agy"), ["gemini"]);
+        assert_eq!(ids("claude"), ["claude-subscription", "anthropic"]);
+        assert_eq!(
+            ids("codex"),
+            ["codex-subscription", "codex-account", "openai"]
+        );
+        assert_eq!(ids("agy"), ["agy-subscription", "gemini"]);
         assert!(methods(&dir, "nobody").is_none());
     }
 
@@ -1279,6 +1389,7 @@ mod tests {
             &ctx,
             &post(json!({"method": "xai", "value": key})),
             "grok",
+            None,
             || None,
         );
         assert_eq!(response.status, 200);
@@ -1288,7 +1399,7 @@ mod tests {
         let mut text = fs::read_to_string(&file).unwrap();
         text.push_str("this line has no equals sign\n");
         fs::write(&file, text).unwrap();
-        let response = sign_out_response(&ctx, "grok", "xai");
+        let response = sign_out_response(&ctx, &post(json!({})), "grok", "xai");
         let body = String::from_utf8(response.body).unwrap();
         assert_eq!(response.status, 500, "{body}");
         assert!(body.contains("restart the daemon"), "{body}");
@@ -1390,6 +1501,7 @@ END
             &ctx,
             &post(json!({"method": "grok-account"})),
             "grok",
+            None,
             move || Some(program.clone()),
         );
         assert_eq!(response.status, 202);
@@ -1416,7 +1528,7 @@ END
         let body = String::from_utf8(status_response(&ctx, "grok").body).unwrap();
         assert!(!body.contains("sk-should-not-pass"));
         assert!(body.contains("\"signed_in\":true"), "{body}");
-        let response = sign_out_response(&ctx, "grok", "grok-account");
+        let response = sign_out_response(&ctx, &post(json!({})), "grok", "grok-account");
         assert_eq!(response.status, 200);
         assert!(!auth.exists());
     }

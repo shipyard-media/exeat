@@ -341,6 +341,10 @@ pub struct AgentStatus {
     /// A key or sign-in for it is on this Mac and is not known to be
     /// expired or rejected. Only names are read.
     pub signed_in: bool,
+    /// For `claude`, `agy`, and `codex`: the CLI's own auth file exists and
+    /// is non-empty. Metadata only; token bytes are never read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription_signed_in: Option<bool>,
     /// Why a stored credential needs a new sign-in. Left out when signed in
     /// or when nothing is stored.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -361,6 +365,7 @@ pub fn agent_statuses(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> Vec<A
             active: ctx.policy.agent(agent.name).is_some(),
             build: crate::toolimages::build_status(agent.name),
             signed_in: crate::signin::signed_in(ctx, agent.name),
+            subscription_signed_in: crate::signin::subscription_signed_in(ctx, agent.name),
             detail: agent_detail(ctx, agent.name),
             default: agent.name == "grok",
         })

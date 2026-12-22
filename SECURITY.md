@@ -41,7 +41,7 @@ exeat does not extract, store, or proxy Claude.ai / Claude Code consumer OAuth t
 
 `exeat logout claude` removes the API key and any leftover consumer OAuth token from this Mac.
 
-## Codex: an API key or a Codex access token
+## Codex: an API key, a Codex access token, or a ChatGPT subscription in the sandbox
 
 Codex runs with an OpenAI API key (`OPENAI_API_KEY`, also handed to Codex as `CODEX_API_KEY`) or a Codex access token (`CODEX_ACCESS_TOKEN`, `exeat login codex --access-token`). When both are stored, the access token wins; `exeat run --auth openai codex` uses the key for one run.
 
@@ -53,13 +53,7 @@ A Codex access token is made by an admin of a ChatGPT Business or Enterprise wor
 
 Agent Identity tokens, which Codex also reads from `CODEX_ACCESS_TOKEN`, are not accepted.
 
-The ChatGPT browser sign-in (`codex login`) is not offered, because it would put a refreshable account login in reach of the sandbox:
-
-- Codex keeps that login in `~/.codex/auth.json` (or the OS keyring) as an `id_token` and an `access_token` (both JWTs), a `refresh_token`, and an `account_id`. It refreshes itself against `https://auth.openai.com/oauth/token` when the access token is near expiry.
-- A placeholder `auth.json` would need a forged, unsigned JWT that Codex parses for expiry, plan, and account (an internal format that changes often), and the host would have to run the refresh itself against an undocumented endpoint with Codex's client id.
-- OpenAI refresh tokens are single-use, so if exeat refreshed a copy of your login, your own Codex on this Mac would be signed out ("refresh token was already used").
-
-ChatGPT Plus and Pro accounts have no access tokens, so on those plans Codex in the sandbox needs an API key.
+A ChatGPT subscription uses the unmodified `codex` CLI inside the sandbox (`codex login --device-auth`). Auth files stay in `~/.exeat/agent-auth/codex`, mounted as the sandbox home. Status checks use file metadata only. exeat never reads, copies, stores, or proxies those tokens, and it never refreshes them on the host. The sandbox login is separate from Codex on this Mac, so the two do not share a refresh token. Subscription egress allows only `auth.openai.com`, `chatgpt.com`, and `api.openai.com`, with no key injection. API-key and access-token runs keep the previous path restrictions.
 
 ## Grok Build: a subscription or an API key
 

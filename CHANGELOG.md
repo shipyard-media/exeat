@@ -10,6 +10,13 @@
 
 - Frontier egress can call Tavily, Exa, and Brave Search: `POST /v1/egress/tavily/search`, `POST /v1/egress/exa/search`, and `GET /v1/egress/brave/res/v1/web/search`. The client sends a fixed placeholder. The daemon strips it and injects `TAVILY_API_KEY`, `EXA_API_KEY`, or `BRAVE_SEARCH_API_KEY` from `secrets.env`. Search JSON does not move the token or dollar cap. `exeat init` writes commented lines for those three variables. `GET /v1/health` lists `search_egress` in `capabilities`. `GET /v1/setup` reports `"search_egress": true`.
 
+### In-app subscription sign-in and multi-agent policies
+
+- `POST /v1/sign-in/{agent}` starts the official `claude`, `agy`, or `codex` subscription login inside the sandbox. `GET` reports `subscription_signed_in` and, while a login is running, `account` with the vendor URL and optional user code. A pasted code is sent with `{"method":"<agent>-subscription","code":"…"}`. `DELETE` cancels the login and, unless `?cancel_only=true`, clears that agent's isolated auth directory. Token bytes are never read or returned.
+- `GET /v1/addons` reports `subscription_signed_in` on `claude`, `agy`, and `codex`. `GET /v1/health` lists `subscription_login` in `capabilities`. `GET /v1/setup` reports `"subscription_login": true`.
+- `codex` accepts `"auth": "subscription"` and `exeat login codex --subscription`. The unmodified CLI signs in with device-auth. Auth files stay in `~/.exeat/agent-auth/codex`. Subscription egress allows `auth.openai.com`, `chatgpt.com`, and `api.openai.com` with no key injection.
+- `exeat daemon` accepts repeated `--policy` flags and `--policy-dir`. Policies are merged; identical definitions are kept once and a conflict is an error. `exeat daemon --policy-dir ~/.exeat/policies` makes `claude`, `agy`, and `codex` available together.
+
 ### Subscription CLIs and the MCP bridge
 
 - Unmodified `agy` and `claude` can sign in with a consumer subscription inside the sandbox (`auth: "subscription"`, `exeat login agy --subscription`, `exeat login claude --subscription`). Each CLI keeps its own auth files in a persistent per-agent volume. exeat never reads, copies, stores, or proxies those tokens. API-key runs stay the default when `auth` is omitted, and they still do not open consumer OAuth hosts.
@@ -62,14 +69,14 @@
 - `exeat login grok --subscription` signs Grok Build in with a Grok subscription, in exeat's own Grok home (`~/.exeat/grok`). `--device-auth` works with no browser. `exeat logout grok` removes it. The daemon refreshes the session on the host; the sandbox gets a placeholder through Grok's auth-provider hook, and the proxy adds the real token only on `cli-chat-proxy.grok.com`. A new credential kind, `grok-subscription`. When an xAI key is also stored, the subscription wins; `--auth xai` picks the key.
 - Google's Antigravity CLI (`agy`) runs in the sandbox with a Gemini API key: `policies/agy.yaml`, `images/Dockerfile.agy` (`exeat-agy:local`), and `exeat login agy`. The key is injected only on `generativelanguage.googleapis.com`. `exeat init` writes the new policy. Google account sign-in, ADC, and SSO are not offered (see `SECURITY.md`).
 - Frontier egress can call Google Gemini: `/v1/egress/gemini/v1/chat/completions` and `v1/models`, sent to Gemini's OpenAI-compatible API with `GEMINI_API_KEY`. A client such as planloopd uses the placeholder `Bearer exeat-egress-gemini-placeholder` and never holds the key.
-- Codex can run with a Codex access token from a ChatGPT Business or Enterprise workspace: `exeat login codex --access-token` (or `--stdin`), `exeat logout codex`. A new credential kind, `codex-access-token`. The sandbox gets a placeholder that starts with `at-`; the proxy adds the real token only on `chatgpt.com/backend-api/codex/`, `GET /backend-api/wham/usage`, and Codex's token lookup on `auth.openai.com`. When an OpenAI key is also stored, the token wins; `--auth openai` picks the key. A hosted Codex run with neither is refused and names both. The ChatGPT browser sign-in is still not offered (see `SECURITY.md`).
+- Codex can run with a Codex access token from a ChatGPT Business or Enterprise workspace: `exeat login codex --access-token` (or `--stdin`), `exeat logout codex`. A new credential kind, `codex-access-token`. The sandbox gets a placeholder that starts with `at-`; the proxy adds the real token only on `chatgpt.com/backend-api/codex/`, `GET /backend-api/wham/usage`, and Codex's token lookup on `auth.openai.com`. When an OpenAI key is also stored, the token wins; `--auth openai` picks the key. A hosted Codex run with neither is refused and names both. A ChatGPT subscription now uses the official CLI inside the sandbox (see the section above).
 - An existing `~/.exeat/policies/grok.yaml` or `codex.yaml` is not rewritten. Remove it and run `exeat init` to get the new sign-in options.
 
 ### Picking coding agents, and add-ons
 
 - `GET /v1/addons` lists exeat's own coding agents (Grok Build first, as the default, then Claude Code, Codex, and Antigravity) and add-on recipes, with whether each is on this Mac and signed in. `POST /v1/addons {"name": ...}` builds just that agent's image, `POST /v1/addons/{name}/update` rebuilds it from fresh packages, and `DELETE /v1/addons/{name}` removes it, so an app can offer a one-click pick at first launch. The Dockerfiles ship inside the daemon, so this needs no source tree. `exeat addon list|add|update|remove` does the same from a terminal.
 - Add-on recipes: a short YAML file that says how to install an agent and point it at a model. exeat ships one, OpenCode (`recipes/opencode.yaml`). A recipe cannot name hosts, mounts, secrets, commands or privileges; exeat writes the add-on's policy itself, opening only the model providers it names, with keys swapped in by the proxy. Recipes exeat does not ship are refused unless added as unchecked. With a local model, OpenCode gets an OpenAI-compatible provider pointed at exeat's local server route, with no key.
-- Not yet: running more than one agent from one daemon (each still needs its own `--policy`), and checking an add-on's image build inside a sandbox.
+- Checking an add-on's image build inside a sandbox is not done yet.
 
 ### Signing in from the Mac app
 
@@ -79,8 +86,7 @@
   loaded at once; no daemon restart.
 - The daemon reads its secrets again after a sign-in, and keeps new keys out
   of the audit log.
-- The same logins as `exeat login`. The ChatGPT browser login and agy's
-  Google account sign-in are still left out.
+- The same logins as `exeat login`. Subscription sign-in for `claude`, `agy`, and `codex` is on the same routes (see the section above).
 
 ### Tools for another agent loop
 

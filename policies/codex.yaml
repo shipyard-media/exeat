@@ -9,7 +9,11 @@
 #   placeholder; `codex exec` reads CODEX_API_KEY. The proxy swaps the
 #   placeholder for the real key only on requests to api.openai.com.
 #
-# Codex's ChatGPT browser login is not offered; SECURITY.md says why.
+# A ChatGPT subscription uses the unmodified `codex` CLI's own device-auth
+# login (`exeat login codex --subscription`, or `auth: "subscription"`).
+# The CLI keeps its own auth files in a persistent per-agent volume. exeat
+# does not extract, store, or proxy ChatGPT OAuth tokens. API-key and
+# access-token runs keep sign-in and token-refresh routes denied.
 version: 1
 default: deny
 # A host this file does not list: ask the person whether the sandbox may open

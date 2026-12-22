@@ -95,7 +95,7 @@ fn print_usage() {
 
   {NAME} init
   {NAME} doctor
-  {NAME} daemon [--policy ~/.{NAME}/policies/claude.yaml] [--secrets ~/.{NAME}/secrets.env] [--backend apple|docker] [--approval-timeout 600]
+  {NAME} daemon [--policy ~/.{NAME}/policies/claude.yaml] [--policy-dir ~/.{NAME}/policies] [--secrets ~/.{NAME}/secrets.env] [--backend apple|docker] [--approval-timeout 600]
   {NAME} run claude
   {NAME} run codex
   {NAME} run --project ~/code/app claude
@@ -117,9 +117,11 @@ fn print_usage() {
   {NAME} run --auth anthropic claude -p 'task'    (use the Anthropic API key)
   {NAME} run --auth subscription claude -p 'task' (Claude Pro/Max inside the sandbox)
   {NAME} run --auth subscription agy -p 'task'    (Google AI Ultra inside the sandbox)
+  {NAME} run --auth subscription codex exec 'task' (ChatGPT subscription inside the sandbox)
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
   {NAME} login claude [--api-key] [--stdin]     (an Anthropic API key)
   {NAME} login claude --subscription           (Claude Pro/Max, inside the sandbox)
+  {NAME} login codex --subscription            (ChatGPT subscription, inside the sandbox)
   {NAME} logout claude
   {NAME} login codex [--stdin]
   {NAME} login codex --access-token [--stdin]     (a ChatGPT Business or Enterprise Codex token)
@@ -266,7 +268,8 @@ fn cmd_egress(state: &std::path::Path, args: &[String]) -> Result<()> {
 }
 
 fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
-    let mut policy = None;
+    let mut policies: Vec<PathBuf> = Vec::new();
+    let mut policy_dir = None;
     let mut secrets = None;
     let mut api_addr = "127.0.0.1:17331".to_string();
     let mut backend = std::env::var("EXEAT_BACKEND").ok();
@@ -276,7 +279,20 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
     while index < args.len() {
         let value = args.get(index + 1).map(String::as_str);
         match args[index].as_str() {
-            "--policy" => policy = value.map(PathBuf::from),
+            "--policy" => {
+                let path = value.ok_or_else(|| anyhow!("--policy needs a file path"))?;
+                if path.is_empty() {
+                    return Err(anyhow!("--policy needs a file path"));
+                }
+                policies.push(PathBuf::from(path));
+            }
+            "--policy-dir" => {
+                let path = value.ok_or_else(|| anyhow!("--policy-dir needs a directory path"))?;
+                if path.is_empty() {
+                    return Err(anyhow!("--policy-dir needs a directory path"));
+                }
+                policy_dir = Some(PathBuf::from(path));
+            }
             "--secrets" => secrets = value.map(PathBuf::from),
             "--api" => {
                 if let Some(value) = value {
@@ -310,7 +326,7 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
         }
         index += 2;
     }
-    if policy.is_none() {
+    if policies.is_empty() && policy_dir.is_none() {
         ensure_initialized(&state)?;
     }
     // `exeat init` and `exeat login` write keys here; read it unless told
@@ -318,7 +334,34 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
     if secrets.is_none() && state.join("secrets.env").exists() {
         secrets = Some(state.join("secrets.env"));
     }
-    let policy_path = resolve_policy(policy.as_deref(), &state).map_err(|err| anyhow!(err))?;
+    let mut policy_paths = policies;
+    if let Some(dir) = policy_dir {
+        let mut from_dir: Vec<PathBuf> = fs::read_dir(&dir)
+            .with_context(|| format!("read {}", dir.display()))?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml")
+                        })
+            })
+            .collect();
+        from_dir.sort();
+        if from_dir.is_empty() {
+            return Err(anyhow!(
+                "no .yaml or .yml policy files in {}",
+                dir.display()
+            ));
+        }
+        policy_paths.extend(from_dir);
+    }
+    if policy_paths.is_empty() {
+        policy_paths.push(resolve_policy(None, &state).map_err(|err| anyhow!(err))?);
+    }
     let backend = match backend.as_deref() {
         None => BackendChoice::Auto,
         Some("docker") => BackendChoice::Docker,
@@ -327,7 +370,7 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
         Some(other) => return Err(anyhow!("unknown backend {other}")),
     };
     serve(ServeConfig {
-        policy_path,
+        policy_paths,
         secrets_path: secrets,
         state_dir: state,
         api_addr: api_addr.parse().context("parse --api")?,
@@ -358,6 +401,7 @@ fn cmd_login(state: &std::path::Path, args: &[String]) -> Result<()> {
             let _ = api_key;
             login::login_claude(state, &options, running)
         }
+        Some("codex") if subscription => login_cli_subscription(state, "codex", running),
         Some("codex") if access_token => {
             if !options.stdin {
                 eprintln!("{}\n", login::CODEX_ACCESS_DECISION);
@@ -389,7 +433,7 @@ fn cmd_login(state: &std::path::Path, args: &[String]) -> Result<()> {
             login::login_key(state, &login::GEMINI_KEY, false, running).map(|_| ())
         }
         _ => Err(anyhow!(
-            "usage: {NAME} login claude [--api-key] [--stdin] | {NAME} login claude --subscription | {NAME} login codex [--stdin] | {NAME} login codex --access-token [--stdin] | {NAME} login grok [--stdin] | {NAME} login grok --subscription [--device-auth] | {NAME} login agy [--stdin] | {NAME} login agy --subscription"
+            "usage: {NAME} login claude [--api-key] [--stdin] | {NAME} login claude --subscription | {NAME} login codex [--stdin] | {NAME} login codex --access-token [--stdin] | {NAME} login codex --subscription | {NAME} login grok [--stdin] | {NAME} login grok --subscription [--device-auth] | {NAME} login agy [--stdin] | {NAME} login agy --subscription"
         )),
     }
 }
@@ -406,6 +450,10 @@ fn login_cli_subscription(state: &std::path::Path, agent: &str, running: bool) -
     let note = if agent == "agy" {
         "Sign in the Antigravity CLI with your Google account inside the sandbox.\n\
          The CLI prints a URL. Open it on this Mac, then paste the authorization code.\n\
+         exeat does not read or store the resulting tokens; they stay in the CLI's own files."
+    } else if agent == "codex" {
+        "Sign in Codex with your ChatGPT account inside the sandbox.\n\
+         The CLI prints a URL and a one-time code. Open the URL on this Mac and enter the code.\n\
          exeat does not read or store the resulting tokens; they stay in the CLI's own files."
     } else {
         "Sign in Claude Code with your Claude Pro or Max account inside the sandbox.\n\

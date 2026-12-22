@@ -22,6 +22,7 @@ pub mod error;
 pub mod github;
 pub mod guest;
 pub mod policy;
+pub mod policy_merge;
 pub mod recipe;
 pub mod redact;
 pub mod site;
@@ -47,6 +48,7 @@ pub use policy::{
     Action, AgentProfile, Policy, SecretRule, Session, CREDENTIAL_KINDS,
     FORBIDDEN_CONSUMER_OAUTH_ENV,
 };
+pub use policy_merge::{load_policy_dir, load_policy_files, merge_policies};
 pub use recipe::Recipe;
 pub use redact::redact;
 
