@@ -151,7 +151,40 @@ pub fn egress_read(
     path: &str,
     body: &[u8],
     repo_allowed: &dyn Fn(&str) -> Option<bool>,
+    chosen_repos_active: bool,
 ) -> Result<(), String> {
+    let path_only = path.split('?').next().unwrap_or(path);
+    let parts: Vec<&str> = path_only
+        .trim_matches('/')
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts
+        .first()
+        .is_some_and(|part| part.eq_ignore_ascii_case("graphql"))
+    {
+        if !method.eq_ignore_ascii_case("POST") {
+            return Err("GitHub egress GraphQL accepts POST only.".into());
+        }
+        if path.contains('?') {
+            return Err("GitHub egress GraphQL does not take a query string.".into());
+        }
+        if chosen_repos_active {
+            return Err(
+                "GitHub egress refuses GraphQL while a chosen-repository list is active.".into(),
+            );
+        }
+        if !graphql_envelope_is_read_only(body) {
+            return Err("GitHub egress GraphQL is read-only.".into());
+        }
+    }
+    if chosen_repos_active
+        && parts
+            .first()
+            .is_some_and(|part| part.eq_ignore_ascii_case("repositories"))
+    {
+        return Err(NOT_CHOSEN.into());
+    }
     if let Some(repo) = repo_from_path("github-api", path) {
         if repo_allowed(&repo) == Some(false) {
             return Err(NOT_CHOSEN.into());
@@ -164,6 +197,22 @@ pub fn egress_read(
             Err("GitHub egress is read-only.".into())
         }
     }
+}
+
+fn graphql_envelope_is_read_only(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(query) = value.get("query").and_then(|item| item.as_str()) else {
+        return false;
+    };
+    if !exeat_core::github::graphql_only_queries(query) {
+        return false;
+    }
+    matches!(
+        classify("github-api", "POST", "/graphql", body),
+        GithubCall::Read
+    )
 }
 
 /// A push the card would refuse outright: a forced update or a deletion.
@@ -333,30 +382,45 @@ mod tests {
 
     #[test]
     fn egress_allows_reads_and_refuses_writes_and_unchosen_repos() {
-        assert!(
-            egress_read("GET", "/repos/acme/app/issues?state=open", b"", &|repo| {
-                Some(repo == "acme/app")
-            },)
-            .is_ok()
-        );
-        assert!(egress_read("GET", "/user", b"", &chosen).is_ok());
-        assert!(egress_read("GET", "/orgs/acme/projectsV2/1/items", b"", &chosen).is_ok());
+        assert!(egress_read(
+            "GET",
+            "/repos/acme/app/issues?state=open",
+            b"",
+            &|repo| Some(repo == "acme/app"),
+            true,
+        )
+        .is_ok());
+        assert!(egress_read("GET", "/user", b"", &chosen, true).is_ok());
+        assert!(egress_read("GET", "/orgs/acme/projectsV2/1/items", b"", &chosen, true).is_ok());
         let query = br#"{"query":"{ viewer { login } }"}"#;
-        assert!(egress_read("POST", "/graphql", query, &chosen).is_ok());
+        assert!(egress_read("POST", "/graphql", query, &|_| None, false).is_ok());
+        assert!(egress_read("POST", "/graphql", query, &chosen, true).is_err());
+        assert!(egress_read("GET", "/graphql", b"", &|_| None, false).is_err());
         assert!(egress_read(
             "POST",
             "/graphql",
             br#"{"query":"mutation { deleteRef(input: {refId: \"x\"}) { clientMutationId } }"}"#,
-            &chosen,
+            &|_| None,
+            false,
         )
         .is_err());
-        assert!(egress_read("POST", "/graphql", b"not-json", &chosen).is_err());
-        assert!(egress_read("POST", "/repos/acme/app/issues", b"{}", &chosen).is_err());
-        assert!(egress_read("DELETE", "/repos/acme/app", b"", &chosen).is_err());
-        let denied = egress_read("GET", "/repos/other/repo/issues", b"", &chosen).unwrap_err();
+        assert!(egress_read(
+            "POST",
+            "/graphql",
+            br#"{"query":"query A { viewer { login } } mutation B { deleteRef(input: {refId: \"x\"}) { clientMutationId } }"}"#,
+            &|_| None,
+            false,
+        )
+        .is_err());
+        assert!(egress_read("POST", "/graphql", b"not-json", &|_| None, false).is_err());
+        assert!(egress_read("POST", "/repos/acme/app/issues", b"{}", &chosen, true).is_err());
+        assert!(egress_read("DELETE", "/repos/acme/app", b"", &chosen, true).is_err());
+        let denied =
+            egress_read("GET", "/repos/other/repo/issues", b"", &chosen, true).unwrap_err();
         assert_eq!(denied, NOT_CHOSEN);
+        assert!(egress_read("GET", "/repositories/12345/issues", b"", &chosen, true).is_err());
         // User and org reads stay open when a repository was not chosen.
-        assert!(egress_read("GET", "/users/acme/orgs", b"", &chosen).is_ok());
+        assert!(egress_read("GET", "/users/acme/orgs", b"", &chosen, true).is_ok());
     }
 
     #[test]

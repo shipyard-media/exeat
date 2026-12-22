@@ -19,6 +19,9 @@ fn policy() -> &'static str {
     r#"
 version: 1
 default: deny
+clients:
+  planloopd:
+    providers: [github]
 secrets:
   - id: github
     kind: github-app
@@ -30,6 +33,67 @@ secrets:
     basic_user: x-access-token
     hosts: ["github.com", "api.github.com"]
     optional: true
+"#
+}
+
+fn policy_no_clients() -> &'static str {
+    r#"
+version: 1
+default: deny
+secrets:
+  - id: github
+    kind: github-app
+    env: GH_TOKEN
+    header: authorization
+    prefix: "token "
+    hosts: ["github.com", "api.github.com"]
+    optional: true
+"#
+}
+
+fn policy_openai_only() -> &'static str {
+    r#"
+version: 1
+default: deny
+clients:
+  planloopd:
+    providers: [openai]
+    models: ["gpt-*"]
+secrets:
+  - id: github
+    kind: github-app
+    env: GH_TOKEN
+    header: authorization
+    prefix: "token "
+    hosts: ["github.com", "api.github.com"]
+    optional: true
+"#
+}
+
+fn policy_pat_secret() -> &'static str {
+    r#"
+version: 1
+default: deny
+clients:
+  planloopd:
+    providers: [github]
+secrets:
+  - id: github-pat
+    env: GITHUB_TOKEN
+    header: authorization
+    prefix: "Bearer "
+    hosts: [api.github.com]
+    optional: true
+"#
+}
+
+fn policy_no_github_app() -> &'static str {
+    r#"
+version: 1
+default: deny
+clients:
+  planloopd:
+    providers: [github]
 "#
 }
 
@@ -311,6 +375,7 @@ fn get_forwards_query_and_link_pagination_with_the_app_token() {
         has_header(hit, "user-agent", "exeat") || hit.to_ascii_lowercase().contains("user-agent:")
     );
     assert!(has_header(hit, "x-github-api-version", "2022-11-28"));
+    assert!(has_header(hit, "accept-encoding", "identity"), "{hit}");
     drop(hits);
 
     let issues = unix(
@@ -391,7 +456,7 @@ fn the_app_token_wins_over_github_token() {
 #[test]
 fn graphql_query_succeeds_and_a_mutation_is_denied() {
     let mock = spawn_mock(json_ok(r#"{"data":{"viewer":{"login":"tester"}}}"#, ""));
-    let harness = start_app(&["acme/app"]);
+    let harness = start_pat();
     arm(&harness, &mock);
 
     let query = r#"{"query":"{ viewer { login } }"}"#;
@@ -403,7 +468,7 @@ fn graphql_query_succeeds_and_a_mutation_is_denied() {
     let hits = mock.hits.lock().unwrap();
     assert_eq!(hits.len(), 1);
     assert!(hits[0].starts_with("POST /graphql "));
-    assert!(hits[0].contains(query));
+    assert!(hits[0].contains(r#""query":"{ viewer { login } }""#));
     drop(hits);
 
     let mutation =
@@ -545,4 +610,289 @@ fn health_and_setup_advertise_github_egress_and_tcp_is_closed() {
 
     let closed = tcp(harness.api, &get("/v1/egress/github/user", &github_auth()));
     assert_eq!(status_of(&closed), 404, "{closed}");
+
+    let sandbox = tcp(
+        harness.sandbox,
+        &get("/v1/egress/github/user", &github_auth()),
+    );
+    assert_eq!(status_of(&sandbox), 404, "{sandbox}");
+}
+
+#[test]
+fn clients_policy_is_required_and_github_must_be_allowed() {
+    let mock = spawn_mock(json_ok(r#"{"login":"tester"}"#, ""));
+    let dir = short_state_dir();
+    let denied = start_in(
+        &dir,
+        policy_no_clients(),
+        &format!("GITHUB_TOKEN={PAT_TOKEN}\n"),
+    )
+    .unwrap();
+    write_secrets(&dir, &format!("GITHUB_TOKEN={PAT_TOKEN}\n"));
+    arm(&denied, &mock);
+
+    let missing_client = unix(
+        &denied.socket,
+        &format!(
+            "GET /v1/egress/github/user HTTP/1.1\r\nHost: exeat\r\n{}\r\nConnection: close\r\n\r\n",
+            github_auth()
+        ),
+    );
+    assert_eq!(status_of(&missing_client), 403, "{missing_client}");
+    assert_eq!(error_code(&missing_client), "client_not_allowed");
+
+    let unknown = unix(
+        &denied.socket,
+        &get("/v1/egress/github/user", &github_auth()),
+    );
+    assert_eq!(status_of(&unknown), 403, "{unknown}");
+    assert_eq!(error_code(&unknown), "client_not_allowed");
+    assert!(mock.hits.lock().unwrap().is_empty());
+
+    let dir = short_state_dir();
+    let openai_only = start_in(
+        &dir,
+        policy_openai_only(),
+        &format!("GITHUB_TOKEN={PAT_TOKEN}\n"),
+    )
+    .unwrap();
+    write_secrets(&dir, &format!("GITHUB_TOKEN={PAT_TOKEN}\n"));
+    arm(&openai_only, &mock);
+    let provider = unix(
+        &openai_only.socket,
+        &get("/v1/egress/github/user", &github_auth()),
+    );
+    assert_eq!(status_of(&provider), 403, "{provider}");
+    assert_eq!(error_code(&provider), "provider_not_allowed");
+
+    let allowed = start_pat();
+    arm(&allowed, &mock);
+    let ok = unix(
+        &allowed.socket,
+        &get("/v1/egress/github/user", &github_auth()),
+    );
+    assert_eq!(status_of(&ok), 200, "{ok}");
+}
+
+#[test]
+fn graphql_hardening_rejects_smuggling_and_get() {
+    let mock = spawn_mock(json_ok(r#"{"data":{"viewer":{"login":"tester"}}}"#, ""));
+    let harness = start_pat();
+    arm(&harness, &mock);
+    let auth = github_auth();
+
+    for body in [
+        r#"{"query":"{ viewer { login } }","query":"mutation { deleteRef(input: {refId: \"x\"}) { clientMutationId } }"}"#,
+        r#"{"query":"{ viewer { login } }","operationName":"A","operationName":"B"}"#,
+        r#"{"query":"{ viewer { login } }","extra":true}"#,
+        r#"{"query":"query A { viewer { login } } mutation B { deleteRef(input: {refId: \"x\"}) { clientMutationId } }"}"#,
+    ] {
+        let denied = unix(
+            &harness.socket,
+            &post("/v1/egress/github/graphql", &auth, body),
+        );
+        assert_eq!(status_of(&denied), 403, "{denied} {body}");
+    }
+
+    let query_string = unix(
+        &harness.socket,
+        &post(
+            "/v1/egress/github/graphql?query=%7Bviewer%7Blogin%7D%7D",
+            &auth,
+            r#"{"query":"{ viewer { login } }"}"#,
+        ),
+    );
+    assert_eq!(status_of(&query_string), 403, "{query_string}");
+
+    let get_graphql = unix(&harness.socket, &get("/v1/egress/github/graphql", &auth));
+    assert_eq!(status_of(&get_graphql), 403, "{get_graphql}");
+
+    let encoded_get = unix(&harness.socket, &get("/v1/egress/github/%67raphql", &auth));
+    assert_eq!(status_of(&encoded_get), 403, "{encoded_get}");
+    assert!(mock.hits.lock().unwrap().is_empty());
+}
+
+#[test]
+fn chosen_repos_block_encoded_paths_numeric_ids_and_graphql() {
+    let mock = spawn_mock(json_ok("[]", ""));
+    let harness = start_app(&["acme/app"]);
+    arm(&harness, &mock);
+    let auth = github_auth();
+
+    let encoded = unix(
+        &harness.socket,
+        &get("/v1/egress/github/%72epos/other/repo/issues", &auth),
+    );
+    assert_eq!(status_of(&encoded), 403, "{encoded}");
+
+    let numeric = unix(
+        &harness.socket,
+        &get("/v1/egress/github/repositories/12345/issues", &auth),
+    );
+    assert_eq!(status_of(&numeric), 403, "{numeric}");
+
+    let graphql = unix(
+        &harness.socket,
+        &post(
+            "/v1/egress/github/graphql",
+            &auth,
+            r#"{"query":"{ repository(owner:\"other\", name:\"repo\") { name } }"}"#,
+        ),
+    );
+    assert_eq!(status_of(&graphql), 403, "{graphql}");
+    assert!(mock.hits.lock().unwrap().is_empty());
+}
+
+#[test]
+fn compressed_and_reason_tokens_are_redacted_or_fail_closed() {
+    let gz: &[u8] = &[
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 171, 86, 202, 201, 79, 207, 204, 83, 178, 82, 42, 73, 45,
+        46, 73, 45, 82, 210, 81, 42, 201, 207, 6, 114, 211, 51, 10, 226, 211, 51, 75, 50, 74, 147,
+        226, 83, 211, 139, 82, 139, 139, 227, 3, 28, 67, 226, 45, 211, 140, 19, 149, 106, 1, 14,
+        203, 108, 178, 53, 0, 0, 0,
+    ];
+    let mut gz_response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        gz.len()
+    )
+    .into_bytes();
+    gz_response.extend_from_slice(gz);
+    let mock = spawn_mock(gz_response);
+    let harness = start_pat();
+    arm(&harness, &mock);
+    let decoded = unix(
+        &harness.socket,
+        &get("/v1/egress/github/user", &github_auth()),
+    );
+    assert_eq!(status_of(&decoded), 200, "{decoded}");
+    assert!(body_of(&decoded).contains("[redacted]"), "{decoded}");
+    no_secret(&decoded);
+    assert!(header(&decoded, "content-encoding").is_none(), "{decoded}");
+    let hits = mock.hits.lock().unwrap();
+    assert!(
+        has_header(&hits[0], "accept-encoding", "identity"),
+        "{}",
+        hits[0]
+    );
+    drop(hits);
+
+    let unknown = spawn_mock(
+        b"HTTP/1.1 200 OK\r\nContent-Encoding: compress\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd"
+            .to_vec(),
+    );
+    let harness = start_pat();
+    arm(&harness, &unknown);
+    let failed = unix(
+        &harness.socket,
+        &get("/v1/egress/github/user", &github_auth()),
+    );
+    assert_eq!(status_of(&failed), 502, "{failed}");
+    no_secret(&failed);
+
+    let reason = spawn_mock(
+        format!(
+            "HTTP/1.1 200 {PAT_TOKEN}\r\nContent-Type: application/json\r\nX-Token: {PAT_TOKEN}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        )
+        .into_bytes(),
+    );
+    let harness = start_pat();
+    arm(&harness, &reason);
+    let cleaned = unix(
+        &harness.socket,
+        &get("/v1/egress/github/user", &github_auth()),
+    );
+    assert_eq!(status_of(&cleaned), 200, "{cleaned}");
+    no_secret(&cleaned);
+    assert!(
+        !cleaned
+            .split("\r\n\r\n")
+            .next()
+            .unwrap_or("")
+            .contains(PAT_TOKEN),
+        "{cleaned}"
+    );
+}
+
+#[test]
+fn token_hygiene_rejects_controls_and_attributes_health() {
+    let mock = spawn_mock(
+        b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+            .to_vec(),
+    );
+    for bad in [
+        "GITHUB_TOKEN=ghp_bad\rtoken\n",
+        "GITHUB_TOKEN=ghp_bad\0token\n",
+    ] {
+        let dir = short_state_dir();
+        let harness = start_in(&dir, policy(), bad).unwrap();
+        write_secrets(&dir, bad);
+        arm(&harness, &mock);
+        let denied = unix(
+            &harness.socket,
+            &get("/v1/egress/github/user", &github_auth()),
+        );
+        assert_eq!(status_of(&denied), 403, "{denied}");
+        assert_eq!(error_code(&denied), "no_upstream_key");
+    }
+    assert!(mock.hits.lock().unwrap().is_empty());
+
+    let dir = short_state_dir();
+    let harness = start_in(
+        &dir,
+        policy_pat_secret(),
+        &format!("GITHUB_TOKEN={PAT_TOKEN}\n"),
+    )
+    .unwrap();
+    write_secrets(&dir, &format!("GITHUB_TOKEN={PAT_TOKEN}\n"));
+    arm(&harness, &mock);
+    let rejected = unix(
+        &harness.socket,
+        &get("/v1/egress/github/user", &github_auth()),
+    );
+    assert_eq!(status_of(&rejected), 401, "{rejected}");
+    let health = std::fs::read_to_string(harness.state.join("credential-health.json")).unwrap();
+    assert!(health.contains("github-pat"), "{health}");
+    assert!(!health.contains(PAT_TOKEN), "{health}");
+
+    let dir = short_state_dir();
+    write_app_token(&dir, APP_TOKEN, &["acme/app"]);
+    let harness = start_in(&dir, policy_no_github_app(), "GITHUB_TOKEN=\n").unwrap();
+    write_secrets(&dir, "GITHUB_TOKEN=\n");
+    let mut event = exeat_core::AuditEvent::new(
+        &harness.ctx.session.id,
+        "allow",
+        format!("probe {APP_TOKEN}"),
+        "egress",
+    );
+    event.kind = Some("egress".into());
+    harness.ctx.publish_audit(&event);
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    assert!(!audit.contains(APP_TOKEN), "{audit}");
+}
+
+#[test]
+fn redirects_are_not_followed_and_do_not_leak_the_token() {
+    let mock = spawn_mock(
+        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec(),
+    );
+    let harness = start_pat();
+    arm(&harness, &mock);
+    let response = unix(
+        &harness.socket,
+        &get("/v1/egress/github/user", &github_auth()),
+    );
+    assert_eq!(status_of(&response), 302, "{response}");
+    assert_eq!(
+        header(&response, "location"),
+        Some("http://127.0.0.1:9/steal")
+    );
+    no_secret(&response);
+    let hits = mock.hits.lock().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(has_header(
+        &hits[0],
+        "authorization",
+        &format!("Bearer {PAT_TOKEN}")
+    ));
 }

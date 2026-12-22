@@ -102,7 +102,7 @@ Default deny. Clients are not in the shipped policies; copy this into the policy
 ```yaml
 clients:
   planloopd:
-    providers: [anthropic, groq, openai, openrouter, xai]
+    providers: [anthropic, groq, openai, openrouter, xai, github]
     models: ["claude-*", "gpt-*", "grok-*", "qwen/*"]
     daily_token_cap: 2000000
     daily_cost_cap_usd: 20
@@ -179,14 +179,14 @@ curl --unix-socket ~/.exeat/exeat.sock \
 
 A local client reads GitHub repositories, orgs, issues, pull requests, and Projects v2 through the daemon without holding a GitHub token and without calling `https://api.github.com` itself. These routes exist only on the daemon Unix socket `~/.exeat/exeat.sock`. The sandbox control port and every TCP listener, including `127.0.0.1`, answer `404` for `/v1/egress/*`.
 
-The client sends `Authorization: Bearer exeat-egress-github-placeholder` and `x-exeat-client`. The daemon checks that placeholder exactly, strips it, and injects a real GitHub bearer token. The placeholder on any other value is `403 bad_credential`. The upstream host is always `api.github.com`. The client's `Host` header is ignored.
+The client sends `Authorization: Bearer exeat-egress-github-placeholder` and `x-exeat-client`. The daemon checks that placeholder exactly, strips it, and injects a real GitHub bearer token. The placeholder on any other value is `403 bad_credential`. The policy `clients` table must list the caller and include `github` in `providers`; otherwise the call is `403 client_not_allowed` or `403 provider_not_allowed`. The upstream host is always `api.github.com`. The client's `Host` header is ignored.
 
 ### Routes
 
 - `GET /v1/egress/github/<rest-path>` with the query string forwarded unchanged. Examples: `GET /v1/egress/github/users/acme/orgs?per_page=100`, `GET /v1/egress/github/orgs/acme/projectsV2/1/items?per_page=100&after=p2`, `GET /v1/egress/github/repos/owner/repo/issues?state=open`, `GET /v1/egress/github/user`.
-- `POST /v1/egress/github/graphql` with a JSON body, for read-only GraphQL queries (Projects v2, orgs, repos, issues, pull requests).
+- `POST /v1/egress/github/graphql` with a JSON body, for read-only GraphQL queries (Projects v2, orgs, repos, issues, pull requests). The body may contain only `query`, `variables`, and `operationName`. Duplicate keys and unknown fields are `403`. The daemon forwards a canonical re-serialization of that envelope, not the raw bytes. A query string on this route is `403`.
 
-`PUT`, `PATCH`, `DELETE`, `HEAD`, and `POST` to any path other than `/graphql` are `403`. An absolute URL, a `..` segment, or a malformed rest path is `403 path_not_allowed`.
+`PUT`, `PATCH`, `DELETE`, `HEAD`, `GET /v1/egress/github/graphql`, and `POST` to any path other than `/graphql` are `403`. An absolute URL, a `..` segment, invalid percent-encoding, or a malformed rest path is `403 path_not_allowed`. Path segments are percent-decoded before classification, so `/%72epos/...` is treated as `/repos/...`.
 
 ### Credential the daemon injects
 
@@ -194,11 +194,11 @@ The daemon prefers the connected GitHub App user token (`crates/exeat-daemon/src
 
 ### Read-only gate
 
-Every request, REST and GraphQL, is classified with `exeat_core::github::classify` (`inspect: github-api`) before the daemon dials GitHub. Only `GithubCall::Read` is forwarded. A GraphQL mutation, a non-read REST call, and a malformed or ambiguous GraphQL payload are `403` at the daemon. When the GitHub App connection has a chosen-repository list, a path under `/repos/{owner}/{repo}/…` for a repository that was not chosen is refused. User, org, and project reads stay allowed.
+Every request, REST and GraphQL, is classified with `exeat_core::github::classify` (`inspect: github-api`) before the daemon dials GitHub. Only `GithubCall::Read` is forwarded. A GraphQL document that contains any `mutation` or `subscription` operation, a non-read REST call, and a malformed or ambiguous GraphQL payload are `403` at the daemon. When the GitHub App connection has a chosen-repository list, a path under `/repos/{owner}/{repo}/…` for a repository that was not chosen is refused, `/repositories/…` is refused, and GraphQL is refused because a query cannot be proven to stay inside that list. User, org, and project reads stay allowed.
 
 ### Headers and pagination
 
-These request headers are forwarded: `accept`, `content-type`, `x-github-api-version`, `user-agent`. If the client sent no `User-Agent`, the daemon sets `User-Agent: exeat`, because the GitHub API requires one. Response headers needed for pagination and rate limits are kept, including `link`, `content-type`, `etag`, and `x-ratelimit-*`. Hop-by-hop headers are stripped. GitHub JSON is not treated as model usage: token and dollar caps do not move, and the audit line is not marked `usage_missing`.
+These request headers are forwarded: `accept`, `content-type`, `x-github-api-version`, `user-agent`. If the client sent no `User-Agent`, the daemon sets `User-Agent: exeat`, because the GitHub API requires one. The daemon always sends `Accept-Encoding: identity` and does not forward a client `Accept-Encoding`. If GitHub still returns `Content-Encoding`, known encodings are decompressed before redaction; an unknown or corrupt encoding fails closed. Response headers needed for pagination and rate limits are kept, including `link`, `content-type`, `etag`, and `x-ratelimit-*`. Hop-by-hop headers are stripped. The status reason phrase is redacted with the same needles as the body. GitHub JSON is not treated as model usage: token and dollar caps do not move, and the audit line is not marked `usage_missing`. Redirects are returned as-is and are not followed.
 
 ```sh
 curl --unix-socket ~/.exeat/exeat.sock \

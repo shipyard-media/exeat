@@ -236,6 +236,7 @@ pub fn assemble(
         state.join("audit.jsonl"),
         secrets.needles(),
     )?);
+    audit.add_needles(github.needles());
     {
         let audit = Arc::clone(&audit);
         github.set_token_listener(Box::new(move |token| audit.add_needle(token)));

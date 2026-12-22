@@ -644,7 +644,7 @@ pub fn redact_http_response_for(raw: &[u8], needles: &[String], method: &str) ->
     })
 }
 
-fn content_encodings(headers: &[(String, String)]) -> Vec<String> {
+pub(crate) fn content_encodings(headers: &[(String, String)]) -> Vec<String> {
     let mut encodings = Vec::new();
     for (name, value) in headers {
         if !name.eq_ignore_ascii_case("content-encoding") {
@@ -664,7 +664,7 @@ fn known_coding(coding: &str) -> bool {
     matches!(coding, "gzip" | "x-gzip" | "deflate" | "br" | "zstd")
 }
 
-fn decode_content_encodings(body: &[u8], encodings: &[String]) -> Result<Vec<u8>> {
+pub(crate) fn decode_content_encodings(body: &[u8], encodings: &[String]) -> Result<Vec<u8>> {
     let mut current = body.to_vec();
     for coding in encodings.iter().rev() {
         if !known_coding(coding) {
