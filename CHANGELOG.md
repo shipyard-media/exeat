@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Read-only GitHub egress
+
+- The host Unix socket serves `GET /v1/egress/github/<rest-path>` and `POST /v1/egress/github/graphql`. A local client sends `Authorization: Bearer exeat-egress-github-placeholder`. The daemon injects the GitHub App user token, or `GITHUB_TOKEN` when that connection is not signed in, and dials `api.github.com` only. Writes, GraphQL mutations, and malformed GraphQL are refused before the request leaves the daemon. Query strings are forwarded, and `Link` plus rate-limit headers come back. GitHub JSON does not move token or dollar caps. `GET /v1/health` lists `github_egress` in `capabilities`. `GET /v1/setup` reports `"github_egress": true`.
+
 ### Subscription CLIs and the MCP bridge
 
 - Unmodified `agy` and `claude` can sign in with a consumer subscription inside the sandbox (`auth: "subscription"`, `exeat login agy --subscription`, `exeat login claude --subscription`). Each CLI keeps its own auth files in a persistent per-agent volume. exeat never reads, copies, stores, or proxies those tokens. API-key runs stay the default when `auth` is omitted, and they still do not open consumer OAuth hosts.

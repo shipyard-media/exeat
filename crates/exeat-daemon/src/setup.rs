@@ -106,6 +106,8 @@ pub struct SetupReport {
     pub mlx: crate::mlx::MlxStatus,
     /// The daemon can mount an MCP bridge Unix socket into agent sandboxes.
     pub mcp_bridge: bool,
+    /// The host Unix socket can proxy read-only GitHub API calls.
+    pub github_egress: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -616,6 +618,7 @@ pub fn report(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> SetupReport {
         local_server: crate::localserver::status(ctx),
         mlx: crate::mlx::status_of(&ctx.mlx),
         mcp_bridge: true,
+        github_egress: true,
     }
 }
 

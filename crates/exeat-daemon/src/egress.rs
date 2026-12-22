@@ -888,7 +888,7 @@ impl BodyDecoder {
     }
 }
 
-trait Io: Read + Write {
+pub(crate) trait Io: Read + Write {
     /// Stop further socket reads at `deadline`. Every underlying read,
     /// including those rustls makes while decoding one TLS record, waits
     /// only until this instant.
@@ -1004,6 +1004,12 @@ impl Io for TlsIo {
     fn arm_drain_deadline(&mut self, deadline: Instant) {
         *self.deadline.lock().unwrap_or_else(|err| err.into_inner()) = Some(deadline);
     }
+}
+
+/// Dial a fixed upstream host, or the loopback test override when one is set.
+pub(crate) fn dial_host(ctx: &Shared, host: &str) -> Result<Box<dyn Io>> {
+    let base = ctx.egress.lock().expect("egress").upstream_base.clone();
+    connect(host, base.as_deref())
 }
 
 fn connect(host: &str, base: Option<&str>) -> Result<Box<dyn Io>> {

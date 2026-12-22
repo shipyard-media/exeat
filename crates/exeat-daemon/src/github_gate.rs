@@ -141,6 +141,31 @@ pub fn gate(
     }
 }
 
+/// Read-only check for host-socket GitHub egress. Mutations, comments,
+/// pull-request writes, malformed GraphQL, and any other non-read call
+/// are refused. When the GitHub App has a chosen-repository list, a
+/// repo-scoped path outside that list is refused too. User, org, and
+/// project paths are not repo-scoped.
+pub fn egress_read(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    repo_allowed: &dyn Fn(&str) -> Option<bool>,
+) -> Result<(), String> {
+    if let Some(repo) = repo_from_path("github-api", path) {
+        if repo_allowed(&repo) == Some(false) {
+            return Err(NOT_CHOSEN.into());
+        }
+    }
+    match classify("github-api", method, path, body) {
+        GithubCall::Read => Ok(()),
+        GithubCall::Refused(reason) => Err(reason),
+        GithubCall::Push | GithubCall::OpenPullRequest(_) | GithubCall::Comment { .. } => {
+            Err("GitHub egress is read-only.".into())
+        }
+    }
+}
+
 /// A push the card would refuse outright: a forced update or a deletion.
 pub fn rewrite_reason(push: Option<&exeat_core::PushDetails>) -> Option<&'static str> {
     let Some(push) = push else {
@@ -304,6 +329,34 @@ mod tests {
             &|_| None,
         );
         assert!(matches!(decision, Decision::Allow { .. }));
+    }
+
+    #[test]
+    fn egress_allows_reads_and_refuses_writes_and_unchosen_repos() {
+        assert!(
+            egress_read("GET", "/repos/acme/app/issues?state=open", b"", &|repo| {
+                Some(repo == "acme/app")
+            },)
+            .is_ok()
+        );
+        assert!(egress_read("GET", "/user", b"", &chosen).is_ok());
+        assert!(egress_read("GET", "/orgs/acme/projectsV2/1/items", b"", &chosen).is_ok());
+        let query = br#"{"query":"{ viewer { login } }"}"#;
+        assert!(egress_read("POST", "/graphql", query, &chosen).is_ok());
+        assert!(egress_read(
+            "POST",
+            "/graphql",
+            br#"{"query":"mutation { deleteRef(input: {refId: \"x\"}) { clientMutationId } }"}"#,
+            &chosen,
+        )
+        .is_err());
+        assert!(egress_read("POST", "/graphql", b"not-json", &chosen).is_err());
+        assert!(egress_read("POST", "/repos/acme/app/issues", b"{}", &chosen).is_err());
+        assert!(egress_read("DELETE", "/repos/acme/app", b"", &chosen).is_err());
+        let denied = egress_read("GET", "/repos/other/repo/issues", b"", &chosen).unwrap_err();
+        assert_eq!(denied, NOT_CHOSEN);
+        // User and org reads stay open when a repository was not chosen.
+        assert!(egress_read("GET", "/users/acme/orgs", b"", &chosen).is_ok());
     }
 
     #[test]
