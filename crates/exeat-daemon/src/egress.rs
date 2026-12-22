@@ -802,23 +802,28 @@ impl Head {
 }
 
 #[derive(Clone, Copy)]
-enum Framing {
+pub(crate) enum Framing {
     Length(u64),
     Chunked,
     Eof,
 }
 
-struct BodyDecoder {
+pub(crate) struct BodyDecoder {
     framing: Framing,
     pending: Vec<u8>,
     seen: u64,
     chunk_left: u64,
     size_line: bool,
     done: bool,
+    /// The chunked framing was broken: a size line too long or not hex.
+    failed: bool,
 }
 
+/// The longest chunk-size line kept while waiting for its newline.
+const MAX_CHUNK_SIZE_LINE: usize = 8 * 1024;
+
 impl BodyDecoder {
-    fn new(framing: Framing) -> Self {
+    pub(crate) fn new(framing: Framing) -> Self {
         let size_line = matches!(framing, Framing::Chunked);
         Self {
             framing,
@@ -827,11 +832,28 @@ impl BodyDecoder {
             chunk_left: 0,
             size_line,
             done: false,
+            failed: false,
         }
     }
 
+    /// The framing was broken; [`Self::finished`] is true too, but the body is not whole.
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
+
+    fn fail(&mut self) {
+        self.failed = true;
+        self.done = true;
+        self.pending = Vec::new();
+    }
+
+    /// The whole body has been read (a length or the last chunk was reached).
+    pub(crate) fn finished(&self) -> bool {
+        self.done
+    }
+
     /// Decoded body bytes from this chunk of the raw response body.
-    fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
         if self.done {
             return Vec::new();
         }
@@ -861,12 +883,22 @@ impl BodyDecoder {
             }
             if self.size_line {
                 let Some(pos) = self.pending.iter().position(|b| *b == b'\n') else {
+                    if self.pending.len() > MAX_CHUNK_SIZE_LINE {
+                        self.fail();
+                    }
                     break;
                 };
+                if pos > MAX_CHUNK_SIZE_LINE {
+                    self.fail();
+                    break;
+                }
                 let line = self.pending.drain(..=pos).collect::<Vec<_>>();
                 let line = String::from_utf8_lossy(&line);
-                let hex = line.trim().split(';').next().unwrap_or("0");
-                let size = u64::from_str_radix(hex.trim(), 16).unwrap_or(0);
+                let hex = line.trim().split(';').next().unwrap_or("").trim();
+                let Ok(size) = u64::from_str_radix(hex, 16) else {
+                    self.fail();
+                    break;
+                };
                 if size == 0 {
                     self.done = true;
                     break;
@@ -1019,7 +1051,18 @@ pub(crate) fn dial_host(ctx: &Shared, host: &str) -> Result<Box<dyn Io>> {
     connect(host, base.as_deref())
 }
 
+/// Dial `host:port` over TLS (public addresses only), or the loopback test
+/// override when one is set. Remote MCP servers may use a port other than 443.
+pub(crate) fn dial_host_port(ctx: &Shared, host: &str, port: u16) -> Result<Box<dyn Io>> {
+    let base = ctx.egress.lock().expect("egress").upstream_base.clone();
+    connect_port(host, port, base.as_deref())
+}
+
 fn connect(host: &str, base: Option<&str>) -> Result<Box<dyn Io>> {
+    connect_port(host, 443, base)
+}
+
+fn connect_port(host: &str, port: u16, base: Option<&str>) -> Result<Box<dyn Io>> {
     if let Some(base) = base {
         let addr = loopback_base(base)?;
         let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
@@ -1029,7 +1072,7 @@ fn connect(host: &str, base: Option<&str>) -> Result<Box<dyn Io>> {
         let (sock, deadline) = DeadlineSock::pair(stream);
         return Ok(Box::new(PlainIo { sock, deadline }));
     }
-    let addr = crate::proxy::public_addr(host, 443)?;
+    let addr = crate::proxy::public_addr(host, port)?;
     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
         .with_context(|| format!("connect {host}"))?;
     let _ = stream.set_nodelay(true);
@@ -1257,6 +1300,22 @@ mod tests {
         let mut decoder = BodyDecoder::new(Framing::Chunked);
         let got = decoder.push(raw);
         assert_eq!(got, b"hello");
+    }
+
+    #[test]
+    fn broken_chunk_size_lines_fail_instead_of_growing() {
+        let mut decoder = BodyDecoder::new(Framing::Chunked);
+        for _ in 0..4 {
+            assert!(decoder.push(&[b'a'; 4096]).is_empty());
+        }
+        assert!(decoder.failed() && decoder.finished());
+        assert!(decoder.pending.is_empty());
+        let mut decoder = BodyDecoder::new(Framing::Chunked);
+        assert!(decoder.push(b"zz\r\nhello\r\n").is_empty());
+        assert!(decoder.failed());
+        let mut decoder = BodyDecoder::new(Framing::Chunked);
+        assert_eq!(decoder.push(b"5;ext=1\r\nhello\r\n0\r\n\r\n"), b"hello");
+        assert!(decoder.finished() && !decoder.failed());
     }
 
     #[test]

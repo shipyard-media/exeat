@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Remote MCP servers
+
+- A person can add remote MCP servers (the Streamable HTTP transport) on the host API: `GET /v1/connections/mcp`, `PUT /v1/connections/mcp/{name}` with `{"url": "https://…", "token": "…"}`, and `DELETE /v1/connections/mcp/{name}`. They are kept in `mcp-remotes.json` (mode 0600). The token is write-only and redacted everywhere exeat redacts secrets.
+- A local client reaches a server through the host Unix socket at `/v1/egress/mcp/{name}` with `POST`, `GET` or `DELETE`, sending `Authorization: Bearer exeat-egress-mcp-placeholder`. The policy `clients` table must list the caller and permit `mcp`. The daemon dials only the stored `https://` address (public addresses only), adds the real token, passes only the MCP headers both ways, and streams JSON or Server-Sent Events back with secrets redacted. `GET /v1/health` lists `mcp_egress` in `capabilities`. (#51)
+- An IPv4-mapped IPv6 address (`::ffff:10.0.0.1`) is judged by its IPv4 address, and NAT64 prefixes are never public, wherever exeat dials public addresses only. A chunked answer whose size line never ends, or isn't hex, now stops instead of being buffered.
+
 ### Claude Code is the default coding agent
 
 - `GET /v1/addons` marks Claude Code as `default: true` (it was Grok Build), matching planloop's default when nobody picks an agent. exeat's own agents are listed Claude Code first, then Grok Build (the first fallback), Codex and Antigravity (planloop#127).

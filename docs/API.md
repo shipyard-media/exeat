@@ -15,7 +15,7 @@ Responses are JSON unless noted. A non-2xx body is `{"error":"..."}`, except egr
   "audit": "/Users/me/.exeat/audit.jsonl",
   "policy": "/Users/me/.exeat/claude.yaml",
   "socket": "/Users/me/.exeat/exeat.sock",
-  "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress"],
+  "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress"],
   "egress": { "providers": ["anthropic", "openai"] }
 }
 ```
@@ -304,6 +304,51 @@ cargo build -p exeat-daemon --example planloop_e2e --features test-harness
 ```
 
 It prints `READY <socket path>`. A request to `/v1/egress` on that socket is recorded in `$STATE_DIR/upstream.jsonl` as `injected_credential_ok`, with header names only. The credential value is not written.
+
+## Remote MCP egress (`/v1/egress/mcp`)
+
+A trusted local client (planloopd) talks to a remote MCP server over the
+Streamable HTTP transport without holding its token. The person adds the
+server first (see [Remote MCP servers](#remote-mcp-servers-v1connectionsmcp)).
+
+### Routes
+
+`POST`, `GET` and `DELETE /v1/egress/mcp/{name}`, on the host Unix socket only.
+The path is exactly that: no extra segments and no query. A TCP listener
+answers 404.
+
+### Credential
+
+The client sends `Authorization: Bearer exeat-egress-mcp-placeholder` exactly
+once. The daemon strips it and sends `Authorization: Bearer <token>` when the
+server has a token, and no `Authorization` header when it does not. The policy
+`clients` table must list the caller with `mcp` in `providers`.
+
+### Headers and bodies
+
+Only `content-type`, `accept`, `mcp-session-id`, `mcp-protocol-version` and
+`last-event-id` go upstream, with the stored host as `Host`. Only
+`content-type`, `mcp-session-id`, `mcp-protocol-version`, `retry-after` and
+`www-authenticate` come back. Interim `1xx` answers are skipped. A JSON body is
+read whole, redacted and sent with its `Content-Length`; one cut short (early
+close, or a broken chunked framing) is a `502 connect_failed`, never a short
+`200`. A `text/event-stream` body is sent event by event, each redacted, and is
+close-delimited. A chunk-size line longer than 8 KiB ends the request. The upstream must resolve to a public
+address. Calls do not move token or dollar caps.
+
+### Denials
+
+`403` with `bad_credential`, `client_not_allowed`, `provider_not_allowed`,
+`unknown_provider` (no server by that name) or `path_not_allowed` (another
+method or path). `502 connect_failed` when the server cannot be reached.
+
+## Remote MCP servers (`/v1/connections/mcp`)
+
+Host API only.
+
+- `GET /v1/connections/mcp`: `{"servers": [{"name", "url", "host", "has_token", "added"}]}`. Never the token.
+- `PUT /v1/connections/mcp/{name}`: `{"url": "https://mcp.example.com/mcp", "token": "…"}`. The name is a lowercase letter, then up to 31 lowercase letters, digits or `_`. The address must be `https://` with a host name (no IP literal, `localhost` or `.local`). Leave `token` out to keep the current one while the address stays the same; send `""` or `null` to clear it. A token is 12 to 8192 printable characters with no spaces; every token is redacted daemon-wide, and one replaced or removed stays redacted until the daemon restarts. A hand-edited `mcp-remotes.json` goes through the same checks when it is read. At most 32 servers.
+- `DELETE /v1/connections/mcp/{name}`.
 
 ## `GET /v1/sessions`
 

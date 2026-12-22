@@ -242,6 +242,8 @@ pub struct Shared {
     pub creds: crate::credhealth::CredentialHealth,
     /// In-flight consumer-subscription logins started from `/v1/sign-in`.
     pub subscription_login: Mutex<crate::subscription_login::LoginHub>,
+    /// Remote MCP servers the person added, with their tokens.
+    pub mcp_remotes: crate::mcp_remote::McpRemotes,
 }
 
 impl Shared {

@@ -294,6 +294,9 @@ pub fn assemble(
     }
     let egress = Mutex::new(crate::egress::Runtime::open(&state));
     let creds = crate::credhealth::CredentialHealth::load(&state);
+    let mcp_remotes = crate::mcp_remote::McpRemotes::load(&state);
+    secrets.attach(crate::mcp_remote::SECRET_ID, mcp_remotes.redaction_source());
+    audit.add_needles(mcp_remotes.needles());
     let shared = Arc::new(Shared {
         policy,
         session,
@@ -336,6 +339,7 @@ pub fn assemble(
         egress,
         creds,
         subscription_login: Mutex::new(crate::subscription_login::LoginHub::new()),
+        mcp_remotes,
     });
     for line in cost_warnings {
         shared.warn(line);
