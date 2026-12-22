@@ -404,7 +404,13 @@ fn read_all(policy: &Policy, file: Option<&Path>, state_dir: Option<&Path>) -> R
         env_values.get("GITHUB_TOKEN").cloned(),
         process_env("GITHUB_TOKEN"),
     )
-    .filter(|value| usable_host_secret(value) && !value.trim().is_empty())
+    .filter(|value| {
+        usable_host_secret(value)
+            && !value.trim().is_empty()
+            && !value.contains('\r')
+            && !value.contains('\n')
+            && !value.contains('\0')
+    })
     .map(|value| Zeroizing::new(value.trim().to_string()));
     Ok(Loaded {
         by_id,

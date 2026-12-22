@@ -55,7 +55,7 @@ Egress stays denied until the policy you pass to `exeat daemon` has a `clients` 
 
 `exeat init` writes commented `GROQ_API_KEY=` and `OPENROUTER_API_KEY=` lines in `secrets.env` and leaves the values empty. `exeat login grok` stores the xAI key.
 
-GitHub reads use `GET /v1/egress/github/<rest-path>` and `POST /v1/egress/github/graphql` on the same socket. The daemon injects the GitHub App user token when GitHub is connected, or `GITHUB_TOKEN` from `secrets.env` otherwise. Writes, GraphQL mutations, and any method other than `GET` (or `POST` to `/graphql`) are refused. `GET /v1/health` lists `github_egress` in `capabilities`, and `GET /v1/setup` reports `"github_egress": true`.
+GitHub reads use `GET /v1/egress/github/<rest-path>` and `POST /v1/egress/github/graphql` on the same socket. The policy `clients` entry for that caller must include `github`. The daemon injects the GitHub App user token when GitHub is connected, or `GITHUB_TOKEN` from `secrets.env` otherwise. Writes, GraphQL mutations, and any method other than `GET` (or `POST` to `/graphql`) are refused. `GET /v1/health` lists `github_egress` in `capabilities`, and `GET /v1/setup` reports `"github_egress": true`.
 
 ## Open models
 

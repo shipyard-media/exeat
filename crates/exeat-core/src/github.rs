@@ -15,7 +15,7 @@ use crate::approval::PullRequestDetails;
 use serde_json::Value;
 
 mod graphql;
-pub use graphql::classify_graphql;
+pub use graphql::{classify_graphql, graphql_only_queries};
 
 /// Longest description kept for the approval card.
 pub const BODY_PREVIEW: usize = 2000;

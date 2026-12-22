@@ -348,7 +348,8 @@ pub fn default_prompt_args(program_or_agent: &str) -> Vec<String> {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientRule {
-    /// Provider names: `anthropic`, `gemini`, `groq`, `openai`, `openrouter`, `xai`.
+    /// Provider names: `anthropic`, `gemini`, `groq`, `openai`, `openrouter`, `xai`,
+    /// and `github` for read-only GitHub egress on the host socket.
     #[serde(default)]
     pub providers: Vec<String>,
     /// Globs matched against the JSON body's `model` (`claude-*`).
@@ -628,7 +629,9 @@ impl Policy {
                 )));
             }
             for provider in &client.providers {
-                if !crate::egress::KNOWN_PROVIDERS.contains(&provider.as_str()) {
+                if provider != "github"
+                    && !crate::egress::KNOWN_PROVIDERS.contains(&provider.as_str())
+                {
                     return Err(Error::new(format!(
                         "client '{name}' lists unknown provider '{provider}'"
                     )));
