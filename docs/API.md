@@ -15,12 +15,12 @@ Responses are JSON unless noted. A non-2xx body is `{"error":"..."}`, except egr
   "audit": "/Users/me/.exeat/audit.jsonl",
   "policy": "/Users/me/.exeat/claude.yaml",
   "socket": "/Users/me/.exeat/exeat.sock",
-  "capabilities": ["egress.v1", "mcp_bridge"],
+  "capabilities": ["egress.v1", "mcp_bridge", "github_egress"],
   "egress": { "providers": ["anthropic", "openai"] }
 }
 ```
 
-`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1` and `mcp_bridge`. `egress.providers` lists the frontier providers that have a credential egress can send (`anthropic`, `gemini`, `groq`, `openai`, `openrouter`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
+`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`, `mcp_bridge`, and `github_egress`. `egress.providers` lists the frontier providers that have a credential egress can send (`anthropic`, `gemini`, `groq`, `openai`, `openrouter`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
 
 ## Frontier egress (`/v1/egress`)
 
@@ -173,6 +173,39 @@ curl --unix-socket ~/.exeat/exeat.sock \
   -H "content-type: application/json" \
   -d '{"model":"qwen/qwen-2.5-7b-instruct","messages":[]}' \
   http://exeat/v1/egress/openrouter/v1/chat/completions
+```
+
+## GitHub egress (`/v1/egress/github`)
+
+A local client reads GitHub repositories, orgs, issues, pull requests, and Projects v2 through the daemon without holding a GitHub token and without calling `https://api.github.com` itself. These routes exist only on the daemon Unix socket `~/.exeat/exeat.sock`. The sandbox control port and every TCP listener, including `127.0.0.1`, answer `404` for `/v1/egress/*`.
+
+The client sends `Authorization: Bearer exeat-egress-github-placeholder` and `x-exeat-client`. The daemon checks that placeholder exactly, strips it, and injects a real GitHub bearer token. The placeholder on any other value is `403 bad_credential`. The upstream host is always `api.github.com`. The client's `Host` header is ignored.
+
+### Routes
+
+- `GET /v1/egress/github/<rest-path>` with the query string forwarded unchanged. Examples: `GET /v1/egress/github/users/acme/orgs?per_page=100`, `GET /v1/egress/github/orgs/acme/projectsV2/1/items?per_page=100&after=p2`, `GET /v1/egress/github/repos/owner/repo/issues?state=open`, `GET /v1/egress/github/user`.
+- `POST /v1/egress/github/graphql` with a JSON body, for read-only GraphQL queries (Projects v2, orgs, repos, issues, pull requests).
+
+`PUT`, `PATCH`, `DELETE`, `HEAD`, and `POST` to any path other than `/graphql` are `403`. An absolute URL, a `..` segment, or a malformed rest path is `403 path_not_allowed`.
+
+### Credential the daemon injects
+
+The daemon prefers the connected GitHub App user token (`crates/exeat-daemon/src/github.rs`), refreshing it when it is about to expire. If that connection is not signed in, it falls back to `GITHUB_TOKEN` from `secrets.env`, or to a policy secret bound to `api.github.com`. If neither credential is available, the call is `403 no_upstream_key` with the same `egress_denied` body as the other egress providers. The real token is never written to a response, a header, an audit line, or an error.
+
+### Read-only gate
+
+Every request, REST and GraphQL, is classified with `exeat_core::github::classify` (`inspect: github-api`) before the daemon dials GitHub. Only `GithubCall::Read` is forwarded. A GraphQL mutation, a non-read REST call, and a malformed or ambiguous GraphQL payload are `403` at the daemon. When the GitHub App connection has a chosen-repository list, a path under `/repos/{owner}/{repo}/…` for a repository that was not chosen is refused. User, org, and project reads stay allowed.
+
+### Headers and pagination
+
+These request headers are forwarded: `accept`, `content-type`, `x-github-api-version`, `user-agent`. If the client sent no `User-Agent`, the daemon sets `User-Agent: exeat`, because the GitHub API requires one. Response headers needed for pagination and rate limits are kept, including `link`, `content-type`, `etag`, and `x-ratelimit-*`. Hop-by-hop headers are stripped. GitHub JSON is not treated as model usage: token and dollar caps do not move, and the audit line is not marked `usage_missing`.
+
+```sh
+curl --unix-socket ~/.exeat/exeat.sock \
+  -H "authorization: Bearer exeat-egress-github-placeholder" \
+  -H "x-exeat-client: planloopd" \
+  -H "accept: application/vnd.github+json" \
+  "http://exeat/v1/egress/github/repos/owner/repo/issues?state=open"
 ```
 
 ### Local rig
@@ -412,7 +445,8 @@ Whether this Mac can start an agent now. Key values are never returned, only pro
   ],
   "policy": "/Users/me/.exeat/policies/claude.yaml",
   "warnings": [],
-  "mcp_bridge": true
+  "mcp_bridge": true,
+  "github_egress": true
 }
 ```
 
@@ -421,7 +455,7 @@ Whether this Mac can start an agent now. Key values are never returned, only pro
 - `keys` lists the policy's secrets (`configured` is false for an optional one the host does not have; `kind` is `api-key`, `grok-subscription`, or `codex-access-token`), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`, by provider and variable name, never a value. A leftover `CLAUDE_CODE_OAUTH_TOKEN` is not listed. `also_env` lists the other names the sandbox sees the same placeholder under (`CODEX_API_KEY` for Codex); a `CODEX_API_KEY` line in `secrets.env` is not listed as a second key. `usable` is false when the credential is stored but known to be expired or rejected; `detail` then says to sign in again. Status reads do not call the provider.
 - Each agent the policy defines has `auth`: `subscription`, `api-key`, `none` (nothing configured, or the stored credential is expired or rejected), or `not-needed` (a local model), and `auth_detail`, the same as a sentence: "Claude: API key", "Claude: not signed in. Run `exeat login claude`, or add an API key to ~/.exeat/secrets.env."
 - `agents` always includes `claude`, `codex`, and `ollama`, plus any other profile in the policy.
-- `mcp_bridge` is true: the daemon can mount a host Unix socket into a sandbox. `agy` and `claude` entries include `subscription_signed_in`, true when the CLI's own auth file in the persistent volume exists and is non-empty. That check uses file metadata only; token bytes are never read.
+- `mcp_bridge` is true: the daemon can mount a host Unix socket into a sandbox. `github_egress` is true: the host Unix socket can proxy read-only GitHub API calls. `agy` and `claude` entries include `subscription_signed_in`, true when the CLI's own auth file in the persistent volume exists and is non-empty. That check uses file metadata only; token bytes are never read.
 - `POST /v1/sessions` and `POST /v1/runs` accept `"auth": "subscription"` for `agy` and `claude`. That run needs no API key, gets no API-key placeholder, mounts the per-agent auth volume, and may reach only the vendor OAuth and model hosts on top of the loaded policy (`default: deny` still holds). Omitting `auth` keeps the API-key path.
 - Those same routes accept optional `"mcp_bridge_socket"` (an existing Unix socket outside the state directory) and `"mcp_bridge_name"` (letters, digits, `_`, `-`; default `mcp_bridge`). The socket is mounted at `/run/exeat/mcp-bridge.sock` and `EXEAT_MCP_BRIDGE_SOCK` is set. Extra `mounts` still apply.
 

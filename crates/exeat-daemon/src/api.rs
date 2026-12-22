@@ -130,7 +130,11 @@ fn handle_stream<S: Read + Write>(
     // It does not answer 403, which would admit the route exists.
     if is_egress_target(&request.target) {
         if egress {
-            crate::egress::handle(&mut stream, &request, &ctx);
+            if crate::github_egress::is_target(&request.target) {
+                crate::github_egress::handle(&mut stream, &request, &ctx);
+            } else {
+                crate::egress::handle(&mut stream, &request, &ctx);
+            }
         } else {
             write_response(&mut stream, &text_response(404, "Not Found", "not found\n")).ok();
         }
@@ -357,7 +361,7 @@ fn health(ctx: &Shared) -> crate::httpx::HttpResponse {
             "net_mode": ctx.net_mode.lock().expect("mode").clone(),
             "backend": ctx.backend_name.lock().expect("backend").clone(),
             "warnings": ctx.warnings.lock().expect("warnings").clone(),
-            "capabilities": ["egress.v1", "mcp_bridge"],
+            "capabilities": ["egress.v1", "mcp_bridge", "github_egress"],
             "egress": {
                 "providers": crate::egress::configured_providers(ctx),
             },
