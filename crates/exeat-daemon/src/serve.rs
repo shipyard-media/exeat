@@ -70,7 +70,12 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         BackendChoice::Apple => Some("apple"),
         BackendChoice::Docker | BackendChoice::Podman => Some("docker"),
     };
-    let facts = crate::backend::select::current_facts();
+    // Told to use Apple container: never look for Docker.
+    let facts = if config.backend == BackendChoice::Apple {
+        crate::backend::select::apple_facts()
+    } else {
+        crate::backend::select::current_facts()
+    };
     let choice = crate::backend::select::choose(explicit, &facts)?;
     *ctx.backend_name.lock().expect("backend") = choice.backend.as_str().to_string();
     eprintln!(
@@ -82,7 +87,7 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         *ctx.net_mode.lock().expect("mode") = "apple-container".into();
         eprintln!("{NAME}: network mode apple-container");
         if config.prepare_network {
-            let auto = config.backend == BackendChoice::Auto;
+            crate::backend::select::clear_refusal(&config.state_dir);
             match crate::backend::apple::prepare(
                 crate::backend::apple::AppleBackend::new(),
                 Arc::clone(&ctx),
@@ -90,26 +95,9 @@ pub fn serve(config: ServeConfig) -> Result<()> {
                 &ctx.session.id.replace('_', "-"),
             ) {
                 Ok(guard) => Some(guard),
-                // Auto-selected: Docker gets the session. The guard inside
-                // prepare already removed the forwarder and the network.
-                // Forced with --backend apple or EXEAT_BACKEND=apple: the
-                // error below stops the daemon with the same message.
-                Err(err) if auto && facts.docker_ok => {
-                    eprintln!("{NAME}: {err:#}");
-                    eprintln!("{NAME}: falling back to docker for this run");
-                    *ctx.backend_name.lock().expect("backend") = "docker".into();
-                    *ctx.network.lock().expect("network") = None;
-                    None
-                }
-                Err(err) if auto => {
-                    return Err(err
-                        .context("apple container was auto-selected and Docker is not available"))
-                }
-                Err(err) => {
-                    return Err(err.context(
-                        "apple container was requested with --backend apple or EXEAT_BACKEND=apple",
-                    ))
-                }
+                // The guard inside prepare already removed the forwarder.
+                // Nothing falls back to Docker: on a Mac that is a choice.
+                Err(err) => return Err(err.context("Apple container could not start")),
             }
         } else {
             None
@@ -117,11 +105,11 @@ pub fn serve(config: ServeConfig) -> Result<()> {
     } else {
         None
     };
-    let docker = DockerBackend::detect();
     let mut firewall = None;
     let mut network_name = None;
     let mut plane = None;
     let mode_name = if apple_guard.is_none() {
+        let docker = DockerBackend::detect();
         let mode = netmode::select(
             config.net_mode.as_deref(),
             netmode::host_os(),

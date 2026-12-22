@@ -219,10 +219,7 @@ pub fn live_bridge_check() -> BridgeCheck {
     let loaded = pfctl_anchor_rules();
     let status = fs::read_to_string(STATUS_PATH).ok();
     let anchor_file = fs::read_to_string(ANCHOR_PATH).ok();
-    let same_boot = match (status.as_deref().and_then(status_boot), boot_time()) {
-        (Some(recorded), Some(now)) => Some(recorded == now),
-        _ => None,
-    };
+    let same_boot = written_this_boot(status.as_deref().unwrap_or_default());
     check_bridge(
         &ifconfig_text(),
         &RulesView {
@@ -299,6 +296,36 @@ pub fn status_boot(status: &str) -> Option<u64> {
         .lines()
         .find_map(|line| line.strip_prefix("boot "))
         .and_then(|value| value.trim().parse().ok())
+}
+
+/// An id macOS makes at each start. Unlike the boot time, it does not move
+/// when the clock is corrected.
+pub fn boot_session() -> Option<String> {
+    let output = Command::new("sysctl")
+        .args(["-n", "kern.bootsessionuuid"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (output.status.success() && !id.is_empty()).then_some(id)
+}
+
+/// Pure: whether a status file was written during this start of the Mac. The
+/// session id decides when both sides have one, else the boot time does.
+pub fn same_boot(status: &str, session: Option<&str>, boot: Option<u64>) -> Option<bool> {
+    let recorded = status
+        .lines()
+        .find_map(|line| line.strip_prefix("session "))
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    if let (Some(recorded), Some(session)) = (recorded, session) {
+        return Some(recorded == session);
+    }
+    Some(status_boot(status)? == boot?)
+}
+
+fn written_this_boot(status: &str) -> Option<bool> {
+    same_boot(status, boot_session().as_deref(), boot_time())
 }
 
 pub fn valid_iface(name: &str) -> bool {
@@ -518,10 +545,7 @@ pub fn report() -> PfReport {
     let loaded = pfctl_anchor_rules();
     let status = fs::read_to_string(STATUS_PATH).unwrap_or_default();
     let status_complete = status.starts_with("active") && rules_complete(&status);
-    let same_boot = match (status_boot(&status), boot_time()) {
-        (Some(recorded), Some(now)) => Some(recorded == now),
-        _ => None,
-    };
+    let same_boot = written_this_boot(&status);
     let iface = loaded
         .as_deref()
         .and_then(inet6_block_iface)
@@ -721,10 +745,11 @@ pub fn install_for(iface: Option<String>) -> Result<String> {
         fs::create_dir_all(parent)?;
     }
     let boot = boot_time().map(|sec| sec.to_string()).unwrap_or_default();
+    let session = boot_session().unwrap_or_default();
     fs::write(
         &status_path,
         format!(
-            "active\nboot {boot}\niface {}\nport {CHANNEL_PORT}\nsubnet {SUBNET}\n{shown}",
+            "active\nboot {boot}\nsession {session}\niface {}\nport {CHANNEL_PORT}\nsubnet {SUBNET}\n{shown}",
             iface.as_deref().unwrap_or("unset")
         ),
     )?;
@@ -739,9 +764,84 @@ pub fn install_for(iface: Option<String>) -> Result<String> {
             "the anchor has no inet6 block on the sandbox bridge, so apple sandboxes stay refused. Run `exeat prepare-network`, then `sudo exeat setup-firewall` again."
         ));
     };
+    if let Err(err) = install_boot_job() {
+        eprintln!("exeat: {err:#}. The anchor is active now; after a restart, run `sudo exeat setup-firewall` again.");
+    }
     Ok(format!(
         "pf anchor \"{ANCHOR}\" is active on {iface}. It allows {SUBNET} to reach {GATEWAY}:{CHANNEL_PORT} only, blocks other host ports and forwarding, and blocks all inet6 on that bridge."
     ))
+}
+
+/// macOS starts with pf disabled. This launchd job turns it on again with
+/// the installed anchor at each start and records that in [`STATUS_PATH`], so
+/// setup asks for a password once and not after every restart.
+pub const BOOT_JOB_PATH: &str = "/Library/LaunchDaemons/com.exeat.firewall.plist";
+
+/// What the job runs as root. It names only programs and files that root
+/// owns, never the exeat binary, which the user can replace. The status file
+/// is written last, and only when pf is enabled and shows the anchor.
+pub fn boot_script(pfctl: &str, ifconfig: &str, sysctl: &str, status: &str) -> String {
+    format!(
+        r#"rm -f "{status}"
+{ifconfig} {PFLOG_IFACE} create 2>/dev/null
+{pfctl} -E -f /etc/pf.conf || exit 1
+rules=$({pfctl} -a {ANCHOR} -sr) || exit 1
+case "$rules" in *"{SUBNET}"*) ;; *) exit 1 ;; esac
+{pfctl} -s info | grep -q "Status: Enabled" || exit 1
+umask 022
+{{
+  echo active
+  echo "session $({sysctl} -n kern.bootsessionuuid)"
+  echo "port {CHANNEL_PORT}"
+  echo "subnet {SUBNET}"
+  echo "$rules"
+}} > "{status}.new" && mv "{status}.new" "{status}"
+"#
+    )
+}
+
+pub fn boot_job() -> String {
+    let script = boot_script(
+        "/sbin/pfctl",
+        "/sbin/ifconfig",
+        "/usr/sbin/sysctl",
+        STATUS_PATH,
+    )
+    .replace('&', "&amp;")
+    .replace('<', "&lt;")
+    .replace('>', "&gt;");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Written by `sudo exeat setup-firewall`. `sudo exeat remove-firewall` removes it. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.exeat.firewall</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>{script}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// launchd reads the file at the next start; nothing runs now. It refuses a
+/// job that anyone but root can write.
+fn install_boot_job() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if !cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    fs::write(BOOT_JOB_PATH, boot_job()).with_context(|| format!("write {BOOT_JOB_PATH}"))?;
+    fs::set_permissions(BOOT_JOB_PATH, fs::Permissions::from_mode(0o644))
+        .with_context(|| format!("chmod {BOOT_JOB_PATH}"))
 }
 
 /// The interface pf copies `log` rules to. macOS does not create it at
@@ -762,7 +862,7 @@ pub fn pflog_present() -> bool {
 }
 
 /// Create pflog0 when it is missing (root). It lasts until the next
-/// restart, which also needs `setup-firewall` again for pf itself.
+/// restart, when the boot job creates it again.
 pub fn ensure_pflog() -> Result<()> {
     if pflog_present() {
         return Ok(());
@@ -811,6 +911,7 @@ pub fn uninstall() -> Result<String> {
         }
         let _ = run_pfctl(&["-f", "/etc/pf.conf"]);
     }
+    let _ = fs::remove_file(BOOT_JOB_PATH);
     let _ = fs::remove_file(ANCHOR_PATH);
     let _ = fs::remove_file(STATUS_PATH);
     Ok("removed the exeat pf anchor".into())
@@ -836,6 +937,69 @@ fn run_pfctl(args: &[&str]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_boot_session_outlasts_a_clock_change() {
+        let status = "active\nboot 100\nsession AAA\n";
+        assert_eq!(same_boot(status, Some("AAA"), Some(103)), Some(true));
+        assert_eq!(same_boot(status, Some("BBB"), Some(100)), Some(false));
+        // A file from before the session line, or a Mac that gives none.
+        assert_eq!(
+            same_boot("active\nboot 100\n", Some("AAA"), Some(100)),
+            Some(true)
+        );
+        assert_eq!(same_boot(status, None, Some(103)), Some(false));
+        assert_eq!(same_boot("active\n", Some("AAA"), Some(100)), None);
+    }
+
+    /// The boot job's script, run with stand-ins for pfctl and sysctl.
+    #[test]
+    fn the_boot_job_records_the_anchor_only_when_pf_enforces_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("exeat-boot-job-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tool = |name: &str, body: String| {
+            let path = dir.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path.display().to_string()
+        };
+        let status = dir.join("pf status");
+        let run = |pf: &str, rules: &str| {
+            fs::write(dir.join("rules"), rules).unwrap();
+            fs::write(&status, "active\nsession OLD\n").unwrap();
+            let pfctl = tool(
+                "pfctl",
+                format!(
+                    "case \"$*\" in *-sr) cat '{}' ;; '-s info') echo 'Status: {pf} for 0 days' ;; esac",
+                    dir.join("rules").display()
+                ),
+            );
+            let sysctl = tool("sysctl", "echo NEW".into());
+            let script = boot_script(&pfctl, "/bin/true", &sysctl, &status.display().to_string());
+            Command::new("/bin/sh")
+                .args(["-c", &script])
+                .status()
+                .unwrap();
+            fs::read_to_string(&status).ok()
+        };
+        let rules = anchor_rules(Some("bridge100"));
+        let written = run("Enabled", &rules).expect("status");
+        assert_eq!(same_boot(&written, Some("NEW"), None), Some(true));
+        let view = RulesView {
+            status: Some(&written),
+            ..RulesView::default()
+        };
+        assert_eq!(protected_iface(&view).as_deref(), Some("bridge100"));
+        assert_eq!(run("Disabled", &rules), None, "an old status never stays");
+        assert_eq!(run("Enabled", ""), None);
+        fs::remove_dir_all(&dir).unwrap();
+
+        let job = boot_job();
+        assert!(!job.contains("2>/dev/null"), "XML needs escaping");
+        assert!(job.contains("2&gt;/dev/null"));
+    }
 
     /// Check one rule line against the pf.conf(5) order:
     /// action [direction] [log] [quick] [on iface] [af] [proto p]

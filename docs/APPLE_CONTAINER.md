@@ -2,7 +2,9 @@
 
 Designed against [apple/container 1.7.1](https://github.com/apple/container/releases/tag/1.7.1) (published 2026-11-06, Containerization 0.54.0). The command reference on `main` is ahead of that tag. [PR 2509](https://github.com/apple/container/pull/2509), which would drop the default gateway on a host-only network, is not in 1.7.1. `AppleBackend::tested()` stays false until the ignored test below has been run on a Mac.
 
-On macOS 26 or later, Apple silicon, exeat uses this backend when `container` is on `PATH`, `container system status` succeeds, and the pf anchor from `sudo exeat setup-firewall` is active. Linux uses Docker. A Mac without the anchor uses Docker when Docker is available, and refuses to start when it is not, because the anchor is what makes this path as locked down as Docker. `EXEAT_BACKEND=apple` still starts Apple container without the anchor and says so. `exeat doctor` prints the choice and why.
+On macOS 26 or later, Apple silicon, exeat uses this backend when `container` is on `PATH`, `container system status` succeeds, and the pf anchor from `sudo exeat setup-firewall` is active. Linux uses Docker. A Mac without the anchor refuses to start, because the anchor is what makes this path as locked down as Docker. The daemon never picks Docker by itself on a Mac: `--backend docker` or `EXEAT_BACKEND=docker` chooses it. `exeat doctor` prints the choice and why.
+
+`exeat engine` prints one JSON object for an app: `state` is the first thing in the way (`unsupported`, `not_installed`, `not_running`, `unprotected`, then `ready`), with `detail` and `install_url`. It needs no daemon. With `--backend apple`, neither it nor the daemon runs a Docker command.
 
 ## Install
 
@@ -76,9 +78,9 @@ block drop out log quick on bridge100 inet6 all
 
 The two `on bridge100 inet6 all` lines cover link-local `fe80::` and any ULA on that bridge, whatever prefix vmnet picked. With them loaded, a sandbox on bridge100 could not reach Mac services over `fe80::`, a ULA, or a test port 5000 on a real Mac. pf.conf(5) wants action, direction, then `log`; the first build put `log` first and pf rejected the file. Before anything is written, the anchor and the merged `/etc/pf.conf` are parsed with `pfctl -nf`. A parse error stops the command with pfctl's message and leaves `/etc/pf.conf` alone. `exeat setup-firewall --print [--iface bridge101]` and `--print-conf` print both files without root.
 
-`anchor "exeat"` is inserted in `/etc/pf.conf` just above Apple's `anchor "com.apple/*"`, after the `nat-anchor` and `rdr-anchor` lines, so every exeat `quick` rule is evaluated before any `pass quick` in Apple's anchors or the main ruleset. The `load anchor` line goes at the end. Then the command reloads pf.conf, loads the anchor, enables pf with a reference (`pfctl -E`), and records the boot time and the rules pfctl shows in `/Library/Application Support/exeat/pf.status`.
+`anchor "exeat"` is inserted in `/etc/pf.conf` just above Apple's `anchor "com.apple/*"`, after the `nat-anchor` and `rdr-anchor` lines, so every exeat `quick` rule is evaluated before any `pass quick` in Apple's anchors or the main ruleset. The `load anchor` line goes at the end. Then the command reloads pf.conf, loads the anchor, enables pf with a reference (`pfctl -E`), and records the start of the Mac (`kern.bootsessionuuid`) and the rules pfctl shows in `/Library/Application Support/exeat/pf.status`. Last, it installs `/Library/LaunchDaemons/com.exeat.firewall.plist`, which enables pf with the same anchor at every start and rewrites that file, so setup asks for a password once. The job runs only programs and files that root owns, never the exeat binary.
 
-The anchor counts as active only when pf is enabled (`pfctl -s info`). pf starts disabled after a reboot unless something enables it, so when a normal user cannot run `pfctl -s info`, a status file from an earlier boot counts as inactive and auto-select stays on Docker until you run setup again. `exeat doctor` names the reason, and runs the same `pfctl -nf` parse check (reported as skipped when pfctl wants root even to parse).
+The anchor counts as active only when pf is enabled (`pfctl -s info`). pf starts disabled after a reboot until the job above enables it, so when a normal user cannot run `pfctl -s info`, a status file from an earlier boot counts as inactive and the daemon refuses to start until you run setup again. `exeat doctor` names the reason, and runs the same `pfctl -nf` parse check (reported as skipped when pfctl wants root even to parse).
 
 The inet6 rule is read from rule lines only; a comment never counts, and both directions must name the same interface. It binds to the name the bridge had when setup ran. Apple container picks the next free `bridgeN` when a VM first attaches to a network, so the name can change after a reboot or when another vmnet network came up first.
 
@@ -91,7 +93,7 @@ At every apple sandbox start (daemon start, and each `exeat run`), the daemon ch
 
 The loaded rules from `pfctl -a exeat -sr` are authoritative, because they are what pf enforces. pfctl needs root, so a normal user falls back to the copy of that same pfctl output that `setup-firewall` saved in `pf.status`, and only then to `/etc/pf.anchors/exeat`. The anchor file counts only when its `# exeat-inet6-interface:` marker matches its rule lines; `unset` never counts. Without pfctl, `pf.status` also has to come from this boot.
 
-If any check fails, apple is refused for that run with a message such as `the sandbox bridge is now bridge101, but the firewall protects bridge100 ... Run sudo exeat setup-firewall.` An auto-selected apple backend falls back to Docker and prints that message. With `--backend apple` or `EXEAT_BACKEND=apple` the daemon fails with it instead. A refused `exeat run` gets a 503 with the same text. `exeat doctor` runs the same check (`apple-bridge`); when no sandbox is up it reports which interface is protected.
+If any check fails, apple is refused for that run with a message such as `the sandbox bridge is now bridge101, but the firewall protects bridge100 ... Run sudo exeat setup-firewall.` The daemon stops with that message, and `exeat engine` reports `unprotected` until setup runs again. A refused `exeat run` gets a 503 with the same text. `exeat doctor` runs the same check (`apple-bridge`); when no sandbox is up it reports which interface is protected.
 
 ### When the bridge does not exist yet
 
@@ -103,7 +105,7 @@ The bridge exists only while a VM is attached to the network. When no interface 
 
 The container service is per user, and its XPC server refuses a client whose euid differs from its own, so root cannot use it. Under sudo, those `container` commands run as `sudo -u "$SUDO_USER" -H` with `/usr/local/bin/container` or `/opt/homebrew/bin/container`. If there is no usable `SUDO_USER`, or the probe fails, setup refuses and tells you to run `exeat prepare-network` (no sudo) first. That command brings the bridge up for ten minutes; then run `sudo exeat setup-firewall`. The daemon deletes the probe and `exeat-int-setup` before it creates its own network on the same subnet.
 
-`sudo exeat remove-firewall` removes the anchor and the pf.conf lines. Installing `container` turns on `net.inet.ip.forwarding` and `net.inet6.ip6.forwarding`. Doctor mentions that; once the anchor is active it says this is expected.
+`sudo exeat remove-firewall` removes the anchor, the pf.conf lines and the launchd job. Installing `container` turns on `net.inet.ip.forwarding` and `net.inet6.ip6.forwarding`. Doctor mentions that; once the anchor is active it says this is expected.
 
 Every block rule has `log`. When `sudo -n -l /usr/sbin/tcpdump -n -e -l -i pflog0` succeeds (root, or a sudoers entry), the daemon follows pflog0, keeps lines from the `exeat` ruleset or the sandbox subnet, and writes one `firewall` audit event per source, destination, and port per 30 seconds. Without that entry nothing is started, so the daemon never waits on a password, and drops stay enforced but unaudited. The follower gets SIGTERM when the daemon stops.
 

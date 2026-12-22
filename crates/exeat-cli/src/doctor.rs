@@ -59,6 +59,9 @@ pub struct Finding {
 
 #[derive(Debug, Clone)]
 pub struct Snapshot {
+    /// The engine someone chose: `EXEAT_BACKEND`, or what the running daemon
+    /// uses. None leaves the choice to exeat.
+    pub chosen: Option<String>,
     pub docker_ok: bool,
     pub docker_detail: String,
     pub podman_ok: bool,
@@ -106,6 +109,7 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn unavailable() -> Self {
         Self {
+            chosen: None,
             docker_ok: false,
             docker_detail: String::new(),
             podman_ok: false,
@@ -170,11 +174,19 @@ pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
     let mut findings = Vec::new();
     let mut image_tool = "docker";
     let facts = facts_of(snapshot);
-    match exeat_daemon::choose(None, &facts) {
+    let choice = exeat_daemon::choose(snapshot.chosen.as_deref(), &facts);
+    match &choice {
+        Ok(choice) if choice.backend == exeat_daemon::ChosenBackend::Docker && !facts.docker_ok => {
+            findings.push(Finding {
+                name: "engine",
+                status: Status::Fail,
+                detail: "Docker was chosen, but it is not running".into(),
+                fix: Some("Start Docker".into()),
+            })
+        }
         Ok(choice) => {
             let mut detail = format!("{} — {}", choice.backend.as_str(), choice.reason);
-            if snapshot.docker_ok
-                && detail.to_ascii_lowercase().contains("docker")
+            if choice.backend == exeat_daemon::ChosenBackend::Docker
                 && snapshot
                     .docker_detail
                     .to_ascii_lowercase()
@@ -182,104 +194,101 @@ pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
             {
                 detail.push_str(" (tcp channel; Docker Desktop 4.25 or newer)");
             }
-            let fix =
-                if snapshot.os == "macos" && choice.backend != exeat_daemon::ChosenBackend::Apple {
-                    Some(exeat_daemon::install_hint())
-                } else {
-                    None
-                };
             findings.push(Finding {
                 name: "backend",
                 status: Status::Ok,
                 detail,
-                fix,
+                fix: None,
             });
-            if choice.backend == exeat_daemon::ChosenBackend::Apple {
-                image_tool = "container";
-                findings.push(Finding {
-                    name: "apple-firewall",
-                    status: Status::Ok,
-                    detail: APPLE_FIREWALL_OK.into(),
-                    fix: None,
-                });
-            } else if apple_host(snapshot) {
-                // The firewall verdict does not depend on whether the
-                // container service answered: a broken anchor matters
-                // either way, and a good one should say so.
-                if !snapshot.apple_status_ok {
-                    findings.push(Finding {
-                        name: "apple-service",
-                        status: Status::Warn,
-                        detail: "the container CLI is installed but its API server did not answer `container system status` or `container list`, so apple sandboxes cannot start".into(),
-                        fix: Some("`container system start`".into()),
-                    });
-                }
-                if snapshot.pf_anchor_ok {
-                    findings.push(Finding {
-                        name: "apple-firewall",
-                        status: Status::Ok,
-                        detail: APPLE_FIREWALL_OK.into(),
-                        fix: None,
-                    });
-                } else {
-                    let fallback = if snapshot.docker_ok || snapshot.podman_ok {
-                        "the default stays Docker"
-                    } else {
-                        "apple sandboxes are refused"
-                    };
-                    let detail = if snapshot.pf_anchor_file && !snapshot.pf_gap.is_empty() {
-                        format!(
-                            "Apple container is installed but {fallback}: {}.",
-                            snapshot.pf_gap
-                        )
-                    } else {
-                        format!("Apple container is installed but the pf anchor is not active, so {fallback}.")
-                    };
-                    findings.push(Finding {
-                        name: "apple-firewall",
-                        status: Status::Warn,
-                        detail,
-                        fix: Some("`sudo exeat setup-firewall`".into()),
-                    });
-                }
-            }
-            if snapshot.pf_anchor_ok && snapshot.pflog_present == Some(false) {
-                findings.push(Finding {
+        }
+        Err(err) => findings.push(Finding {
+            name: "engine",
+            status: Status::Fail,
+            detail: err.to_string(),
+            fix: None,
+        }),
+    }
+    let docker = choice.is_ok_and(|choice| choice.backend == exeat_daemon::ChosenBackend::Docker);
+    if snapshot.os == "macos" && !docker {
+        image_tool = "container";
+    }
+    if apple_host(snapshot) && !docker && facts.apple_ready() {
+        findings.push(Finding {
+            name: "apple-firewall",
+            status: Status::Ok,
+            detail: APPLE_FIREWALL_OK.into(),
+            fix: None,
+        });
+    } else if apple_host(snapshot) {
+        // The firewall verdict does not depend on whether the container
+        // service answered: a broken anchor matters either way, and a good
+        // one should say so.
+        if !snapshot.apple_status_ok {
+            findings.push(Finding {
+                name: "apple-service",
+                status: Status::Warn,
+                detail: "the container CLI is installed but its API server did not answer `container system status` or `container list`, so apple sandboxes cannot start".into(),
+                fix: Some("`container system start`".into()),
+            });
+        }
+        if snapshot.pf_anchor_ok {
+            findings.push(Finding {
+                name: "apple-firewall",
+                status: Status::Ok,
+                detail: APPLE_FIREWALL_OK.into(),
+                fix: None,
+            });
+        } else {
+            let detail = if snapshot.pf_anchor_file && !snapshot.pf_gap.is_empty() {
+                format!("apple sandboxes are refused: {}.", snapshot.pf_gap)
+            } else {
+                "the pf anchor is not active, so apple sandboxes are refused.".to_string()
+            };
+            findings.push(Finding {
+                name: "apple-firewall",
+                status: Status::Warn,
+                detail,
+                fix: Some("`sudo exeat setup-firewall`".into()),
+            });
+        }
+    }
+    if snapshot.pf_anchor_ok && snapshot.pflog_present == Some(false) {
+        findings.push(Finding {
                     name: "pflog",
                     status: Status::Warn,
                     detail: "pflog0 does not exist, so the drops the exeat anchor logs are not copied to the audit log. Blocking still works.".into(),
                     fix: Some("`sudo exeat setup-firewall` creates pflog0".into()),
                 });
-            }
-            if snapshot.ip_forwarding || snapshot.ip6_forwarding {
-                let apple_installed = snapshot.os == "macos" && snapshot.apple_present;
-                let (status, detail, fix) = if snapshot.pf_anchor_ok {
-                    (
+    }
+    if snapshot.ip_forwarding || snapshot.ip6_forwarding {
+        let apple_installed = snapshot.os == "macos" && snapshot.apple_present;
+        let (status, detail, fix) = if snapshot.pf_anchor_ok {
+            (
                         Status::Ok,
                         "IP forwarding is on. Apple container's network needs it, so this is expected. The exeat anchor keeps sandbox traffic from being forwarded.".to_string(),
                         None,
                     )
-                } else if apple_installed {
-                    (
+        } else if apple_installed {
+            (
                         Status::Warn,
                         "IP forwarding is on (Apple container turns it on). Until the pf anchor is active, an Apple container sandbox could route through this Mac. Docker sandboxes are not affected.".to_string(),
                         Some("`sudo exeat setup-firewall`".to_string()),
                     )
-                } else {
-                    (
-                        Status::Ok,
-                        "IP forwarding is on. The Docker backend does not use it.".to_string(),
-                        None,
-                    )
-                };
-                findings.push(Finding {
-                    name: "forwarding",
-                    status,
-                    detail,
-                    fix,
-                });
-            }
-            match &snapshot.bridge {
+        } else {
+            (
+                Status::Ok,
+                "IP forwarding is on. The Docker backend does not use it.".to_string(),
+                None,
+            )
+        };
+        findings.push(Finding {
+            name: "forwarding",
+            status,
+            detail,
+            fix,
+        });
+    }
+    match &snapshot.bridge {
                 Some(exeat_daemon::pf::BridgeCheck::Covered(iface)) => findings.push(Finding {
                     name: "apple-bridge",
                     status: Status::Ok,
@@ -311,34 +320,26 @@ pub fn assess(snapshot: &Snapshot) -> Vec<Finding> {
                 }),
                 None => {}
             }
-            match &snapshot.pf_syntax {
-                Some(exeat_daemon::pf::SyntaxCheck::Ok) => findings.push(Finding {
-                    name: "pf-syntax",
-                    status: Status::Ok,
-                    detail: "the anchor setup-firewall writes parses with `pfctl -nf`".into(),
-                    fix: None,
-                }),
-                Some(exeat_daemon::pf::SyntaxCheck::Skipped(why)) => findings.push(Finding {
-                    name: "pf-syntax",
-                    status: Status::Ok,
-                    detail: format!("pf rule parse check skipped ({why})"),
-                    fix: None,
-                }),
-                Some(exeat_daemon::pf::SyntaxCheck::Failed(err)) => findings.push(Finding {
-                    name: "pf-syntax",
-                    status: Status::Fail,
-                    detail: format!("pfctl rejects the anchor setup-firewall would write: {err}"),
-                    fix: Some("Report this; `exeat setup-firewall --print` shows the rules".into()),
-                }),
-                None => {}
-            }
-        }
-        Err(err) => findings.push(Finding {
-            name: "engine",
-            status: Status::Fail,
-            detail: err.to_string(),
-            fix: Some(exeat_daemon::install_hint()),
+    match &snapshot.pf_syntax {
+        Some(exeat_daemon::pf::SyntaxCheck::Ok) => findings.push(Finding {
+            name: "pf-syntax",
+            status: Status::Ok,
+            detail: "the anchor setup-firewall writes parses with `pfctl -nf`".into(),
+            fix: None,
         }),
+        Some(exeat_daemon::pf::SyntaxCheck::Skipped(why)) => findings.push(Finding {
+            name: "pf-syntax",
+            status: Status::Ok,
+            detail: format!("pf rule parse check skipped ({why})"),
+            fix: None,
+        }),
+        Some(exeat_daemon::pf::SyntaxCheck::Failed(err)) => findings.push(Finding {
+            name: "pf-syntax",
+            status: Status::Fail,
+            detail: format!("pfctl rejects the anchor setup-firewall would write: {err}"),
+            fix: Some("Report this; `exeat setup-firewall --print` shows the rules".into()),
+        }),
+        None => {}
     }
 
     if !snapshot.state_dir_exists {
@@ -817,18 +818,25 @@ pub fn collect(state: &Path) -> Snapshot {
         snapshot.net_mode = mode;
         snapshot.daemon_reachable = health_ok;
     }
-    let apple_default = exeat_daemon::choose(None, &facts_of(&snapshot))
-        .map(|choice| choice.backend == exeat_daemon::ChosenBackend::Apple)
-        .unwrap_or(false);
-    if apple_default || snapshot.docker_ok || snapshot.podman_ok {
+    // A Mac uses Docker only when someone chose it.
+    snapshot.chosen = std::env::var("EXEAT_BACKEND")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            let running = snapshot.net_mode.as_deref()?;
+            (snapshot.daemon_reachable && running != "apple-container").then(|| "docker".into())
+        });
+    let docker = exeat_daemon::choose(snapshot.chosen.as_deref(), &facts_of(&snapshot))
+        .is_ok_and(|choice| choice.backend == exeat_daemon::ChosenBackend::Docker);
+    let bin = if snapshot.os == "macos" && !docker {
+        snapshot.apple_status_ok.then_some("container")
+    } else if snapshot.docker_ok {
+        Some("docker")
+    } else {
+        snapshot.podman_ok.then_some("podman")
+    };
+    if let Some(bin) = bin {
         snapshot.images_checked = true;
-        let bin = if apple_default {
-            "container"
-        } else if snapshot.docker_ok {
-            "docker"
-        } else {
-            "podman"
-        };
         snapshot.claude_image = command_ok(bin, &["image", "inspect", "exeat-claude:local"]);
         snapshot.codex_image = command_ok(bin, &["image", "inspect", "exeat-codex:local"]);
     }
@@ -975,6 +983,29 @@ mod tests {
             .find(|finding| finding.name == "apple-firewall")
             .expect("anchor");
         assert_eq!(anchor.status, Status::Ok);
+    }
+
+    #[test]
+    fn docker_on_a_mac_is_used_only_when_chosen() {
+        let mut snapshot = ready();
+        snapshot.os = "macos".into();
+        snapshot.arch = "aarch64".into();
+        snapshot.macos_major = 26;
+        snapshot.apple_present = true;
+        snapshot.apple_status_ok = true;
+        let findings = assess(&snapshot);
+        let engine = findings.iter().find(|f| f.name == "engine").unwrap();
+        assert_eq!(engine.status, Status::Fail);
+        assert!(engine.detail.contains("setup-firewall"), "{engine:?}");
+        assert!(!findings.iter().any(|f| f.name == "backend"));
+
+        snapshot.chosen = Some("docker".into());
+        let findings = assess(&snapshot);
+        assert!(!has_failure(&findings));
+        let backend = findings.iter().find(|f| f.name == "backend").unwrap();
+        assert!(backend.detail.starts_with("docker"), "{backend:?}");
+        snapshot.docker_ok = false;
+        assert!(has_failure(&assess(&snapshot)));
     }
 
     #[test]
