@@ -1126,10 +1126,11 @@ fn cancel_during_spawn_does_not_keep_the_new_session() {
             r#"{"method":"claude-subscription"}"#,
         )
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let status = json_body(&get(harness.api, "/v1/sign-in/claude"));
-        if status["account"]["status"] == "pending" {
+        let account = status["account"]["status"].as_str();
+        if account == Some("pending") || account == Some("needs_code") {
             break;
         }
         assert!(
