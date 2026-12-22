@@ -580,7 +580,9 @@ impl LineBuffer {
     fn push(&mut self, chunk: &str) -> String {
         self.pending.push_str(chunk);
         if self.pending.len() > MAX_OUTPUT {
-            let keep = self.pending.len() - MAX_OUTPUT;
+            let keep = self
+                .pending
+                .ceil_char_boundary(self.pending.len() - MAX_OUTPUT);
             self.pending = self.pending[keep..].to_string();
         }
         match self.pending.rfind('\n') {
@@ -756,6 +758,7 @@ fn read_pipe(mut pipe: Box<dyn Read + Send>, output: Arc<Mutex<String>>) {
                 if out.len() >= MAX_OUTPUT {
                     let drop = out.len() + n - MAX_OUTPUT;
                     if drop < out.len() {
+                        let drop = out.ceil_char_boundary(drop);
                         out.drain(..drop);
                     } else {
                         out.clear();
@@ -993,6 +996,24 @@ mod tests {
         let mut buf = LineBuffer::default();
         assert_eq!(buf.push("Open https://claude.ai/oau"), "");
         let line = buf.push("th/authorize?x=1\n");
+        assert_eq!(
+            login_url("claude", &line).as_deref(),
+            Some("https://claude.ai/oauth/authorize?x=1")
+        );
+    }
+
+    #[test]
+    fn line_buffer_trims_multibyte_output_on_a_char_boundary() {
+        let mut buf = LineBuffer::default();
+        // '€' is three bytes, so a 64 KiB cut lands inside a character.
+        let chunk = format!("x{}", "€".repeat(MAX_OUTPUT));
+        assert!(chunk.len() > MAX_OUTPUT);
+        assert!(!chunk.is_char_boundary(chunk.len() - MAX_OUTPUT));
+        assert_eq!(buf.push(&chunk), "");
+        assert!(buf.pending.len() <= MAX_OUTPUT);
+        assert!(buf.pending.is_char_boundary(0));
+        assert!(buf.pending.ends_with('€'));
+        let line = buf.push("\nOpen https://claude.ai/oauth/authorize?x=1\n");
         assert_eq!(
             login_url("claude", &line).as_deref(),
             Some("https://claude.ai/oauth/authorize?x=1")
