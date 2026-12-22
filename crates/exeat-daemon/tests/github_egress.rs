@@ -896,3 +896,24 @@ fn redirects_are_not_followed_and_do_not_leak_the_token() {
         &format!("Bearer {PAT_TOKEN}")
     ));
 }
+
+#[test]
+fn decoded_hash_space_and_question_are_refused_before_upstream() {
+    let mock = spawn_mock(json_ok("[]", ""));
+    let harness = start_app(&["acme/app"]);
+    arm(&harness, &mock);
+    let auth = github_auth();
+
+    for path in [
+        "/v1/egress/github/graphql%23x",
+        "/v1/egress/github/graphql%20x",
+        "/v1/egress/github/repositories%23x/12345/issues",
+        "/v1/egress/github/repos/acme/app/%2e%2e%3f/other",
+    ] {
+        let denied = unix(&harness.socket, &get(path, &auth));
+        assert_eq!(status_of(&denied), 403, "{denied} {path}");
+        assert_eq!(error_code(&denied), "path_not_allowed", "{path}");
+        no_secret(&denied);
+    }
+    assert!(mock.hits.lock().unwrap().is_empty());
+}

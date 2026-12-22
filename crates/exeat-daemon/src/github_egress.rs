@@ -244,9 +244,7 @@ fn normalize_path(path: &str) -> Option<String> {
         if decoded.is_empty()
             || decoded == "."
             || decoded == ".."
-            || decoded
-                .bytes()
-                .any(|b| b < 0x20 || b == 0x7f || b == b'/' || b == b'\\' || b == b'%' || b == 0)
+            || decoded.bytes().any(path_byte_forbidden)
         {
             return None;
         }
@@ -271,6 +269,13 @@ fn normalize_path(path: &str) -> Option<String> {
         out[0] = "graphql".into();
     }
     Some(out.join("/"))
+}
+
+/// After decoding, a path segment may contain only bytes that keep the
+/// upstream request line intact. Space, `#`, `?`, `/`, `\`, `%`, controls,
+/// and non-ASCII are refused rather than forwarded.
+fn path_byte_forbidden(byte: u8) -> bool {
+    byte <= 0x20 || byte >= 0x7f || matches!(byte, b'?' | b'#' | b'/' | b'\\' | b'%')
 }
 
 fn decode_segment(seg: &str) -> Option<String> {
@@ -803,6 +808,10 @@ mod tests {
             "/v1/egress/github/repos/../../etc/passwd",
             "/v1/egress/github/repos/%2e%2e/x",
             "/v1/egress/github/repos/%zz/x",
+            "/v1/egress/github/graphql%23x",
+            "/v1/egress/github/graphql%20x",
+            "/v1/egress/github/repositories%23x/12345/issues",
+            "/v1/egress/github/repos/acme/app/%2e%2e%3f/other",
             "/v1/egress/openai/v1/models",
         ] {
             assert!(parse_route(bad).is_err(), "{bad}");
