@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-/// Used until Shipyard's Google OAuth client is registered. With it, Google
+/// Used until a Google OAuth client is registered. With it, Google
 /// reports as not set up and nothing is sent to Google.
 pub const CLIENT_ID_PLACEHOLDER: &str = "exeat-placeholder.apps.googleusercontent.com";
 const CLIENT_ID_SUFFIX: &str = ".apps.googleusercontent.com";
@@ -52,7 +52,7 @@ const SIGN_IN_SECS: i64 = 10 * 60;
 /// Refresh this long before the token expires.
 const REFRESH_MARGIN_SECS: i64 = 5 * 60;
 
-/// What Shipyard registered with Google. `EXEAT_GOOGLE_CLIENT_ID` wins, then
+/// The OAuth client registered with Google. `EXEAT_GOOGLE_CLIENT_ID` wins, then
 /// `<state>/google-oauth.json` (`{"client_id": "....apps.googleusercontent.com"}`),
 /// then the built-in value.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -180,6 +180,8 @@ pub struct GoogleConnection {
     inner: Mutex<Inner>,
     /// Told about each new token, so the audit log redacts it.
     listener: Mutex<Option<TokenListener>>,
+    /// One refresh at a time. Held across the call to Google, never while `inner` is.
+    refreshing: Mutex<()>,
 }
 
 /// The real transport: TLS to Google's OAuth, user info, Gmail and Calendar
@@ -399,6 +401,7 @@ impl GoogleConnection {
                 old_tokens: Vec::new(),
             }),
             listener: Mutex::new(None),
+            refreshing: Mutex::new(()),
         }
     }
 
@@ -444,6 +447,11 @@ impl GoogleConnection {
     /// The current token, refreshed first when it is about to expire.
     /// None when not connected or the refresh was refused.
     pub fn token(&self) -> Option<String> {
+        if let Some(token) = self.fresh_token() {
+            return Some(token);
+        }
+        // Single flight: whoever waited here finds the token another thread just refreshed.
+        let _one = self.refreshing.lock().expect("google refresh");
         let (token, refresh, due) = {
             let inner = self.inner.lock().expect("google");
             let stored = inner.stored.as_ref()?;
@@ -470,25 +478,43 @@ impl GoogleConnection {
             Ok(token) => Some(token),
             Err(err) => {
                 eprintln!("{}: Google token refresh failed: {err}", exeat_core::NAME);
+                // A network error keeps whatever token is stored now until it expires. It may
+                // be a newer sign-in's, never the one this refresh started from.
                 let inner = self.inner.lock().expect("google");
-                let still_good = inner
-                    .stored
-                    .as_ref()
-                    .and_then(|s| parse_time(&s.access_expires))
+                let stored = inner.stored.as_ref()?;
+                let still_good = parse_time(&stored.access_expires)
                     .map(|at| at > now())
                     .unwrap_or(false);
-                (!inner.needs_sign_in && still_good).then_some(token)
+                (!inner.needs_sign_in && still_good).then(|| stored.access_token.clone())
             }
         }
     }
 
-    /// Google answered 401 with the current token: refresh once now.
+    /// The stored token when it isn't close to expiring.
+    fn fresh_token(&self) -> Option<String> {
+        let inner = self.inner.lock().expect("google");
+        let stored = inner.stored.as_ref()?;
+        if inner.needs_sign_in {
+            return None;
+        }
+        let fresh = parse_time(&stored.access_expires)
+            .map(|at| at - now() >= chrono::Duration::seconds(REFRESH_MARGIN_SECS))
+            .unwrap_or(true);
+        fresh.then(|| stored.access_token.clone())
+    }
+
+    /// Google answered 401 with `used`: refresh once now, unless another request already
+    /// did, in which case its new token is the answer.
     pub fn token_after_unauthorized(&self, used: &str) -> Option<String> {
+        let _one = self.refreshing.lock().expect("google refresh");
         let refresh = {
             let inner = self.inner.lock().expect("google");
             let stored = inner.stored.as_ref()?;
-            if inner.needs_sign_in || stored.access_token != used {
+            if inner.needs_sign_in {
                 return None;
+            }
+            if stored.access_token != used {
+                return Some(stored.access_token.clone());
             }
             stored.refresh_token.clone()?
         };
@@ -516,26 +542,41 @@ impl GoogleConnection {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("no token in Google's answer"))?
             .to_string();
+        self.tell(&token);
+        let rotated = value
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(next) = &rotated {
+            self.tell(next);
+        }
         let mut inner = self.inner.lock().expect("google");
-        let Some(stored) = inner.stored.as_mut() else {
-            return Err(anyhow!("disconnected during refresh"));
+        // Commit only onto the sign-in this refresh token belongs to: a sign-in or
+        // disconnect that happened during the call to Google wins.
+        let Some(stored) = inner
+            .stored
+            .as_mut()
+            .filter(|s| s.refresh_token.as_deref() == Some(refresh_token))
+        else {
+            inner.old_tokens.push(Zeroizing::new(token));
+            return Err(anyhow!("the sign-in changed during the refresh"));
         };
         let old = std::mem::replace(&mut stored.access_token, token.clone());
         stored.access_expires = after_secs(&value, "expires_in");
-        if let Some(next) = value.get("refresh_token").and_then(Value::as_str) {
-            stored.refresh_token = Some(next.to_string());
-        }
+        let old_refresh = rotated.and_then(|next| stored.refresh_token.replace(next));
         if let Some(scope) = value.get("scope").and_then(Value::as_str) {
             stored.scopes = scope.split_whitespace().map(str::to_string).collect();
         }
         let copy = stored.clone();
         inner.old_tokens.push(Zeroizing::new(old));
-        if inner.old_tokens.len() > 8 {
+        if let Some(old_refresh) = old_refresh {
+            inner.old_tokens.push(Zeroizing::new(old_refresh));
+        }
+        while inner.old_tokens.len() > 8 {
             inner.old_tokens.remove(0);
         }
         drop(inner);
         self.save(&copy)?;
-        self.tell(&token);
         Ok(token)
     }
 
@@ -611,7 +652,7 @@ impl GoogleConnection {
     pub fn start_sign_in(&self) -> Result<Value> {
         if !self.config.configured() {
             return Err(anyhow!(
-                "Google isn't set up in this build yet: Shipyard's Google sign-in has to be registered first"
+                "Google isn't set up in this build yet: the Google OAuth client has to be registered first"
             ));
         }
         let state = random_text(24)?;
@@ -679,7 +720,7 @@ impl GoogleConnection {
             Callback::Code { state, .. } | Callback::Error { state, .. } => state,
         };
         if !same(returned, &expected) {
-            return self.fail("That sign-in didn't match the one Kip started. Try again.");
+            return self.fail("That sign-in didn't match the one that was started. Try again.");
         }
         if now() > expires {
             return self.fail("The sign-in took too long. Try again.");
@@ -734,27 +775,40 @@ impl GoogleConnection {
         }
         match self.email(&stored.access_token) {
             Ok(email) => stored.email = email,
-            Err(_) => return self.fail("Couldn't read which Google account signed in."),
+            Err(_) => {
+                self.revoke(&stored);
+                return self.fail("Couldn't read which Google account signed in.");
+            }
         }
         if !stored
             .scopes
             .iter()
             .any(|s| s == SCOPE_MAIL || s == SCOPE_CALENDAR)
         {
+            self.revoke(&stored);
             return self
                 .fail("Google didn't share Gmail or Calendar. Sign in again and tick both boxes.");
         }
         self.save(&stored)?;
         let mut inner = self.inner.lock().expect("google");
-        if let Some(old) = inner.stored.take() {
+        let replaced = inner.stored.take();
+        if let Some(old) = &replaced {
             inner
                 .old_tokens
                 .push(Zeroizing::new(old.access_token.clone()));
+            if let Some(refresh) = &old.refresh_token {
+                inner.old_tokens.push(Zeroizing::new(refresh.clone()));
+            }
         }
         inner.stored = Some(stored);
         inner.needs_sign_in = false;
         drop(inner);
-        Ok(self.status())
+        if let Some(old) = replaced {
+            self.revoke(&old);
+        }
+        let mut out = self.status();
+        out["signed_in"] = json!(true);
+        Ok(out)
     }
 
     fn email(&self, token: &str) -> Result<String> {
@@ -779,6 +833,18 @@ impl GoogleConnection {
         Ok(email.to_string())
     }
 
+    /// Ask Google to end a sign-in, best effort. Revoking the refresh token ends its access
+    /// tokens too.
+    fn revoke(&self, stored: &Stored) {
+        let token = Zeroizing::new(
+            stored
+                .refresh_token
+                .clone()
+                .unwrap_or_else(|| stored.access_token.clone()),
+        );
+        let _ = self.oauth("/revoke", &form(&[("token", &token)]));
+    }
+
     /// Forget the sign-in here and ask Google to revoke it. The revoke is
     /// best effort: the tokens are gone from this Mac either way.
     pub fn disconnect(&self) -> Result<()> {
@@ -791,16 +857,14 @@ impl GoogleConnection {
                 inner
                     .old_tokens
                     .push(Zeroizing::new(old.access_token.clone()));
+                if let Some(refresh) = &old.refresh_token {
+                    inner.old_tokens.push(Zeroizing::new(refresh.clone()));
+                }
             }
             old
         };
         if let Some(old) = old {
-            let token = old
-                .refresh_token
-                .clone()
-                .unwrap_or_else(|| old.access_token.clone());
-            let token = Zeroizing::new(token);
-            let _ = self.oauth("/revoke", &form(&[("token", &token)]));
+            self.revoke(&old);
         }
         match fs::remove_file(self.path()) {
             Ok(()) => Ok(()),
@@ -868,7 +932,7 @@ pub fn connections_route(
                 .unwrap_or("");
             match google.finish_sign_in(url) {
                 Ok(status) => {
-                    if status["state"] == "connected" {
+                    if status.get("signed_in").and_then(Value::as_bool) == Some(true) {
                         audit("Google connected on this Mac");
                     }
                     reply(200, status)
@@ -1206,6 +1270,80 @@ mod tests {
         fake.answer("/token", 400, json!({"error": "invalid_grant"}));
         assert_eq!(google.token(), None);
         assert_eq!(google.status()["state"], "needs_sign_in");
+    }
+
+    #[test]
+    fn a_refresh_never_lands_on_a_newer_sign_in() {
+        let dir = temp();
+        write_stored(&dir, &(now() - chrono::Duration::seconds(30)).to_rfc3339());
+        let fake = Arc::new(Fake::default());
+        let google = connection(&dir, fake.clone());
+        // Another account signs in while the refresh for the old one is with Google.
+        {
+            let mut inner = google.inner.lock().unwrap();
+            let stored = inner.stored.as_mut().unwrap();
+            stored.email = "b@example.com".into();
+            stored.access_token = "ya29.account-b".into();
+            stored.refresh_token = Some("1//account-b".into());
+            stored.access_expires = Some((now() + chrono::Duration::hours(1)).to_rfc3339());
+        }
+        fake.answer(
+            "/token",
+            200,
+            json!({"access_token": "ya29.account-a", "expires_in": 3599}),
+        );
+        assert!(google.refresh("1//r").is_err());
+        assert_eq!(google.token().as_deref(), Some("ya29.account-b"));
+        assert!(google.needles().contains(&"ya29.account-a".to_string()));
+    }
+
+    #[test]
+    fn concurrent_callers_share_one_refresh() {
+        let dir = temp();
+        write_stored(&dir, &(now() + chrono::Duration::seconds(30)).to_rfc3339());
+        let fake = Arc::new(Fake::default());
+        let google = Arc::new(connection(&dir, fake.clone()));
+        fake.answer(
+            "/token",
+            200,
+            json!({"access_token": "ya29.once", "expires_in": 3599}),
+        );
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let google = google.clone();
+                std::thread::spawn(move || google.token())
+            })
+            .collect();
+        for t in threads {
+            assert_eq!(t.join().unwrap().as_deref(), Some("ya29.once"));
+        }
+        assert_eq!(fake.asked.lock().unwrap().len(), 1);
+        let saved: Value =
+            serde_json::from_slice(&fs::read(dir.join("connections/google.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["access_token"], "ya29.once");
+    }
+
+    #[test]
+    fn a_second_401_uses_the_token_another_request_refreshed() {
+        let dir = temp();
+        write_stored(&dir, &(now() + chrono::Duration::hours(1)).to_rfc3339());
+        let fake = Arc::new(Fake::default());
+        let google = connection(&dir, fake.clone());
+        fake.answer(
+            "/token",
+            200,
+            json!({"access_token": "ya29.after401", "expires_in": 3599}),
+        );
+        assert_eq!(
+            google.token_after_unauthorized("ya29.old").as_deref(),
+            Some("ya29.after401")
+        );
+        assert_eq!(
+            google.token_after_unauthorized("ya29.old").as_deref(),
+            Some("ya29.after401")
+        );
+        assert_eq!(fake.asked.lock().unwrap().len(), 1);
     }
 
     #[test]

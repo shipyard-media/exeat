@@ -76,6 +76,12 @@ fn id_ok(seg: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
 }
 
+/// A calendar id: as [`id_ok`], plus `#` for subscribed calendars
+/// (`en.usa#holiday@group.v.calendar.google.com`). It is sent upstream as `%23`.
+fn calendar_id_ok(seg: &str) -> bool {
+    !seg.starts_with('#') && id_ok(&seg.replace('#', "_"))
+}
+
 /// The one place that decides what passes. `segs` are the decoded path
 /// segments after the service name.
 pub fn classify(service: Service, method: &str, segs: &[&str]) -> Option<Access> {
@@ -100,15 +106,17 @@ pub fn classify(service: Service, method: &str, segs: &[&str]) -> Option<Access>
             _ => None,
         },
         Service::Calendar => match (m.as_str(), segs) {
-            ("GET", ["calendars", cal, "events"]) if id_ok(cal) => Some(Access::Read),
+            ("GET", ["calendars", cal, "events"]) if calendar_id_ok(cal) => Some(Access::Read),
             ("GET", ["calendars", cal, "events", id])
-                if id_ok(cal) && id_ok(id) && !matches!(*id, "watch" | "import") =>
+                if calendar_id_ok(cal) && id_ok(id) && !matches!(*id, "watch" | "import") =>
             {
                 Some(Access::Read)
             }
-            ("POST", ["calendars", cal, "events"]) if id_ok(cal) => Some(Access::Change),
+            ("POST", ["calendars", cal, "events"]) if calendar_id_ok(cal) => Some(Access::Change),
             ("PUT" | "PATCH" | "DELETE", ["calendars", cal, "events", id])
-                if id_ok(cal) && id_ok(id) && !matches!(*id, "watch" | "import" | "quickAdd") =>
+                if calendar_id_ok(cal)
+                    && id_ok(id)
+                    && !matches!(*id, "watch" | "import" | "quickAdd") =>
             {
                 Some(Access::Change)
             }
@@ -140,7 +148,12 @@ fn parse_route(target: &str) -> Result<Route, EgressCode> {
     let mut segs = Vec::new();
     for seg in parts {
         let decoded = decode_segment(seg).ok_or(EgressCode::PathNotAllowed)?;
-        if decoded.is_empty() || !id_ok(&decoded) {
+        let ok = if service == Service::Calendar && segs.len() == 1 && segs[0] == "calendars" {
+            calendar_id_ok(&decoded)
+        } else {
+            id_ok(&decoded)
+        };
+        if decoded.is_empty() || !ok {
             return Err(EgressCode::PathNotAllowed);
         }
         segs.push(decoded);
@@ -160,7 +173,8 @@ fn upstream(service: Service, segs: &[String], query: &str) -> (&'static str, St
         Service::Mail => (GMAIL_HOST, "/gmail/v1/users/me/"),
         Service::Calendar => (CALENDAR_HOST, "/calendar/v3/"),
     };
-    let mut path = format!("{base}{}", segs.join("/"));
+    let encoded: Vec<String> = segs.iter().map(|s| s.replace('#', "%23")).collect();
+    let mut path = format!("{base}{}", encoded.join("/"));
     if !query.is_empty() {
         path.push('?');
         path.push_str(query);
@@ -552,6 +566,18 @@ mod tests {
         let (host, path) = upstream(r.service, &r.segs, &r.query);
         assert_eq!(host, CALENDAR_HOST);
         assert_eq!(path, "/calendar/v3/calendars/a@b.com/events");
+        let r = parse_route(
+            "/v1/egress/google/calendar/calendars/en.usa%23holiday%40group.v.calendar.google.com/events",
+        )
+        .unwrap();
+        let segs: Vec<&str> = r.segs.iter().map(String::as_str).collect();
+        assert_eq!(classify(r.service, "GET", &segs), Some(Access::Read));
+        let (_, path) = upstream(r.service, &r.segs, &r.query);
+        assert_eq!(
+            path,
+            "/calendar/v3/calendars/en.usa%23holiday@group.v.calendar.google.com/events"
+        );
+        assert!(parse_route("/v1/egress/google/gmail/messages/a%23b").is_err());
         for bad in [
             "/v1/egress/google",
             "/v1/egress/google/drive/files",
