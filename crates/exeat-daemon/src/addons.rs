@@ -363,14 +363,15 @@ pub struct AgentStatus {
 pub const DEFAULT_AGENT: &str = "claude";
 
 pub fn agent_statuses(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> Vec<AgentStatus> {
-    crate::toolimages::AGENTS
+    let agents = crate::toolimages::AGENTS;
+    let images: Vec<String> = agents.iter().map(|a| a.image.to_string()).collect();
+    let checks = match backend {
+        Some(b) => crate::setup::check_images(b.as_ref(), &images),
+        None => agents.iter().map(|_| ImageCheck::Unknown).collect(),
+    };
+    agents
         .iter()
-        .map(|agent| {
-            let check = backend.map_or(ImageCheck::Unknown, |b| {
-                crate::setup::check_image(b.as_ref(), agent.image)
-            });
-            (agent, check)
-        })
+        .zip(checks)
         .map(|(agent, check)| AgentStatus {
             name: agent.name.to_string(),
             title: agent.title.to_string(),

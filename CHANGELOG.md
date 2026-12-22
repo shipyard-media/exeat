@@ -15,7 +15,7 @@
 ### Outdated agent images
 
 - `GET /v1/addons` marks one of exeat's own agents `outdated: true` when its image was built from an older recipe than the one this exeat ships. Such an image still answers, but lacks what the recipe gained since: without `exeat-mcp-relay`, the MCP bridge fails inside the sandbox with `ENOENT ... posix_spawn 'stdio'` (#67). `POST /v1/addons/{name}/update` rebuilds it, and `exeat addon list` says so. Builds carry a `dev.exeat.recipe` label. An image built before this release has no label, so it is reported as outdated until it is rebuilt.
-- `installed` is left out, instead of `false`, when the engine doesn't answer within 3 seconds, as while it builds an image. An app no longer sees an agent disappear during its own update (planloop#139).
+- `installed` is left out, instead of `false`, when the engine doesn't answer within 3 seconds, as while it builds an image. An app no longer sees an agent disappear during its own update. `GET /v1/addons` and `GET /v1/setup` check their images at the same time instead of one after the other (planloop#139).
 
 ### Gmail and Google Calendar
 

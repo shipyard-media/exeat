@@ -523,21 +523,28 @@ pub fn harness_statuses(
     policy: &exeat_core::Policy,
     backend: Option<&Arc<dyn Backend>>,
 ) -> Vec<HarnessStatus> {
-    crate::ollama::HARNESSES
+    let images: Vec<String> = crate::ollama::HARNESSES
         .iter()
         .map(|harness| {
-            let image = policy
+            policy
                 .agent(harness.name)
                 .map(|profile| profile.image.clone())
                 .filter(|image| !image.is_empty())
-                .unwrap_or_else(|| harness.image.to_string());
-            let image_present = backend.map(|backend| image_present(backend.as_ref(), &image));
-            HarnessStatus {
-                name: harness.name.into(),
-                title: harness.title.into(),
-                image,
-                image_present,
-            }
+                .unwrap_or_else(|| harness.image.to_string())
+        })
+        .collect();
+    let checks = backend.map(|backend| check_images(backend.as_ref(), &images));
+    crate::ollama::HARNESSES
+        .iter()
+        .zip(images)
+        .enumerate()
+        .map(|(i, (harness, image))| HarnessStatus {
+            name: harness.name.into(),
+            title: harness.title.into(),
+            image,
+            image_present: checks
+                .as_ref()
+                .map(|checks| matches!(checks[i], ImageCheck::Present(_))),
         })
         .collect()
 }
@@ -569,8 +576,28 @@ pub enum ImageCheck {
     Unknown,
 }
 
-pub fn check_image(backend: &dyn Backend, image: &str) -> ImageCheck {
-    check_with(inspect_command(backend, image), Duration::from_secs(3))
+/// What the engine says about each image, asked all at once. Each check starts the engine's
+/// CLI, which takes a good part of a second with Apple's `container`; one
+/// after the other they outlast a client that waits a couple of seconds.
+pub fn check_images(backend: &dyn Backend, images: &[String]) -> Vec<ImageCheck> {
+    let commands: Vec<Command> = images
+        .iter()
+        .map(|image| inspect_command(backend, image))
+        .collect();
+    check_all(commands, Duration::from_secs(3))
+}
+
+fn check_all(commands: Vec<Command>, timeout: Duration) -> Vec<ImageCheck> {
+    std::thread::scope(|scope| {
+        let checks: Vec<_> = commands
+            .into_iter()
+            .map(|command| scope.spawn(move || check_with(command, timeout)))
+            .collect();
+        checks
+            .into_iter()
+            .map(|check| check.join().unwrap_or(ImageCheck::Unknown))
+            .collect()
+    })
 }
 
 fn check_with(mut command: Command, timeout: Duration) -> ImageCheck {
@@ -818,6 +845,24 @@ mod tests {
             ImageCheck::Present("[]\n".into())
         );
         assert_eq!(check_with(sh("exit 1"), long), ImageCheck::Absent);
+        // Together they take as long as the slowest, and keep their order.
+        let started = Instant::now();
+        assert_eq!(
+            check_all(
+                vec![
+                    sh("sleep 1; echo a"),
+                    sh("sleep 1; exit 1"),
+                    sh("sleep 1; echo c")
+                ],
+                long
+            ),
+            [
+                ImageCheck::Present("a\n".into()),
+                ImageCheck::Absent,
+                ImageCheck::Present("c\n".into())
+            ]
+        );
+        assert!(started.elapsed() < Duration::from_millis(2500));
         assert_eq!(
             check_with(sh("exec sleep 30"), Duration::from_millis(50)),
             ImageCheck::Unknown
