@@ -35,12 +35,12 @@ the 0600 socket, not a secret. With it:
   "audit": "/Users/me/.exeat/audit.jsonl",
   "policy": "/Users/me/.exeat/claude.yaml",
   "socket": "/Users/me/.exeat/exeat.sock",
-  "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login"],
+  "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress"],
   "egress": { "providers": ["anthropic", "openai"] }
 }
 ```
 
-`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`, `mcp_bridge`, `github_egress`, `search_egress`, and `subscription_login`. `egress.providers` lists the providers that have a credential egress can send (`anthropic`, `brave`, `exa`, `gemini`, `groq`, `openai`, `openrouter`, `tavily`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
+`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`, `mcp_bridge`, `github_egress`, `search_egress`, `subscription_login`, and `google_egress`. `egress.providers` lists the providers that have a credential egress can send (`anthropic`, `brave`, `exa`, `gemini`, `groq`, `openai`, `openrouter`, `tavily`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
 
 ## Frontier egress (`/v1/egress`)
 
@@ -282,6 +282,38 @@ curl --unix-socket ~/.exeat/exeat.sock \
   "http://exeat/v1/egress/github/repos/owner/repo/issues?state=open"
 ```
 
+## Google egress (`/v1/egress/google`)
+
+A local client reads and writes Gmail and Google Calendar for the connected Google account without holding a Google token. Like GitHub egress, these routes exist only on the daemon Unix socket.
+
+The client sends `Authorization: Bearer exeat-egress-google-placeholder` and `x-exeat-client`. The policy `clients` entry must include `google` in `providers`. The daemon injects the Google connection's token (refreshed when it is about to expire, and once more after a `401`). Not connected, or signed out by Google, is `403 no_upstream_key`. A service the person unticked on Google's consent page is `403 not_granted`.
+
+- `/v1/egress/google/gmail/<rest>` goes to `https://gmail.googleapis.com/gmail/v1/users/me/<rest>`.
+- `/v1/egress/google/calendar/<rest>` goes to `https://www.googleapis.com/calendar/v3/<rest>`.
+
+Allowed, everything else is `403 path_not_allowed` before the daemon dials Google:
+
+| Service | Calls |
+| --- | --- |
+| Gmail | `GET` `profile`, `labels`, `messages`, `messages/{id}`, `messages/{id}/attachments/{id}`, `threads`, `threads/{id}`, `drafts`, `drafts/{id}`. `POST drafts`, `PUT`/`DELETE drafts/{id}`. `POST drafts/send`, `POST messages/send`. `POST messages/{id}` or `threads/{id}` `/trash`, `/untrash`, `/modify`. |
+| Calendar | `GET calendars/{cal}/events`, `GET calendars/{cal}/events/{id}`. `POST calendars/{cal}/events`. `PUT`/`PATCH`/`DELETE calendars/{cal}/events/{id}`. |
+
+Refused on purpose: permanent delete (`DELETE messages/…`, `batchDelete`), `import`/`insert`, filters, forwarding, delegates and other `settings`, watch channels, calendar sharing (`acl`), creating or clearing calendars, and moving events. The query string is forwarded. Only `accept`, `content-type`, and `user-agent` are passed on. Responses are redacted like GitHub egress.
+
+exeat does not ask the person before a send or a change. planloopd does: its Google send, trash and calendar tools are built-in approvals that config can make stricter but never looser.
+
+### The Google connection (`/v1/connections/google`)
+
+Host API only. See `docs/GOOGLE_OAUTH.md` for registering Shipyard's Google sign-in.
+
+- `GET /v1/connections/google`: `state` is `not_set_up`, `not_connected`, `signing_in`, `connected`, or `needs_sign_in`, with `account` (the email), `mail` and `calendar` (what Google granted). Never a token.
+- `POST /v1/connections/google/sign-in`: adds `sign_in.auth_url` (open it in the system sign-in sheet) and `sign_in.callback_scheme`. The link carries a one-time `state` and a PKCE challenge; the verifier stays in the daemon. Good for 10 minutes.
+- `POST /v1/connections/google/sign-in/finish` with `{"callback_url": "<the address Google sent the app back to>"}`. The daemon checks `state` and trades the code itself. A wrong `state` or a cancel on Google ends the sign-in with `error` set.
+- `DELETE /v1/connections/google/sign-in`: stop waiting.
+- `DELETE /v1/connections/google`: forget the tokens on this Mac and ask Google to revoke them.
+
+`GET /v1/connections` lists both GitHub and Google.
+
 ### Local rig
 
 `planloop_e2e` runs this daemon's API router and egress handler in-process and answers providers with a mock, so another project's CI can open the Unix socket without a container engine. The upstream override would redirect provider traffic, so the rig is not in a normal or release build. Build it with the `test-harness` feature:
@@ -522,7 +554,8 @@ Whether this Mac can start an agent now. Key values are never returned, only pro
   "mcp_bridge": true,
   "github_egress": true,
   "search_egress": true,
-  "subscription_login": true
+  "subscription_login": true,
+  "google_egress": true
 }
 ```
 
@@ -531,7 +564,7 @@ Whether this Mac can start an agent now. Key values are never returned, only pro
 - `keys` lists the policy's secrets (`configured` is false for an optional one the host does not have; `kind` is `api-key`, `grok-subscription`, or `codex-access-token`), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`, by provider and variable name, never a value. A leftover `CLAUDE_CODE_OAUTH_TOKEN` is not listed. `also_env` lists the other names the sandbox sees the same placeholder under (`CODEX_API_KEY` for Codex); a `CODEX_API_KEY` line in `secrets.env` is not listed as a second key. `usable` is false when the credential is stored but known to be expired or rejected; `detail` then says to sign in again. Status reads do not call the provider.
 - Each agent the policy defines has `auth`: `subscription`, `api-key`, `none` (nothing configured, or the stored credential is expired or rejected), or `not-needed` (a local model), and `auth_detail`, the same as a sentence: "Claude: API key", "Claude: not signed in. Run `exeat login claude`, or add an API key to ~/.exeat/secrets.env."
 - `agents` always includes `claude`, `codex`, and `ollama`, plus any other profile in the policy.
-- `mcp_bridge` is true: the daemon can mount a host Unix socket into a sandbox. `github_egress` is true: the host Unix socket can proxy read-only GitHub API calls. `search_egress` is true: the host Unix socket can proxy Tavily, Exa, and Brave Search. `subscription_login` is true: `POST /v1/sign-in/{agent}` can start the official CLI login for `claude`, `agy`, and `codex`. Those three entries include `subscription_signed_in`, true when the CLI's own auth file in the persistent volume exists and is non-empty. That check uses file metadata only; token bytes are never read.
+- `mcp_bridge` is true: the daemon can mount a host Unix socket into a sandbox. `github_egress` is true: the host Unix socket can proxy read-only GitHub API calls. `search_egress` is true: the host Unix socket can proxy Tavily, Exa, and Brave Search. `google_egress` is true: the host Unix socket can proxy Gmail and Google Calendar. `subscription_login` is true: `POST /v1/sign-in/{agent}` can start the official CLI login for `claude`, `agy`, and `codex`. Those three entries include `subscription_signed_in`, true when the CLI's own auth file in the persistent volume exists and is non-empty. That check uses file metadata only; token bytes are never read.
 - `POST /v1/sessions` and `POST /v1/runs` accept `"auth": "subscription"` for `agy`, `claude`, and `codex`. That run needs no API key, gets no API-key placeholder, mounts the per-agent auth volume, and may reach only the vendor OAuth and model hosts on top of the loaded policy (`default: deny` still holds). Omitting `auth` keeps the API-key path.
 - `exeat daemon --policy` may be repeated, and `--policy-dir DIR` loads every `*.yaml` / `*.yml` file in `DIR` in sorted order. The files are merged: identical agents, secrets, hosts, commands, and clients are kept once; a conflicting definition is an error. `exeat daemon --policy-dir ~/.exeat/policies` makes `claude`, `agy`, and `codex` available together.
 - Those same routes accept optional `"mcp_bridge_socket"` (an existing Unix socket outside the state directory) and `"mcp_bridge_name"` (letters, digits, `_`, `-`; default `mcp_bridge`). The socket is mounted at `/run/exeat/mcp-bridge.sock` and `EXEAT_MCP_BRIDGE_SOCK` is set. Extra `mounts` still apply.
@@ -556,7 +589,7 @@ Which coding agents this Mac has, and adding or removing them one at a time. Hos
 }
 ```
 
-- `agents` are exeat's own: Grok Build (the default), Claude Code, Codex, and Antigravity. `installed` is whether the image is on this Mac (left out with no container backend). `signed_in` is whether a usable key or sign-in is on this Mac: a stored credential the API rejected, or a Grok session whose refresh already failed, is not signed in. `detail` explains that when it applies. Only names are read.
+- `agents` are exeat's own: Claude Code (the default, `default: true`), Grok Build, Codex, and Antigravity. `installed` is whether the image is on this Mac (left out with no container backend). `signed_in` is whether a usable key or sign-in is on this Mac: a stored credential the API rejected, or a Grok session whose refresh already failed, is not signed in. `detail` explains that when it applies. Only names are read.
 - `addons` are recipes: the ones exeat ships (`checked: true`) and any installed one. `signed_in` lists the recipe's providers with a usable key on this Mac. `active` is true when the daemon's loaded policy is the add-on's.
 - `build` appears while an image builds (`building`), after (`ready`), or when it failed (`failed`, with the last lines of the build's output in `error`).
 

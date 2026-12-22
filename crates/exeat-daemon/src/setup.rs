@@ -113,6 +113,8 @@ pub struct SetupReport {
     /// The daemon can start an in-app subscription login for `claude`,
     /// `agy`, and `codex` through `POST /v1/sign-in/{agent}`.
     pub subscription_login: bool,
+    /// The host Unix socket can proxy Gmail and Google Calendar calls.
+    pub google_egress: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -632,6 +634,7 @@ pub fn report(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> SetupReport {
         github_egress: true,
         search_egress: true,
         subscription_login: true,
+        google_egress: true,
     }
 }
 

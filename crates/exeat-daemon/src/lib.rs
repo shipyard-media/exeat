@@ -29,6 +29,8 @@ pub mod gitguard;
 pub mod github;
 pub mod github_egress;
 pub mod github_gate;
+pub mod google;
+pub mod google_egress;
 pub mod grok_session;
 pub mod harness;
 pub mod httpx;

@@ -33,8 +33,27 @@ const ENTRYPOINT: (&str, &str) = (
     include_str!("../assets/agent-images/demo/entrypoint.sh"),
 );
 
-/// Grok Build first: it is the default coding agent.
+/// Claude Code first: it is the default coding agent.
+/// Grok Build is the first fallback.
 pub const AGENTS: &[AgentImage] = &[
+    AgentImage {
+        name: "claude",
+        title: "Claude Code",
+        description: "Anthropic's coding agent. Signs in with an Anthropic API key or a Claude Pro/Max subscription.",
+        image: "exeat-claude:local",
+        dockerfile: "images/Dockerfile.claude",
+        files: &[
+            (
+                "images/Dockerfile.claude",
+                include_str!("../assets/agent-images/images/Dockerfile.claude"),
+            ),
+            ENTRYPOINT,
+            (
+                "images/exeat-mcp-relay.c",
+                include_str!("../assets/agent-images/images/exeat-mcp-relay.c"),
+            ),
+        ],
+    },
     AgentImage {
         name: "grok",
         title: "Grok Build",
@@ -54,24 +73,6 @@ pub const AGENTS: &[AgentImage] = &[
             (
                 "images/grok/exeat-grok-token",
                 include_str!("../assets/agent-images/images/grok/exeat-grok-token"),
-            ),
-        ],
-    },
-    AgentImage {
-        name: "claude",
-        title: "Claude Code",
-        description: "Anthropic's coding agent. Signs in with an Anthropic API key or a Claude Pro/Max subscription.",
-        image: "exeat-claude:local",
-        dockerfile: "images/Dockerfile.claude",
-        files: &[
-            (
-                "images/Dockerfile.claude",
-                include_str!("../assets/agent-images/images/Dockerfile.claude"),
-            ),
-            ENTRYPOINT,
-            (
-                "images/exeat-mcp-relay.c",
-                include_str!("../assets/agent-images/images/exeat-mcp-relay.c"),
             ),
         ],
     },
@@ -265,8 +266,9 @@ mod tests {
     }
 
     #[test]
-    fn grok_build_comes_first() {
-        assert_eq!(AGENTS[0].name, "grok");
+    fn claude_code_comes_first_then_grok_build() {
+        assert_eq!(AGENTS[0].name, "claude");
+        assert_eq!(AGENTS[1].name, "grok");
         assert_eq!(agent("claude-code").unwrap().name, "claude");
     }
 }

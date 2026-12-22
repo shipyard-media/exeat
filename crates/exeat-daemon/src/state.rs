@@ -184,6 +184,8 @@ pub struct Shared {
     pub secrets: SecretStore,
     /// The GitHub connection on this Mac, signed in or not.
     pub github: Arc<crate::github::GithubConnection>,
+    /// The Google connection (Gmail and Calendar) on this Mac, signed in or not.
+    pub google: Arc<crate::google::GoogleConnection>,
     pub broker: Broker,
     pub audit: Arc<AuditLog>,
     pub ca: CertificateAuthority,

@@ -349,9 +349,12 @@ pub struct AgentStatus {
     /// or when nothing is stored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// Grok Build, the agent a run uses when nobody picked one.
+    /// Claude Code, the agent a run uses when nobody picked one.
     pub default: bool,
 }
+
+/// The coding agent a run uses when nobody picked one (planloop's `DEFAULT_EXEAT_AGENT`).
+pub const DEFAULT_AGENT: &str = "claude";
 
 pub fn agent_statuses(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> Vec<AgentStatus> {
     crate::toolimages::AGENTS
@@ -367,7 +370,7 @@ pub fn agent_statuses(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> Vec<A
             signed_in: crate::signin::signed_in(ctx, agent.name),
             subscription_signed_in: crate::signin::subscription_signed_in(ctx, agent.name),
             detail: agent_detail(ctx, agent.name),
-            default: agent.name == "grok",
+            default: agent.name == DEFAULT_AGENT,
         })
         .collect()
 }
