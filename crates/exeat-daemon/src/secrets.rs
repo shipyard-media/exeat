@@ -44,6 +44,10 @@ pub struct SecretStore {
 struct Loaded {
     by_id: BTreeMap<String, Zeroizing<String>>,
     sessions: BTreeMap<String, Arc<GrokSession>>,
+    /// `GITHUB_TOKEN` from the secrets file, used only when the GitHub App
+    /// connection is not signed in. The `github-app` policy secret never
+    /// reads this file.
+    github_pat: Option<Zeroizing<String>>,
 }
 
 impl std::fmt::Debug for SecretStore {
@@ -234,7 +238,24 @@ impl SecretStore {
         for source in self.dynamic.read().expect("dynamic secrets").values() {
             out.extend(source.needles().into_iter().filter(|n| !n.is_empty()));
         }
+        if let Some(token) = loaded.github_pat.as_ref() {
+            if !token.is_empty() {
+                out.push(token.as_str().to_string());
+            }
+        }
         out
+    }
+
+    /// Personal access token from `GITHUB_TOKEN` in the secrets file, when
+    /// the GitHub App connection is not the credential in use.
+    pub fn github_pat(&self) -> Option<String> {
+        self.inner
+            .read()
+            .expect("secrets")
+            .github_pat
+            .as_ref()
+            .map(|value| value.as_str().to_string())
+            .filter(|value| !value.is_empty())
     }
 
     pub fn ensure_session_placeholders(
@@ -379,7 +400,23 @@ fn read_all(policy: &Policy, file: Option<&Path>, state_dir: Option<&Path>) -> R
         }
         by_id.insert(secret.id.clone(), Zeroizing::new(value));
     }
-    Ok(Loaded { by_id, sessions })
+    let github_pat = resolve_host_secret(
+        env_values.get("GITHUB_TOKEN").cloned(),
+        process_env("GITHUB_TOKEN"),
+    )
+    .filter(|value| {
+        usable_host_secret(value)
+            && !value.trim().is_empty()
+            && !value.contains('\r')
+            && !value.contains('\n')
+            && !value.contains('\0')
+    })
+    .map(|value| Zeroizing::new(value.trim().to_string()));
+    Ok(Loaded {
+        by_id,
+        sessions,
+        github_pat,
+    })
 }
 
 fn warn_if_secrets_are_loose(path: &Path) {

@@ -538,6 +538,23 @@ fn inspect(envelope: Value) -> Option<GithubCall> {
     }
 }
 
+/// True when the document parses and every operation is a query.
+/// A mutation or subscription anywhere, including an unselected operation
+/// in a multi-operation document, is rejected.
+pub fn graphql_only_queries(query: &str) -> bool {
+    let query = query.replace("\r\n", "\n").replace('\r', "\n");
+    let Some(tokens) = tokenize(&query) else {
+        return false;
+    };
+    let Some(doc) = (Parser {
+        tokens: tokens.into_iter().peekable(),
+    })
+    .document() else {
+        return false;
+    };
+    !doc.operations.is_empty() && doc.operations.values().all(|op| op.kind == "query")
+}
+
 pub fn classify_graphql(body: &[u8]) -> GithubCall {
     // Bound AST allocations independently of the proxy's pack/body limit.
     (body.len() <= 1024 * 1024)

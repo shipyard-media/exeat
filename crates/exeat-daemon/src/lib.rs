@@ -27,6 +27,7 @@ pub mod firewall;
 pub mod git;
 pub mod gitguard;
 pub mod github;
+pub mod github_egress;
 pub mod github_gate;
 pub mod grok_session;
 pub mod harness;

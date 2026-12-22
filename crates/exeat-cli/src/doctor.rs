@@ -33,6 +33,13 @@ const SECRETS_TEMPLATE: &str = "\
 # Not written by `exeat login`.
 # GROQ_API_KEY=
 # OPENROUTER_API_KEY=
+# GitHub personal access token, used for read-only GitHub egress when
+# the GitHub App connection is not signed in.
+# GITHUB_TOKEN=
+# Web search through frontier egress. Not written by `exeat login`.
+# TAVILY_API_KEY=
+# EXA_API_KEY=
+# BRAVE_SEARCH_API_KEY=
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
