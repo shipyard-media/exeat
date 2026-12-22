@@ -51,6 +51,7 @@ Frontier egress is a second door, only on the Unix socket `~/.exeat/exeat.sock`.
 | Tavily | `Authorization: Bearer exeat-egress-tavily-placeholder` | `https://api.tavily.com` |
 | xAI | `Authorization: Bearer exeat-egress-xai-placeholder` | `https://api.x.ai` |
 | GitHub (read-only) | `Authorization: Bearer exeat-egress-github-placeholder` | `https://api.github.com` |
+| Gmail and Google Calendar | `Authorization: Bearer exeat-egress-google-placeholder` | `https://gmail.googleapis.com`, `https://www.googleapis.com/calendar/v3` |
 
 Groq and OpenRouter use the OpenAI chat-completions paths. The client calls `/v1/egress/groq/v1/chat/completions` or `/v1/egress/openrouter/v1/chat/completions`. The daemon sends `/openai/v1/...` to `api.groq.com`, or `/api/v1/...` to `openrouter.ai`. Gemini uses its OpenAI-compatible API: the client calls `/v1/egress/gemini/v1/chat/completions`, and the daemon sends `/v1beta/openai/chat/completions` to `generativelanguage.googleapis.com`. Tavily and Exa search are `POST /v1/egress/tavily/search` and `POST /v1/egress/exa/search`. Brave Search is `GET /v1/egress/brave/res/v1/web/search` with the query string forwarded. Groq, OpenRouter, Tavily, Exa, and Brave are egress-only hosts. The shipped sandbox policies allow Anthropic, OpenAI, and xAI as hosted APIs, for Claude Code, Codex, and Grok Build.
 
@@ -59,6 +60,8 @@ Egress stays denied until the policy you pass to `exeat daemon` has a `clients` 
 `exeat init` writes commented `GROQ_API_KEY=`, `OPENROUTER_API_KEY=`, `TAVILY_API_KEY=`, `EXA_API_KEY=`, and `BRAVE_SEARCH_API_KEY=` lines in `secrets.env` and leaves the values empty. `exeat login grok` stores the xAI key.
 
 GitHub reads use `GET /v1/egress/github/<rest-path>` and `POST /v1/egress/github/graphql` on the same socket. The policy `clients` entry for that caller must include `github`. The daemon injects the GitHub App user token when GitHub is connected, or `GITHUB_TOKEN` from `secrets.env` otherwise. Writes, GraphQL mutations, and any method other than `GET` (or `POST` to `/graphql`) are refused. `GET /v1/health` lists `github_egress` and `search_egress` in `capabilities`, and `GET /v1/setup` reports `"github_egress": true` and `"search_egress": true`.
+
+Gmail and Google Calendar use `/v1/egress/google/gmail/<rest>` and `/v1/egress/google/calendar/<rest>` on the same socket, with the token of the Google connection (`docs/GOOGLE_OAUTH.md`). The policy `clients` entry must include `google`. Only reading, drafts, sending, labels, trash and event changes pass; permanent delete, filters, forwarding, delegates and calendar sharing are refused. `GET /v1/health` lists `google_egress`.
 
 ## Open models
 

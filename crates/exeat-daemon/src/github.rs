@@ -307,7 +307,7 @@ fn after_secs(value: &Value, key: &str) -> Option<String> {
         .map(|secs| (now() + chrono::Duration::seconds(secs)).to_rfc3339())
 }
 
-fn form(pairs: &[(&str, &str)]) -> Vec<u8> {
+pub(crate) fn form(pairs: &[(&str, &str)]) -> Vec<u8> {
     pairs
         .iter()
         .map(|(k, v)| format!("{}={}", urlencode(k), urlencode(v)))
@@ -316,7 +316,7 @@ fn form(pairs: &[(&str, &str)]) -> Vec<u8> {
         .into_bytes()
 }
 
-fn urlencode(text: &str) -> String {
+pub(crate) fn urlencode(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
@@ -1170,7 +1170,10 @@ pub fn connections_route(
         }
     };
     match (method, parts.as_slice()) {
-        ("GET", ["v1", "connections"]) => reply(200, json!({"connections": [github.status()]})),
+        ("GET", ["v1", "connections"]) => reply(
+            200,
+            json!({"connections": [github.status(), ctx.google.status()]}),
+        ),
         ("GET", ["v1", "connections", "github"]) => reply(200, github.status()),
         ("POST", ["v1", "connections", "github", "sign-in"]) => {
             match Arc::clone(github).start_sign_in() {
@@ -1288,7 +1291,7 @@ impl crate::secrets::DynamicSecret for GithubConnection {
     }
 }
 
-fn create_private_dir(dir: &Path) -> Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     #[cfg(unix)]
     {
@@ -1298,7 +1301,7 @@ fn create_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("json.tmp");
     {

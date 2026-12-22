@@ -278,7 +278,7 @@ fn path_byte_forbidden(byte: u8) -> bool {
     byte <= 0x20 || byte >= 0x7f || matches!(byte, b'?' | b'#' | b'/' | b'\\' | b'%')
 }
 
-fn decode_segment(seg: &str) -> Option<String> {
+pub(crate) fn decode_segment(seg: &str) -> Option<String> {
     let mut current = seg.to_string();
     for _ in 0..3 {
         if !current.contains('%') {
@@ -323,7 +323,7 @@ fn hex(byte: u8) -> Option<u8> {
     }
 }
 
-fn query_ok(query: &str) -> bool {
+pub(crate) fn query_ok(query: &str) -> bool {
     if query.is_empty() {
         return true;
     }
@@ -570,7 +570,7 @@ fn deny_read(client: &str, path: &str, reason: String) -> Rejection {
     }
 }
 
-fn json_body(status: u16, reason: &str, body: &str) -> HttpResponse {
+pub(crate) fn json_body(status: u16, reason: &str, body: &str) -> HttpResponse {
     HttpResponse {
         status,
         reason: reason.into(),
@@ -651,6 +651,20 @@ fn forward(
 }
 
 fn rewrite_response(raw: &[u8], ctx: &Shared, token: &str) -> Result<HttpResponse, ()> {
+    let mut needles = ctx.secrets.needles();
+    needles.extend(ctx.github.needles());
+    if !token.is_empty() {
+        needles.push(token.to_string());
+    }
+    needles.push(PLACEHOLDER.into());
+    needles.push(PLACEHOLDER_HEADER.into());
+    rewrite_with(raw, &needles)
+}
+
+/// The upstream response with its body decoded and every needle redacted
+/// from the body, headers and reason. Hop-by-hop and credential headers are
+/// dropped. Shared with Google egress.
+pub(crate) fn rewrite_with(raw: &[u8], needles: &[String]) -> Result<HttpResponse, ()> {
     let (head_len, status, reason, headers) = httpx::parse_response_head(raw).ok_or(())?;
     let mut body = decode_body(&raw[head_len..], &headers).map_err(|_| ())?;
     let encodings = httpx::content_encodings(&headers);
@@ -668,14 +682,7 @@ fn rewrite_response(raw: &[u8], ctx: &Shared, token: &str) -> Result<HttpRespons
             body = httpx::decode_content_encodings(&body, &encodings).map_err(|_| ())?;
         }
     }
-    let mut needles = ctx.secrets.needles();
-    needles.extend(ctx.github.needles());
-    if !token.is_empty() {
-        needles.push(token.to_string());
-    }
-    needles.push(PLACEHOLDER.into());
-    needles.push(PLACEHOLDER_HEADER.into());
-    let body = httpx::redact_bytes(&body, &needles);
+    let body = httpx::redact_bytes(&body, needles);
     let mut out = Vec::new();
     for (name, value) in headers {
         if hop_by_hop(&name)
@@ -686,7 +693,7 @@ fn rewrite_response(raw: &[u8], ctx: &Shared, token: &str) -> Result<HttpRespons
         {
             continue;
         }
-        let value = exeat_core::redact(&value, &needles);
+        let value = exeat_core::redact(&value, needles);
         if needles.iter().any(|n| !n.is_empty() && value.contains(n)) {
             continue;
         }
@@ -695,7 +702,7 @@ fn rewrite_response(raw: &[u8], ctx: &Shared, token: &str) -> Result<HttpRespons
     let reason = if reason.is_empty() {
         "OK".into()
     } else {
-        exeat_core::redact(&reason, &needles)
+        exeat_core::redact(&reason, needles)
     };
     Ok(HttpResponse {
         status,
@@ -705,7 +712,7 @@ fn rewrite_response(raw: &[u8], ctx: &Shared, token: &str) -> Result<HttpRespons
     })
 }
 
-fn decode_body(body: &[u8], headers: &[(String, String)]) -> Result<Vec<u8>, ()> {
+pub(crate) fn decode_body(body: &[u8], headers: &[(String, String)]) -> Result<Vec<u8>, ()> {
     let chunked = headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case("transfer-encoding")
             && value.to_ascii_lowercase().contains("chunked")
