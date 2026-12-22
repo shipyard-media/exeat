@@ -15,12 +15,12 @@ Responses are JSON unless noted. A non-2xx body is `{"error":"..."}`, except egr
   "audit": "/Users/me/.exeat/audit.jsonl",
   "policy": "/Users/me/.exeat/claude.yaml",
   "socket": "/Users/me/.exeat/exeat.sock",
-  "capabilities": ["egress.v1", "mcp_bridge"],
+  "capabilities": ["egress.v1", "mcp_bridge", "subscription_login"],
   "egress": { "providers": ["anthropic", "openai"] }
 }
 ```
 
-`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1` and `mcp_bridge`. `egress.providers` lists the frontier providers that have a credential egress can send (`anthropic`, `gemini`, `groq`, `openai`, `openrouter`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
+`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`, `mcp_bridge`, and `subscription_login`. `egress.providers` lists the frontier providers that have a credential egress can send (`anthropic`, `gemini`, `groq`, `openai`, `openrouter`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
 
 ## Frontier egress (`/v1/egress`)
 
@@ -407,12 +407,13 @@ Whether this Mac can start an agent now. Key values are never returned, only pro
   ],
   "agents": [
     { "name": "claude", "description": "Claude Code CLI", "image": "exeat-claude:local", "available": true },
-    { "name": "codex", "description": "", "image": "", "available": false, "policy": "/Users/me/.exeat/policies/codex.yaml", "fix": "exeat daemon --policy /Users/me/.exeat/policies/codex.yaml" },
-    { "name": "ollama", "description": "", "image": "", "available": false, "policy": "/Users/me/.exeat/policies/ollama.yaml", "fix": "exeat daemon --policy /Users/me/.exeat/policies/ollama.yaml" }
+    { "name": "codex", "description": "", "image": "", "available": false, "policy": "/Users/me/.exeat/policies/codex.yaml", "fix": "exeat daemon --policy-dir /Users/me/.exeat/policies" },
+    { "name": "ollama", "description": "", "image": "", "available": false, "policy": "/Users/me/.exeat/policies/ollama.yaml", "fix": "exeat daemon --policy-dir /Users/me/.exeat/policies" }
   ],
   "policy": "/Users/me/.exeat/policies/claude.yaml",
   "warnings": [],
-  "mcp_bridge": true
+  "mcp_bridge": true,
+  "subscription_login": true
 }
 ```
 
@@ -421,8 +422,9 @@ Whether this Mac can start an agent now. Key values are never returned, only pro
 - `keys` lists the policy's secrets (`configured` is false for an optional one the host does not have; `kind` is `api-key`, `grok-subscription`, or `codex-access-token`), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`, by provider and variable name, never a value. A leftover `CLAUDE_CODE_OAUTH_TOKEN` is not listed. `also_env` lists the other names the sandbox sees the same placeholder under (`CODEX_API_KEY` for Codex); a `CODEX_API_KEY` line in `secrets.env` is not listed as a second key. `usable` is false when the credential is stored but known to be expired or rejected; `detail` then says to sign in again. Status reads do not call the provider.
 - Each agent the policy defines has `auth`: `subscription`, `api-key`, `none` (nothing configured, or the stored credential is expired or rejected), or `not-needed` (a local model), and `auth_detail`, the same as a sentence: "Claude: API key", "Claude: not signed in. Run `exeat login claude`, or add an API key to ~/.exeat/secrets.env."
 - `agents` always includes `claude`, `codex`, and `ollama`, plus any other profile in the policy.
-- `mcp_bridge` is true: the daemon can mount a host Unix socket into a sandbox. `agy` and `claude` entries include `subscription_signed_in`, true when the CLI's own auth file in the persistent volume exists and is non-empty. That check uses file metadata only; token bytes are never read.
-- `POST /v1/sessions` and `POST /v1/runs` accept `"auth": "subscription"` for `agy` and `claude`. That run needs no API key, gets no API-key placeholder, mounts the per-agent auth volume, and may reach only the vendor OAuth and model hosts on top of the loaded policy (`default: deny` still holds). Omitting `auth` keeps the API-key path.
+- `mcp_bridge` is true: the daemon can mount a host Unix socket into a sandbox. `subscription_login` is true: `POST /v1/sign-in/{agent}` can start the official CLI login for `claude`, `agy`, and `codex`. Those three entries include `subscription_signed_in`, true when the CLI's own auth file in the persistent volume exists and is non-empty. That check uses file metadata only; token bytes are never read.
+- `POST /v1/sessions` and `POST /v1/runs` accept `"auth": "subscription"` for `agy`, `claude`, and `codex`. That run needs no API key, gets no API-key placeholder, mounts the per-agent auth volume, and may reach only the vendor OAuth and model hosts on top of the loaded policy (`default: deny` still holds). Omitting `auth` keeps the API-key path.
+- `exeat daemon --policy` may be repeated, and `--policy-dir DIR` loads every `*.yaml` / `*.yml` file in `DIR` in sorted order. The files are merged: identical agents, secrets, hosts, commands, and clients are kept once; a conflicting definition is an error. `exeat daemon --policy-dir ~/.exeat/policies` makes `claude`, `agy`, and `codex` available together.
 - Those same routes accept optional `"mcp_bridge_socket"` (an existing Unix socket outside the state directory) and `"mcp_bridge_name"` (letters, digits, `_`, `-`; default `mcp_bridge`). The socket is mounted at `/run/exeat/mcp-bridge.sock` and `EXEAT_MCP_BRIDGE_SOCK` is set. Extra `mounts` still apply.
 
 `agent` is present when the session was started with `exeat run claude`. `exit_code` appears after the container exits.
@@ -495,15 +497,20 @@ and `code`), `signed-in`, `failed` (with `error`) or `cancelled`.
 | Agent | Ways to sign in |
 | --- | --- |
 | `grok` | `grok-account` (account), `xai` |
-| `claude` | `anthropic` |
-| `codex` | `codex-account` (Codex access token, must start `at-`), `openai` |
-| `agy` | `gemini` |
+| `claude` | `claude-subscription`, `anthropic` |
+| `codex` | `codex-subscription`, `codex-account` (Codex access token, must start `at-`), `openai` |
+| `agy` | `agy-subscription`, `gemini` |
 | an add-on | one key per provider in its recipe |
 
-Not offered, for the reasons in SECURITY.md: Claude consumer OAuth tokens,
-the ChatGPT browser login for Codex, and agy's Google account sign-in.
-exeat does not extract, store, or proxy those consumer subscription
-tokens.
+A subscription method has `kind: "subscription"`. `signed_in` on that method, and top-level `subscription_signed_in`, are true when the CLI's own auth file under `~/.exeat/agent-auth/{agent}` exists and is non-empty. Status uses file metadata only. Top-level `signed_in` stays the API-key / access-token status, so a client can tell the two apart. `GET /v1/addons` also reports `subscription_signed_in` on `claude`, `agy`, and `codex`.
+
+When a subscription login is running or just finished, top-level `account` is:
+
+```json
+{"status":"pending","url":"https://…","user_code":null,"needs_code":false,"error":null}
+```
+
+`status` is `pending`, `needs_code`, `signed_in`, `failed`, or `cancelled`. `account` is `null` when no login is active. Only an https URL on the vendor's sign-in hosts and an optional user code are passed on. CLI token output is never returned.
 
 ### `POST /v1/sign-in/{agent}`
 
@@ -518,11 +525,15 @@ Mac with its own Grok home, passes on only the xAI address and the code it
 prints, and loads the sign-in when it finishes. 409 when Grok Build isn't
 installed on this Mac. A second call while one is waiting returns that one.
 
+`{"method":"claude-subscription"}` (or `agy-subscription`, `codex-subscription`) starts the official CLI login inside that agent's sandbox, with the isolated auth volume mounted. The response is the updated `GET /v1/sign-in/{agent}` JSON. `{"method":"claude-subscription","code":"…"}` writes a pasted authorization code to the login CLI's stdin when the CLI is waiting for one. The code must be non-empty and must not contain control characters other than a trailing newline. 409 when the agent is not in the loaded policy.
+
 ### `DELETE /v1/sign-in/{agent}/{method}`
 
 Removes a saved key or token, or the account sign-in (and stops one that is
 waiting). The key itself still works until it is revoked where it was made;
 `note` says so.
+
+`DELETE /v1/sign-in/{agent}/{agent}-subscription` cancels an in-flight subscription login and clears `~/.exeat/agent-auth/{agent}`. `?cancel_only=true` only cancels the login and leaves existing auth files. The response is the updated sign-in JSON.
 
 ## `GET /v1/approvals`
 

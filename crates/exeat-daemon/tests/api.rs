@@ -853,7 +853,7 @@ fn claude_gets_the_api_key_and_ignores_a_leftover_oauth_token() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|method| method["id"] == "anthropic"),
+            .all(|method| method["id"] == "anthropic" || method["id"] == "claude-subscription"),
         "{signin}"
     );
     let addon = addons["agents"]

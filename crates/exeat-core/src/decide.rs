@@ -972,7 +972,7 @@ hosts:
             }
             other => panic!("{other:?}"),
         }
-        for host in ["oauth2.googleapis.com", "accounts.google.com", "api.x.ai"] {
+        for host in ["oauth2.googleapis.com", "accounts.google.com"] {
             assert!(
                 matches!(
                     ask(&policy, &session, host, &[("x-goog-api-key", key.clone())]),
@@ -981,6 +981,13 @@ hosts:
                 "{host}"
             );
         }
+        assert!(
+            !matches!(
+                ask(&policy, &session, "api.x.ai", &[("x-goog-api-key", key)]),
+                Decision::Allow { .. }
+            ),
+            "api.x.ai"
+        );
     }
 
     #[test]

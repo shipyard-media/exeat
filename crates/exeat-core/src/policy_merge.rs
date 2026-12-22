@@ -1,0 +1,363 @@
+//! Deterministic merge of already-validated policies.
+//!
+//! Identical definitions are kept once. A name, host, secret, command, or
+//! client that two files define differently is an error. Scalar settings
+//! (`default`, `unlisted_sites`, `approval_timeout_secs`) must agree.
+
+use crate::error::{Error, Result};
+use crate::policy::{
+    load_policy_str, AgentProfile, ClientRule, CommandRule, HostRule, Policy, SecretRule,
+};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Load each path and merge the policies in that order.
+pub fn load_policy_files(paths: &[PathBuf]) -> Result<Policy> {
+    if paths.is_empty() {
+        return Err(Error::new("no policy files to load"));
+    }
+    let mut loaded = Vec::with_capacity(paths.len());
+    for path in paths {
+        loaded.push(crate::load_policy_file(path)?);
+    }
+    merge_policies(loaded)
+}
+
+/// Load every `*.yaml` / `*.yml` file in `dir`, sorted by file name, and merge.
+pub fn load_policy_dir(dir: &Path) -> Result<Policy> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| Error::new(format!("read {}: {e}", dir.display())))?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml")
+                    })
+        })
+        .collect();
+    paths.sort();
+    if paths.is_empty() {
+        return Err(Error::new(format!(
+            "no .yaml or .yml policy files in {}",
+            dir.display()
+        )));
+    }
+    load_policy_files(&paths)
+}
+
+/// Merge already-loaded policies. One policy is returned unchanged.
+pub fn merge_policies(policies: Vec<Policy>) -> Result<Policy> {
+    let mut iter = policies.into_iter();
+    let Some(mut merged) = iter.next() else {
+        return Err(Error::new("no policies to merge"));
+    };
+    let mut sources: Vec<String> = merged.source.iter().cloned().collect();
+    for next in iter {
+        if let Some(source) = next.source.clone() {
+            sources.push(source);
+        }
+        merge_into(&mut merged, next)?;
+    }
+    if !sources.is_empty() {
+        merged.source = Some(sources.join(", "));
+    }
+    merged.normalize_and_validate()?;
+    Ok(merged)
+}
+
+fn merge_into(into: &mut Policy, from: Policy) -> Result<()> {
+    let left = source_label(into);
+    let right = source_label(&from);
+    if into.version != from.version {
+        return Err(conflict("version", &left, &right));
+    }
+    if into.fallback != from.fallback {
+        return Err(conflict("default", &left, &right));
+    }
+    if into.unlisted_sites != from.unlisted_sites {
+        return Err(conflict("unlisted_sites", &left, &right));
+    }
+    if into.approval_timeout_secs != from.approval_timeout_secs {
+        return Err(conflict("approval_timeout_secs", &left, &right));
+    }
+    merge_agents(&mut into.agents, from.agents, &left, &right)?;
+    merge_secrets(&mut into.secrets, from.secrets, &left, &right)?;
+    merge_hosts(&mut into.hosts, from.hosts, &left, &right)?;
+    merge_commands(&mut into.commands, from.commands, &left, &right)?;
+    merge_clients(&mut into.clients, from.clients, &left, &right)?;
+    Ok(())
+}
+
+fn source_label(policy: &Policy) -> String {
+    policy
+        .source
+        .clone()
+        .unwrap_or_else(|| "policy".to_string())
+}
+
+fn conflict(what: &str, left: &str, right: &str) -> Error {
+    Error::new(format!("conflicting {what} between {left} and {right}"))
+}
+
+fn merge_agents(
+    into: &mut BTreeMap<String, AgentProfile>,
+    from: BTreeMap<String, AgentProfile>,
+    left: &str,
+    right: &str,
+) -> Result<()> {
+    for (name, profile) in from {
+        match into.get(&name) {
+            Some(existing) if existing == &profile => {}
+            Some(_) => {
+                return Err(Error::new(format!(
+                    "conflicting agent '{name}' between {left} and {right}"
+                )));
+            }
+            None => {
+                into.insert(name, profile);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn merge_secrets(
+    into: &mut Vec<SecretRule>,
+    from: Vec<SecretRule>,
+    left: &str,
+    right: &str,
+) -> Result<()> {
+    for secret in from {
+        match into.iter().find(|existing| existing.id == secret.id) {
+            Some(existing) if existing == &secret => {}
+            Some(_) => {
+                return Err(Error::new(format!(
+                    "conflicting secret '{}' between {left} and {right}",
+                    secret.id
+                )));
+            }
+            None => into.push(secret),
+        }
+    }
+    Ok(())
+}
+
+fn merge_hosts(
+    into: &mut Vec<HostRule>,
+    from: Vec<HostRule>,
+    left: &str,
+    right: &str,
+) -> Result<()> {
+    for host in from {
+        match into.iter().find(|existing| existing.host == host.host) {
+            Some(existing) if existing == &host => {}
+            Some(_) => {
+                return Err(Error::new(format!(
+                    "conflicting host '{}' between {left} and {right}",
+                    host.host
+                )));
+            }
+            None => into.push(host),
+        }
+    }
+    Ok(())
+}
+
+fn command_key(command: &CommandRule) -> String {
+    format!("{}:{:?}", command.argv0, command.args_prefix)
+}
+
+fn merge_commands(
+    into: &mut Vec<CommandRule>,
+    from: Vec<CommandRule>,
+    left: &str,
+    right: &str,
+) -> Result<()> {
+    for command in from {
+        let key = command_key(&command);
+        match into.iter().find(|existing| command_key(existing) == key) {
+            Some(existing) if existing == &command => {}
+            Some(_) => {
+                return Err(Error::new(format!(
+                    "conflicting command '{}' between {left} and {right}",
+                    command.argv0
+                )));
+            }
+            None => into.push(command),
+        }
+    }
+    Ok(())
+}
+
+fn merge_clients(
+    into: &mut BTreeMap<String, ClientRule>,
+    from: BTreeMap<String, ClientRule>,
+    left: &str,
+    right: &str,
+) -> Result<()> {
+    for (name, client) in from {
+        match into.get(&name) {
+            Some(existing) if existing == &client => {}
+            Some(_) => {
+                return Err(Error::new(format!(
+                    "conflicting client '{name}' between {left} and {right}"
+                )));
+            }
+            None => {
+                into.insert(name, client);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Used by tests that merge YAML strings without writing files.
+pub fn merge_policy_strs(texts: &[&str]) -> Result<Policy> {
+    let mut loaded = Vec::with_capacity(texts.len());
+    for (i, text) in texts.iter().enumerate() {
+        let mut policy = load_policy_str(text)?;
+        policy.source = Some(format!("policy-{i}"));
+        loaded.push(policy);
+    }
+    merge_policies(loaded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write(dir: &Path, name: &str, text: &str) {
+        let mut file = fs::File::create(dir.join(name)).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn identical_agents_and_secrets_dedupe() {
+        let a = r#"
+version: 1
+default: deny
+unlisted_sites: ask
+agents:
+  tools:
+    image: exeat-tools:local
+    command: ["sleep", "infinity"]
+    exec: true
+  claude:
+    image: exeat-claude:local
+    command: ["claude"]
+secrets:
+  - id: anthropic
+    env: ANTHROPIC_API_KEY
+    header: x-api-key
+    hosts: [api.anthropic.com]
+    optional: true
+hosts:
+  - host: api.anthropic.com
+    action: allow
+    secret: anthropic
+"#;
+        let b = r#"
+version: 1
+default: deny
+unlisted_sites: ask
+agents:
+  tools:
+    image: exeat-tools:local
+    command: ["sleep", "infinity"]
+    exec: true
+  agy:
+    image: exeat-agy:local
+    command: ["agy"]
+secrets:
+  - id: gemini
+    env: GEMINI_API_KEY
+    header: x-goog-api-key
+    hosts: [generativelanguage.googleapis.com]
+    optional: true
+hosts:
+  - host: generativelanguage.googleapis.com
+    action: allow
+    secret: gemini
+"#;
+        let merged = merge_policy_strs(&[a, b]).unwrap();
+        assert!(merged.agent("claude").is_some());
+        assert!(merged.agent("agy").is_some());
+        assert!(merged.agent("tools").is_some());
+        assert_eq!(merged.secrets.len(), 2);
+        assert_eq!(merged.hosts.len(), 2);
+    }
+
+    #[test]
+    fn conflicting_agent_is_an_error() {
+        let a = "version: 1\nagents:\n  claude:\n    image: a\n    command: [claude]\n";
+        let b = "version: 1\nagents:\n  claude:\n    image: b\n    command: [claude]\n";
+        let err = merge_policy_strs(&[a, b]).unwrap_err().to_string();
+        assert!(err.contains("conflicting agent 'claude'"), "{err}");
+    }
+
+    #[test]
+    fn conflicting_host_is_an_error() {
+        let a = "version: 1\nhosts:\n  - host: github.com\n    action: allow\n";
+        let b = "version: 1\nhosts:\n  - host: github.com\n    action: deny\n";
+        let err = merge_policy_strs(&[a, b]).unwrap_err().to_string();
+        assert!(err.contains("conflicting host 'github.com'"), "{err}");
+    }
+
+    #[test]
+    fn policy_dir_loads_yaml_in_sorted_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "exeat-pdir-{}-{}",
+            std::process::id(),
+            crate::policy::random_token(3).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        write(
+            &dir,
+            "b.yaml",
+            "version: 1\ndefault: deny\nagents:\n  agy:\n    image: i\n    command: [agy]\n",
+        );
+        write(
+            &dir,
+            "a.yml",
+            "version: 1\ndefault: deny\nagents:\n  claude:\n    image: i\n    command: [claude]\n",
+        );
+        write(&dir, "skip.txt", "not a policy\n");
+        let merged = load_policy_dir(&dir).unwrap();
+        assert!(merged.agent("claude").is_some());
+        assert!(merged.agent("agy").is_some());
+        let source = merged.source.unwrap();
+        let a = source.find("a.yml").unwrap();
+        let b = source.find("b.yaml").unwrap();
+        assert!(a < b, "{source}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shipped_agent_policies_merge() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = root.join("policies");
+        let paths: Vec<PathBuf> = [
+            "agy.yaml",
+            "claude.yaml",
+            "codex.yaml",
+            "default.yaml",
+            "grok.yaml",
+            "ollama.yaml",
+        ]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .collect();
+        let merged = load_policy_files(&paths).unwrap();
+        for name in ["claude", "agy", "codex", "grok", "ollama", "tools"] {
+            assert!(merged.agent(name).is_some(), "missing {name}");
+        }
+        assert_eq!(merged.fallback, crate::policy::Action::Deny);
+        assert_eq!(merged.unlisted_sites, crate::policy::Action::Ask);
+    }
+}

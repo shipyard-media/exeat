@@ -33,7 +33,7 @@ Policies are YAML with `default: deny`. `exeat init` writes these under `~/.exea
 | `grok.yaml` | The same shape, with `api.x.ai`, and `cli-chat-proxy.grok.com` for a Grok subscription. |
 | `agy.yaml` | Google's Antigravity CLI (`agy`), with `generativelanguage.googleapis.com`, package registries, and GitHub. No local model. |
 
-`policies/demo.yaml` is for `./demo/demo.sh`. Init does not copy it. `exeat daemon` loads the copy under `~/.exeat/policies/`. A later `exeat init` leaves a file that is already there.
+`policies/demo.yaml` is for `./demo/demo.sh`. Init does not copy it. `exeat daemon` loads the copy under `~/.exeat/policies/`. `--policy` may be repeated, and `--policy-dir ~/.exeat/policies` merges every policy file in that directory so `claude`, `agy`, and `codex` can run from one daemon. A later `exeat init` leaves a file that is already there.
 
 ### Egress
 
@@ -97,13 +97,13 @@ exeat run --project . agy -p 'fix the failing test'
 
 Codex on Ollama is `codex --oss --local-provider ollama`. A hosted Claude run uses an Anthropic API key. `exeat login claude` stores `ANTHROPIC_API_KEY`. The proxy adds that key only on `api.anthropic.com`. A leftover Claude consumer OAuth token in `secrets.env` is ignored and never injected. Frontier egress to Anthropic uses the same API key. A Claude Pro or Max subscription uses the official `claude` CLI inside the sandbox: `exeat login claude --subscription`, then `exeat run --auth subscription claude`. The CLI keeps its own auth files; exeat never reads them.
 
-Codex takes an API key (`exeat login codex`) or a Codex access token from a ChatGPT Business or Enterprise workspace (`exeat login codex --access-token`). Codex reads `CODEX_API_KEY`; `policies/codex.yaml` puts the same placeholder in `OPENAI_API_KEY` and `CODEX_API_KEY` (`also_env`), and the proxy swaps it only on `api.openai.com`. The access token is injected only on the Codex paths of `chatgpt.com` and the one lookup Codex makes on `auth.openai.com`. When both are stored, the access token wins; `exeat run --auth openai codex` uses the key. `exeat logout codex` removes the token. The ChatGPT browser sign-in is not offered; `SECURITY.md` says why.
+Codex takes an API key (`exeat login codex`) or a Codex access token from a ChatGPT Business or Enterprise workspace (`exeat login codex --access-token`). Codex reads `CODEX_API_KEY`; `policies/codex.yaml` puts the same placeholder in `OPENAI_API_KEY` and `CODEX_API_KEY` (`also_env`), and the proxy swaps it only on `api.openai.com`. The access token is injected only on the Codex paths of `chatgpt.com` and the one lookup Codex makes on `auth.openai.com`. When both are stored, the access token wins; `exeat run --auth openai codex` uses the key. `exeat logout codex` removes the token. A ChatGPT subscription uses the official `codex` CLI inside the sandbox: `exeat login codex --subscription`, then `exeat run --auth subscription codex`. The CLI keeps its own auth files; exeat never reads them.
 
 Grok Build takes a Grok subscription or an xAI API key. `exeat login grok --subscription` runs `grok login` in exeat's own Grok home, `~/.exeat/grok` (add `--device-auth` on a machine with no browser). It is a separate sign-in from the Grok on your Mac, so neither signs the other out. The daemon keeps that session fresh on the host. The sandbox gets a placeholder through Grok's auth-provider hook, and the proxy adds the real token only on `cli-chat-proxy.grok.com`. `exeat logout grok` removes it. `exeat login grok` stores an API key, injected only on `api.x.ai`. When both are there, the subscription wins; `exeat run --auth xai grok` uses the key for one run.
 
 Antigravity takes a Gemini API key (`exeat login agy`), stored as `GEMINI_API_KEY` and injected only on `generativelanguage.googleapis.com` as `x-goog-api-key`. The image sets `"modelProvider": "gemini"` so `agy` uses the key. A Google account subscription uses the unmodified CLI inside the sandbox: `exeat login agy --subscription`, then `exeat run --auth subscription agy`. That mode omits `modelProvider` and keeps the CLI's own auth files in a persistent volume. exeat never reads those files.
 
-A hosted run without its key or sign-in is refused, and the error names it. A local run needs no key. `SECURITY.md` covers why the ChatGPT browser sign-in is left out.
+A hosted run without its key or sign-in is refused, and the error names it. A local run needs no key. An app can start the same subscription login through `POST /v1/sign-in/{agent}` with `{"method":"<agent>-subscription"}`.
 
 The harness images are separate from the `exeat` binary. Build `images/Dockerfile.claude` as `exeat-claude:local`, and the Codex, Grok, and Antigravity Dockerfiles the same way (`exeat-codex:local`, `exeat-grok:local`, `exeat-agy:local`). `images/Dockerfile.agy` downloads `agy` from Google's installer while the image builds. `./demo/demo.sh` runs the story against a mock API and a local git repo, with no real key.
 

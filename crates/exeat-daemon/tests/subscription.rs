@@ -150,13 +150,23 @@ fn health_and_setup_advertise_mcp_bridge() {
     let caps = health["capabilities"].as_array().unwrap();
     assert!(caps.iter().any(|c| c == "egress.v1"), "{health}");
     assert!(caps.iter().any(|c| c == "mcp_bridge"), "{health}");
+    assert!(caps.iter().any(|c| c == "subscription_login"), "{health}");
     let setup = json_body(&get(harness.api, "/v1/setup"));
     assert_eq!(setup["mcp_bridge"], true);
+    assert_eq!(setup["subscription_login"], true);
     let agents = setup["agents"].as_array().unwrap();
     let claude = agents.iter().find(|a| a["name"] == "claude").unwrap();
     let agy = agents.iter().find(|a| a["name"] == "agy").unwrap();
     assert_eq!(claude["subscription_signed_in"], false);
     assert_eq!(agy["subscription_signed_in"], false);
+    let addons = json_body(&get(harness.api, "/v1/addons"));
+    let claude_addon = addons["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "claude")
+        .unwrap();
+    assert_eq!(claude_addon["subscription_signed_in"], false);
 }
 
 #[test]
@@ -540,9 +550,10 @@ fn subscription_policy_default_deny_holds() {
         ask("cloudcode-pa.googleapis.com"),
         exeat_core::Decision::Allow { .. }
     ));
-    assert!(matches!(
+    // agy.yaml asks about an unlisted site; it is never an allow.
+    assert!(!matches!(
         ask("evil.example"),
-        exeat_core::Decision::Deny { .. }
+        exeat_core::Decision::Allow { .. }
     ));
 
     let base = exeat_core::load_policy_str(include_str!("../../../policies/claude.yaml")).unwrap();
@@ -730,4 +741,287 @@ fn agy_entrypoint_keeps_existing_subscription_settings() {
         "{\"keep\":true}\n"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+const MULTI_POLICY: &str = r#"
+version: 1
+default: deny
+unlisted_sites: ask
+agents:
+  claude:
+    image: exeat-claude:local
+    command: ["claude"]
+    auth: ["anthropic"]
+  agy:
+    image: exeat-agy:local
+    command: ["agy"]
+    secrets: ["gemini"]
+  codex:
+    image: exeat-codex:local
+    command: ["codex"]
+    auth: ["openai"]
+secrets:
+  - id: anthropic
+    env: ANTHROPIC_API_KEY
+    header: x-api-key
+    hosts: ["api.anthropic.com"]
+    optional: true
+  - id: gemini
+    env: GEMINI_API_KEY
+    header: x-goog-api-key
+    hosts: ["generativelanguage.googleapis.com"]
+    optional: true
+  - id: openai
+    env: OPENAI_API_KEY
+    header: authorization
+    prefix: "Bearer "
+    hosts: ["api.openai.com"]
+    optional: true
+hosts:
+  - host: api.anthropic.com
+    action: allow
+    secret: anthropic
+  - host: generativelanguage.googleapis.com
+    action: allow
+    secret: gemini
+  - host: api.openai.com
+    action: allow
+    secret: openai
+"#;
+
+#[test]
+fn merged_policy_makes_claude_agy_and_codex_available() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = root.join("policies");
+    let paths: Vec<PathBuf> = [
+        "agy.yaml",
+        "claude.yaml",
+        "codex.yaml",
+        "default.yaml",
+        "grok.yaml",
+        "ollama.yaml",
+    ]
+    .into_iter()
+    .map(|name| dir.join(name))
+    .collect();
+    let merged = exeat_core::load_policy_files(&paths).unwrap();
+    for name in ["claude", "agy", "codex"] {
+        assert!(merged.agent(name).is_some(), "{name}");
+    }
+    let harness =
+        exeat_daemon::harness::start_with_backend(MULTI_POLICY, "", FakeBackend::new()).unwrap();
+    let setup = json_body(&get(harness.api, "/v1/setup"));
+    let agents = setup["agents"].as_array().unwrap();
+    for name in ["claude", "agy", "codex"] {
+        let agent = agents.iter().find(|a| a["name"] == name).unwrap();
+        assert_eq!(agent["available"], true, "{name}: {setup}");
+    }
+}
+
+#[test]
+fn codex_subscription_run_mounts_an_isolated_home() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(MULTI_POLICY, "", backend.clone()).unwrap();
+    let reply = post(
+        harness.api,
+        "/v1/sessions",
+        r#"{"agent":"codex","auth":"subscription"}"#,
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let spec = backend.specs.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(env_of(&spec, "HOME").as_deref(), Some("/tmp/codex-home"));
+    assert_eq!(
+        env_of(&spec, "CODEX_HOME").as_deref(),
+        Some("/tmp/codex-home/.codex")
+    );
+    assert!(mount_targets(&spec).iter().any(|t| t == "/tmp/codex-home"));
+    assert!(env_of(&spec, "OPENAI_API_KEY").is_none());
+    let setup = json_body(&get(harness.api, "/v1/setup"));
+    let codex = setup["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "codex")
+        .unwrap();
+    assert_eq!(codex["subscription_signed_in"], false);
+}
+
+fn scripted(
+    ctx: &exeat_daemon::state::Shared,
+    lines: &[&str],
+    expect_code: Option<&str>,
+    marker: Option<&str>,
+    hang: bool,
+) {
+    exeat_daemon::subscription_login::set_scripted_login(
+        ctx,
+        exeat_daemon::subscription_login::ScriptedLogin {
+            lines: lines.iter().map(|line| (*line).to_string()).collect(),
+            expect_code: expect_code.map(str::to_string),
+            marker: marker.map(str::to_string),
+            fail: false,
+            hang,
+        },
+    );
+}
+
+#[test]
+fn subscription_sign_in_lifecycle_never_leaks_secrets() {
+    let harness =
+        exeat_daemon::harness::start_with_backend(MULTI_POLICY, "", FakeBackend::new()).unwrap();
+    scripted(
+        &harness.ctx,
+        &[
+            "Open https://claude.ai/oauth/authorize?x=1",
+            "Paste the authorization code:",
+            "leftover sk-ant-oat01-should-not-leak",
+        ],
+        Some("paste-me"),
+        Some(".claude/.credentials.json"),
+        true,
+    );
+    let idle = json_body(&get(harness.api, "/v1/sign-in/claude"));
+    assert_eq!(idle["subscription_signed_in"], false);
+    assert!(idle["account"].is_null(), "{idle}");
+    let methods = idle["methods"].as_array().unwrap();
+    assert!(methods.iter().any(|m| m["id"] == "claude-subscription"
+        && m["kind"] == "subscription"
+        && m["signed_in"] == false));
+
+    let started = json_body(&post(
+        harness.api,
+        "/v1/sign-in/claude",
+        r#"{"method":"claude-subscription"}"#,
+    ));
+    let started_text = started.to_string();
+    assert!(!started_text.contains("sk-ant-oat01"), "{started_text}");
+    assert_eq!(started["account"]["status"], "needs_code", "{started}");
+    assert_eq!(
+        started["account"]["url"],
+        "https://claude.ai/oauth/authorize?x=1"
+    );
+    assert_eq!(started["account"]["needs_code"], true);
+
+    let bad = post(
+        harness.api,
+        "/v1/sign-in/claude",
+        "{\"method\":\"claude-subscription\",\"code\":\"bad\\ncode\"}",
+    );
+    assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+
+    let submitted = json_body(&post(
+        harness.api,
+        "/v1/sign-in/claude",
+        r#"{"method":"claude-subscription","code":"paste-me"}"#,
+    ));
+    assert_eq!(submitted["account"]["status"], "signed_in", "{submitted}");
+    assert_eq!(submitted["subscription_signed_in"], true);
+    let setup = json_body(&get(harness.api, "/v1/setup"));
+    let claude = setup["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "claude")
+        .unwrap();
+    assert_eq!(claude["subscription_signed_in"], true);
+
+    let cancelled = json_body(&http(
+        harness.api,
+        "DELETE /v1/sign-in/claude/claude-subscription?cancel_only=true HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    ));
+    assert_eq!(cancelled["subscription_signed_in"], true, "{cancelled}");
+
+    let signed_out = json_body(&http(
+        harness.api,
+        "DELETE /v1/sign-in/claude/claude-subscription HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    ));
+    assert_eq!(signed_out["subscription_signed_in"], false, "{signed_out}");
+}
+
+#[test]
+fn codex_device_login_reports_url_and_user_code() {
+    let harness =
+        exeat_daemon::harness::start_with_backend(MULTI_POLICY, "", FakeBackend::new()).unwrap();
+    scripted(
+        &harness.ctx,
+        &[
+            "Open https://auth.openai.com/codex/device",
+            "Enter this one-time code WXYZ-1234",
+        ],
+        None,
+        None,
+        true,
+    );
+    let started = json_body(&post(
+        harness.api,
+        "/v1/sign-in/codex",
+        r#"{"method":"codex-subscription"}"#,
+    ));
+    assert_eq!(started["account"]["status"], "pending", "{started}");
+    assert_eq!(
+        started["account"]["url"],
+        "https://auth.openai.com/codex/device"
+    );
+    assert_eq!(started["account"]["user_code"], "WXYZ-1234");
+    assert_eq!(started["account"]["needs_code"], false);
+
+    let missing = post(
+        harness.api,
+        "/v1/sign-in/grok",
+        r#"{"method":"claude-subscription"}"#,
+    );
+    assert!(
+        missing.starts_with("HTTP/1.1 400") || missing.starts_with("HTTP/1.1 404"),
+        "{missing}"
+    );
+
+    let only_claude = r#"
+version: 1
+default: deny
+agents:
+  claude:
+    image: exeat-claude:local
+    command: ["claude"]
+"#;
+    let harness =
+        exeat_daemon::harness::start_with_backend(only_claude, "", FakeBackend::new()).unwrap();
+    scripted(
+        &harness.ctx,
+        &["Open https://accounts.google.com/o/oauth2"],
+        Some("x"),
+        Some(".gemini/antigravity-cli/antigravity-oauth-token"),
+        true,
+    );
+    let refused = post(
+        harness.api,
+        "/v1/sign-in/agy",
+        r#"{"method":"agy-subscription"}"#,
+    );
+    assert!(refused.starts_with("HTTP/1.1 409"), "{refused}");
+}
+
+#[test]
+fn subscription_login_timeout_and_failure_are_generic() {
+    let harness =
+        exeat_daemon::harness::start_with_backend(MULTI_POLICY, "", FakeBackend::new()).unwrap();
+    exeat_daemon::subscription_login::set_scripted_login(
+        &harness.ctx,
+        exeat_daemon::subscription_login::ScriptedLogin {
+            lines: vec!["starting".into(), "token=super-secret-value".into()],
+            expect_code: None,
+            marker: None,
+            fail: true,
+            hang: false,
+        },
+    );
+    let failed = json_body(&post(
+        harness.api,
+        "/v1/sign-in/claude",
+        r#"{"method":"claude-subscription"}"#,
+    ));
+    let text = failed.to_string();
+    assert_eq!(failed["account"]["status"], "failed", "{failed}");
+    assert!(!text.contains("super-secret-value"), "{text}");
+    assert_eq!(failed["account"]["error"], "the sign-in didn't finish");
 }

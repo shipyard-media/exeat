@@ -183,6 +183,7 @@ fn start_full(
     {
         let ctx = Arc::clone(&ctx);
         let shutdown = Arc::clone(&shutdown);
+        let backend = backend.clone();
         std::thread::spawn(move || {
             api_tcp_loop(api_listener, ctx, Surface::Host, backend, shutdown)
         });
@@ -198,7 +199,14 @@ fn start_full(
         let ctx = Arc::clone(&ctx);
         let shutdown = Arc::clone(&shutdown);
         std::thread::spawn(move || {
-            api_unix_loop(unix_listener, ctx, Surface::Host, None, shutdown, true)
+            api_unix_loop(
+                unix_listener,
+                ctx,
+                Surface::Host,
+                backend.clone(),
+                shutdown,
+                true,
+            )
         });
     }
     Ok(Harness {
@@ -316,6 +324,7 @@ pub fn assemble(
         },
         egress,
         creds,
+        subscription_login: Mutex::new(crate::subscription_login::LoginHub::new()),
     });
     for line in cost_warnings {
         shared.warn(line);

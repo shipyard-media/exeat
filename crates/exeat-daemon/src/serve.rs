@@ -10,7 +10,7 @@ use crate::proxy::proxy_loop;
 use crate::secrets::SecretStore;
 use crate::state::LiveNetwork;
 use anyhow::{anyhow, Context, Result};
-use exeat_core::{load_policy_file, NAME};
+use exeat_core::{load_policy_files, NAME};
 use serde_json::json;
 use std::fs;
 use std::net::SocketAddr;
@@ -31,7 +31,8 @@ pub enum BackendChoice {
 }
 
 pub struct ServeConfig {
-    pub policy_path: PathBuf,
+    /// One or more policy files. Several files are merged.
+    pub policy_paths: Vec<PathBuf>,
     pub secrets_path: Option<PathBuf>,
     pub state_dir: PathBuf,
     pub api_addr: SocketAddr,
@@ -44,7 +45,7 @@ pub struct ServeConfig {
 }
 
 pub fn serve(config: ServeConfig) -> Result<()> {
-    let policy = load_policy_file(&config.policy_path)?;
+    let policy = load_policy_files(&config.policy_paths)?;
     let secrets = SecretStore::load_with_state(
         &policy,
         config.secrets_path.as_deref(),

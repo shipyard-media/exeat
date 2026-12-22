@@ -1,4 +1,4 @@
-//! Consumer-subscription runs for unmodified `agy` and `claude`.
+//! Consumer-subscription runs for unmodified `agy`, `claude`, and `codex`.
 //!
 //! The official CLI signs in with its own headless OAuth flow inside the
 //! sandbox. exeat never reads, copies, stores, or proxies those tokens.
@@ -30,7 +30,7 @@ pub const AUTH_DIR: &str = "agent-auth";
 
 /// Agents that can run with `"auth": "subscription"`.
 pub fn supports_subscription(agent: &str) -> bool {
-    matches!(agent, "agy" | "claude")
+    matches!(agent, "agy" | "claude" | "codex")
 }
 
 /// True when the request asked for a consumer-subscription run.
@@ -48,6 +48,7 @@ pub fn guest_home(agent: &str) -> &'static str {
     match agent {
         "agy" => "/tmp/agy-home",
         "claude" => "/tmp/claude-home",
+        "codex" => "/tmp/codex-home",
         _ => "/tmp",
     }
 }
@@ -120,7 +121,7 @@ fn ensure_dir(path: &Path, mode: u32) -> Result<()> {
 pub fn prepare_auth_home(state_dir: &Path, agent: &str) -> Result<PathBuf> {
     if !supports_subscription(agent) {
         return Err(anyhow!(
-            "subscription auth is only for agy and claude, not '{agent}'"
+            "subscription auth is only for agy, claude, and codex, not '{agent}'"
         ));
     }
     let root = state_dir.join(AUTH_DIR);
@@ -134,6 +135,9 @@ pub fn prepare_auth_home(state_dir: &Path, agent: &str) -> Result<PathBuf> {
     }
     if agent == "claude" {
         ensure_dir(&home.join(".claude"), 0o777)?;
+    }
+    if agent == "codex" {
+        ensure_dir(&home.join(".codex"), 0o777)?;
     }
     Ok(home)
 }
@@ -156,6 +160,7 @@ fn auth_markers(agent: &str) -> &'static [&'static str] {
             ".gemini/antigravity-cli/antigravity-oauth-token-unified-session",
         ],
         "claude" => &[".claude/.credentials.json"],
+        "codex" => &[".codex/auth.json"],
         _ => &[],
     }
 }
@@ -190,6 +195,54 @@ fn marker_present(home: &Path, rel: &str) -> bool {
     false
 }
 
+/// Remove every file under `agent`'s isolated auth directory. The path is
+/// confined to `<state>/agent-auth/<agent>`. Symlinks are not followed.
+pub fn clear_auth_home(state_dir: &Path, agent: &str) -> Result<()> {
+    if !supports_subscription(agent) {
+        return Err(anyhow!(
+            "subscription auth is only for agy, claude, and codex, not '{agent}'"
+        ));
+    }
+    if agent.contains('/') || agent.contains('\\') || agent.contains("..") {
+        return Err(anyhow!("invalid agent name"));
+    }
+    let home = auth_home(state_dir, agent);
+    match fs::symlink_metadata(&home) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(anyhow!(
+                "{} is a symlink; refusing to clear it",
+                home.display()
+            ));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(anyhow!("{} is not a directory", home.display()));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err).with_context(|| format!("stat {}", home.display())),
+    }
+    remove_tree_nofollow(&home)?;
+    prepare_auth_home(state_dir, agent)?;
+    Ok(())
+}
+
+fn remove_tree_nofollow(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    if meta.file_type().is_symlink() || meta.is_file() {
+        fs::remove_file(path).with_context(|| format!("remove {}", path.display()))?;
+        return Ok(());
+    }
+    if !meta.is_dir() {
+        return Err(anyhow!("{} is not a file or directory", path.display()));
+    }
+    for entry in fs::read_dir(path).with_context(|| format!("read {}", path.display()))? {
+        let entry = entry?;
+        remove_tree_nofollow(&entry.path())?;
+    }
+    fs::remove_dir(path).with_context(|| format!("remove {}", path.display()))?;
+    Ok(())
+}
+
 /// True when the CLI's own auth file exists and is non-empty. Never opens
 /// the file or reads token bytes, and never follows a symlink.
 pub fn subscription_signed_in(state_dir: &Path, agent: &str) -> bool {
@@ -212,8 +265,9 @@ pub fn login_command(agent: &str) -> Result<Vec<String>> {
             "login".into(),
             "--claudeai".into(),
         ]),
+        "codex" => Ok(vec!["codex".into(), "login".into(), "--device-auth".into()]),
         _ => Err(anyhow!(
-            "subscription login is only for agy and claude, not '{agent}'"
+            "subscription login is only for agy, claude, and codex, not '{agent}'"
         )),
     }
 }
@@ -438,6 +492,15 @@ pub const AGY_SUBSCRIPTION_HOSTS: &[&str] = &[
 pub const CLAUDE_SUBSCRIPTION_HOSTS: &[&str] =
     &["claude.ai", "platform.claude.com", "api.anthropic.com"];
 
+/// Hosts a subscription `codex` run may reach for ChatGPT device-auth,
+/// token refresh, and Codex model calls. The CLI presents its own
+/// credential; the proxy does not inject an API key or access token.
+/// Device-auth talks to `auth.openai.com` (`/api/accounts/deviceauth/…`,
+/// `/oauth/token`, `/codex/device`). Signed-in Codex then calls
+/// `chatgpt.com` (`/backend-api/codex/…`). `api.openai.com` stays listed
+/// because some Codex builds still reach the OpenAI API after login.
+pub const CODEX_SUBSCRIPTION_HOSTS: &[&str] = &["auth.openai.com", "chatgpt.com", "api.openai.com"];
+
 fn other_provider_hosts(agent: &str) -> &'static [&'static str] {
     match agent {
         "agy" => &[
@@ -445,6 +508,8 @@ fn other_provider_hosts(agent: &str) -> &'static [&'static str] {
             "claude.ai",
             "platform.claude.com",
             "api.openai.com",
+            "auth.openai.com",
+            "chatgpt.com",
             "api.x.ai",
             "cli-chat-proxy.grok.com",
         ],
@@ -455,6 +520,20 @@ fn other_provider_hosts(agent: &str) -> &'static [&'static str] {
             "daily-cloudcode-pa.googleapis.com",
             "cloudcode-pa.googleapis.com",
             "api.openai.com",
+            "auth.openai.com",
+            "chatgpt.com",
+            "api.x.ai",
+            "cli-chat-proxy.grok.com",
+        ],
+        "codex" => &[
+            "api.anthropic.com",
+            "claude.ai",
+            "platform.claude.com",
+            "generativelanguage.googleapis.com",
+            "accounts.google.com",
+            "oauth2.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "cloudcode-pa.googleapis.com",
             "api.x.ai",
             "cli-chat-proxy.grok.com",
         ],
@@ -468,7 +547,7 @@ fn other_provider_hosts(agent: &str) -> &'static [&'static str] {
 pub fn subscription_policy(base: &Policy, agent: &str) -> Result<Policy, String> {
     if !supports_subscription(agent) {
         return Err(format!(
-            "subscription egress is only for agy and claude, not '{agent}'"
+            "subscription egress is only for agy, claude, and codex, not '{agent}'"
         ));
     }
     let mut policy = base.clone();
@@ -491,6 +570,7 @@ pub fn subscription_policy(base: &Policy, agent: &str) -> Result<Policy, String>
     let vendor = match agent {
         "agy" => AGY_SUBSCRIPTION_HOSTS,
         "claude" => CLAUDE_SUBSCRIPTION_HOSTS,
+        "codex" => CODEX_SUBSCRIPTION_HOSTS,
         _ => &[],
     };
     for host in vendor {
@@ -528,7 +608,10 @@ mod tests {
         assert_eq!(mode(&agy), 0o777);
         assert_eq!(mode(&claude), 0o777);
         assert_eq!(mode(&agy.join(".gemini")), 0o777);
-        assert!(prepare_auth_home(&state, "codex").is_err());
+        let codex = prepare_auth_home(&state, "codex").unwrap();
+        assert!(codex.ends_with("agent-auth/codex"));
+        assert_eq!(mode(&codex.join(".codex")), 0o777);
+        assert!(prepare_auth_home(&state, "grok").is_err());
         let _ = fs::remove_dir_all(&state);
     }
 
@@ -562,6 +645,12 @@ mod tests {
         );
         fs::write(home.join(".claude/.credentials.json"), b"{}").unwrap();
         assert!(subscription_signed_in(&state, "claude"));
+        let home = prepare_auth_home(&state, "codex").unwrap();
+        assert!(!subscription_signed_in(&state, "codex"));
+        fs::write(home.join(".codex/auth.json"), b"{}").unwrap();
+        assert!(subscription_signed_in(&state, "codex"));
+        fs::write(home.join(".codex/auth.json"), b"").unwrap();
+        assert!(!subscription_signed_in(&state, "codex"));
         let _ = fs::remove_dir_all(&state);
     }
 
@@ -661,9 +750,11 @@ mod tests {
             assert_eq!(rule.action, Action::Allow, "{host}");
         }
         for host in ["accounts.google.com", "oauth2.googleapis.com"] {
-            assert!(
-                base.hosts.iter().all(|rule| rule.host != host),
-                "API-key agy policy must not list {host}"
+            let rule = base.hosts.iter().find(|rule| rule.host == host).unwrap();
+            assert_eq!(
+                rule.action,
+                Action::Deny,
+                "API-key agy policy must deny {host}"
             );
         }
         let gemini = sub
@@ -672,7 +763,22 @@ mod tests {
             .find(|rule| rule.host == "generativelanguage.googleapis.com")
             .unwrap();
         assert_eq!(gemini.action, Action::Deny);
-        assert!(subscription_policy(&base, "codex").is_err());
+        let base =
+            exeat_core::load_policy_str(include_str!("../../../policies/codex.yaml")).unwrap();
+        let sub = subscription_policy(&base, "codex").unwrap();
+        assert_eq!(sub.fallback, Action::Deny);
+        for host in CODEX_SUBSCRIPTION_HOSTS {
+            let rule = sub.hosts.iter().find(|rule| rule.host == *host).unwrap();
+            assert_eq!(rule.action, Action::Allow, "{host}");
+            assert!(rule.secrets.is_empty(), "{host} must not inject a key");
+            assert!(rule.secret.is_none());
+            assert!(!rule.mitm);
+            assert!(
+                rule.routes.is_empty(),
+                "{host} subscription is not path-scoped"
+            );
+        }
+        assert!(subscription_policy(&base, "grok").is_err());
     }
 
     #[test]

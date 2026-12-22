@@ -98,8 +98,8 @@ pub enum RunEgress {
     Local { port: u16 },
     /// The loaded policy with every local-model route removed.
     Hosted,
-    /// A consumer-subscription run of `agy` or `claude`: the hosted policy
-    /// plus that vendor's OAuth and model hosts, with API-key injection
+    /// A consumer-subscription run of `agy`, `claude`, or `codex`: the hosted
+    /// policy plus that vendor's OAuth and model hosts, with API-key injection
     /// removed. `default: deny` still holds.
     Subscription { agent: String },
     /// The loaded policy, including a rewritten local port. The test harness
@@ -238,6 +238,8 @@ pub struct Shared {
     /// Credentials known to be expired or rejected. Status reads this;
     /// the proxy and egress update it. Never holds a secret value.
     pub creds: crate::credhealth::CredentialHealth,
+    /// In-flight consumer-subscription logins started from `/v1/sign-in`.
+    pub subscription_login: Mutex<crate::subscription_login::LoginHub>,
 }
 
 impl Shared {

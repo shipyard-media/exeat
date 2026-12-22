@@ -17,16 +17,16 @@ use std::process::{Command, Stdio};
 /// Leftover host variable from older installs. Never loaded or injected.
 pub const CLAUDE_TOKEN_ENV: &str = exeat_daemon::signin::CLAUDE_TOKEN_ENV;
 
-/// Why exeat does not offer a ChatGPT login for Codex in V1.
+/// How Codex signs in to exeat, shown before `exeat login codex`.
 pub const CODEX_DECISION: &str = "\
-Codex signs in to exeat with an OpenAI API key, or with a Codex access token
+Codex signs in to exeat with an OpenAI API key, with a Codex access token
 from a ChatGPT Business or Enterprise workspace (`exeat login codex
---access-token`).
+--access-token`), or with a ChatGPT subscription inside the sandbox
+(`exeat login codex --subscription`).
 
-The ChatGPT browser login (`codex login`) is not offered: it is a set of
-short-lived tokens that Codex refreshes itself, with single-use refresh
-tokens, so the sandbox would need a refreshable login or exeat would need
-to rewrite Codex's own auth file. See SECURITY.md.
+A subscription login runs the official `codex` CLI in the sandbox. The CLI
+keeps its own auth files. exeat never reads, stores, or proxies those
+tokens. See SECURITY.md.
 
 Use an OpenAI API key (OPENAI_API_KEY, from platform.openai.com). Paste it
 below to keep it in ~/.exeat/secrets.env (mode 0600), then start the daemon
@@ -81,10 +81,10 @@ Create one at aistudio.google.com (Get API key). exeat keeps it in
 placeholder and the proxy adds the real key only on requests to
 generativelanguage.googleapis.com.
 
-agy's Google account sign-in and Application Default Credentials are not
-offered: agy refreshes those itself, so the sandbox would need a long-lived
-Google credential. Pay-as-you-go use on a Google Cloud project is not
-offered either, for the same reason.";
+A Google account subscription uses `exeat login agy --subscription`, which
+runs the official CLI inside the sandbox. Application Default Credentials
+are not offered. Pay-as-you-go use on a Google Cloud project is not
+offered either.";
 
 /// An API key `exeat login` can store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -696,7 +696,7 @@ mod tests {
     fn the_codex_decision_names_the_reasons() {
         for needle in [
             "API key",
-            "refresh",
+            "--subscription",
             "--access-token",
             "SECURITY.md",
             "OPENAI_API_KEY",
