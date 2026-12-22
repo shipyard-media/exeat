@@ -15,7 +15,7 @@ fn action_deny() -> Action {
     Action::Deny
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecretRule {
     pub id: String,
@@ -150,7 +150,7 @@ impl SecretRule {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteRule {
     #[serde(default)]
@@ -164,7 +164,7 @@ pub struct RouteRule {
     pub methods: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostRule {
     pub host: String,
@@ -204,7 +204,7 @@ pub struct HostRule {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandRule {
     pub argv0: String,
@@ -215,7 +215,7 @@ pub struct CommandRule {
     pub label: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentProfile {
     #[serde(default)]
@@ -345,7 +345,7 @@ pub fn default_prompt_args(program_or_agent: &str) -> Vec<String> {
 
 /// A local program allowed to call frontier models through the daemon
 /// socket. Absent clients are denied. This is not on by default.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientRule {
     /// Provider names: `anthropic`, `brave`, `exa`, `gemini`, `groq`, `openai`, `openrouter`, `tavily`, `xai`,
@@ -389,7 +389,7 @@ where
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     #[serde(default = "one")]

@@ -81,7 +81,7 @@ pub struct AgentStatus {
     /// The same as a sentence: "Claude: signed in with your subscription".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_detail: Option<String>,
-    /// For `agy` and `claude`: the CLI's own auth file exists and is
+    /// For `agy`, `claude`, and `codex`: the CLI's own auth file exists and is
     /// non-empty in the persistent subscription home. Checked with
     /// metadata only; token bytes are never read.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,6 +110,9 @@ pub struct SetupReport {
     pub github_egress: bool,
     /// The host Unix socket can proxy Tavily, Exa, and Brave Search.
     pub search_egress: bool,
+    /// The daemon can start an in-app subscription login for `claude`,
+    /// `agy`, and `codex` through `POST /v1/sign-in/{agent}`.
+    pub subscription_login: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -423,9 +426,12 @@ pub fn agent_statuses(
                     description: String::new(),
                     image: String::new(),
                     available: false,
-                    fix: found
-                        .as_ref()
-                        .map(|path| format!("{NAME} daemon --policy {}", path.display())),
+                    fix: found.as_ref().map(|_| {
+                        format!(
+                            "{NAME} daemon --policy-dir {}",
+                            state_dir.join("policies").display()
+                        )
+                    }),
                     policy: found.map(|path| path.display().to_string()),
                     auth: None,
                     auth_detail: None,
@@ -625,6 +631,7 @@ pub fn report(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> SetupReport {
         mcp_bridge: true,
         github_egress: true,
         search_egress: true,
+        subscription_login: true,
     }
 }
 

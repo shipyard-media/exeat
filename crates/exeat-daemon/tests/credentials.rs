@@ -389,8 +389,9 @@ fn a_leftover_oauth_token_is_not_a_usable_claude_sign_in() {
     let signin_json = json_body(&signin);
     assert_eq!(signin_json["signed_in"], false, "{signin_json}");
     let methods = signin_json["methods"].as_array().unwrap();
-    assert_eq!(methods.len(), 1, "{signin_json}");
-    assert_eq!(methods[0]["id"], "anthropic");
+    assert_eq!(methods.len(), 2, "{signin_json}");
+    assert_eq!(methods[0]["id"], "claude-subscription");
+    assert_eq!(methods[1]["id"], "anthropic");
     let refused = post(
         harness.api,
         "/v1/sign-in/claude",
@@ -787,7 +788,7 @@ secrets:
 }
 
 #[test]
-fn agy_sign_in_offers_only_the_gemini_api_key() {
+fn agy_sign_in_offers_subscription_and_the_gemini_api_key() {
     let dir = short_state_dir();
     let policy = include_str!("../../../policies/agy.yaml");
     let harness = start_in(
@@ -814,8 +815,9 @@ fn agy_sign_in_offers_only_the_gemini_api_key() {
     let signin_json = json_body(&signin);
     assert_eq!(signin_json["signed_in"], false, "{signin_json}");
     let methods = signin_json["methods"].as_array().unwrap();
-    assert_eq!(methods.len(), 1, "{signin_json}");
-    assert_eq!(methods[0]["id"], "gemini");
+    assert_eq!(methods.len(), 2, "{signin_json}");
+    assert_eq!(methods[0]["id"], "agy-subscription");
+    assert_eq!(methods[1]["id"], "gemini");
     let refused = post(
         harness.api,
         "/v1/sign-in/agy",

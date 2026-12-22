@@ -52,6 +52,7 @@ pub mod source;
 pub mod state;
 pub mod stats;
 pub mod subscription;
+pub mod subscription_login;
 pub mod timezone;
 pub mod toolimages;
 pub mod usage;

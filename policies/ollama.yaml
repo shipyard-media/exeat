@@ -2,6 +2,10 @@
 # The agent still has no direct route; this host is reached through the exeat proxy.
 version: 1
 default: deny
+# A host this file does not list: ask the person whether the sandbox may open
+# that site (ports 443 and 80), instead of refusing it. Refused at once when
+# no app is there to ask. "Always Allow" is kept in allowed-sites.json.
+unlisted_sites: ask
 agents:
   # Holds a sandbox open for `exeat mcp`, which runs one command at a time
   # in it for another agent loop (read, write, edit, glob, grep, exec,

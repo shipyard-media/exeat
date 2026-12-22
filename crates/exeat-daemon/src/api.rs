@@ -243,13 +243,13 @@ fn route(
             if matches!(crate::signin::parse_path(path), Some((_, None))) =>
         {
             let (agent, _) = crate::signin::parse_path(path).unwrap_or_default();
-            crate::signin::sign_in_response(ctx, request, agent)
+            crate::signin::sign_in_response(ctx, request, agent, backend)
         }
         ("DELETE", path, Surface::Host)
             if matches!(crate::signin::parse_path(path), Some((_, Some(_)))) =>
         {
             let (agent, method) = crate::signin::parse_path(path).unwrap_or_default();
-            crate::signin::sign_out_response(ctx, agent, method.unwrap_or_default())
+            crate::signin::sign_out_response(ctx, request, agent, method.unwrap_or_default())
         }
         ("GET", "/v1/ollama", Surface::Host) => json_response(
             200,
@@ -361,7 +361,7 @@ fn health(ctx: &Shared) -> crate::httpx::HttpResponse {
             "net_mode": ctx.net_mode.lock().expect("mode").clone(),
             "backend": ctx.backend_name.lock().expect("backend").clone(),
             "warnings": ctx.warnings.lock().expect("warnings").clone(),
-            "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress"],
+            "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login"],
             "egress": {
                 "providers": crate::egress::configured_providers(ctx),
             },
@@ -1593,10 +1593,10 @@ fn local_addon(ctx: &Shared, name: &str) -> Option<exeat_core::Recipe> {
 /// policy under the state directory that does, when there is one.
 fn unknown_agent(ctx: &Shared, agent: &str) -> String {
     let hint = crate::setup::policy_for_agent(&ctx.state_dir, agent)
-        .map(|path| {
+        .map(|_| {
             format!(
-                " Start the daemon with `{NAME} daemon --policy {}`.",
-                path.display()
+                " Start the daemon with `{NAME} daemon --policy-dir {}`.",
+                ctx.state_dir.join("policies").display()
             )
         })
         .unwrap_or_default();
@@ -1645,7 +1645,7 @@ fn launch(
     backend: Option<&Arc<dyn Backend>>,
 ) -> Result<SandboxRecord, (u16, String)> {
     if body.login && body.agent.trim().is_empty() {
-        return Err((400, "login needs an agent (agy or claude)".into()));
+        return Err((400, "login needs an agent (agy, claude, or codex)".into()));
     }
     if body.login && !body.mcp_bridge_socket.trim().is_empty() {
         return Err((400, "login does not take mcp_bridge_socket".into()));
@@ -1885,13 +1885,13 @@ fn launch(
         if subscription && !crate::subscription::supports_subscription(&body.agent) {
             return Err((
                 400,
-                "auth \"subscription\" is only for agy and claude".into(),
+                "auth \"subscription\" is only for agy, claude, and codex".into(),
             ));
         }
         if body.login && !subscription {
             return Err((
                 400,
-                "login needs auth \"subscription\" for agy or claude".into(),
+                "login needs auth \"subscription\" for agy, claude, or codex".into(),
             ));
         }
         if !subscription {
@@ -2077,6 +2077,12 @@ fn launch(
             env.push((
                 "CLAUDE_CONFIG_DIR".into(),
                 format!("{}/.claude", crate::subscription::guest_home("claude")),
+            ));
+        }
+        if body.agent == "codex" {
+            env.push((
+                "CODEX_HOME".into(),
+                format!("{}/.codex", crate::subscription::guest_home("codex")),
             ));
         }
     } else {
@@ -2499,6 +2505,40 @@ fn launch(
         );
     });
     Ok(record)
+}
+
+/// Start a headless subscription login sandbox for `agent`.
+pub(crate) fn start_login_sandbox(
+    ctx: &Arc<Shared>,
+    backend: &Arc<dyn Backend>,
+    agent: &str,
+) -> Result<SandboxRecord, (u16, String)> {
+    launch(
+        ctx,
+        SessionBody {
+            agent: agent.to_string(),
+            auth: crate::subscription::AUTH_SUBSCRIPTION.into(),
+            login: true,
+            ..SessionBody::default()
+        },
+        Some(backend),
+    )
+}
+
+/// Stop a login sandbox started by [`start_login_sandbox`].
+pub(crate) fn stop_login_sandbox(
+    ctx: &Shared,
+    backend: &Arc<dyn Backend>,
+    id: &str,
+) -> Result<(), String> {
+    let container = {
+        let mut sandboxes = ctx.sandboxes.lock().expect("sandboxes");
+        match claim_stop(&mut sandboxes, id, None) {
+            Ok(container) => container,
+            Err((_, error)) => return Err(error),
+        }
+    };
+    finish_stop(ctx, id, &container, backend).map(|_| ())
 }
 
 /// What a sandbox runs, for audit lines: the agent, or the image.
