@@ -1126,7 +1126,18 @@ fn cancel_during_spawn_does_not_keep_the_new_session() {
             r#"{"method":"claude-subscription"}"#,
         )
     });
-    std::thread::sleep(Duration::from_millis(40));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let status = json_body(&get(harness.api, "/v1/sign-in/claude"));
+        if status["account"]["status"] == "pending" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "login never reserved a job: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let cancelled = json_body(&http(
         harness.api,
         "DELETE /v1/sign-in/claude/claude-subscription?cancel_only=true HTTP/1.1\r\nHost: localhost\r\n\r\n",
