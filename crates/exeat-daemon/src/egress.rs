@@ -176,6 +176,8 @@ struct Rejection {
 
 struct Ready {
     client: String,
+    /// The family member whose request this is (`X-Exeat-Person`), if any.
+    person: Option<String>,
     provider: String,
     path: String,
     model: Option<String>,
@@ -301,6 +303,7 @@ fn prepare(
     let body = with_stream_usage(provider, &route.path, &request.body);
     let payload = encode_request(&request.method, &path_and_query, &headers, &body);
     Ok(Ready {
+        person: crate::people::of_request(request),
         client: caller.to_string(),
         provider: provider.to_string(),
         path: route.path,
@@ -608,6 +611,7 @@ fn forward(
             remember(
                 ctx,
                 exeat_core::policy::policy_client_name(&ready.client),
+                ready.person.as_deref(),
                 safe_model(ready.model.as_deref()).as_deref(),
                 usage,
                 cost.unwrap_or(0),
@@ -1066,12 +1070,30 @@ fn loopback_base(base: &str) -> Result<std::net::SocketAddr> {
     Ok(std::net::SocketAddr::new(ip, port))
 }
 
-fn remember(ctx: &Shared, client: &str, model: Option<&str>, usage: TokenUse, cost_micros: i64) {
+fn remember(
+    ctx: &Shared,
+    client: &str,
+    person: Option<&str>,
+    model: Option<&str>,
+    usage: TokenUse,
+    cost_micros: i64,
+) {
     let mut runtime = ctx.egress.lock().expect("egress");
     let day = UsageFile::utc_day(chrono::Utc::now());
     runtime
         .usage
         .add_for_model(&day, client, model, usage, cost_micros);
+    // A family member's share, kept beside the family's total (which the
+    // daily limit counts).
+    if let Some(person) = person {
+        runtime.usage.add_for_model(
+            &day,
+            &crate::usage::person_key(client, person),
+            model,
+            usage,
+            cost_micros,
+        );
+    }
     runtime.usage.prune(&day);
     if let Err(err) = save_usage(&runtime.path, &runtime.usage) {
         let line = format!("egress usage file could not be saved ({err})");

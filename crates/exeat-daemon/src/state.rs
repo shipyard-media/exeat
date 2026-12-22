@@ -62,6 +62,10 @@ pub struct SandboxRecord {
     /// whose `.git` is a worktree pointer or a `.git` the guard lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The family member whose work this is (`X-Exeat-Person` on the request
+    /// that started it). None is the Mac's owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
     /// The kind of credential this run's agent got (`api-key`,
     /// `grok-subscription`, `codex-access-token`). Never the value.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -243,6 +247,16 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// Whose work a sandbox is: a family member's id, or None for the Mac's
+    /// owner (and for a sandbox it doesn't know).
+    pub fn sandbox_person(&self, sandbox: &str) -> Option<String> {
+        self.sandboxes
+            .lock()
+            .expect("sandboxes")
+            .get(sandbox)
+            .and_then(|record| record.person.clone())
+    }
+
     pub fn allows_host(&self, host: &str) -> bool {
         self.session_allows
             .lock()

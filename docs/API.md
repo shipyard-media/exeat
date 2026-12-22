@@ -4,6 +4,26 @@ The human API is HTTP/1.1 on `127.0.0.1` and on the Unix socket `~/.exeat/exeat.
 
 Responses are JSON unless noted. A non-2xx body is `{"error":"..."}`, except egress, whose error object is documented below.
 
+## Family members (`X-Exeat-Person`)
+
+On a Mac that a family shares, each family member's agent (a planloopd space) sends
+`X-Exeat-Person: p_…` with every request on the host socket, and `exeat mcp` sends the same
+when `EXEAT_PERSON` is set. The Mac's owner sends none. It is a label from a trusted caller on
+the 0600 socket, not a secret. With it:
+
+- A sandbox started by the request records `person` (`GET /v1/sessions` shows it).
+- `GET /v1/approvals` lists only the asker's own (an approval is its sandbox's person's; one
+  from no sandbox is the owner's), each with `person` when it isn't the owner's. Approving or
+  denying someone else's answers 404. A family member's `always` answers once: the allowed
+  sites, Always Allow installs and hosts are the owner's to change.
+- Egress use is counted toward the family's one daily limit as before, and also under
+  `<client>@<person>`; `GET /v1/usage` adds `person` (who asked) and `people` (each member's
+  tokens today by client).
+- Owner only (403 `owner_only`): `PUT /v1/usage/limit`, `POST /v1/usage/raise`,
+  `DELETE /v1/sites/…`, `DELETE /v1/installs/…`, and all of `/v1/connections…`. A family
+  member's sandbox never gets the GitHub token: the guest gets no `GH_TOKEN`, and the proxy
+  refuses to inject it.
+
 ## `GET /v1/health`
 
 ```json

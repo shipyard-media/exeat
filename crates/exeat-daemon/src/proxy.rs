@@ -423,6 +423,23 @@ fn finish(
         crate::github_gate::apply(ctx, &policy, host, method, path, body, decision)
     };
     let (decision, gate) = authorize();
+    // The GitHub connection is the Mac's owner's: a family member's sandbox
+    // never gets its token, whatever the policy says.
+    let github = match &decision {
+        Decision::Allow { injections, .. } | Decision::Ask { injections, .. } => {
+            injections.iter().any(|plan| plan.secret_id == "github")
+        }
+        Decision::Deny { .. } => false,
+    };
+    if github
+        && crate::source::current()
+            .and_then(|sandbox| ctx.sandbox_person(&sandbox))
+            .is_some()
+    {
+        let reason = "GitHub is connected for the Mac's owner only";
+        record(ctx, "deny", host, path, method, reason, None, None, None);
+        return response_bytes(&text_response(403, "Forbidden", reason)).into();
+    }
     let (injections, upstream, label, approval_id) = match &decision {
         Decision::Deny { reason } => {
             record(ctx, "deny", host, path, method, reason, None, None, None);
