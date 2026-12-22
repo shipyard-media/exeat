@@ -856,13 +856,13 @@ fn scripted(
 ) {
     exeat_daemon::subscription_login::set_scripted_login(
         ctx,
-        exeat_daemon::subscription_login::ScriptedLogin {
-            lines: lines.iter().map(|line| (*line).to_string()).collect(),
-            expect_code: expect_code.map(str::to_string),
-            marker: marker.map(str::to_string),
-            fail: false,
+        exeat_daemon::subscription_login::ScriptedLogin::basic(
+            lines.iter().map(|line| (*line).to_string()).collect(),
+            expect_code.map(str::to_string),
+            marker.map(str::to_string),
+            false,
             hang,
-        },
+        ),
     );
 }
 
@@ -916,6 +916,8 @@ fn subscription_sign_in_lifecycle_never_leaks_secrets() {
         r#"{"method":"claude-subscription","code":"paste-me"}"#,
     ));
     assert_eq!(submitted["account"]["status"], "signed_in", "{submitted}");
+    assert!(submitted["account"]["url"].is_null(), "{submitted}");
+    assert!(submitted["account"]["user_code"].is_null(), "{submitted}");
     assert_eq!(submitted["subscription_signed_in"], true);
     let setup = json_body(&get(harness.api, "/v1/setup"));
     let claude = setup["agents"]
@@ -1007,13 +1009,13 @@ fn subscription_login_timeout_and_failure_are_generic() {
         exeat_daemon::harness::start_with_backend(MULTI_POLICY, "", FakeBackend::new()).unwrap();
     exeat_daemon::subscription_login::set_scripted_login(
         &harness.ctx,
-        exeat_daemon::subscription_login::ScriptedLogin {
-            lines: vec!["starting".into(), "token=super-secret-value".into()],
-            expect_code: None,
-            marker: None,
-            fail: true,
-            hang: false,
-        },
+        exeat_daemon::subscription_login::ScriptedLogin::basic(
+            vec!["starting".into(), "token=super-secret-value".into()],
+            None,
+            None,
+            true,
+            false,
+        ),
     );
     let failed = json_body(&post(
         harness.api,
@@ -1024,4 +1026,170 @@ fn subscription_login_timeout_and_failure_are_generic() {
     assert_eq!(failed["account"]["status"], "failed", "{failed}");
     assert!(!text.contains("super-secret-value"), "{text}");
     assert_eq!(failed["account"]["error"], "the sign-in didn't finish");
+    assert!(failed["account"]["url"].is_null(), "{failed}");
+}
+
+#[test]
+fn reauth_does_not_finish_before_the_cli_exits() {
+    let harness =
+        exeat_daemon::harness::start_with_backend(MULTI_POLICY, "", FakeBackend::new()).unwrap();
+    let home = exeat_daemon::subscription::prepare_auth_home(&harness.state, "claude").unwrap();
+    std::fs::write(home.join(".claude/.credentials.json"), b"expired").unwrap();
+    scripted(
+        &harness.ctx,
+        &[
+            "Open https://claude.ai/oauth/authorize?reauth=1",
+            "Paste the authorization code:",
+        ],
+        Some("paste-me"),
+        Some(".claude/.credentials.json"),
+        true,
+    );
+    let started = json_body(&post(
+        harness.api,
+        "/v1/sign-in/claude",
+        r#"{"method":"claude-subscription"}"#,
+    ));
+    assert_eq!(started["account"]["status"], "needs_code", "{started}");
+    assert_eq!(
+        started["account"]["url"],
+        "https://claude.ai/oauth/authorize?reauth=1"
+    );
+    assert_ne!(started["account"]["status"], "signed_in");
+}
+
+#[test]
+fn concurrent_starts_keep_one_live_session() {
+    let harness =
+        exeat_daemon::harness::start_with_backend(MULTI_POLICY, "", FakeBackend::new()).unwrap();
+    let live = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut script = exeat_daemon::subscription_login::ScriptedLogin::basic(
+        vec![
+            "Open https://claude.ai/oauth/authorize?x=1".into(),
+            "Paste the authorization code:".into(),
+        ],
+        Some("paste-me".into()),
+        Some(".claude/.credentials.json".into()),
+        false,
+        true,
+    );
+    script.start_delay_ms = 150;
+    script.live = Some(live.clone());
+    exeat_daemon::subscription_login::set_scripted_login(&harness.ctx, script);
+    let api = harness.api;
+    let first = std::thread::spawn(move || {
+        post(
+            api,
+            "/v1/sign-in/claude",
+            r#"{"method":"claude-subscription"}"#,
+        )
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    let second = post(
+        harness.api,
+        "/v1/sign-in/claude",
+        r#"{"method":"claude-subscription"}"#,
+    );
+    let first = first.join().unwrap();
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let cancelled = json_body(&http(
+        harness.api,
+        "DELETE /v1/sign-in/claude/claude-subscription?cancel_only=true HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    ));
+    assert_eq!(cancelled["account"]["status"], "cancelled", "{cancelled}");
+    assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn cancel_during_spawn_does_not_keep_the_new_session() {
+    let harness =
+        exeat_daemon::harness::start_with_backend(MULTI_POLICY, "", FakeBackend::new()).unwrap();
+    let live = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut script = exeat_daemon::subscription_login::ScriptedLogin::basic(
+        vec!["Open https://claude.ai/oauth/authorize?x=1".into()],
+        Some("paste-me".into()),
+        Some(".claude/.credentials.json".into()),
+        false,
+        true,
+    );
+    script.start_delay_ms = 200;
+    script.live = Some(live.clone());
+    exeat_daemon::subscription_login::set_scripted_login(&harness.ctx, script);
+    let api = harness.api;
+    let start = std::thread::spawn(move || {
+        post(
+            api,
+            "/v1/sign-in/claude",
+            r#"{"method":"claude-subscription"}"#,
+        )
+    });
+    std::thread::sleep(Duration::from_millis(40));
+    let cancelled = json_body(&http(
+        harness.api,
+        "DELETE /v1/sign-in/claude/claude-subscription?cancel_only=true HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    ));
+    let started = start.join().unwrap();
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+    assert_eq!(cancelled["account"]["status"], "cancelled", "{cancelled}");
+    let status = json_body(&get(harness.api, "/v1/sign-in/claude"));
+    assert_eq!(status["account"]["status"], "cancelled", "{status}");
+    assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn split_login_output_still_parses_the_url() {
+    let harness =
+        exeat_daemon::harness::start_with_backend(MULTI_POLICY, "", FakeBackend::new()).unwrap();
+    let mut script = exeat_daemon::subscription_login::ScriptedLogin::basic(
+        Vec::new(),
+        Some("paste-me".into()),
+        Some(".claude/.credentials.json".into()),
+        false,
+        true,
+    );
+    script.chunks = Some(vec![
+        "Open https://claude.ai/oau".into(),
+        "th/authorize?x=1\nPaste the authorization code:\n".into(),
+    ]);
+    exeat_daemon::subscription_login::set_scripted_login(&harness.ctx, script);
+    let started = json_body(&post(
+        harness.api,
+        "/v1/sign-in/claude",
+        r#"{"method":"claude-subscription"}"#,
+    ));
+    assert_eq!(
+        started["account"]["url"], "https://claude.ai/oauth/authorize?x=1",
+        "{started}"
+    );
+}
+
+#[test]
+fn abandoned_login_is_reaped_without_a_poll() {
+    let harness =
+        exeat_daemon::harness::start_with_backend(MULTI_POLICY, "", FakeBackend::new()).unwrap();
+    let live = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut script = exeat_daemon::subscription_login::ScriptedLogin::basic(
+        vec!["Open https://claude.ai/oauth/authorize?x=1".into()],
+        Some("paste-me".into()),
+        Some(".claude/.credentials.json".into()),
+        false,
+        true,
+    );
+    script.live = Some(live.clone());
+    exeat_daemon::subscription_login::set_scripted_login(&harness.ctx, script);
+    let started = json_body(&post(
+        harness.api,
+        "/v1/sign-in/claude",
+        r#"{"method":"claude-subscription"}"#,
+    ));
+    assert_eq!(started["account"]["status"], "pending", "{started}");
+    assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 1);
+    exeat_daemon::subscription_login::reap_expired(&harness.ctx, Duration::from_secs(0));
+    assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let status = json_body(&get(harness.api, "/v1/sign-in/claude"));
+    assert_eq!(status["account"]["status"], "failed", "{status}");
+    assert!(status["account"]["url"].is_null(), "{status}");
 }

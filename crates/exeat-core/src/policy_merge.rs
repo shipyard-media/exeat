@@ -24,22 +24,39 @@ pub fn load_policy_files(paths: &[PathBuf]) -> Result<Policy> {
     merge_policies(loaded)
 }
 
-/// Load every `*.yaml` / `*.yml` file in `dir`, sorted by file name, and merge.
-pub fn load_policy_dir(dir: &Path) -> Result<Policy> {
-    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|e| Error::new(format!("read {}: {e}", dir.display())))?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml")
-                    })
-        })
-        .collect();
+/// Regular `.yaml` / `.yml` files in `dir`, sorted by file name.
+///
+/// Dotfiles are skipped. A symlink whose name looks like a policy file is
+/// an error: the walk never follows it. Directory read errors fail closed.
+pub fn collect_policy_dir(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let entries =
+        fs::read_dir(dir).map_err(|e| Error::new(format!("read {}: {e}", dir.display())))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| Error::new(format!("read {}: {e}", dir.display())))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if !is_policy_name(name) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| Error::new(format!("stat {}: {e}", path.display())))?;
+        if meta.file_type().is_symlink() {
+            return Err(Error::new(format!(
+                "{} is a symlink; policy files must be regular files",
+                path.display()
+            )));
+        }
+        if meta.is_file() {
+            paths.push(path);
+        }
+    }
     paths.sort();
     if paths.is_empty() {
         return Err(Error::new(format!(
@@ -47,7 +64,19 @@ pub fn load_policy_dir(dir: &Path) -> Result<Policy> {
             dir.display()
         )));
     }
-    load_policy_files(&paths)
+    Ok(paths)
+}
+
+fn is_policy_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
+}
+
+/// Load every policy file in `dir` and merge them.
+pub fn load_policy_dir(dir: &Path) -> Result<Policy> {
+    load_policy_files(&collect_policy_dir(dir)?)
 }
 
 /// Merge already-loaded policies. One policy is returned unchanged.
@@ -231,10 +260,21 @@ pub fn merge_policy_strs(texts: &[&str]) -> Result<Policy> {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::os::unix::fs::symlink;
 
     fn write(dir: &Path, name: &str, text: &str) {
         let mut file = fs::File::create(dir.join(name)).unwrap();
         file.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "exeat-pdir-{tag}-{}-{}",
+            std::process::id(),
+            crate::policy::random_token(3).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]
@@ -311,12 +351,7 @@ hosts:
 
     #[test]
     fn policy_dir_loads_yaml_in_sorted_order() {
-        let dir = std::env::temp_dir().join(format!(
-            "exeat-pdir-{}-{}",
-            std::process::id(),
-            crate::policy::random_token(3).unwrap()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("sort");
         write(
             &dir,
             "b.yaml",
@@ -336,6 +371,40 @@ hosts:
         let b = source.find("b.yaml").unwrap();
         assert!(a < b, "{source}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_policy_dir_skips_dotfiles_rejects_symlinks_and_sorts() {
+        let dir = temp_dir("collect");
+        write(&dir, "b.yaml", "version: 1\n");
+        write(&dir, "a.yml", "version: 1\n");
+        write(&dir, "._claude.yaml", "version: 1\n");
+        write(&dir, ".hidden.yaml", "version: 1\n");
+        write(&dir, "skip.txt", "nope\n");
+        let paths = collect_policy_dir(&dir).unwrap();
+        let names: Vec<_> = paths
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["a.yml", "b.yaml"]);
+
+        let outside = dir.join("outside.yaml");
+        fs::write(&outside, "version: 1\n").unwrap();
+        symlink(&outside, dir.join("link.yaml")).unwrap();
+        let err = collect_policy_dir(&dir).unwrap_err().to_string();
+        assert!(err.contains("symlink"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_policy_dir_propagates_read_errors() {
+        let missing = std::env::temp_dir().join(format!(
+            "exeat-pdir-missing-{}-{}",
+            std::process::id(),
+            crate::policy::random_token(3).unwrap()
+        ));
+        let err = collect_policy_dir(&missing).unwrap_err().to_string();
+        assert!(err.contains("read"), "{err}");
     }
 
     #[test]

@@ -336,27 +336,7 @@ fn cmd_daemon(args: &[String], mut state: PathBuf) -> Result<()> {
     }
     let mut policy_paths = policies;
     if let Some(dir) = policy_dir {
-        let mut from_dir: Vec<PathBuf> = fs::read_dir(&dir)
-            .with_context(|| format!("read {}", dir.display()))?
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.is_file()
-                    && path
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| {
-                            ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml")
-                        })
-            })
-            .collect();
-        from_dir.sort();
-        if from_dir.is_empty() {
-            return Err(anyhow!(
-                "no .yaml or .yml policy files in {}",
-                dir.display()
-            ));
-        }
+        let from_dir = exeat_core::collect_policy_dir(&dir).map_err(|err| anyhow!("{err}"))?;
         policy_paths.extend(from_dir);
     }
     if policy_paths.is_empty() {

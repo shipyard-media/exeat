@@ -15,7 +15,8 @@
 - `POST /v1/sign-in/{agent}` starts the official `claude`, `agy`, or `codex` subscription login inside the sandbox. `GET` reports `subscription_signed_in` and, while a login is running, `account` with the vendor URL and optional user code. A pasted code is sent with `{"method":"<agent>-subscription","code":"…"}`. `DELETE` cancels the login and, unless `?cancel_only=true`, clears that agent's isolated auth directory. Token bytes are never read or returned.
 - `GET /v1/addons` reports `subscription_signed_in` on `claude`, `agy`, and `codex`. `GET /v1/health` lists `subscription_login` in `capabilities`. `GET /v1/setup` reports `"subscription_login": true`.
 - `codex` accepts `"auth": "subscription"` and `exeat login codex --subscription`. The unmodified CLI signs in with device-auth. Auth files stay in `~/.exeat/agent-auth/codex`. Subscription egress allows `auth.openai.com`, `chatgpt.com`, and `api.openai.com` with no key injection.
-- `exeat daemon` accepts repeated `--policy` flags and `--policy-dir`. Policies are merged; identical definitions are kept once and a conflict is an error. `exeat daemon --policy-dir ~/.exeat/policies` makes `claude`, `agy`, and `codex` available together.
+- `exeat daemon` accepts repeated `--policy` flags and `--policy-dir`. Policies are merged; identical definitions are kept once and a conflict is an error. `exeat daemon --policy-dir ~/.exeat/policies` makes `claude`, `agy`, and `codex` available together. `--policy-dir` skips dotfiles, rejects policy-file symlinks, and fails closed on directory read errors.
+- Subscription login starts are serialized per agent, a login is marked signed in only after the CLI exits cleanly, and cancel or a pasted code does not hold the daemon-wide login lock across process teardown or stdin writes.
 
 ### Subscription CLIs and the MCP bridge
 
