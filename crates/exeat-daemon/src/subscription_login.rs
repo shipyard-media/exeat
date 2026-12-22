@@ -378,19 +378,20 @@ pub fn submit_code(ctx: &Shared, agent: &str, raw: &str) -> Result<AccountView, 
 
 /// Cancel an in-flight login. When `sign_out` is true, also clear auth files.
 pub fn cancel(ctx: &Shared, agent: &str, sign_out: bool) -> Result<AccountView, (u16, String)> {
+    let cancelled = AccountView {
+        status: "cancelled".into(),
+        url: None,
+        user_code: None,
+        needs_code: false,
+        error: None,
+    };
     let session = {
         let mut hub = ctx.subscription_login.lock().expect("subscription login");
         hub.next_generation = hub.next_generation.saturating_add(1);
         let generation = hub.next_generation;
         if let Some(job) = hub.jobs.get_mut(agent) {
             job.generation = generation;
-            job.view = AccountView {
-                status: "cancelled".into(),
-                url: None,
-                user_code: None,
-                needs_code: false,
-                error: None,
-            };
+            job.view = cancelled.clone();
             job.session.take()
         } else {
             None
@@ -408,25 +409,13 @@ pub fn cancel(ctx: &Shared, agent: &str, sign_out: bool) -> Result<AccountView, 
             agent.to_string(),
             Job {
                 generation,
-                view: AccountView {
-                    status: "cancelled".into(),
-                    url: None,
-                    user_code: None,
-                    needs_code: false,
-                    error: None,
-                },
+                view: cancelled.clone(),
                 session: None,
                 started: Instant::now(),
             },
         );
     }
-    Ok(account_view(ctx, agent).unwrap_or(AccountView {
-        status: "cancelled".into(),
-        url: None,
-        user_code: None,
-        needs_code: false,
-        error: None,
-    }))
+    Ok(cancelled)
 }
 
 /// A pasted code: one line, no control characters.
