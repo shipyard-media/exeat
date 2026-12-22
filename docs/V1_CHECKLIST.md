@@ -31,7 +31,7 @@ Packaging items below are **done** in this tree. They stay inert until the owner
 | Signed, notarized DMG | done | Identity is `Developer ID Application: Todd Williams (5JJZ666ZG4)`. `scripts/build-dmg.sh` signs when that identity is in the keychain and notarizes with the `exeat-notary` profile. No installer package. The tag is not cut |
 | Vulnerability reports | done | GitHub private vulnerability reporting on shipyard-media/exeat. No email address. `SECURITY.md` is the threat model |
 | Apple `container` backend | done in tree; corrected anchor verified on a Mac (fe80, ULA, and port 5000 blocked on bridge100) | Every apple start requires pf enabled and the loaded anchor's inet6 rules to name the live bridge. Otherwise auto falls back to Docker and forced apple fails. `setup-firewall` brings the bridge up itself, as `SUDO_USER` |
-| pf rule syntax | done | `setup-firewall` runs `pfctl -nf` before changing anything; a unit test checks pf.conf(5) token order; macOS CI parses `--print` and `--print-conf` with `sudo pfctl -nvf` |
+| pf rule syntax | done | `setup-firewall` runs `pfctl -nf` before changing anything; a unit test checks pf.conf(5) token order; `CONTRIBUTING.md` has the command that parses `--print` with `sudo pfctl -nvf` on a Mac |
 | Exit codes and logs on Apple container | done in tree | Status file from the run wrapper, 128+n for signals, `exeat run` exits with it. The log follower is reaped and its missed tail recovered |
 | Firewall and DNS audit lines | done in tree | One event per key per 30 s with the sandbox id. pflog needs a passwordless `sudo -n -l` for tcpdump |
 | Podman firewall | needs owner | Best-effort. The rules assume Docker's `DOCKER-USER` chain |
@@ -75,7 +75,7 @@ Packaging items below are **done** in this tree. They stay inert until the owner
 | --- | --- | --- |
 | `cargo test --workspace` and `apps/mac` `swift test` | done | Rust tests include the Apple container shim and the Ollama proxy check. The real Apple container test is ignored. Containment tests skip when Docker is absent |
 | Tests for doctor, init, the run-error hints, and the TCP channel with firewalls off | done | `EXEAT_CHANNEL=tcp` is the Linux stand-in for "sockets do not pass through" |
-| GitHub Actions: fmt, clippy, tests on Linux and macOS, Swift test, pf parse on macOS | done | Workflows are inert until the repo is on GitHub |
+| GitHub Actions: fmt, clippy, tests and Swift test on Linux | done | The macOS checks, with the pf parse, are run on a Mac by hand (`CONTRIBUTING.md`) |
 | Mac app DMG script signs with the Developer ID above and notarizes with `exeat-notary` | done | Also signs the `exeat` binary inside the bundle. Cannot be executed on Linux. `docs/RELEASING.md` |
 | A release that has actually been cut and installed on a clean Mac | needs owner | Changelog date is TBD. Do not tag until the notarized DMG exists |
 
