@@ -587,6 +587,7 @@ fn health_and_setup_advertise_github_egress_and_tcp_is_closed() {
     let value: serde_json::Value = serde_json::from_str(body_of(&health)).unwrap();
     let caps = value["capabilities"].as_array().unwrap();
     assert!(caps.iter().any(|c| c == "github_egress"), "{health}");
+    assert!(caps.iter().any(|c| c == "search_egress"), "{health}");
     assert!(caps.iter().any(|c| c == "mcp_bridge"), "{health}");
 
     let setup = unix(
@@ -595,6 +596,7 @@ fn health_and_setup_advertise_github_egress_and_tcp_is_closed() {
     );
     let setup: serde_json::Value = serde_json::from_str(body_of(&setup)).unwrap();
     assert_eq!(setup["github_egress"], true);
+    assert_eq!(setup["search_egress"], true);
     assert_eq!(setup["mcp_bridge"], true);
 
     let tcp_health = tcp(

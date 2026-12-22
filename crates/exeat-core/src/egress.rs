@@ -14,8 +14,23 @@ use chrono::{DateTime, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const KNOWN_PROVIDERS: &[&str] =
-    &["anthropic", "gemini", "groq", "openai", "openrouter", "xai"];
+pub const KNOWN_PROVIDERS: &[&str] = &[
+    "anthropic",
+    "brave",
+    "exa",
+    "gemini",
+    "groq",
+    "openai",
+    "openrouter",
+    "tavily",
+    "xai",
+];
+
+/// Web-search providers. Their responses are not LLM token-usage JSON, and
+/// a search call has no `model` field to match against the client rule.
+pub fn is_search_provider(provider: &str) -> bool {
+    matches!(provider, "brave" | "exa" | "tavily")
+}
 
 /// OpenRouter includes `usage.cost` (USD) on every chat completion, in the
 /// JSON body and in the final SSE chunk. The usage-accounting docs, checked
@@ -27,16 +42,21 @@ pub fn provider_reports_cost(provider: &str) -> bool {
 }
 
 pub const ANTHROPIC_PLACEHOLDER: &str = "exeat-egress-anthropic-placeholder";
+pub const BRAVE_PLACEHOLDER: &str = "exeat-egress-brave-placeholder";
+pub const EXA_PLACEHOLDER: &str = "exeat-egress-exa-placeholder";
 pub const GEMINI_PLACEHOLDER: &str = "exeat-egress-gemini-placeholder";
 pub const GROQ_PLACEHOLDER: &str = "exeat-egress-groq-placeholder";
 pub const OPENAI_PLACEHOLDER: &str = "exeat-egress-openai-placeholder";
 pub const OPENROUTER_PLACEHOLDER: &str = "exeat-egress-openrouter-placeholder";
+pub const TAVILY_PLACEHOLDER: &str = "exeat-egress-tavily-placeholder";
 pub const XAI_PLACEHOLDER: &str = "exeat-egress-xai-placeholder";
 
 /// Header name and exact value the local client must send.
 pub fn placeholder_header(provider: &str) -> Option<(&'static str, &'static str)> {
     match provider {
         "anthropic" => Some(("x-api-key", ANTHROPIC_PLACEHOLDER)),
+        "brave" => Some(("x-subscription-token", BRAVE_PLACEHOLDER)),
+        "exa" => Some(("x-api-key", EXA_PLACEHOLDER)),
         "gemini" => Some(("authorization", "Bearer exeat-egress-gemini-placeholder")),
         "groq" => Some(("authorization", "Bearer exeat-egress-groq-placeholder")),
         "openai" => Some(("authorization", "Bearer exeat-egress-openai-placeholder")),
@@ -44,6 +64,7 @@ pub fn placeholder_header(provider: &str) -> Option<(&'static str, &'static str)
             "authorization",
             "Bearer exeat-egress-openrouter-placeholder",
         )),
+        "tavily" => Some(("authorization", "Bearer exeat-egress-tavily-placeholder")),
         "xai" => Some(("authorization", "Bearer exeat-egress-xai-placeholder")),
         _ => None,
     }
@@ -58,10 +79,13 @@ pub fn placeholder_header(provider: &str) -> Option<(&'static str, &'static str)
 pub fn upstream_origin(provider: &str) -> Option<&'static str> {
     match provider {
         "anthropic" => Some("https://api.anthropic.com"),
+        "brave" => Some("https://api.search.brave.com"),
+        "exa" => Some("https://api.exa.ai"),
         "gemini" => Some("https://generativelanguage.googleapis.com"),
         "groq" => Some("https://api.groq.com"),
         "openai" => Some("https://api.openai.com"),
         "openrouter" => Some("https://openrouter.ai"),
+        "tavily" => Some("https://api.tavily.com"),
         "xai" => Some("https://api.x.ai"),
         _ => None,
     }
@@ -108,6 +132,8 @@ const OPENAI_CHAT_PATHS: &[&str] = &["v1/chat/completions", "v1/models"];
 fn allowed_paths(provider: &str) -> &'static [&'static str] {
     match provider {
         "anthropic" => &["v1/messages", "v1/messages/count_tokens", "v1/models"],
+        "brave" => &["res/v1/web/search"],
+        "exa" | "tavily" => &["search"],
         "gemini" | "groq" | "openrouter" => OPENAI_CHAT_PATHS,
         "openai" => &["v1/chat/completions", "v1/responses", "v1/models"],
         "xai" => &[
@@ -254,17 +280,31 @@ fn query_ok(query: &str) -> bool {
         return false;
     }
     query.chars().all(|c| {
-        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '=' | '&' | '%' | '~' | '+')
+        c.is_ascii_alphanumeric()
+            || matches!(c, '-' | '_' | '.' | '=' | '&' | '%' | '~' | '+' | ',')
     })
 }
 
-/// `GET` is only the model list. `POST` is every allowed path.
-pub fn method_allowed(method: &str, path: &str) -> bool {
+/// `GET` is the model list, or Brave web search. `POST` is every other
+/// allowed path. Search providers accept only the method their API uses.
+pub fn method_allowed(method: &str, provider: &str, path: &str) -> bool {
+    if is_search_provider(provider) {
+        return match provider {
+            "brave" => method.eq_ignore_ascii_case("GET") && path == "res/v1/web/search",
+            "exa" | "tavily" => method.eq_ignore_ascii_case("POST") && path == "search",
+            _ => false,
+        };
+    }
     if method.eq_ignore_ascii_case("GET") {
         path == "v1/models"
     } else {
         method.eq_ignore_ascii_case("POST")
     }
+}
+
+/// Model-list GET and every search call skip the JSON `model` check.
+pub fn skips_model_check(provider: &str, method: &str, path: &str) -> bool {
+    is_search_provider(provider) || (method.eq_ignore_ascii_case("GET") && path == "v1/models")
 }
 
 #[derive(Debug, Clone)]
@@ -280,12 +320,12 @@ pub struct EgressDecisionInput<'a> {
 
 /// Policy checks after the route is known. Order is the order a caller hits
 /// each 403: credential, client, provider, model, then the real key.
-/// `GET .../v1/models` skips the model check.
+/// `GET .../v1/models` and search providers skip the model check.
 pub fn decide(policy: &Policy, input: &EgressDecisionInput<'_>) -> Result<(), EgressCode> {
     if !KNOWN_PROVIDERS.contains(&input.provider) {
         return Err(EgressCode::UnknownProvider);
     }
-    if !method_allowed(input.method, input.path)
+    if !method_allowed(input.method, input.provider, input.path)
         || !allowed_paths(input.provider).contains(&input.path)
     {
         return Err(EgressCode::PathNotAllowed);
@@ -301,8 +341,9 @@ pub fn decide(policy: &Policy, input: &EgressDecisionInput<'_>) -> Result<(), Eg
     if !rule.providers.iter().any(|name| name == input.provider) {
         return Err(EgressCode::ProviderNotAllowed);
     }
-    let models_get = input.method.eq_ignore_ascii_case("GET") && input.path == "v1/models";
-    if !models_get && !model_allowed(rule, input.model) {
+    if !skips_model_check(input.provider, input.method, input.path)
+        && !model_allowed(rule, input.model)
+    {
         return Err(EgressCode::ModelNotAllowed);
     }
     if !input.has_upstream_key {
@@ -980,6 +1021,117 @@ clients:
             Some("https://api.anthropic.com")
         );
         assert_eq!(upstream_origin("xai"), Some("https://api.x.ai"));
+    }
+
+    #[test]
+    fn search_providers_map_hosts_placeholders_and_query_strings() {
+        let tavily = parse_route("/v1/egress/tavily/search").unwrap();
+        assert_eq!(tavily.provider, "tavily");
+        assert_eq!(tavily.path, "search");
+        assert_eq!(upstream_host("tavily"), Some("api.tavily.com"));
+        assert_eq!(upstream_origin("tavily"), Some("https://api.tavily.com"));
+        assert_eq!(
+            upstream_request_target("tavily", &tavily.path, &tavily.query),
+            "/search"
+        );
+        assert_eq!(
+            placeholder_header("tavily"),
+            Some(("authorization", "Bearer exeat-egress-tavily-placeholder"))
+        );
+
+        let exa = parse_route("/v1/egress/exa/search").unwrap();
+        assert_eq!(exa.provider, "exa");
+        assert_eq!(exa.path, "search");
+        assert_eq!(upstream_host("exa"), Some("api.exa.ai"));
+        assert_eq!(
+            placeholder_header("exa"),
+            Some(("x-api-key", "exeat-egress-exa-placeholder"))
+        );
+
+        let brave = parse_route("/v1/egress/brave/res/v1/web/search?q=tide&count=2").unwrap();
+        assert_eq!(brave.provider, "brave");
+        assert_eq!(brave.path, "res/v1/web/search");
+        assert_eq!(brave.query, "q=tide&count=2");
+        assert_eq!(upstream_host("brave"), Some("api.search.brave.com"));
+        assert_eq!(
+            upstream_request_target("brave", &brave.path, &brave.query),
+            "/res/v1/web/search?q=tide&count=2"
+        );
+        assert_eq!(
+            placeholder_header("brave"),
+            Some(("x-subscription-token", "exeat-egress-brave-placeholder"))
+        );
+        let filtered =
+            parse_route("/v1/egress/brave/res/v1/web/search?q=tide&result_filter=web,news")
+                .unwrap();
+        assert_eq!(filtered.query, "q=tide&result_filter=web,news");
+
+        assert!(method_allowed("POST", "tavily", "search"));
+        assert!(method_allowed("POST", "exa", "search"));
+        assert!(method_allowed("GET", "brave", "res/v1/web/search"));
+        assert!(!method_allowed("GET", "tavily", "search"));
+        assert!(!method_allowed("POST", "brave", "res/v1/web/search"));
+        assert!(!method_allowed("GET", "openai", "v1/chat/completions"));
+        assert!(method_allowed("GET", "openai", "v1/models"));
+        assert!(skips_model_check("tavily", "POST", "search"));
+        assert!(skips_model_check("brave", "GET", "res/v1/web/search"));
+        assert!(!skips_model_check("openai", "POST", "v1/chat/completions"));
+        assert!(!provider_reports_cost("tavily"));
+        assert!(!provider_reports_cost("exa"));
+        assert!(!provider_reports_cost("brave"));
+
+        for bad in [
+            "/v1/egress/tavily/extract",
+            "/v1/egress/exa/findSimilar",
+            "/v1/egress/brave/res/v1/news/search",
+            "/v1/egress/brave/res/v1/web/search/extra",
+            "/v1/egress/tavily/https://evil.example/search",
+            "/v1/egress/exa/../search",
+            "/v1/egress/brave/res/v1/%2e%2e/web/search",
+        ] {
+            assert_eq!(
+                parse_route(bad).unwrap_err(),
+                EgressCode::PathNotAllowed,
+                "{bad}"
+            );
+        }
+
+        let policy = load_policy_str(
+            r#"
+version: 1
+default: deny
+clients:
+  planloopd:
+    providers: [tavily, exa, brave]
+    models: ["gpt-*"]
+"#,
+        )
+        .unwrap();
+        let tavily_ok = input("tavily", "search", "POST", "planloopd", None);
+        assert!(decide(&policy, &tavily_ok).is_ok());
+        let exa_ok = input("exa", "search", "POST", "planloopd", None);
+        assert!(decide(&policy, &exa_ok).is_ok());
+        let brave_ok = input("brave", "res/v1/web/search", "GET", "planloopd", None);
+        assert!(decide(&policy, &brave_ok).is_ok());
+        let mut get_tavily = tavily_ok.clone();
+        get_tavily.method = "GET";
+        assert_eq!(
+            decide(&policy, &get_tavily),
+            Err(EgressCode::PathNotAllowed)
+        );
+        let mut post_brave = brave_ok.clone();
+        post_brave.method = "POST";
+        assert_eq!(
+            decide(&policy, &post_brave),
+            Err(EgressCode::PathNotAllowed)
+        );
+        let usage = usage_from_json(
+            r#"{"query":"tide","results":[{"title":"Tide table","url":"https://example.test"}]}"#,
+        );
+        assert!(!usage.usage_seen);
+        assert_eq!(usage.input_tokens, 0);
+        assert_eq!(usage.output_tokens, 0);
+        assert_eq!(charged_cost_micros(usage), None);
     }
 
     #[test]

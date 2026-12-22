@@ -15,16 +15,16 @@ Responses are JSON unless noted. A non-2xx body is `{"error":"..."}`, except egr
   "audit": "/Users/me/.exeat/audit.jsonl",
   "policy": "/Users/me/.exeat/claude.yaml",
   "socket": "/Users/me/.exeat/exeat.sock",
-  "capabilities": ["egress.v1", "mcp_bridge", "github_egress"],
+  "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress"],
   "egress": { "providers": ["anthropic", "openai"] }
 }
 ```
 
-`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`, `mcp_bridge`, and `github_egress`. `egress.providers` lists the frontier providers that have a credential egress can send (`anthropic`, `gemini`, `groq`, `openai`, `openrouter`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
+`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`, `mcp_bridge`, `github_egress`, and `search_egress`. `egress.providers` lists the providers that have a credential egress can send (`anthropic`, `brave`, `exa`, `gemini`, `groq`, `openai`, `openrouter`, `tavily`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
 
 ## Frontier egress (`/v1/egress`)
 
-A trusted local client such as planloopd calls Anthropic, Google Gemini, Groq, OpenAI, OpenRouter, or xAI through the daemon without holding the real keys. These routes exist only on the daemon Unix socket `~/.exeat/exeat.sock`. The sandbox control port and every TCP listener, including `127.0.0.1`, answer `404` for `/v1/egress/*`. `api.groq.com` and `openrouter.ai` are not on any sandbox host list; only this egress path dials them.
+A trusted local client such as planloopd calls Anthropic, Brave Search, Exa, Google Gemini, Groq, OpenAI, OpenRouter, Tavily, or xAI through the daemon without holding the real keys. These routes exist only on the daemon Unix socket `~/.exeat/exeat.sock`. The sandbox control port and every TCP listener, including `127.0.0.1`, answer `404` for `/v1/egress/*`. `api.groq.com`, `openrouter.ai`, `api.tavily.com`, `api.exa.ai`, and `api.search.brave.com` are not on any sandbox host list; only this egress path dials them.
 
 `x-exeat-client` names the caller (`planloopd`). `skipperd` is a deprecated alias for that same policy. A missing header is client `unknown`. The tag is advisory: the socket is mode `0600`, so only the same user can connect.
 
@@ -34,19 +34,23 @@ TODO: an optional per-client token file `~/.exeat/clients/<name>.token` would re
 
 - `POST /v1/egress/{provider}/{path...}`
 - `GET /v1/egress/{provider}/v1/models`
+- `GET /v1/egress/brave/res/v1/web/search` (query string forwarded, for example `?q=tide&count=2`)
 
 | provider | upstream origin | allowed paths |
 | --- | --- | --- |
 | `anthropic` | `https://api.anthropic.com` | `v1/messages`, `v1/messages/count_tokens`, `v1/models` |
+| `brave` | `https://api.search.brave.com` | `res/v1/web/search` |
+| `exa` | `https://api.exa.ai` | `search` |
 | `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | `v1/chat/completions`, `v1/models` |
 | `groq` | `https://api.groq.com/openai/v1` | `v1/chat/completions`, `v1/models` |
 | `openrouter` | `https://openrouter.ai/api/v1` | `v1/chat/completions`, `v1/models` |
 | `openai` | `https://api.openai.com` | `v1/chat/completions`, `v1/responses`, `v1/models` |
+| `tavily` | `https://api.tavily.com` | `search` |
 | `xai` | `https://api.x.ai` | `v1/chat/completions`, `v1/responses`, `v1/messages`, `v1/models` |
 
 Groq and OpenRouter use the same chat-completions request, response, and usage fields as OpenAI. For Groq the client path is `/v1/egress/groq/v1/chat/completions`. The daemon sends that as `POST /openai/v1/chat/completions` with `Host: api.groq.com`, which is `https://api.groq.com/openai/v1/chat/completions`. A client's OpenAI-compatible base URL on this socket is `http://exeat/v1/egress/groq/v1`. For OpenRouter the client path is `/v1/egress/openrouter/v1/chat/completions`. The daemon sends that as `POST /api/v1/chat/completions` with `Host: openrouter.ai`, which is `https://openrouter.ai/api/v1/chat/completions`. A client's OpenAI-compatible base URL on this socket is `http://exeat/v1/egress/openrouter/v1`. Gemini's OpenAI-compatible API has no `v1` segment: the client path `/v1/egress/gemini/v1/chat/completions` is sent as `POST /v1beta/openai/chat/completions` with `Host: generativelanguage.googleapis.com`. A client's base URL on this socket is `http://exeat/v1/egress/gemini/v1`.
 
-`POST` is allowed on every path in that list. `GET` is allowed only for `v1/models`. The upstream host comes only from this table. The client's `Host` header is ignored. An absolute URL, a `..` segment, or percent-encoded traversal (`%2e`, `%2f`, `%5c`, `%00`) is `403 path_not_allowed`. Any other path is `403 path_not_allowed`.
+`POST` is allowed on every path in that list except Brave search. `GET` is allowed for `v1/models` and for Brave `res/v1/web/search`. Tavily and Exa search are `POST /v1/egress/tavily/search` and `POST /v1/egress/exa/search`. The upstream host comes only from this table. The client's `Host` header is ignored. An absolute URL, a `..` segment, or percent-encoded traversal (`%2e`, `%2f`, `%5c`, `%00`) is `403 path_not_allowed`. Any other path is `403 path_not_allowed`. A Brave query string is forwarded unchanged when it uses the same safe character set as the other egress routes, including `,` in a value such as `result_filter=web,news`.
 
 ### Credential the client sends
 
@@ -57,13 +61,16 @@ A leftover Claude consumer OAuth token is not sent. `exeat login claude` stores 
 | provider | header the client sends |
 | --- | --- |
 | `anthropic` | `x-api-key: exeat-egress-anthropic-placeholder` |
+| `brave` | `X-Subscription-Token: exeat-egress-brave-placeholder` |
+| `exa` | `x-api-key: exeat-egress-exa-placeholder` |
 | `gemini` | `Authorization: Bearer exeat-egress-gemini-placeholder` |
 | `groq` | `Authorization: Bearer exeat-egress-groq-placeholder` |
 | `openrouter` | `Authorization: Bearer exeat-egress-openrouter-placeholder` |
 | `openai` | `Authorization: Bearer exeat-egress-openai-placeholder` |
+| `tavily` | `Authorization: Bearer exeat-egress-tavily-placeholder` |
 | `xai` | `Authorization: Bearer exeat-egress-xai-placeholder` |
 
-The real Groq key is `GROQ_API_KEY` in `~/.exeat/secrets.env` (mode `0600`), one `KEY=value` line, the same file as `OPENAI_API_KEY`. The real OpenRouter key is `OPENROUTER_API_KEY` in that same file, and the Gemini key is `GEMINI_API_KEY` (`exeat login agy` stores it). The daemon policy also needs a secret that binds each variable to its host (`api.groq.com`, `openrouter.ai`, `generativelanguage.googleapis.com`). Egress sends the key in the header that secret names. Google documents `Authorization: Bearer` for its OpenAI-compatible API, so bind the Gemini key that way for egress; `policies/agy.yaml` binds it as `x-goog-api-key` for agy in the sandbox. Without it the call is `403 no_upstream_key`. `exeat init` writes commented `GROQ_API_KEY=` and `OPENROUTER_API_KEY=` lines; it does not fill the values, and `exeat login grok` is the xAI key, not either of these.
+The real Groq key is `GROQ_API_KEY` in `~/.exeat/secrets.env` (mode `0600`), one `KEY=value` line, the same file as `OPENAI_API_KEY`. The real OpenRouter key is `OPENROUTER_API_KEY` in that same file, and the Gemini key is `GEMINI_API_KEY` (`exeat login agy` stores it). Search keys are `TAVILY_API_KEY`, `EXA_API_KEY`, and `BRAVE_SEARCH_API_KEY`. The daemon policy also needs a secret that binds each variable to its host (`api.groq.com`, `openrouter.ai`, `generativelanguage.googleapis.com`, `api.tavily.com`, `api.exa.ai`, `api.search.brave.com`). Egress sends the key in the header that secret names. Google documents `Authorization: Bearer` for its OpenAI-compatible API, so bind the Gemini key that way for egress; `policies/agy.yaml` binds it as `x-goog-api-key` for agy in the sandbox. Without it the call is `403 no_upstream_key`. `exeat init` writes commented `GROQ_API_KEY=`, `OPENROUTER_API_KEY=`, `TAVILY_API_KEY=`, `EXA_API_KEY=`, and `BRAVE_SEARCH_API_KEY=` lines; it does not fill the values, and `exeat login grok` is the xAI key, not any of these.
 
 ```yaml
 secrets:
@@ -85,24 +92,43 @@ secrets:
     prefix: "Bearer "
     hosts: [generativelanguage.googleapis.com]
     optional: true
+  - id: tavily
+    env: TAVILY_API_KEY
+    header: authorization
+    prefix: "Bearer "
+    hosts: [api.tavily.com]
+    optional: true
+  - id: exa
+    env: EXA_API_KEY
+    header: x-api-key
+    hosts: [api.exa.ai]
+    optional: true
+  - id: brave
+    env: BRAVE_SEARCH_API_KEY
+    header: x-subscription-token
+    hosts: [api.search.brave.com]
+    optional: true
 ```
 
 ```
 GROQ_API_KEY=gsk_...
 OPENROUTER_API_KEY=sk-or-...
 GEMINI_API_KEY=AIza...
+TAVILY_API_KEY=tvly-...
+EXA_API_KEY=...
+BRAVE_SEARCH_API_KEY=...
 ```
 
 Anything else is `403 bad_credential`. `x-exeat-client` is stripped before the upstream request. These headers are forwarded: `anthropic-version`, `anthropic-beta`, `content-type`, `accept`, `openai-beta`.
 
 ### Policy
 
-Default deny. Clients are not in the shipped policies; copy this into the policy you pass to `exeat daemon` when you want egress. A client with no entry is `403 client_not_allowed`. A provider not in that client's list is `403 provider_not_allowed`. The JSON body's `model` must match one of the globs (`*` any run, `?` one character) or the call is `403 model_not_allowed`. `GET .../v1/models` skips the model check. No real key for that provider is `403 no_upstream_key`.
+Default deny. Clients are not in the shipped policies; copy this into the policy you pass to `exeat daemon` when you want egress. A client with no entry is `403 client_not_allowed`. A provider not in that client's list is `403 provider_not_allowed`. The JSON body's `model` must match one of the globs (`*` any run, `?` one character) or the call is `403 model_not_allowed`. `GET .../v1/models` and the search providers (`tavily`, `exa`, `brave`) skip the model check. No real key for that provider is `403 no_upstream_key`.
 
 ```yaml
 clients:
   planloopd:
-    providers: [anthropic, groq, openai, openrouter, xai, github]
+    providers: [anthropic, brave, exa, github, groq, openai, openrouter, tavily, xai]
     models: ["claude-*", "gpt-*", "grok-*", "qwen/*"]
     daily_token_cap: 2000000
     daily_cost_cap_usd: 20
@@ -142,7 +168,7 @@ An upstream HTTP error is forwarded with its status and body unchanged. If the d
 
 ### Audit
 
-Each request appends one line to `audit.jsonl` and to `GET /v1/events`. `kind` and `channel` are `egress`. The line has `ts`, `client`, `provider`, `path`, `model`, `status`, `input_tokens`, `output_tokens`, `decision` (`allow`, `deny`, or `cap`), and `code` when the call was denied or capped. `cost_usd` is present only when the upstream reported `usage.cost` as a number. It is stored as micro-dollars, rounded up, and written as a JSON number (`0.0000077` is `0.000008`). When the provider did not report a cost, the field is omitted. An allow whose body had no `usage` object has `code` `usage_missing`. A connect failure is `decision` `deny` and `code` `connect_failed` with `status` 502. Bodies, headers, and keys are never written. `exeat egress status` prints today's token totals and the sum of reported upstream cost. A reported cost of zero prints as `$0`, which is also what a day of unreported calls looks like.
+Each request appends one line to `audit.jsonl` and to `GET /v1/events`. `kind` and `channel` are `egress`. The line has `ts`, `client`, `provider`, `path`, `model`, `status`, `input_tokens`, `output_tokens`, `decision` (`allow`, `deny`, or `cap`), and `code` when the call was denied or capped. `cost_usd` is present only when the upstream reported `usage.cost` as a number. It is stored as micro-dollars, rounded up, and written as a JSON number (`0.0000077` is `0.000008`). When the provider did not report a cost, the field is omitted. An allow whose body had no `usage` object has `code` `usage_missing`. Search responses are not completions, so a Tavily, Exa, or Brave allow does not use that code and does not move the token or dollar cap. A connect failure is `decision` `deny` and `code` `connect_failed` with `status` 502. Bodies, headers, and keys are never written. `exeat egress status` prints today's token totals and the sum of reported upstream cost. A reported cost of zero prints as `$0`, which is also what a day of unreported calls looks like.
 
 ```sh
 curl --unix-socket ~/.exeat/exeat.sock \
@@ -173,6 +199,34 @@ curl --unix-socket ~/.exeat/exeat.sock \
   -H "content-type: application/json" \
   -d '{"model":"qwen/qwen-2.5-7b-instruct","messages":[]}' \
   http://exeat/v1/egress/openrouter/v1/chat/completions
+```
+
+Tavily, Exa, and Brave Search, on the same socket. The client never holds the real key:
+
+```sh
+curl --unix-socket ~/.exeat/exeat.sock \
+  -H "authorization: Bearer exeat-egress-tavily-placeholder" \
+  -H "x-exeat-client: planloopd" \
+  -H "content-type: application/json" \
+  -d '{"query":"tide"}' \
+  http://exeat/v1/egress/tavily/search
+```
+
+```sh
+curl --unix-socket ~/.exeat/exeat.sock \
+  -H "x-api-key: exeat-egress-exa-placeholder" \
+  -H "x-exeat-client: planloopd" \
+  -H "content-type: application/json" \
+  -d '{"query":"tide"}' \
+  http://exeat/v1/egress/exa/search
+```
+
+```sh
+curl --unix-socket ~/.exeat/exeat.sock \
+  -H "X-Subscription-Token: exeat-egress-brave-placeholder" \
+  -H "x-exeat-client: planloopd" \
+  -H "accept: application/json" \
+  "http://exeat/v1/egress/brave/res/v1/web/search?q=tide&count=2"
 ```
 
 ## GitHub egress (`/v1/egress/github`)
@@ -446,7 +500,8 @@ Whether this Mac can start an agent now. Key values are never returned, only pro
   "policy": "/Users/me/.exeat/policies/claude.yaml",
   "warnings": [],
   "mcp_bridge": true,
-  "github_egress": true
+  "github_egress": true,
+  "search_egress": true
 }
 ```
 
@@ -455,7 +510,7 @@ Whether this Mac can start an agent now. Key values are never returned, only pro
 - `keys` lists the policy's secrets (`configured` is false for an optional one the host does not have; `kind` is `api-key`, `grok-subscription`, or `codex-access-token`), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`, by provider and variable name, never a value. A leftover `CLAUDE_CODE_OAUTH_TOKEN` is not listed. `also_env` lists the other names the sandbox sees the same placeholder under (`CODEX_API_KEY` for Codex); a `CODEX_API_KEY` line in `secrets.env` is not listed as a second key. `usable` is false when the credential is stored but known to be expired or rejected; `detail` then says to sign in again. Status reads do not call the provider.
 - Each agent the policy defines has `auth`: `subscription`, `api-key`, `none` (nothing configured, or the stored credential is expired or rejected), or `not-needed` (a local model), and `auth_detail`, the same as a sentence: "Claude: API key", "Claude: not signed in. Run `exeat login claude`, or add an API key to ~/.exeat/secrets.env."
 - `agents` always includes `claude`, `codex`, and `ollama`, plus any other profile in the policy.
-- `mcp_bridge` is true: the daemon can mount a host Unix socket into a sandbox. `github_egress` is true: the host Unix socket can proxy read-only GitHub API calls. `agy` and `claude` entries include `subscription_signed_in`, true when the CLI's own auth file in the persistent volume exists and is non-empty. That check uses file metadata only; token bytes are never read.
+- `mcp_bridge` is true: the daemon can mount a host Unix socket into a sandbox. `github_egress` is true: the host Unix socket can proxy read-only GitHub API calls. `search_egress` is true: the host Unix socket can proxy Tavily, Exa, and Brave Search. `agy` and `claude` entries include `subscription_signed_in`, true when the CLI's own auth file in the persistent volume exists and is non-empty. That check uses file metadata only; token bytes are never read.
 - `POST /v1/sessions` and `POST /v1/runs` accept `"auth": "subscription"` for `agy` and `claude`. That run needs no API key, gets no API-key placeholder, mounts the per-agent auth volume, and may reach only the vendor OAuth and model hosts on top of the loaded policy (`default: deny` still holds). Omitting `auth` keeps the API-key path.
 - Those same routes accept optional `"mcp_bridge_socket"` (an existing Unix socket outside the state directory) and `"mcp_bridge_name"` (letters, digits, `_`, `-`; default `mcp_bridge`). The socket is mounted at `/run/exeat/mcp-bridge.sock` and `EXEAT_MCP_BRIDGE_SOCK` is set. Extra `mounts` still apply.
 

@@ -4,8 +4,9 @@
 //! test hook on the daemon, never taken from the request.
 
 use exeat_core::egress::{
-    ANTHROPIC_PLACEHOLDER, GEMINI_PLACEHOLDER, GROQ_PLACEHOLDER, OPENAI_PLACEHOLDER,
-    OPENROUTER_PLACEHOLDER, XAI_PLACEHOLDER,
+    ANTHROPIC_PLACEHOLDER, BRAVE_PLACEHOLDER, EXA_PLACEHOLDER, GEMINI_PLACEHOLDER,
+    GROQ_PLACEHOLDER, OPENAI_PLACEHOLDER, OPENROUTER_PLACEHOLDER, TAVILY_PLACEHOLDER,
+    XAI_PLACEHOLDER,
 };
 use exeat_daemon::egress::{log_text, set_upstream_for_tests};
 use exeat_daemon::harness::{start, start_in, Harness};
@@ -22,6 +23,9 @@ const XAI_KEY: &str = "xai-egress-test-REAL-9f3a";
 const GROQ_KEY: &str = "gsk-egress-test-REAL-9f3a";
 const OPENROUTER_KEY: &str = "sk-or-egress-test-REAL-9f3a";
 const GEMINI_KEY: &str = "AIza-egress-test-REAL-9f3a";
+const TAVILY_KEY: &str = "tvly-egress-test-REAL-9f3a";
+const EXA_KEY: &str = "exa-egress-test-REAL-9f3a";
+const BRAVE_KEY: &str = "BSA-egress-test-REAL-9f3a";
 
 fn policy() -> &'static str {
     r#"
@@ -29,7 +33,7 @@ version: 1
 default: deny
 clients:
   planloopd:
-    providers: [anthropic, openai, xai]
+    providers: [anthropic, openai, xai, tavily, exa, brave]
     models: ["claude-*", "gpt-*", "grok-*"]
     daily_token_cap: 2000000
     daily_cost_cap_usd: 20
@@ -111,18 +115,34 @@ secrets:
     prefix: "Bearer "
     hosts: [generativelanguage.googleapis.com]
     optional: true
+  - id: tavily
+    env: TAVILY_API_KEY
+    header: authorization
+    prefix: "Bearer "
+    hosts: [api.tavily.com]
+    optional: true
+  - id: exa
+    env: EXA_API_KEY
+    header: x-api-key
+    hosts: [api.exa.ai]
+    optional: true
+  - id: brave
+    env: BRAVE_SEARCH_API_KEY
+    header: x-subscription-token
+    hosts: [api.search.brave.com]
+    optional: true
 "#
 }
 
 fn secrets_subscription_only() -> String {
     format!(
-        "CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\nANTHROPIC_API_KEY=\nOPENAI_API_KEY=\nXAI_API_KEY=\nGROQ_API_KEY=\nOPENROUTER_API_KEY=\nGEMINI_API_KEY=\n"
+        "CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\nANTHROPIC_API_KEY=\nOPENAI_API_KEY=\nXAI_API_KEY=\nGROQ_API_KEY=\nOPENROUTER_API_KEY=\nGEMINI_API_KEY=\nTAVILY_API_KEY=\nEXA_API_KEY=\nBRAVE_SEARCH_API_KEY=\n"
     )
 }
 
 fn secrets(oauth: bool, xai: bool) -> String {
     let mut text = format!(
-        "OPENAI_API_KEY={OPENAI_KEY}\nANTHROPIC_API_KEY={ANTHROPIC_KEY}\nGROQ_API_KEY={GROQ_KEY}\nOPENROUTER_API_KEY={OPENROUTER_KEY}\nGEMINI_API_KEY={GEMINI_KEY}\n"
+        "OPENAI_API_KEY={OPENAI_KEY}\nANTHROPIC_API_KEY={ANTHROPIC_KEY}\nGROQ_API_KEY={GROQ_KEY}\nOPENROUTER_API_KEY={OPENROUTER_KEY}\nGEMINI_API_KEY={GEMINI_KEY}\nTAVILY_API_KEY={TAVILY_KEY}\nEXA_API_KEY={EXA_KEY}\nBRAVE_SEARCH_API_KEY={BRAVE_KEY}\n"
     );
     if oauth {
         text.push_str(&format!("CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\n"));
@@ -233,6 +253,15 @@ fn post(path: &str, client: Option<&str>, auth: &str, body: &str) -> String {
     )
 }
 
+fn get(path: &str, client: Option<&str>, auth: &str) -> String {
+    let client = client
+        .map(|name| format!("x-exeat-client: {name}\r\n"))
+        .unwrap_or_default();
+    format!(
+        "GET {path} HTTP/1.1\r\nHost: evil.example\r\n{client}{auth}\r\naccept: application/json\r\nConnection: close\r\n\r\n"
+    )
+}
+
 fn openai_auth() -> String {
     format!("Authorization: Bearer {OPENAI_PLACEHOLDER}")
 }
@@ -299,7 +328,13 @@ fn no_secret(text: &str) {
             && !text.contains(OPENROUTER_KEY)
             && !text.contains(OPENROUTER_PLACEHOLDER)
             && !text.contains(GEMINI_KEY)
-            && !text.contains(GEMINI_PLACEHOLDER),
+            && !text.contains(GEMINI_PLACEHOLDER)
+            && !text.contains(TAVILY_KEY)
+            && !text.contains(TAVILY_PLACEHOLDER)
+            && !text.contains(EXA_KEY)
+            && !text.contains(EXA_PLACEHOLDER)
+            && !text.contains(BRAVE_KEY)
+            && !text.contains(BRAVE_PLACEHOLDER),
         "a credential leaked into audit or logs"
     );
 }
@@ -519,6 +554,8 @@ fn injects_the_real_credential_and_ignores_the_client_host() {
     );
     assert!(body_of(&health).contains("\"ok\":true"), "{health}");
     assert!(body_of(&health).contains("egress.v1"), "{health}");
+    assert!(body_of(&health).contains("search_egress"), "{health}");
+    assert!(body_of(&health).contains("github_egress"), "{health}");
     let value: serde_json::Value = serde_json::from_str(body_of(&health)).unwrap();
     let providers = value["egress"]["providers"].as_array().unwrap();
     let names: Vec<&str> = providers.iter().filter_map(|v| v.as_str()).collect();
@@ -527,6 +564,9 @@ fn injects_the_real_credential_and_ignores_the_client_host() {
     assert!(names.contains(&"xai"));
     assert!(names.contains(&"groq"));
     assert!(names.contains(&"openrouter"));
+    assert!(names.contains(&"tavily"));
+    assert!(names.contains(&"exa"));
+    assert!(names.contains(&"brave"));
     assert!(value.get("session").is_some());
     assert!(value.get("name").is_some());
 
@@ -632,7 +672,7 @@ fn an_oauth_token_saved_as_the_anthropic_api_key_is_not_forwarded() {
     let harness = start(
         policy(),
         &format!(
-            "ANTHROPIC_API_KEY={OAT_AS_KEY}\nOPENAI_API_KEY=\nXAI_API_KEY=\nGROQ_API_KEY=\nOPENROUTER_API_KEY=\nGEMINI_API_KEY=\n"
+            "ANTHROPIC_API_KEY={OAT_AS_KEY}\nOPENAI_API_KEY=\nXAI_API_KEY=\nGROQ_API_KEY=\nOPENROUTER_API_KEY=\nGEMINI_API_KEY=\nTAVILY_API_KEY=\nEXA_API_KEY=\nBRAVE_SEARCH_API_KEY=\n"
         ),
     )
     .unwrap();
@@ -649,7 +689,7 @@ fn an_oauth_token_saved_as_the_anthropic_api_key_is_not_forwarded() {
     let keyed = start(
         policy(),
         &format!(
-            "ANTHROPIC_API_KEY={ANTHROPIC_KEY}\nOPENAI_API_KEY=\nXAI_API_KEY=\nGROQ_API_KEY=\nOPENROUTER_API_KEY=\nGEMINI_API_KEY=\n"
+            "ANTHROPIC_API_KEY={ANTHROPIC_KEY}\nOPENAI_API_KEY=\nXAI_API_KEY=\nGROQ_API_KEY=\nOPENROUTER_API_KEY=\nGEMINI_API_KEY=\nTAVILY_API_KEY=\nEXA_API_KEY=\nBRAVE_SEARCH_API_KEY=\n"
         ),
     )
     .unwrap();
@@ -673,7 +713,7 @@ fn leftover_antigravity_oauth_does_not_look_like_a_claude_subscription() {
     );
     let harness = start(
         policy(),
-        "AGY_OAUTH_TOKEN=agy-oauth-leftover\nANTHROPIC_API_KEY=\nOPENAI_API_KEY=\nXAI_API_KEY=\nGROQ_API_KEY=\nOPENROUTER_API_KEY=\nGEMINI_API_KEY=\n",
+        "AGY_OAUTH_TOKEN=agy-oauth-leftover\nANTHROPIC_API_KEY=\nOPENAI_API_KEY=\nXAI_API_KEY=\nGROQ_API_KEY=\nOPENROUTER_API_KEY=\nGEMINI_API_KEY=\nTAVILY_API_KEY=\nEXA_API_KEY=\nBRAVE_SEARCH_API_KEY=\n",
     )
     .unwrap();
     let refused = unix(&harness.socket, &request);
@@ -1178,6 +1218,259 @@ fn openrouter_injects_the_key_on_the_openai_chat_path() {
     assert_eq!(status_of(&limited), 429, "{limited}");
     assert_eq!(error_code(&limited), "daily_tokens");
     no_secret(&limited);
+}
+
+fn search_ok() -> Vec<u8> {
+    let body =
+        r#"{"query":"tide","results":[{"title":"Tide table","url":"https://example.test"}]}"#;
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+#[test]
+fn search_providers_swap_placeholders_and_forward_query_strings() {
+    let mock = spawn_mock(search_ok());
+    let harness = start(policy(), &secrets(false, false)).unwrap();
+    arm(&harness, &mock);
+
+    let tavily_body = r#"{"query":"tide","max_results":2}"#;
+    let tavily = unix(
+        &harness.socket,
+        &post(
+            "/v1/egress/tavily/search",
+            Some("planloopd"),
+            &format!("Authorization: Bearer {TAVILY_PLACEHOLDER}"),
+            tavily_body,
+        ),
+    );
+    assert_eq!(status_of(&tavily), 200, "{tavily}");
+    assert!(body_of(&tavily).contains("Tide table"));
+    let hit = mock.hits.lock().unwrap().pop().unwrap();
+    assert!(hit.contains("POST /search HTTP/1.1"), "{hit}");
+    assert!(
+        hit.to_ascii_lowercase().contains("host: api.tavily.com"),
+        "{hit}"
+    );
+    assert!(has_header(
+        &hit,
+        "authorization",
+        &format!("Bearer {TAVILY_KEY}")
+    ));
+    assert!(!hit.contains(TAVILY_PLACEHOLDER));
+    assert!(!hit.contains("x-exeat-client"));
+    assert!(hit.contains(tavily_body), "{hit}");
+    drop(hit);
+
+    let exa_body = r#"{"query":"tide","numResults":2}"#;
+    let exa = unix(
+        &harness.socket,
+        &post(
+            "/v1/egress/exa/search",
+            Some("planloopd"),
+            &format!("x-api-key: {EXA_PLACEHOLDER}"),
+            exa_body,
+        ),
+    );
+    assert_eq!(status_of(&exa), 200, "{exa}");
+    let hit = mock.hits.lock().unwrap().pop().unwrap();
+    assert!(hit.contains("POST /search HTTP/1.1"), "{hit}");
+    assert!(
+        hit.to_ascii_lowercase().contains("host: api.exa.ai"),
+        "{hit}"
+    );
+    assert!(has_header(&hit, "x-api-key", EXA_KEY));
+    assert!(!hit.contains(EXA_PLACEHOLDER));
+    assert!(!hit.to_ascii_lowercase().contains("authorization:"));
+    assert!(hit.contains(exa_body), "{hit}");
+    drop(hit);
+
+    let brave = unix(
+        &harness.socket,
+        &get(
+            "/v1/egress/brave/res/v1/web/search?q=tide&count=2",
+            Some("planloopd"),
+            &format!("X-Subscription-Token: {BRAVE_PLACEHOLDER}"),
+        ),
+    );
+    assert_eq!(status_of(&brave), 200, "{brave}");
+    let hit = mock.hits.lock().unwrap().pop().unwrap();
+    assert!(
+        hit.contains("GET /res/v1/web/search?q=tide&count=2 HTTP/1.1"),
+        "{hit}"
+    );
+    assert!(
+        hit.to_ascii_lowercase()
+            .contains("host: api.search.brave.com"),
+        "{hit}"
+    );
+    assert!(has_header(&hit, "x-subscription-token", BRAVE_KEY));
+    assert!(!hit.contains(BRAVE_PLACEHOLDER));
+    assert!(hit
+        .to_ascii_lowercase()
+        .contains("accept: application/json"));
+    drop(hit);
+
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    no_secret(&audit);
+    no_secret(&log_text(&harness.ctx));
+    assert!(audit.contains("\"provider\":\"tavily\""));
+    assert!(audit.contains("\"provider\":\"exa\""));
+    assert!(audit.contains("\"provider\":\"brave\""));
+    assert!(audit.contains("\"decision\":\"allow\""));
+    assert!(
+        !audit.contains("usage_missing"),
+        "search JSON is not a completion: {audit}"
+    );
+    assert!(audit.contains("\"input_tokens\":0"));
+    assert!(audit.contains("\"output_tokens\":0"));
+
+    let wrong_tavily = unix(
+        &harness.socket,
+        &post(
+            "/v1/egress/tavily/search",
+            Some("planloopd"),
+            &format!("Authorization: Bearer {OPENAI_PLACEHOLDER}"),
+            tavily_body,
+        ),
+    );
+    assert_eq!(status_of(&wrong_tavily), 403, "{wrong_tavily}");
+    assert_eq!(error_code(&wrong_tavily), "bad_credential");
+    no_secret(&wrong_tavily);
+
+    let missing_exa = unix(
+        &harness.socket,
+        &post(
+            "/v1/egress/exa/search",
+            Some("planloopd"),
+            "x-unused: 1",
+            exa_body,
+        ),
+    );
+    assert_eq!(error_code(&missing_exa), "bad_credential", "{missing_exa}");
+
+    let missing_tavily = unix(
+        &harness.socket,
+        &post(
+            "/v1/egress/tavily/search",
+            Some("planloopd"),
+            "x-unused: 1",
+            tavily_body,
+        ),
+    );
+    assert_eq!(
+        error_code(&missing_tavily),
+        "bad_credential",
+        "{missing_tavily}"
+    );
+
+    let missing_brave = unix(
+        &harness.socket,
+        &get(
+            "/v1/egress/brave/res/v1/web/search?q=tide&count=2",
+            Some("planloopd"),
+            "x-unused: 1",
+        ),
+    );
+    assert_eq!(
+        error_code(&missing_brave),
+        "bad_credential",
+        "{missing_brave}"
+    );
+
+    let denied_client = unix(
+        &harness.socket,
+        &post(
+            "/v1/egress/tavily/search",
+            Some("openai-only"),
+            &format!("Authorization: Bearer {TAVILY_PLACEHOLDER}"),
+            tavily_body,
+        ),
+    );
+    assert_eq!(
+        error_code(&denied_client),
+        "provider_not_allowed",
+        "{denied_client}"
+    );
+
+    let wrong_brave = unix(
+        &harness.socket,
+        &get(
+            "/v1/egress/brave/res/v1/web/search?q=tide&count=2",
+            Some("planloopd"),
+            "X-Subscription-Token: wrong-token",
+        ),
+    );
+    assert_eq!(error_code(&wrong_brave), "bad_credential", "{wrong_brave}");
+
+    let post_brave = unix(
+        &harness.socket,
+        &post(
+            "/v1/egress/brave/res/v1/web/search?q=tide&count=2",
+            Some("planloopd"),
+            &format!("X-Subscription-Token: {BRAVE_PLACEHOLDER}"),
+            "{}",
+        ),
+    );
+    assert_eq!(error_code(&post_brave), "path_not_allowed", "{post_brave}");
+
+    let get_tavily = unix(
+        &harness.socket,
+        &get(
+            "/v1/egress/tavily/search",
+            Some("planloopd"),
+            &format!("Authorization: Bearer {TAVILY_PLACEHOLDER}"),
+        ),
+    );
+    assert_eq!(error_code(&get_tavily), "path_not_allowed", "{get_tavily}");
+
+    let unconfigured = start(
+        policy(),
+        "OPENAI_API_KEY=\nANTHROPIC_API_KEY=\nGROQ_API_KEY=\nOPENROUTER_API_KEY=\nGEMINI_API_KEY=\nTAVILY_API_KEY=\nEXA_API_KEY=\nBRAVE_SEARCH_API_KEY=\nXAI_API_KEY=\n",
+    )
+    .unwrap();
+    for (request, provider) in [
+        (
+            post(
+                "/v1/egress/tavily/search",
+                Some("planloopd"),
+                &format!("Authorization: Bearer {TAVILY_PLACEHOLDER}"),
+                tavily_body,
+            ),
+            "tavily",
+        ),
+        (
+            post(
+                "/v1/egress/exa/search",
+                Some("planloopd"),
+                &format!("x-api-key: {EXA_PLACEHOLDER}"),
+                exa_body,
+            ),
+            "exa",
+        ),
+        (
+            get(
+                "/v1/egress/brave/res/v1/web/search?q=tide&count=2",
+                Some("planloopd"),
+                &format!("X-Subscription-Token: {BRAVE_PLACEHOLDER}"),
+            ),
+            "brave",
+        ),
+    ] {
+        let response = unix(&unconfigured.socket, &request);
+        assert_eq!(status_of(&response), 403, "{provider}: {response}");
+        assert_eq!(error_code(&response), "no_upstream_key", "{provider}");
+        let value: serde_json::Value = serde_json::from_str(body_of(&response)).unwrap();
+        assert_eq!(value["error"]["type"], "egress_denied");
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(message.contains(provider), "{message}");
+        assert!(!message.contains(TAVILY_KEY));
+        assert!(!message.contains(EXA_KEY));
+        assert!(!message.contains(BRAVE_KEY));
+        no_secret(&response);
+    }
 }
 
 fn cost_usd_of(line: &str) -> Option<f64> {
