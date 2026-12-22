@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Claude Code is the default coding agent
+
+- `GET /v1/addons` marks Claude Code as `default: true` (it was Grok Build), matching planloop's default when nobody picks an agent. exeat's own agents are listed Claude Code first, then Grok Build (the first fallback), Codex and Antigravity (planloop#127).
+
 ### Read-only GitHub egress
 
 - The host Unix socket serves `GET /v1/egress/github/<rest-path>` and `POST /v1/egress/github/graphql`. A local client sends `Authorization: Bearer exeat-egress-github-placeholder`. The policy `clients` table must list the caller and permit `github`. The daemon injects the GitHub App user token, or `GITHUB_TOKEN` when that connection is not signed in, and dials `api.github.com` only. Writes, GraphQL mutations, duplicate GraphQL JSON keys, and malformed GraphQL are refused before the request leaves the daemon. Query strings are forwarded on REST reads, and `Link` plus rate-limit headers come back. GitHub JSON does not move token or dollar caps. `GET /v1/health` lists `github_egress` in `capabilities`. `GET /v1/setup` reports `"github_egress": true`.
