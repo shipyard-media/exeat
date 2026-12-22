@@ -234,6 +234,10 @@ pub fn assemble(
         &state,
         Arc::new(crate::github::Tls),
     ));
+    let google = Arc::new(crate::google::GoogleConnection::new(
+        &state,
+        Arc::new(crate::google::GoogleTls),
+    ));
     for secret in &policy.secrets {
         if secret.kind == "github-app" {
             secrets.attach(&secret.id, github.clone());
@@ -245,9 +249,14 @@ pub fn assemble(
         secrets.needles(),
     )?);
     audit.add_needles(github.needles());
+    audit.add_needles(google.needles());
     {
         let audit = Arc::clone(&audit);
         github.set_token_listener(Box::new(move |token| audit.add_needle(token)));
+    }
+    {
+        let audit = Arc::clone(&audit);
+        google.set_token_listener(Box::new(move |token| audit.add_needle(token)));
     }
     let ca = CertificateAuthority::generate()?;
     ca.write_files(&state)?;
@@ -290,6 +299,7 @@ pub fn assemble(
         session,
         secrets,
         github,
+        google,
         broker: Broker::new(),
         audit,
         ca,

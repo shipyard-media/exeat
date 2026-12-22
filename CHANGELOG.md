@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Gmail and Google Calendar
+
+- A Google connection keeps one Google account's tokens on this Mac (`<state>/connections/google.json`, 0600). Sign-in is Google's OAuth for native apps with PKCE: `POST /v1/connections/google/sign-in` returns a link, the app opens it, and `POST /v1/connections/google/sign-in/finish` takes the address Google returned to. The daemon trades the code; the app never holds a token. Scopes: `gmail.modify` and `calendar.events`. Until Shipyard's OAuth client is registered (`docs/GOOGLE_OAUTH.md`) it reports `not_set_up` and sends nothing.
+- The host Unix socket serves `/v1/egress/google/gmail/...` and `/v1/egress/google/calendar/...` with `Authorization: Bearer exeat-egress-google-placeholder`. The client rule must permit `google`. A fixed allowlist passes reads, drafts, send, labels, trash and event changes, and refuses permanent delete, filters, forwarding, delegates, sharing and watch channels. `GET /v1/health` lists `google_egress`; `GET /v1/setup` reports `"google_egress": true`.
+
 ### Read-only GitHub egress
 
 - The host Unix socket serves `GET /v1/egress/github/<rest-path>` and `POST /v1/egress/github/graphql`. A local client sends `Authorization: Bearer exeat-egress-github-placeholder`. The policy `clients` table must list the caller and permit `github`. The daemon injects the GitHub App user token, or `GITHUB_TOKEN` when that connection is not signed in, and dials `api.github.com` only. Writes, GraphQL mutations, duplicate GraphQL JSON keys, and malformed GraphQL are refused before the request leaves the daemon. Query strings are forwarded on REST reads, and `Link` plus rate-limit headers come back. GitHub JSON does not move token or dollar caps. `GET /v1/health` lists `github_egress` in `capabilities`. `GET /v1/setup` reports `"github_egress": true`.
