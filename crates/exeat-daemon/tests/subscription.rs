@@ -1205,3 +1205,145 @@ fn abandoned_login_is_reaped_without_a_poll() {
     assert_eq!(status["account"]["status"], "failed", "{status}");
     assert!(status["account"]["url"].is_null(), "{status}");
 }
+
+/// Stands in for Apple's `container` 1.7.1: no `attach`, and no terminal for
+/// `--tty`. `run` keeps where the guest's folders are, and `exec` runs its
+/// command here with the vendor CLI below on PATH.
+const FAKE_CONTAINER: &str = r##"#!/bin/sh
+here=$(dirname "$0")
+echo "$*" >> "$here/calls"
+cmd=$1; shift
+case "$cmd" in
+  run)
+    if [ -f "$here/refuse" ]; then echo "Error: image not found" >&2; exit 1; fi
+    for arg in "$@"; do
+      case "$arg" in
+        --tty|--interactive) echo "Error: no terminal" >&2; exit 1 ;;
+        *:/run/exeat-out) out=${arg%:/run/exeat-out} ;;
+        *:/tmp/claude-home) home=${arg%:/tmp/claude-home} ;;
+      esac
+    done
+    echo "$home" > "$here/home"
+    echo "$out" > "$here/out"
+    (sleep 0.3; echo ipv6=off > "$out/exit") >/dev/null 2>&1 &
+    ;;
+  inspect)
+    if [ -f "$here/deleted" ]; then echo "container not found" >&2; exit 1; fi
+    echo '[{"status":{"state":"running","networks":[{"ipv4Address":"192.168.220.9/24","ipv4Gateway":"192.168.220.1"}]}}]'
+    ;;
+  logs) ;;
+  delete) touch "$here/deleted" ;;
+  exec)
+    [ "$1" = --interactive ] || { echo "Error: stdin is closed" >&2; exit 1; }
+    shift 2
+    [ "$1 $2" = "sh -c" ] || exit 64
+    script=$3; shift 4
+    HOME=$(cat "$here/home") PATH="$here:$PATH" exec sh -c "$script" "$(cat "$here/out")/exit" "$@"
+    ;;
+  *) echo "Error: unknown command '$cmd'" >&2; exit 64 ;;
+esac
+"##;
+
+/// Prints and asks exactly as Claude Code 2.1 does with no terminal: the
+/// prompt has no newline, and a code that was cut short is asked for again.
+const FAKE_CLAUDE: &str = r##"#!/bin/sh
+[ "$*" = "auth login --claudeai" ] || exit 64
+echo "Opening browser to sign in…"
+echo "If the browser didn't open, visit:"
+echo "https://claude.ai/oauth/authorize?x=1"
+printf 'Paste code here if prompted > '
+while read -r code; do
+  case "$code" in
+    good#code) mkdir -p "$HOME/.claude"; echo x > "$HOME/.claude/.credentials.json"; exit 0 ;;
+    *#*) echo "Couldn't log in: That code wasn't accepted." >&2; exit 1 ;;
+    *) echo "That doesn't look like the full code. Copy all of it, including the # in the middle." >&2 ;;
+  esac
+done
+"##;
+
+fn fake_apple(tag: &str) -> (PathBuf, std::sync::Arc<dyn exeat_daemon::backend::Backend>) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = short_sock_dir(tag);
+    for (name, text) in [("container", FAKE_CONTAINER), ("claude", FAKE_CLAUDE)] {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let backend = exeat_daemon::backend::apple::AppleBackend::from_bin(dir.join("container"));
+    (dir, std::sync::Arc::new(backend))
+}
+
+fn wait_for_account(
+    api: std::net::SocketAddr,
+    done: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = json_body(&get(api, "/v1/sign-in/claude"));
+        if done(&status["account"]) || std::time::Instant::now() > deadline {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn claude_signs_in_through_apple_container() {
+    let (dir, backend) = fake_apple("ap");
+    let harness = exeat_daemon::harness::start_with_backend(MULTI_POLICY, "", backend).unwrap();
+    let start = r#"{"method":"claude-subscription"}"#;
+    let started = post(harness.api, "/v1/sign-in/claude", start);
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+    let asked = wait_for_account(harness.api, |a| a["needs_code"] == true);
+    assert_eq!(
+        asked["account"]["url"], "https://claude.ai/oauth/authorize?x=1",
+        "{asked}"
+    );
+    assert_eq!(asked["account"]["status"], "needs_code", "{asked}");
+
+    // A code that was cut short: the CLI waits, so the box comes back.
+    post(
+        harness.api,
+        "/v1/sign-in/claude",
+        r#"{"method":"claude-subscription","code":"good"}"#,
+    );
+    let again = wait_for_account(harness.api, |a| a["needs_code"] == true);
+    assert_eq!(again["account"]["status"], "needs_code", "{again}");
+
+    post(
+        harness.api,
+        "/v1/sign-in/claude",
+        r#"{"method":"claude-subscription","code":"good#code"}"#,
+    );
+    let signed_in = wait_for_account(harness.api, |a| a["status"] == "signed_in");
+    assert_eq!(signed_in["account"]["status"], "signed_in", "{signed_in}");
+    assert_eq!(signed_in["subscription_signed_in"], true);
+
+    let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+    assert!(!calls.contains("attach"), "{calls}");
+    assert!(calls.contains("claude auth login --claudeai"), "{calls}");
+    assert!(calls.contains("delete --force"), "{calls}");
+    assert!(!calls.contains("good#code"), "{calls}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_refused_apple_start_says_why_without_the_environment() {
+    let (dir, backend) = fake_apple("ar");
+    std::fs::write(dir.join("refuse"), "").unwrap();
+    let harness = exeat_daemon::harness::start_with_backend(MULTI_POLICY, "", backend).unwrap();
+    let refused = post(
+        harness.api,
+        "/v1/sign-in/claude",
+        r#"{"method":"claude-subscription"}"#,
+    );
+    assert!(refused.starts_with("HTTP/1.1 500"), "{refused}");
+    assert_eq!(
+        json_body(&refused)["error"],
+        "container run failed: Error: image not found"
+    );
+    let status = json_body(&get(harness.api, "/v1/sign-in/claude"));
+    assert_eq!(status["account"]["status"], "failed", "{status}");
+    assert_eq!(status["account"]["error"], "the sign-in couldn't start");
+    let _ = std::fs::remove_dir_all(&dir);
+}

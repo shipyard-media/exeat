@@ -27,6 +27,9 @@
 
 ### In-app subscription sign-in and multi-agent policies
 
+- Subscription sign-in for `claude`, `codex` and `agy` works with Apple container, which has no `attach`: the login sandbox waits, and the unmodified CLI signs in through `container exec --interactive` (#63). Docker is unchanged.
+- `needs_code` is set as soon as the CLI asks, also when its prompt has no newline, and again when it asks for the full code (#64). A sign-in that can't start or doesn't finish leaves one line in the daemon's log with the reason, and its status says it couldn't start.
+- A failed `container` command is reported by its name and its own error, without the sandbox's environment.
 - `POST /v1/sign-in/{agent}` starts the official `claude`, `agy`, or `codex` subscription login inside the sandbox. `GET` reports `subscription_signed_in` and, while a login is running, `account` with the vendor URL and optional user code. A pasted code is sent with `{"method":"<agent>-subscription","code":"…"}`. `DELETE` cancels the login and, unless `?cancel_only=true`, clears that agent's isolated auth directory. Token bytes are never read or returned.
 - `GET /v1/addons` reports `subscription_signed_in` on `claude`, `agy`, and `codex`. `GET /v1/health` lists `subscription_login` in `capabilities`. `GET /v1/setup` reports `"subscription_login": true`.
 - `codex` accepts `"auth": "subscription"` and `exeat login codex --subscription`. The unmodified CLI signs in with device-auth. Auth files stay in `~/.exeat/agent-auth/codex`. Subscription egress allows `auth.openai.com`, `chatgpt.com`, and `api.openai.com` with no key injection.

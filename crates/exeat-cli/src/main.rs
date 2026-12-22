@@ -470,9 +470,13 @@ fn login_cli_subscription(state: &std::path::Path, agent: &str, running: bool) -
         .unwrap_or("")
         .to_string();
     // Replay whatever the CLI already printed so the OAuth URL is visible
-    // even if it landed before attach connected.
-    wait_and_print_login_log(&log_path);
-    if let Err(err) = attach_login(backend, container) {
+    // even if it landed before attach connected. With Apple container the
+    // CLI starts only when this process connects.
+    let apple = backend == "apple" || backend == "container";
+    if !apple {
+        wait_and_print_login_log(&log_path);
+    }
+    if let Err(err) = attach_login(apple, container, agent) {
         eprintln!("{NAME}: could not attach to the login sandbox ({err}); log: {log_path}");
         print_login_log_now(&log_path);
     }
@@ -526,13 +530,18 @@ fn wait_and_print_login_log(log_path: &str) {
     }
 }
 
-fn attach_login(backend: &str, container: &str) -> Result<()> {
+fn attach_login(apple: bool, container: &str, agent: &str) -> Result<()> {
+    use std::io::IsTerminal;
     if container.is_empty() {
         return Err(anyhow!("session has no container id"));
     }
-    let mut cmd = if backend == "apple" || backend == "container" {
+    let mut cmd = if apple {
+        let login = exeat_daemon::subscription::login_command(agent)?;
+        let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
         let mut c = std::process::Command::new("container");
-        c.args(["attach", container]);
+        c.args(exeat_daemon::backend::apple::login_exec_args(
+            container, &login, tty,
+        ));
         c
     } else {
         let mut c = std::process::Command::new("docker");
