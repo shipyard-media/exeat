@@ -130,7 +130,9 @@ fn handle_stream<S: Read + Write>(
     // It does not answer 403, which would admit the route exists.
     if is_egress_target(&request.target) {
         if egress {
-            if crate::github_egress::is_target(&request.target) {
+            if let Some(refusal) = crate::people::refuse_owner_egress(&request) {
+                write_response(&mut stream, &refusal).ok();
+            } else if crate::github_egress::is_target(&request.target) {
                 crate::github_egress::handle(&mut stream, &request, &ctx);
             } else if crate::google_egress::is_target(&request.target) {
                 crate::google_egress::handle(&mut stream, &request, &ctx);
@@ -251,6 +253,12 @@ fn route(
                 crate::addons::name_in_path(path, "").unwrap_or_default(),
                 backend,
             )
+        }
+        (_, path, Surface::Host)
+            if crate::signin::parse_path(path).is_some()
+                && crate::people::of_request(request).is_some() =>
+        {
+            crate::people::own_sign_in_needed()
         }
         ("GET", path, Surface::Host)
             if matches!(crate::signin::parse_path(path), Some((_, None))) =>
@@ -1960,6 +1968,9 @@ fn launch(
                 "auth \"subscription\" is only for agy, claude, and codex".into(),
             ));
         }
+        if body.person.is_some() && (subscription || body.login) {
+            return Err((403, crate::people::OWN_SIGN_IN_NEEDED.into()));
+        }
         if body.login && !subscription {
             return Err((
                 400,
@@ -1983,9 +1994,15 @@ fn launch(
         if subscription {
             run_auth = Some(crate::subscription::AUTH_SUBSCRIPTION.into());
         } else {
-            run_auth =
-                exeat_core::select_auth(agent, |id| crate::credhealth::usable(ctx, id), forced)
-                    .map_err(|err| (400, err))?;
+            run_auth = exeat_core::select_auth(
+                agent,
+                |id| {
+                    crate::credhealth::usable(ctx, id)
+                        && (body.person.is_none() || crate::people::may_use_credential(ctx, id))
+                },
+                forced,
+            )
+            .map_err(|err| (400, err))?;
             selected_auth.extend(run_auth.clone());
         }
         let command = if body.login {
@@ -2009,9 +2026,14 @@ fn launch(
             ));
         }
         for agent in ctx.policy.agents.values() {
-            if let Ok(Some(id)) =
-                exeat_core::select_auth(agent, |id| crate::credhealth::usable(ctx, id), None)
-            {
+            if let Ok(Some(id)) = exeat_core::select_auth(
+                agent,
+                |id| {
+                    crate::credhealth::usable(ctx, id)
+                        && (body.person.is_none() || crate::people::may_use_credential(ctx, id))
+                },
+                None,
+            ) {
                 selected_auth.insert(id);
             }
         }
@@ -3349,6 +3371,25 @@ mod tests {
             );
             assert_eq!(r.status, 403, "{method} {target}");
             assert_eq!(body_of(&r)["code"], "owner_only");
+        }
+        // Coding agent sign-ins are the owner's own accounts.
+        for (method, target) in [
+            ("GET", "/v1/sign-in/claude"),
+            ("POST", "/v1/sign-in/claude"),
+            ("DELETE", "/v1/sign-in/grok/grok-account"),
+        ] {
+            let r = route(
+                &as_person(method, target, Some("p_sam1")),
+                &ctx,
+                Surface::Host,
+                None,
+            );
+            assert_eq!(r.status, 403, "{method} {target}");
+            assert_eq!(body_of(&r)["code"], "own_sign_in_needed");
+            assert!(body_of(&r)["error"]
+                .as_str()
+                .unwrap()
+                .contains("can't be shared"));
         }
         let r = route(
             &as_person("GET", "/v1/usage", Some("p_sam1")),

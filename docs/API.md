@@ -20,9 +20,15 @@ the 0600 socket, not a secret. With it:
   `<client>@<person>`; `GET /v1/usage` adds `person` (who asked) and `people` (each member's
   tokens today by client).
 - Owner only (403 `owner_only`): `PUT /v1/usage/limit`, `POST /v1/usage/raise`,
-  `DELETE /v1/sites/…`, `DELETE /v1/installs/…`, and all of `/v1/connections…`. A family
-  member's sandbox never gets the GitHub token: the guest gets no `GH_TOKEN`, and the proxy
-  refuses to inject it.
+  `DELETE /v1/sites/…`, `DELETE /v1/installs/…`, all of `/v1/connections…`, and the
+  account egress routes `/v1/egress/github/…` and `/v1/egress/google/…` (the owner's GitHub,
+  Gmail and Calendar). Model and search egress stay shared. A family member's sandbox never
+  gets the GitHub token: the guest gets no `GH_TOKEN`, and the proxy refuses to inject it.
+- Coding agents run for a family member only on API keys, never on an account sign-in
+  (`auth: subscription`, a `login`, or a policy secret whose `kind` isn't `api-key`):
+  providers' consumer terms don't let one person's account be used by someone else. Such a
+  run, and every `/v1/sign-in/…` route, answers 403 `own_sign_in_needed` with a sentence an
+  app can show.
 
 ## `GET /v1/health`
 
