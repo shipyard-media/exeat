@@ -214,7 +214,8 @@ pub struct SandboxSpec {
     pub forbidden_substrings: Vec<String>,
     /// Keep stdin open (`docker run -i`). Set only for a subscription login
     /// so a later attach can paste the OAuth code. Headless runs leave this
-    /// false so tools that read stdin see EOF.
+    /// false so tools that read stdin see EOF, and so does a login on a
+    /// backend with [`Backend::login_by_exec`].
     pub interactive: bool,
 }
 
@@ -251,6 +252,19 @@ pub trait Backend: Send + Sync {
         Err(anyhow::anyhow!(
             "this backend does not report a container address"
         ))
+    }
+    /// True when a login sandbox only waits, and the vendor CLI's sign-in
+    /// runs in it through [`Backend::login_client`]. False when the sign-in
+    /// is the sandbox's own command.
+    fn login_by_exec(&self) -> bool {
+        false
+    }
+    /// The host command whose input and output are the vendor CLI's sign-in
+    /// in a login sandbox. `login` is the CLI's own command line.
+    fn login_client(&self, container_id: &str, _login: &[String]) -> Result<Command> {
+        let mut cmd = Command::new(self.name());
+        cmd.args(["attach", "--sig-proxy=false", container_id]);
+        Ok(cmd)
     }
     /// Degraded protections noticed while starting containers.
     fn take_warnings(&self) -> Vec<String> {
