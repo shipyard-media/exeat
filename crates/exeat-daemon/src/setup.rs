@@ -456,15 +456,21 @@ fn quick_ok(mut command: Command, timeout: Duration) -> bool {
     else {
         return false;
     };
+    wait_exit(&mut child, timeout) == Some(true)
+}
+
+/// Whether the child succeeded, or `None` when it was still running at the
+/// timeout and was stopped.
+fn wait_exit(child: &mut std::process::Child, timeout: Duration) -> Option<bool> {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => return Some(status.success()),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return false;
+                return None;
             }
         }
     }
@@ -549,6 +555,53 @@ pub fn image_present_pub(backend: &dyn Backend, image: &str) -> bool {
 }
 
 fn image_present(backend: &dyn Backend, image: &str) -> bool {
+    quick_ok(inspect_command(backend, image), Duration::from_secs(3))
+}
+
+/// What the engine says about an image.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImageCheck {
+    /// It is on this Mac; `image inspect` printed this.
+    Present(String),
+    Absent,
+    /// The engine didn't answer in time, as when it is busy building. That is
+    /// not "absent": an app would tell the person an agent they use is gone.
+    Unknown,
+}
+
+pub fn check_image(backend: &dyn Backend, image: &str) -> ImageCheck {
+    check_with(inspect_command(backend, image), Duration::from_secs(3))
+}
+
+fn check_with(mut command: Command, timeout: Duration) -> ImageCheck {
+    let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return ImageCheck::Absent;
+    };
+    // Read on another thread, so a long answer never fills the pipe and
+    // stalls the wait below.
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(mut stdout) = stdout {
+            let _ = std::io::Read::read_to_end(&mut stdout, &mut text);
+        }
+        text
+    });
+    match wait_exit(&mut child, timeout) {
+        Some(true) => ImageCheck::Present(
+            String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned(),
+        ),
+        Some(false) => ImageCheck::Absent,
+        None => ImageCheck::Unknown,
+    }
+}
+
+fn inspect_command(backend: &dyn Backend, image: &str) -> Command {
     let mut command = if backend.name() == "container" {
         Command::new(crate::backend::apple::container_bin())
     } else {
@@ -556,7 +609,7 @@ fn image_present(backend: &dyn Backend, image: &str) -> bool {
     };
     command.args(["image", "inspect", image]);
     command.env("PATH", std::env::var("PATH").unwrap_or_default());
-    quick_ok(command, Duration::from_secs(3))
+    command
 }
 
 pub fn report(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> SetupReport {
@@ -748,6 +801,26 @@ mod tests {
         assert_eq!(
             provider_name("BRAVE_SEARCH_API_KEY", "brave"),
             "Brave Search"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_engine_is_not_a_missing_image() {
+        let sh = |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            command
+        };
+        let long = Duration::from_secs(10);
+        assert_eq!(
+            check_with(sh("echo '[]'"), long),
+            ImageCheck::Present("[]\n".into())
+        );
+        assert_eq!(check_with(sh("exit 1"), long), ImageCheck::Absent);
+        assert_eq!(
+            check_with(sh("exec sleep 30"), Duration::from_millis(50)),
+            ImageCheck::Unknown
         );
     }
 }

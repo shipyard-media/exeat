@@ -614,7 +614,7 @@ Which coding agents this Mac has, and adding or removing them one at a time. Hos
 }
 ```
 
-- `agents` are exeat's own: Claude Code (the default, `default: true`), Grok Build, Codex, and Antigravity. `installed` is whether the image is on this Mac (left out with no container backend). `signed_in` is whether a usable key or sign-in is on this Mac: a stored credential the API rejected, or a Grok session whose refresh already failed, is not signed in. `detail` explains that when it applies. Only names are read.
+- `agents` are exeat's own: Claude Code (the default, `default: true`), Grok Build, Codex, and Antigravity. `installed` is whether the image is on this Mac (left out with no container backend, or when the engine is too busy to say). `outdated: true` means that image was built from an older recipe than this exeat ships, so parts of it (such as the MCP relay) may be missing; `POST /v1/addons/{name}/update` rebuilds it. exeat never rebuilds one by itself. It is left out otherwise. `signed_in` is whether a usable key or sign-in is on this Mac: a stored credential the API rejected, or a Grok session whose refresh already failed, is not signed in. `detail` explains that when it applies. Only names are read.
 - `addons` are recipes: the ones exeat ships (`checked: true`) and any installed one. `signed_in` lists the recipe's providers with a usable key on this Mac. `active` is true when the daemon's loaded policy is the add-on's.
 - `build` appears while an image builds (`building`), after (`ready`), or when it failed (`failed`, with the last lines of the build's output in `error`).
 

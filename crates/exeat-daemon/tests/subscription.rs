@@ -41,12 +41,19 @@ fn get(addr: std::net::SocketAddr, path: &str) -> String {
 }
 
 struct FakeBackend {
+    /// The program exeat runs for image work. "fake" is on no PATH.
+    engine: String,
     specs: std::sync::Mutex<Vec<exeat_daemon::backend::SandboxSpec>>,
 }
 
 impl FakeBackend {
     fn new() -> std::sync::Arc<Self> {
+        Self::with_engine("fake")
+    }
+
+    fn with_engine(engine: &str) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
+            engine: engine.to_string(),
             specs: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -54,7 +61,7 @@ impl FakeBackend {
 
 impl exeat_daemon::backend::Backend for FakeBackend {
     fn name(&self) -> &str {
-        "fake"
+        &self.engine
     }
     fn tested(&self) -> bool {
         false
@@ -167,6 +174,55 @@ fn health_and_setup_advertise_mcp_bridge() {
         .find(|a| a["name"] == "claude")
         .unwrap();
     assert_eq!(claude_addon["subscription_signed_in"], false);
+}
+
+/// A Mac that added Claude Code before its image had the MCP relay: the image
+/// answers, but exeat has to say it is outdated, and an update has to clear
+/// that even when the engine's `image inspect` shows no labels.
+#[cfg(unix)]
+#[test]
+fn an_agent_image_from_an_older_recipe_is_outdated_until_updated() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("exeat-old-image-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let engine = dir.join("engine");
+    std::fs::write(
+        &engine,
+        "#!/bin/sh\n[ \"$1\" = image ] && [ \"$3\" != exeat-claude:local ] && exit 1\necho '[{}]'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let harness = exeat_daemon::harness::start_with_backend(
+        POLICY,
+        "",
+        FakeBackend::with_engine(engine.to_str().unwrap()),
+    )
+    .expect("harness");
+    let row = |name: &str| {
+        json_body(&get(harness.api, "/v1/addons"))["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row("claude")["installed"], true);
+    assert_eq!(row("claude")["outdated"], true);
+    // One that isn't here is not outdated, it is not added.
+    assert_eq!(row("codex")["installed"], false);
+    assert!(row("codex").get("outdated").is_none());
+
+    let reply = post(harness.api, "/v1/addons/claude/update", "");
+    assert!(reply.starts_with("HTTP/1.1 202"), "{reply}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while row("claude")["build"]["state"] != "ready" {
+        assert!(std::time::Instant::now() < deadline, "{}", row("claude"));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(row("claude").get("outdated").is_none(), "{}", row("claude"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

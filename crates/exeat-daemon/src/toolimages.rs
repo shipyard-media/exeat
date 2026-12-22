@@ -5,6 +5,11 @@
 //! ones a person picks, from the same Dockerfiles as `images/`, packaged
 //! with the daemon so an installed exeat needs no source tree. An image that
 //! is present counts as added; removing it takes the agent's space back.
+//!
+//! An image keeps working after exeat's own recipe for it changes, but it
+//! lacks whatever the recipe gained (the MCP relay, for one). Each build is
+//! labelled with [`AgentImage::recipe_id`] and noted in the state directory,
+//! so `GET /v1/addons` can say that an image is outdated.
 
 use crate::addons::{BuildState, BuildStatus};
 use std::collections::HashMap;
@@ -26,6 +31,54 @@ pub struct AgentImage {
     pub dockerfile: &'static str,
     /// Every file the Dockerfile copies, by its path in the build context.
     pub files: &'static [(&'static str, &'static str)],
+}
+
+/// The image label that holds the recipe's id.
+pub const RECIPE_LABEL: &str = "dev.exeat.recipe";
+
+impl AgentImage {
+    /// A digest of everything exeat packages for this agent's image.
+    pub fn recipe_id(&self) -> String {
+        let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+        for (path, text) in self.files {
+            for part in [path, text] {
+                context.update(&(part.len() as u64).to_be_bytes());
+                context.update(part.as_bytes());
+            }
+        }
+        context
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// Whether an image on this Mac came from an older recipe. `inspect` is
+    /// what `image inspect` printed for it. Either sign of the current recipe
+    /// is enough: the label, or the note exeat left after its own build.
+    pub fn outdated(&self, state_dir: &Path, engine: &str, inspect: &str) -> bool {
+        let id = self.recipe_id();
+        let noted = fs::read_to_string(note_path(state_dir, engine, self)).unwrap_or_default();
+        !inspect.contains(&id) && noted.trim() != id
+    }
+}
+
+/// Where exeat notes the recipe it last built for an agent. One per engine,
+/// because Docker and Apple's `container` keep separate images.
+fn note_path(state_dir: &Path, engine: &str, agent: &AgentImage) -> PathBuf {
+    let engine = engine.replace('/', "_");
+    state_dir
+        .join("agent-images")
+        .join(format!("{engine}-{}", agent.name))
+}
+
+fn note_build(state_dir: &Path, engine: &str, agent: &AgentImage) -> std::io::Result<()> {
+    let path = note_path(state_dir, engine, agent);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, agent.recipe_id())
 }
 
 const ENTRYPOINT: (&str, &str) = (
@@ -167,6 +220,9 @@ pub fn build_image(program: &Path, agent: &AgentImage, fresh: bool) -> Result<()
         }
         let mut command = Command::new(program);
         command.arg("build").arg("-t").arg(agent.image);
+        command
+            .arg("--label")
+            .arg(format!("{RECIPE_LABEL}={}", agent.recipe_id()));
         if fresh {
             command.arg("--pull").arg("--no-cache");
         }
@@ -188,7 +244,7 @@ pub fn build_image(program: &Path, agent: &AgentImage, fresh: bool) -> Result<()
 }
 
 /// Build in the background; a second call while one runs does nothing.
-pub fn start_build(program: PathBuf, agent: &'static AgentImage, fresh: bool) {
+pub fn start_build(state_dir: &Path, engine: &str, agent: &'static AgentImage, fresh: bool) {
     {
         let mut map = builds().lock().expect("builds");
         if map
@@ -205,12 +261,20 @@ pub fn start_build(program: PathBuf, agent: &'static AgentImage, fresh: bool) {
             },
         );
     }
+    let program = crate::addons::engine_program(engine);
+    let state_dir = state_dir.to_path_buf();
+    let engine = engine.to_string();
     std::thread::spawn(move || {
         let status = match build_image(&program, agent, fresh) {
-            Ok(()) => BuildStatus {
-                state: BuildState::Ready,
-                error: None,
-            },
+            Ok(()) => {
+                if let Err(e) = note_build(&state_dir, &engine, agent) {
+                    eprintln!("{}: note the {} image: {e}", exeat_core::NAME, agent.title);
+                }
+                BuildStatus {
+                    state: BuildState::Ready,
+                    error: None,
+                }
+            }
             Err(error) => BuildStatus {
                 state: BuildState::Failed,
                 error: Some(error),
@@ -224,14 +288,16 @@ pub fn start_build(program: PathBuf, agent: &'static AgentImage, fresh: bool) {
 }
 
 /// Remove the image. Its policy stays, so adding it again is one build.
-pub fn remove_image(program: &Path, agent: &AgentImage) -> Result<(), String> {
-    let output = Command::new(program)
+pub fn remove_image(state_dir: &Path, engine: &str, agent: &AgentImage) -> Result<(), String> {
+    let program = crate::addons::engine_program(engine);
+    let output = Command::new(&program)
         .args(["image", "rm", agent.image])
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .output()
         .map_err(|e| format!("run {}: {e}", program.display()))?;
     builds().lock().expect("builds").remove(agent.name);
     if output.status.success() {
+        let _ = fs::remove_file(note_path(state_dir, engine, agent));
         Ok(())
     } else {
         Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
@@ -263,6 +329,64 @@ mod tests {
             }
             assert!(dockerfile.contains(&format!("-t {}", agent.image)));
         }
+    }
+
+    #[test]
+    fn an_image_from_an_older_recipe_is_outdated_until_rebuilt() {
+        let state = std::env::temp_dir().join(format!("exeat-toolimages-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&state);
+        let claude = agent("claude").unwrap();
+        // What a Mac that added Claude Code before the relay has: an image
+        // with no label, and no note.
+        assert!(claude.outdated(&state, "container", "[{\"Labels\":{}}]"));
+        // The label alone is enough,
+        let labelled = format!("{{\"{RECIPE_LABEL}\":\"{}\"}}", claude.recipe_id());
+        assert!(!claude.outdated(&state, "container", &labelled));
+        // and so is exeat's own note, for the engine that built it only.
+        note_build(&state, "container", claude).unwrap();
+        assert!(!claude.outdated(&state, "container", "[]"));
+        assert!(claude.outdated(&state, "docker", "[]"));
+        // A note about an older recipe is not.
+        fs::write(note_path(&state, "container", claude), "older").unwrap();
+        assert!(claude.outdated(&state, "container", "[]"));
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn recipe_ids_follow_the_packaged_files() {
+        let ids: std::collections::HashSet<String> =
+            AGENTS.iter().map(AgentImage::recipe_id).collect();
+        assert_eq!(ids.len(), AGENTS.len());
+        let claude = *agent("claude").unwrap();
+        let without_relay = AgentImage {
+            files: &claude.files[..2],
+            ..claude
+        };
+        assert_ne!(claude.recipe_id(), without_relay.recipe_id());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_build_is_labelled_with_its_recipe() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("exeat-build-label-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let engine = dir.join("engine");
+        fs::write(
+            &engine,
+            format!("#!/bin/sh\necho \"$@\" > {}/argv\n", dir.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+        let grok = agent("grok").unwrap();
+        build_image(&engine, grok, true).unwrap();
+        let argv = fs::read_to_string(dir.join("argv")).unwrap();
+        assert!(
+            argv.contains(&format!("--label {RECIPE_LABEL}={}", grok.recipe_id())),
+            "{argv}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

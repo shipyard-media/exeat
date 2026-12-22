@@ -12,6 +12,11 @@
 
 - `GET /v1/addons` marks Claude Code as `default: true` (it was Grok Build), matching planloop's default when nobody picks an agent. exeat's own agents are listed Claude Code first, then Grok Build (the first fallback), Codex and Antigravity (planloop#127).
 
+### Outdated agent images
+
+- `GET /v1/addons` marks one of exeat's own agents `outdated: true` when its image was built from an older recipe than the one this exeat ships. Such an image still answers, but lacks what the recipe gained since: without `exeat-mcp-relay`, the MCP bridge fails inside the sandbox with `ENOENT ... posix_spawn 'stdio'` (#67). `POST /v1/addons/{name}/update` rebuilds it, and `exeat addon list` says so. Builds carry a `dev.exeat.recipe` label. An image built before this release has no label, so it is reported as outdated until it is rebuilt.
+- `installed` is left out, instead of `false`, when the engine doesn't answer within 3 seconds, as while it builds an image. An app no longer sees an agent disappear during its own update (planloop#139).
+
 ### Gmail and Google Calendar
 
 - A Google connection keeps one Google account's tokens on this Mac (`<state>/connections/google.json`, 0600). Sign-in is Google's OAuth for native apps with PKCE: `POST /v1/connections/google/sign-in` returns a link, the app opens it, and `POST /v1/connections/google/sign-in/finish` takes the address Google returned to. The daemon trades the code; the app never holds a token. Scopes: `gmail.modify` and `calendar.events`. Until the Google OAuth client is registered (`docs/GOOGLE_OAUTH.md`) it reports `not_set_up` and sends nothing.

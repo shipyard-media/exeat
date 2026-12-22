@@ -1331,6 +1331,12 @@ fn cmd_addon(state: &std::path::Path, args: &[String]) -> Result<()> {
                 .to_string(),
             );
         }
+        if row.get("outdated").and_then(Value::as_bool) == Some(true) {
+            notes.push(format!(
+                "outdated: run `{NAME} addon update {}`",
+                text("name")
+            ));
+        }
         if row.get("checked").and_then(Value::as_bool) == Some(false) {
             notes.push("not checked by exeat".to_string());
         }
