@@ -632,6 +632,7 @@ impl Policy {
             for provider in &client.providers {
                 if provider != "github"
                     && provider != "google"
+                    && provider != "mcp"
                     && !crate::egress::KNOWN_PROVIDERS.contains(&provider.as_str())
                 {
                     return Err(Error::new(format!(

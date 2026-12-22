@@ -37,6 +37,7 @@ pub mod httpx;
 pub mod installs;
 pub mod localserver;
 pub mod logtail;
+pub mod mcp_remote;
 pub mod mlx;
 pub mod mock;
 pub mod netmode;
