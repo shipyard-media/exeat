@@ -108,6 +108,8 @@ pub struct SetupReport {
     pub mcp_bridge: bool,
     /// The host Unix socket can proxy read-only GitHub API calls.
     pub github_egress: bool,
+    /// The host Unix socket can proxy Tavily, Exa, and Brave Search.
+    pub search_egress: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -180,6 +182,9 @@ pub fn provider_name(env: &str, fallback: &str) -> String {
         ("GOOGLE", "Google"),
         ("MISTRAL", "Mistral"),
         ("GROQ", "Groq"),
+        ("TAVILY", "Tavily"),
+        ("EXA", "Exa"),
+        ("BRAVE", "Brave Search"),
         ("GITHUB", "GitHub"),
         ("GH_", "GitHub"),
     ];
@@ -619,6 +624,7 @@ pub fn report(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> SetupReport {
         mlx: crate::mlx::status_of(&ctx.mlx),
         mcp_bridge: true,
         github_egress: true,
+        search_egress: true,
     }
 }
 
@@ -726,6 +732,12 @@ mod tests {
         assert_eq!(
             provider_name("OPENROUTER_API_KEY", "openrouter"),
             "OpenRouter"
+        );
+        assert_eq!(provider_name("TAVILY_API_KEY", "tavily"), "Tavily");
+        assert_eq!(provider_name("EXA_API_KEY", "exa"), "Exa");
+        assert_eq!(
+            provider_name("BRAVE_SEARCH_API_KEY", "brave"),
+            "Brave Search"
         );
     }
 }

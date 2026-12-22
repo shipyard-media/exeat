@@ -6,6 +6,10 @@
 
 - The host Unix socket serves `GET /v1/egress/github/<rest-path>` and `POST /v1/egress/github/graphql`. A local client sends `Authorization: Bearer exeat-egress-github-placeholder`. The policy `clients` table must list the caller and permit `github`. The daemon injects the GitHub App user token, or `GITHUB_TOKEN` when that connection is not signed in, and dials `api.github.com` only. Writes, GraphQL mutations, duplicate GraphQL JSON keys, and malformed GraphQL are refused before the request leaves the daemon. Query strings are forwarded on REST reads, and `Link` plus rate-limit headers come back. GitHub JSON does not move token or dollar caps. `GET /v1/health` lists `github_egress` in `capabilities`. `GET /v1/setup` reports `"github_egress": true`.
 
+### Web search through frontier egress
+
+- Frontier egress can call Tavily, Exa, and Brave Search: `POST /v1/egress/tavily/search`, `POST /v1/egress/exa/search`, and `GET /v1/egress/brave/res/v1/web/search`. The client sends a fixed placeholder. The daemon strips it and injects `TAVILY_API_KEY`, `EXA_API_KEY`, or `BRAVE_SEARCH_API_KEY` from `secrets.env`. Search JSON does not move the token or dollar cap. `exeat init` writes commented lines for those three variables. `GET /v1/health` lists `search_egress` in `capabilities`. `GET /v1/setup` reports `"search_egress": true`.
+
 ### Subscription CLIs and the MCP bridge
 
 - Unmodified `agy` and `claude` can sign in with a consumer subscription inside the sandbox (`auth: "subscription"`, `exeat login agy --subscription`, `exeat login claude --subscription`). Each CLI keeps its own auth files in a persistent per-agent volume. exeat never reads, copies, stores, or proxies those tokens. API-key runs stay the default when `auth` is omitted, and they still do not open consumer OAuth hosts.

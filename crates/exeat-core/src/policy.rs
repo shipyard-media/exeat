@@ -348,7 +348,7 @@ pub fn default_prompt_args(program_or_agent: &str) -> Vec<String> {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientRule {
-    /// Provider names: `anthropic`, `gemini`, `groq`, `openai`, `openrouter`, `xai`,
+    /// Provider names: `anthropic`, `brave`, `exa`, `gemini`, `groq`, `openai`, `openrouter`, `tavily`, `xai`,
     /// and `github` for read-only GitHub egress on the host socket.
     #[serde(default)]
     pub providers: Vec<String>,

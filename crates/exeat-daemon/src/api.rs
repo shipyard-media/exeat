@@ -361,7 +361,7 @@ fn health(ctx: &Shared) -> crate::httpx::HttpResponse {
             "net_mode": ctx.net_mode.lock().expect("mode").clone(),
             "backend": ctx.backend_name.lock().expect("backend").clone(),
             "warnings": ctx.warnings.lock().expect("warnings").clone(),
-            "capabilities": ["egress.v1", "mcp_bridge", "github_egress"],
+            "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress"],
             "egress": {
                 "providers": crate::egress::configured_providers(ctx),
             },

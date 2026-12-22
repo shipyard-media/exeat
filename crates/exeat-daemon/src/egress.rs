@@ -1,6 +1,6 @@
 //! Frontier-model egress on the daemon Unix socket.
 //!
-//! A trusted local client (`planloopd`, or `skipperd` until it repins) calls Anthropic, Groq, OpenAI, OpenRouter, or xAI without
+//! A trusted local client (`planloopd`, or `skipperd` until it repins) calls Anthropic, Brave, Exa, Gemini, Groq, OpenAI, OpenRouter, Tavily, or xAI without
 //! holding the real keys. The upstream host comes from a fixed table. The
 //! placeholder the client sends is checked, stripped, and replaced with the
 //! real API credential through the same secret store and [`rewrite_headers`]
@@ -208,7 +208,7 @@ fn prepare(
         ))
     })?;
     let provider = route.provider.as_str();
-    let model = if request.method.eq_ignore_ascii_case("GET") && route.path == "v1/models" {
+    let model = if egress::skips_model_check(provider, &request.method, &route.path) {
         None
     } else {
         model_from_body(&request.body)
@@ -597,12 +597,19 @@ fn forward(
     match relay(&mut *upstream, client) {
         Ok(outcome) => {
             crate::credhealth::observe_status(ctx, &ready.secret_id, outcome.status);
-            let cost = charged_cost_micros(outcome.usage);
+            // Search JSON is not a completion. A coincidental `usage` object
+            // must not move the token or dollar cap.
+            let usage = if egress::is_search_provider(&ready.provider) {
+                TokenUse::default()
+            } else {
+                outcome.usage
+            };
+            let cost = charged_cost_micros(usage);
             remember(
                 ctx,
                 exeat_core::policy::policy_client_name(&ready.client),
                 safe_model(ready.model.as_deref()).as_deref(),
-                outcome.usage,
+                usage,
                 cost.unwrap_or(0),
             );
             audit(
@@ -613,7 +620,7 @@ fn forward(
                     path: Some(&ready.path),
                     model: ready.model.as_deref(),
                     status: outcome.status,
-                    usage: outcome.usage,
+                    usage,
                     decision: "allow",
                     code: None,
                     reason: "egress allow",
@@ -1104,8 +1111,10 @@ struct AuditFields<'a> {
 }
 
 fn audit(ctx: &Shared, fields: AuditFields<'_>) {
-    let usage_missing =
-        fields.decision == "allow" && fields.path != Some("v1/models") && !fields.usage.usage_seen;
+    let usage_missing = fields.decision == "allow"
+        && fields.path != Some("v1/models")
+        && !fields.provider.is_some_and(egress::is_search_provider)
+        && !fields.usage.usage_seen;
     let reason = if usage_missing {
         format!(
             "{}; usage_missing: upstream did not report usage, so the token cap did not move",
@@ -1182,15 +1191,19 @@ fn line_has_secret(ctx: &Shared, line: &str) -> bool {
 fn secret_needles(ctx: &Shared) -> Vec<String> {
     let mut needles = ctx.secrets.needles();
     needles.push(egress::ANTHROPIC_PLACEHOLDER.into());
+    needles.push(egress::BRAVE_PLACEHOLDER.into());
+    needles.push(egress::EXA_PLACEHOLDER.into());
     needles.push(egress::GEMINI_PLACEHOLDER.into());
     needles.push(egress::GROQ_PLACEHOLDER.into());
     needles.push(egress::OPENAI_PLACEHOLDER.into());
     needles.push(egress::OPENROUTER_PLACEHOLDER.into());
+    needles.push(egress::TAVILY_PLACEHOLDER.into());
     needles.push(egress::XAI_PLACEHOLDER.into());
     needles.push("Bearer exeat-egress-gemini-placeholder".into());
     needles.push("Bearer exeat-egress-groq-placeholder".into());
     needles.push("Bearer exeat-egress-openai-placeholder".into());
     needles.push("Bearer exeat-egress-openrouter-placeholder".into());
+    needles.push("Bearer exeat-egress-tavily-placeholder".into());
     needles.push("Bearer exeat-egress-xai-placeholder".into());
     needles
 }
