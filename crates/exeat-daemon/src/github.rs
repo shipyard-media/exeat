@@ -1301,16 +1301,30 @@ pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Writes through a temp file of its own in the same folder, then renames it over `path`.
+/// Each write gets a new name opened with `create_new` (and `O_NOFOLLOW`), so two writers
+/// never truncate each other's temp file.
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("json.tmp");
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("connection");
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_file(&tmp);
     {
         let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            options.mode(0o600).custom_flags(libc_nofollow());
         }
         let mut file = options
             .open(&tmp)
@@ -1318,8 +1332,23 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
     }
-    fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("replace {}", path.display()));
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+fn libc_nofollow() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        0x0100
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0o400000
+    }
 }
 
 #[cfg(test)]

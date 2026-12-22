@@ -4,7 +4,7 @@
 
 ### Gmail and Google Calendar
 
-- A Google connection keeps one Google account's tokens on this Mac (`<state>/connections/google.json`, 0600). Sign-in is Google's OAuth for native apps with PKCE: `POST /v1/connections/google/sign-in` returns a link, the app opens it, and `POST /v1/connections/google/sign-in/finish` takes the address Google returned to. The daemon trades the code; the app never holds a token. Scopes: `gmail.modify` and `calendar.events`. Until Shipyard's OAuth client is registered (`docs/GOOGLE_OAUTH.md`) it reports `not_set_up` and sends nothing.
+- A Google connection keeps one Google account's tokens on this Mac (`<state>/connections/google.json`, 0600). Sign-in is Google's OAuth for native apps with PKCE: `POST /v1/connections/google/sign-in` returns a link, the app opens it, and `POST /v1/connections/google/sign-in/finish` takes the address Google returned to. The daemon trades the code; the app never holds a token. Scopes: `gmail.modify` and `calendar.events`. Until the Google OAuth client is registered (`docs/GOOGLE_OAUTH.md`) it reports `not_set_up` and sends nothing.
 - The host Unix socket serves `/v1/egress/google/gmail/...` and `/v1/egress/google/calendar/...` with `Authorization: Bearer exeat-egress-google-placeholder`. The client rule must permit `google`. A fixed allowlist passes reads, drafts, send, labels, trash and event changes, and refuses permanent delete, filters, forwarding, delegates, sharing and watch channels. `GET /v1/health` lists `google_egress`; `GET /v1/setup` reports `"google_egress": true`.
 
 ### Read-only GitHub egress
