@@ -132,6 +132,8 @@ fn handle_stream<S: Read + Write>(
         if egress {
             if crate::github_egress::is_target(&request.target) {
                 crate::github_egress::handle(&mut stream, &request, &ctx);
+            } else if crate::google_egress::is_target(&request.target) {
+                crate::google_egress::handle(&mut stream, &request, &ctx);
             } else {
                 crate::egress::handle(&mut stream, &request, &ctx);
             }
@@ -275,7 +277,9 @@ fn route(
             session_status(ctx, path)
         }
         (method, path, Surface::Host) if path.starts_with("/v1/connections") => {
-            crate::github::connections_route(ctx, method, path, &request.body)
+            crate::google::connections_route(ctx, method, path, &request.body).unwrap_or_else(
+                || crate::github::connections_route(ctx, method, path, &request.body),
+            )
         }
         ("POST", "/v1/sandbox/approvals", Surface::Sandbox) => sandbox_submit(ctx, request),
         ("GET", path, Surface::Sandbox)
@@ -361,7 +365,7 @@ fn health(ctx: &Shared) -> crate::httpx::HttpResponse {
             "net_mode": ctx.net_mode.lock().expect("mode").clone(),
             "backend": ctx.backend_name.lock().expect("backend").clone(),
             "warnings": ctx.warnings.lock().expect("warnings").clone(),
-            "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login"],
+            "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress"],
             "egress": {
                 "providers": crate::egress::configured_providers(ctx),
             },
