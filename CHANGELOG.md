@@ -6,6 +6,13 @@
 
 - `GET /v1/connections/mcp` also lists `services` a person can pick, and `POST /v1/connections/mcp/{name}/sign-in` and `…/sign-in/finish` sign in to one on the service's own page, or to a server added by address. exeat finds the service's sign-in, registers for it, keeps the PKCE verifier and the tokens, renews them, and asks the service to end the sign-in when the server is removed. The app that shows the page only passes on the address the browser came back to. A call to a server that wants a sign-in is a `403 needs_sign_in`. (kip#178)
 
+### Docker on a Mac is a choice
+
+- A Mac uses Apple container, or the daemon says what is missing and stops. It no longer falls back to Docker by itself. `--backend docker` and `EXEAT_BACKEND=docker` still choose Docker, and Linux still uses it (shipyard-media/kip#135).
+- `exeat engine` prints JSON that says whether Apple container can run a sandbox on this Mac and the first thing in the way: `unsupported`, `not_installed`, `not_running`, `unprotected` or `ready`. It needs no daemon.
+- With `--backend apple` the daemon runs no Docker command.
+- `sudo exeat setup-firewall` also installs a small launchd job that turns the firewall on again at every start of the Mac, so it asks for a password once and not after each restart. `sudo exeat remove-firewall` removes it.
+
 ### Remote MCP servers
 
 - A person can add remote MCP servers (the Streamable HTTP transport) on the host API: `GET /v1/connections/mcp`, `PUT /v1/connections/mcp/{name}` with `{"url": "https://…", "token": "…"}`, and `DELETE /v1/connections/mcp/{name}`. They are kept in `mcp-remotes.json` (mode 0600). The token is write-only and redacted everywhere exeat redacts secrets.
