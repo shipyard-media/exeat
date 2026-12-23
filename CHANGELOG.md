@@ -9,6 +9,11 @@
 - With `--backend apple` the daemon runs no Docker command.
 - `sudo exeat setup-firewall` also installs a small launchd job that turns the firewall on again at every start of the Mac, so it asks for a password once and not after each restart. `sudo exeat remove-firewall` removes it.
 
+### System packages install on a Mac
+
+- Installing a system package such as `gcc` works in a toolbox shared from macOS. A package whose links lead through `..` stopped the unpacking there, because GNU tar first writes such a link as a file without permissions, which macOS's shared folders refuse to open (#54, apple/container#1209).
+- A C++ compiler installed this way finds the C headers (`C_INCLUDE_PATH` and a wrapper replace `CPATH`), and packages that name their command or library with `update-alternatives` get those names: `convert` for ImageMagick, `libblas.so.3` for ffmpeg. Commands in `/usr/games` and `/usr/sbin` and Perl modules are found too.
+
 ### Remote MCP servers
 
 - A person can add remote MCP servers (the Streamable HTTP transport) on the host API: `GET /v1/connections/mcp`, `PUT /v1/connections/mcp/{name}` with `{"url": "https://…", "token": "…"}`, and `DELETE /v1/connections/mcp/{name}`. They are kept in `mcp-remotes.json` (mode 0600). The token is write-only and redacted everywhere exeat redacts secrets.
