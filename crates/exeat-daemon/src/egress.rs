@@ -176,6 +176,8 @@ struct Rejection {
 
 struct Ready {
     client: String,
+    /// The family member whose request this is (`X-Exeat-Person`), if any.
+    person: Option<String>,
     provider: String,
     path: String,
     model: Option<String>,
@@ -278,6 +280,20 @@ fn prepare(
             code.message(caller, provider),
         )));
     };
+    // A family member runs on the family's shared API keys, never on an
+    // account sign-in that belongs to one person.
+    if crate::people::of_request(request).is_some()
+        && !crate::people::may_use_credential(ctx, &secret.id)
+    {
+        return Err(Box::new(reject(
+            EgressCode::NoUpstreamKey,
+            caller,
+            Some(provider),
+            Some(&route.path),
+            model.as_deref(),
+            "a family member can't use an account sign-in".into(),
+        )));
+    }
     let headers = match injected_headers(request, secret, ctx, provider) {
         Ok(headers) => headers,
         Err(()) => {
@@ -301,6 +317,7 @@ fn prepare(
     let body = with_stream_usage(provider, &route.path, &request.body);
     let payload = encode_request(&request.method, &path_and_query, &headers, &body);
     Ok(Ready {
+        person: crate::people::of_request(request),
         client: caller.to_string(),
         provider: provider.to_string(),
         path: route.path,
@@ -613,6 +630,7 @@ fn forward(
             remember(
                 ctx,
                 exeat_core::policy::policy_client_name(&ready.client),
+                ready.person.as_deref(),
                 safe_model(ready.model.as_deref()).as_deref(),
                 usage,
                 cost.unwrap_or(0),
@@ -1126,12 +1144,30 @@ fn loopback_base(base: &str) -> Result<std::net::SocketAddr> {
     Ok(std::net::SocketAddr::new(ip, port))
 }
 
-fn remember(ctx: &Shared, client: &str, model: Option<&str>, usage: TokenUse, cost_micros: i64) {
+fn remember(
+    ctx: &Shared,
+    client: &str,
+    person: Option<&str>,
+    model: Option<&str>,
+    usage: TokenUse,
+    cost_micros: i64,
+) {
     let mut runtime = ctx.egress.lock().expect("egress");
     let day = UsageFile::local_day(chrono::Utc::now());
     runtime
         .usage
         .add_for_model(&day, client, model, usage, cost_micros);
+    // A family member's share, kept beside the family's total (which the
+    // daily limit counts).
+    if let Some(person) = person {
+        runtime.usage.add_for_model(
+            &day,
+            &crate::usage::person_key(client, person),
+            model,
+            usage,
+            cost_micros,
+        );
+    }
     runtime.usage.prune(&day);
     if let Err(err) = save_usage(&runtime.path, &runtime.usage) {
         let line = format!("egress usage file could not be saved ({err})");

@@ -4,6 +4,40 @@ The human API is HTTP/1.1 on `127.0.0.1` and on the Unix socket `~/.exeat/exeat.
 
 Responses are JSON unless noted. A non-2xx body is `{"error":"..."}`, except egress, whose error object is documented below.
 
+## Family members (`X-Exeat-Person`)
+
+On a Mac that a family shares, each family member's agent (a planloopd space) sends
+`X-Exeat-Person: p_…` with every request on the host socket, and `exeat mcp` sends the same
+when `EXEAT_PERSON` is set. The Mac's owner sends none. It is a label from a trusted caller on
+the 0600 socket, not a secret. With it:
+
+- A sandbox started by the request records `person` (`GET /v1/sessions` shows it).
+- `GET /v1/approvals` lists only the asker's own (an approval is its sandbox's person's; one
+  from no sandbox is the owner's), each with `person` when it isn't the owner's. Approving or
+  denying someone else's answers 404. A family member's `always` answers once: the allowed
+  sites, Always Allow installs and hosts are the owner's to change.
+- Egress use is counted toward the family's one daily limit as before, and also under
+  `<client>@<person>`; `GET /v1/usage` adds `person` (who asked) and `people` (each member's
+  tokens today by client).
+- Deny by default: a family member reaches only the shared reads (`GET` of `/v1/health`,
+  `/v1/setup`, `/v1/addons`, `/v1/sites`, `/v1/installs`, `/v1/usage`, `/v1/ollama`,
+  `/v1/local-server`, `/v1/mlx`, `/v1/approvals`, `/v1/sessions`, `/v1/events`), answering
+  approvals, starting sessions and runs, and their own sandboxes' `/v1/sessions/{id}`,
+  `…/log`, `…/stop`, `…/exec` and `…/install` (anyone else's answers 404). Every other
+  route, including any added later, answers 403 `owner_only`: for example the daily limit,
+  removing allowed sites and installs, add-ons, all of `/v1/connections…` (GitHub, Google,
+  connectors), the audit, decisions and stats, and the local model servers. `GET /v1/sessions`
+  and `GET /v1/events` show a family member only their own sandboxes.
+- Egress for a family member is model and search providers only, on API keys: the owner's
+  GitHub, Google and connectors (`/v1/egress/github/…`, `/v1/egress/google/…`,
+  `/v1/egress/mcp/…`) and any other egress route answer 403 `owner_only`. A family member's sandbox never
+  gets the GitHub token: the guest gets no `GH_TOKEN`, and the proxy refuses to inject it.
+- Coding agents run for a family member only on API keys, never on an account sign-in
+  (`auth: subscription`, a `login`, or a policy secret whose `kind` isn't `api-key`):
+  providers' consumer terms don't let one person's account be used by someone else. Such a
+  run, and every `/v1/sign-in/…` route, answers 403 `own_sign_in_needed` with a sentence an
+  app can show.
+
 ## `GET /v1/health`
 
 ```json
