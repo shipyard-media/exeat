@@ -73,6 +73,10 @@ pub struct AgentStatus {
     /// The command that starts a daemon with that policy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<String>,
+    /// Why an agent isn't available, when its policy was given but left out because it
+    /// conflicts with another (#59).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// How the agent signs in, for an agent the policy defines:
     /// `subscription`, `api-key`, `none` (nothing configured), or
     /// `not-needed` (a local model).
@@ -415,6 +419,7 @@ pub fn agent_statuses(
                     available: true,
                     policy: None,
                     fix: None,
+                    reason: None,
                     auth: Some(auth),
                     auth_detail: Some(detail),
                     subscription_signed_in: crate::subscription::supports_subscription(&name)
@@ -428,6 +433,7 @@ pub fn agent_statuses(
                     description: String::new(),
                     image: String::new(),
                     available: false,
+                    reason: None,
                     fix: found.as_ref().map(|_| {
                         format!(
                             "{NAME} daemon --policy-dir {}",
@@ -456,15 +462,21 @@ fn quick_ok(mut command: Command, timeout: Duration) -> bool {
     else {
         return false;
     };
+    wait_exit(&mut child, timeout) == Some(true)
+}
+
+/// Whether the child succeeded, or `None` when it was still running at the
+/// timeout and was stopped.
+fn wait_exit(child: &mut std::process::Child, timeout: Duration) -> Option<bool> {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => return Some(status.success()),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return false;
+                return None;
             }
         }
     }
@@ -517,21 +529,28 @@ pub fn harness_statuses(
     policy: &exeat_core::Policy,
     backend: Option<&Arc<dyn Backend>>,
 ) -> Vec<HarnessStatus> {
-    crate::ollama::HARNESSES
+    let images: Vec<String> = crate::ollama::HARNESSES
         .iter()
         .map(|harness| {
-            let image = policy
+            policy
                 .agent(harness.name)
                 .map(|profile| profile.image.clone())
                 .filter(|image| !image.is_empty())
-                .unwrap_or_else(|| harness.image.to_string());
-            let image_present = backend.map(|backend| image_present(backend.as_ref(), &image));
-            HarnessStatus {
-                name: harness.name.into(),
-                title: harness.title.into(),
-                image,
-                image_present,
-            }
+                .unwrap_or_else(|| harness.image.to_string())
+        })
+        .collect();
+    let checks = backend.map(|backend| check_images(backend.as_ref(), &images));
+    crate::ollama::HARNESSES
+        .iter()
+        .zip(images)
+        .enumerate()
+        .map(|(i, (harness, image))| HarnessStatus {
+            name: harness.name.into(),
+            title: harness.title.into(),
+            image,
+            image_present: checks
+                .as_ref()
+                .map(|checks| matches!(checks[i], ImageCheck::Present(_))),
         })
         .collect()
 }
@@ -549,6 +568,73 @@ pub fn image_present_pub(backend: &dyn Backend, image: &str) -> bool {
 }
 
 fn image_present(backend: &dyn Backend, image: &str) -> bool {
+    quick_ok(inspect_command(backend, image), Duration::from_secs(3))
+}
+
+/// What the engine says about an image.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImageCheck {
+    /// It is on this Mac; `image inspect` printed this.
+    Present(String),
+    Absent,
+    /// The engine didn't answer in time, as when it is busy building. That is
+    /// not "absent": an app would tell the person an agent they use is gone.
+    Unknown,
+}
+
+/// What the engine says about each image, asked all at once. Each check starts the engine's
+/// CLI, which takes a good part of a second with Apple's `container`; one
+/// after the other they outlast a client that waits a couple of seconds.
+pub fn check_images(backend: &dyn Backend, images: &[String]) -> Vec<ImageCheck> {
+    let commands: Vec<Command> = images
+        .iter()
+        .map(|image| inspect_command(backend, image))
+        .collect();
+    check_all(commands, Duration::from_secs(3))
+}
+
+fn check_all(commands: Vec<Command>, timeout: Duration) -> Vec<ImageCheck> {
+    std::thread::scope(|scope| {
+        let checks: Vec<_> = commands
+            .into_iter()
+            .map(|command| scope.spawn(move || check_with(command, timeout)))
+            .collect();
+        checks
+            .into_iter()
+            .map(|check| check.join().unwrap_or(ImageCheck::Unknown))
+            .collect()
+    })
+}
+
+fn check_with(mut command: Command, timeout: Duration) -> ImageCheck {
+    let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return ImageCheck::Absent;
+    };
+    // Read on another thread, so a long answer never fills the pipe and
+    // stalls the wait below.
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(mut stdout) = stdout {
+            let _ = std::io::Read::read_to_end(&mut stdout, &mut text);
+        }
+        text
+    });
+    match wait_exit(&mut child, timeout) {
+        Some(true) => ImageCheck::Present(
+            String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned(),
+        ),
+        Some(false) => ImageCheck::Absent,
+        None => ImageCheck::Unknown,
+    }
+}
+
+fn inspect_command(backend: &dyn Backend, image: &str) -> Command {
     let mut command = if backend.name() == "container" {
         Command::new(crate::backend::apple::container_bin())
     } else {
@@ -556,7 +642,7 @@ fn image_present(backend: &dyn Backend, image: &str) -> bool {
     };
     command.args(["image", "inspect", image]);
     command.env("PATH", std::env::var("PATH").unwrap_or_default());
-    quick_ok(command, Duration::from_secs(3))
+    command
 }
 
 pub fn report(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> SetupReport {
@@ -585,6 +671,18 @@ pub fn report(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> SetupReport {
         }
     }
     let mut agents = agent_statuses(&ctx.policy, &ctx.state_dir, &usable);
+    // An agent whose own policy was left out at startup says why it's off (#59).
+    for agent in agents.iter_mut().filter(|a| !a.available) {
+        let left_out = ctx.policies_left_out.lock().expect("policies left out");
+        if let Some((file, why)) = left_out.iter().find(|(file, _)| {
+            std::path::Path::new(file)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                == Some(agent.name.as_str())
+        }) {
+            agent.reason = Some(format!("Its policy {file} was left out: {why}"));
+        }
+    }
     for agent in &mut agents {
         if agent.auth.as_deref() != Some("none") {
             continue;
@@ -649,6 +747,50 @@ pub fn setup_response(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> HttpR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #59: an agent whose own policy was left out at startup is off, and says why.
+    #[test]
+    fn an_agent_whose_policy_was_left_out_says_why() {
+        let dir = std::env::temp_dir().join(format!("exeat-left-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy = exeat_core::load_policy_str(
+            "version: 1\nagents:\n  claude:\n    image: exeat-claude:local\n    command: [claude]\n",
+        )
+        .unwrap();
+        let secrets =
+            crate::secrets::SecretStore::load_with_state(&policy, None, Some(&dir)).unwrap();
+        let ctx = crate::harness::assemble(
+            policy,
+            secrets,
+            dir.clone(),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        crate::serve::note_policies_left_out(
+            &ctx,
+            &[exeat_core::LeftOut {
+                path: dir.join("policies/agy.yaml"),
+                why: "conflicting host 'github.com' between claude.yaml and agy.yaml".into(),
+            }],
+        );
+        let report = report(&ctx, None);
+        let agy = report.agents.iter().find(|a| a.name == "agy").unwrap();
+        assert!(!agy.available);
+        let reason = agy.reason.as_deref().unwrap();
+        assert!(
+            reason.contains("agy.yaml") && reason.contains("github.com"),
+            "{reason}"
+        );
+        let claude = report.agents.iter().find(|a| a.name == "claude").unwrap();
+        assert!(claude.available && claude.reason.is_none());
+        let warnings = ctx.warnings.lock().unwrap().clone();
+        assert!(
+            warnings.iter().any(|w| w.contains("agy.yaml")),
+            "{warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn claude_reports_how_it_signs_in() {
@@ -748,6 +890,44 @@ mod tests {
         assert_eq!(
             provider_name("BRAVE_SEARCH_API_KEY", "brave"),
             "Brave Search"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_engine_is_not_a_missing_image() {
+        let sh = |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            command
+        };
+        let long = Duration::from_secs(10);
+        assert_eq!(
+            check_with(sh("echo '[]'"), long),
+            ImageCheck::Present("[]\n".into())
+        );
+        assert_eq!(check_with(sh("exit 1"), long), ImageCheck::Absent);
+        // Together they take as long as the slowest, and keep their order.
+        let started = Instant::now();
+        assert_eq!(
+            check_all(
+                vec![
+                    sh("sleep 1; echo a"),
+                    sh("sleep 1; exit 1"),
+                    sh("sleep 1; echo c")
+                ],
+                long
+            ),
+            [
+                ImageCheck::Present("a\n".into()),
+                ImageCheck::Absent,
+                ImageCheck::Present("c\n".into())
+            ]
+        );
+        assert!(started.elapsed() < Duration::from_millis(2500));
+        assert_eq!(
+            check_with(sh("exec sleep 30"), Duration::from_millis(50)),
+            ImageCheck::Unknown
         );
     }
 }

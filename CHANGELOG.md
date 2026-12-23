@@ -19,6 +19,11 @@
 
 - `GET /v1/addons` marks Claude Code as `default: true` (it was Grok Build), matching planloop's default when nobody picks an agent. exeat's own agents are listed Claude Code first, then Grok Build (the first fallback), Codex and Antigravity (planloop#127).
 
+### Outdated agent images
+
+- `GET /v1/addons` marks one of exeat's own agents `outdated: true` when its image was built from an older recipe than the one this exeat ships. Such an image still answers, but lacks what the recipe gained since: without `exeat-mcp-relay`, the MCP bridge fails inside the sandbox with `ENOENT ... posix_spawn 'stdio'` (#67). `POST /v1/addons/{name}/update` rebuilds it, and `exeat addon list` says so. Builds carry a `dev.exeat.recipe` label. An image built before this release has no label, so it is reported as outdated until it is rebuilt.
+- `installed` is left out, instead of `false`, when the engine doesn't answer within 3 seconds, as while it builds an image. An app no longer sees an agent disappear during its own update. `GET /v1/addons` and `GET /v1/setup` check their images at the same time instead of one after the other (planloop#139).
+
 ### Gmail and Google Calendar
 
 - A Google connection keeps one Google account's tokens on this Mac (`<state>/connections/google.json`, 0600). Sign-in is Google's OAuth for native apps with PKCE: `POST /v1/connections/google/sign-in` returns a link, the app opens it, and `POST /v1/connections/google/sign-in/finish` takes the address Google returned to. The daemon trades the code; the app never holds a token. Scopes: `gmail.modify` and `calendar.events`. Until the Google OAuth client is registered (`docs/GOOGLE_OAUTH.md`) it reports `not_set_up` and sends nothing.
@@ -34,6 +39,9 @@
 
 ### In-app subscription sign-in and multi-agent policies
 
+- Subscription sign-in for `claude`, `codex` and `agy` works with Apple container, which has no `attach`: the login sandbox waits, and the unmodified CLI signs in through `container exec --interactive` (#63). Docker is unchanged.
+- `needs_code` is set as soon as the CLI asks, also when its prompt has no newline, and again when it asks for the full code (#64). A sign-in that can't start or doesn't finish leaves one line in the daemon's log with the reason, and its status says it couldn't start.
+- A failed `container` command is reported by its name and its own error, without the sandbox's environment.
 - `POST /v1/sign-in/{agent}` starts the official `claude`, `agy`, or `codex` subscription login inside the sandbox. `GET` reports `subscription_signed_in` and, while a login is running, `account` with the vendor URL and optional user code. A pasted code is sent with `{"method":"<agent>-subscription","code":"…"}`. `DELETE` cancels the login and, unless `?cancel_only=true`, clears that agent's isolated auth directory. Token bytes are never read or returned.
 - `GET /v1/addons` reports `subscription_signed_in` on `claude`, `agy`, and `codex`. `GET /v1/health` lists `subscription_login` in `capabilities`. `GET /v1/setup` reports `"subscription_login": true`.
 - `codex` accepts `"auth": "subscription"` and `exeat login codex --subscription`. The unmodified CLI signs in with device-auth. Auth files stay in `~/.exeat/agent-auth/codex`. Subscription egress allows `auth.openai.com`, `chatgpt.com`, and `api.openai.com` with no key injection.

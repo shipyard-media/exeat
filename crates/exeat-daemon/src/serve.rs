@@ -10,7 +10,7 @@ use crate::proxy::proxy_loop;
 use crate::secrets::SecretStore;
 use crate::state::LiveNetwork;
 use anyhow::{anyhow, Context, Result};
-use exeat_core::{load_policy_files, NAME};
+use exeat_core::{load_policy_files_leaving_out_conflicts, NAME};
 use serde_json::json;
 use std::fs;
 use std::net::SocketAddr;
@@ -45,7 +45,9 @@ pub struct ServeConfig {
 }
 
 pub fn serve(config: ServeConfig) -> Result<()> {
-    let policy = load_policy_files(&config.policy_paths)?;
+    // The first --policy is the main one and must load. A further one that conflicts is left
+    // out, so one add-on agent's policy never stops everything else (#59).
+    let (policy, left_out) = load_policy_files_leaving_out_conflicts(&config.policy_paths)?;
     let secrets = SecretStore::load_with_state(
         &policy,
         config.secrets_path.as_deref(),
@@ -62,6 +64,7 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         .with_context(|| format!("chmod 700 {}", config.state_dir.display()))?;
     restrict_private_logs(&config.state_dir);
     let ctx = assemble(policy, secrets, config.state_dir.clone(), approval_timeout)?;
+    note_policies_left_out(&ctx, &left_out);
     ctx.mlx.set_state_dir(&config.state_dir);
     crate::mlx::reap_stale(&ctx);
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -384,5 +387,25 @@ struct RemoveOnDrop(PathBuf);
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Says which policies were left out at startup and why, in `/v1/health` warnings and on
+/// stderr, and keeps them for `/v1/setup` (#59).
+pub fn note_policies_left_out(ctx: &crate::state::Shared, left_out: &[exeat_core::LeftOut]) {
+    for item in left_out {
+        let file = item
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| item.path.display().to_string());
+        ctx.warn(format!(
+            "Left out the policy {file}, so its agent is off: {}",
+            item.why
+        ));
+        ctx.policies_left_out
+            .lock()
+            .expect("policies left out")
+            .push((file, item.why.clone()));
     }
 }

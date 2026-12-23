@@ -246,7 +246,7 @@ fn prepare(
     let rule =
         exeat_core::policy::client_rule(&ctx.policy, caller).expect("decide allowed the client");
     let now = chrono::Utc::now();
-    let day = UsageFile::utc_day(now);
+    let day = UsageFile::local_day(now);
     let (used, rule) = {
         let runtime = ctx.egress.lock().expect("egress");
         (
@@ -596,7 +596,12 @@ fn forward(
     }
     match relay(&mut *upstream, client) {
         Ok(outcome) => {
-            crate::credhealth::observe_status(ctx, &ready.secret_id, outcome.status);
+            crate::credhealth::observe_reply(
+                ctx,
+                &ready.secret_id,
+                outcome.status,
+                &outcome.error_body,
+            );
             // Search JSON is not a completion. A coincidental `usage` object
             // must not move the token or dollar cap.
             let usage = if egress::is_search_provider(&ready.provider) {
@@ -645,6 +650,8 @@ struct RelayErr {
 struct RelayOk {
     status: u16,
     usage: TokenUse,
+    /// The start of a 400's body, to tell a refused key from a bad request.
+    error_body: Vec<u8>,
 }
 
 /// After the local client leaves, keep reading at most this much of the
@@ -734,7 +741,17 @@ fn relay(upstream: &mut dyn Io, client: &mut impl Write) -> std::result::Result<
     } else {
         usage_from_json(&String::from_utf8_lossy(&json_body))
     };
-    Ok(RelayOk { status, usage })
+    // A 400 can mean a refused key (exeat#71); keep the start of its body.
+    let error_body = if status == 400 && !sse {
+        json_body[..json_body.len().min(8 * 1024)].to_vec()
+    } else {
+        Vec::new()
+    };
+    Ok(RelayOk {
+        status,
+        usage,
+        error_body,
+    })
 }
 
 fn feed(
@@ -1111,7 +1128,7 @@ fn loopback_base(base: &str) -> Result<std::net::SocketAddr> {
 
 fn remember(ctx: &Shared, client: &str, model: Option<&str>, usage: TokenUse, cost_micros: i64) {
     let mut runtime = ctx.egress.lock().expect("egress");
-    let day = UsageFile::utc_day(chrono::Utc::now());
+    let day = UsageFile::local_day(chrono::Utc::now());
     runtime
         .usage
         .add_for_model(&day, client, model, usage, cost_micros);
@@ -1269,7 +1286,7 @@ fn safe_model(model: Option<&str>) -> Option<String> {
 
 /// Today's counters, for `exeat egress status`.
 pub fn today_usage(dir: &Path) -> (String, Vec<(String, ClientUsage)>) {
-    let day = UsageFile::utc_day(chrono::Utc::now());
+    let day = UsageFile::local_day(chrono::Utc::now());
     let path = dir.join("egress-usage.json");
     let file = std::fs::read_to_string(path)
         .ok()

@@ -326,6 +326,7 @@ pub fn assemble(
         daemon_ports: Mutex::new(BTreeSet::new()),
         host_api_port: Mutex::new(None),
         warnings: Mutex::new(Vec::new()),
+        policies_left_out: Mutex::new(Vec::new()),
         dedup: crate::auditlog::Dedup::new(Duration::from_secs(30)),
         stop_signals: Mutex::new(BTreeMap::new()),
         exec_activity: Mutex::new(BTreeMap::new()),
