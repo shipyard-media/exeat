@@ -235,6 +235,7 @@ mod tests {
                 credential: None,
                 auth: None,
                 ollama: false,
+                person: None,
             },
         );
         crate::source::set(ctx.sandbox_for_ip("172.21.0.2"));
