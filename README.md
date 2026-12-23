@@ -33,7 +33,7 @@ Policies are YAML with `default: deny`. `exeat init` writes these under `~/.exea
 | `grok.yaml` | The same shape, with `api.x.ai`, and `cli-chat-proxy.grok.com` for a Grok subscription. |
 | `agy.yaml` | Google's Antigravity CLI (`agy`), with `generativelanguage.googleapis.com`, package registries, and GitHub. No local model. |
 
-`policies/demo.yaml` is for `./demo/demo.sh`. Init does not copy it. `exeat daemon` loads the copy under `~/.exeat/policies/`. `--policy` may be repeated, and `--policy-dir ~/.exeat/policies` merges every policy file in that directory so `claude`, `agy`, and `codex` can run from one daemon. A later `exeat init` leaves a file that is already there.
+`policies/demo.yaml` is for `./demo/demo.sh`. Init does not copy it. `exeat daemon` loads the copy under `~/.exeat/policies/`. `--policy` may be repeated, and `--policy-dir ~/.exeat/policies` merges every policy file in that directory so `claude`, `agy`, and `codex` can run from one daemon. A later `exeat init` leaves a file that is already there, with one exception: a shipped policy that was never edited and is an older version is replaced by the current one (the old copy is kept as `<name>.previous`), so an old copy and a newer one never disagree after an update. `exeat init` and `exeat daemon` both do this. `--policy` may be repeated in `exeat policy check` too, which checks the files merged, as the daemon loads them. Given several `--policy` files, the daemon needs only the first to load: a further one that conflicts is left out, `/v1/health` warns about it, and `/v1/setup` gives its agent a `reason`.
 
 ### Egress
 

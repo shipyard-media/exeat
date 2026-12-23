@@ -294,6 +294,7 @@ dependencies = [
  "anyhow",
  "exeat-core",
  "exeat-daemon",
+ "ring",
  "serde_json",
 ]
 
