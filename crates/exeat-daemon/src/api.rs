@@ -152,11 +152,18 @@ fn handle_stream<S: Read + Write>(
             return Ok(());
         }
     }
+    if surface == Surface::Host {
+        if let Some(refusal) = crate::people::refuse_member(&ctx, &request) {
+            write_response(&mut stream, &refusal).ok();
+            return Ok(());
+        }
+    }
     if request.method == "GET"
         && request.target.split('?').next() == Some("/v1/events")
         && surface == Surface::Host
     {
-        return write_events(&mut stream, &ctx);
+        let person = crate::people::of_request(&request);
+        return write_events(&mut stream, &ctx, person.as_deref());
     }
     let response = route(&request, &ctx, surface, backend.as_ref());
     write_response(&mut stream, &response).ok();
@@ -215,7 +222,9 @@ fn route(
             crate::installs::remove_response(ctx, path)
         }
         ("GET", "/v1/decisions", Surface::Host) => recent_decisions(ctx, request),
-        ("GET", "/v1/sessions", Surface::Host) => list_sessions(ctx),
+        ("GET", "/v1/sessions", Surface::Host) => {
+            list_sessions(ctx, crate::people::of_request(request))
+        }
         ("POST", "/v1/sessions", Surface::Host) => start_session(ctx, request, backend),
         ("POST", "/v1/runs", Surface::Host) => start_run(ctx, request, backend),
         ("POST", path, Surface::Host)
@@ -536,12 +545,14 @@ fn session_json(record: &SandboxRecord, secrets: &[String]) -> serde_json::Value
     value
 }
 
-fn list_sessions(ctx: &Shared) -> crate::httpx::HttpResponse {
+/// `person`: a family member sees only their own sandboxes.
+fn list_sessions(ctx: &Shared, person: Option<String>) -> crate::httpx::HttpResponse {
     let records: Vec<SandboxRecord> = ctx
         .sandboxes
         .lock()
         .expect("sandboxes")
         .values()
+        .filter(|record| person.is_none() || record.person == person)
         .cloned()
         .collect();
     let secrets = ctx.secrets.needles();
@@ -2812,7 +2823,12 @@ fn session_status(ctx: &Shared, path: &str) -> crate::httpx::HttpResponse {
     }
 }
 
-fn write_events<S: Write>(stream: &mut S, ctx: &Shared) -> std::io::Result<()> {
+/// `person`: a family member's space hears only its own sandboxes' events.
+fn write_events<S: Write>(
+    stream: &mut S,
+    ctx: &Shared,
+    person: Option<&str>,
+) -> std::io::Result<()> {
     stream.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
     )?;
@@ -2823,6 +2839,9 @@ fn write_events<S: Write>(stream: &mut S, ctx: &Shared) -> std::io::Result<()> {
             Ok(line) => {
                 if line.is_empty() {
                     // `Events::watching` checks for readers with an empty line.
+                    continue;
+                }
+                if person.is_some_and(|p| !crate::people::event_is_theirs(ctx, p, &line)) {
                     continue;
                 }
                 stream.write_all(b"data: ")?;

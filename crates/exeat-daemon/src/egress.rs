@@ -280,6 +280,20 @@ fn prepare(
             code.message(caller, provider),
         )));
     };
+    // A family member runs on the family's shared API keys, never on an
+    // account sign-in that belongs to one person.
+    if crate::people::of_request(request).is_some()
+        && !crate::people::may_use_credential(ctx, &secret.id)
+    {
+        return Err(Box::new(reject(
+            EgressCode::NoUpstreamKey,
+            caller,
+            Some(provider),
+            Some(&route.path),
+            model.as_deref(),
+            "a family member can't use an account sign-in".into(),
+        )));
+    }
     let headers = match injected_headers(request, secret, ctx, provider) {
         Ok(headers) => headers,
         Err(()) => {

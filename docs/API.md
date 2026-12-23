@@ -19,10 +19,18 @@ the 0600 socket, not a secret. With it:
 - Egress use is counted toward the family's one daily limit as before, and also under
   `<client>@<person>`; `GET /v1/usage` adds `person` (who asked) and `people` (each member's
   tokens today by client).
-- Owner only (403 `owner_only`): `PUT /v1/usage/limit`, `POST /v1/usage/raise`,
-  `DELETE /v1/sites/…`, `DELETE /v1/installs/…`, all of `/v1/connections…`, and the
-  account egress routes `/v1/egress/github/…` and `/v1/egress/google/…` (the owner's GitHub,
-  Gmail and Calendar). Model and search egress stay shared. A family member's sandbox never
+- Deny by default: a family member reaches only the shared reads (`GET` of `/v1/health`,
+  `/v1/setup`, `/v1/addons`, `/v1/sites`, `/v1/installs`, `/v1/usage`, `/v1/ollama`,
+  `/v1/local-server`, `/v1/mlx`, `/v1/approvals`, `/v1/sessions`, `/v1/events`), answering
+  approvals, starting sessions and runs, and their own sandboxes' `/v1/sessions/{id}`,
+  `…/log`, `…/stop`, `…/exec` and `…/install` (anyone else's answers 404). Every other
+  route, including any added later, answers 403 `owner_only`: for example the daily limit,
+  removing allowed sites and installs, add-ons, all of `/v1/connections…` (GitHub, Google,
+  connectors), the audit, decisions and stats, and the local model servers. `GET /v1/sessions`
+  and `GET /v1/events` show a family member only their own sandboxes.
+- Egress for a family member is model and search providers only, on API keys: the owner's
+  GitHub, Google and connectors (`/v1/egress/github/…`, `/v1/egress/google/…`,
+  `/v1/egress/mcp/…`) and any other egress route answer 403 `owner_only`. A family member's sandbox never
   gets the GitHub token: the guest gets no `GH_TOKEN`, and the proxy refuses to inject it.
 - Coding agents run for a family member only on API keys, never on an account sign-in
   (`auth: subscription`, a `login`, or a policy secret whose `kind` isn't `api-key`):
