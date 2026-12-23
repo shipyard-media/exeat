@@ -135,6 +135,8 @@ pub fn environment() -> Vec<(String, String)> {
             .chain([format!("{t}/root/usr/lib")])
             .collect(),
     );
+    // For C only: a C++ compiler needs its own headers before these, so
+    // `exeat-install` wraps the compilers it unpacks instead.
     let includes = joined(
         std::iter::once(format!("{t}/root/usr/include"))
             .chain(
@@ -144,6 +146,14 @@ pub fn environment() -> Vec<(String, String)> {
             )
             .collect(),
     );
+    let perl = joined(vec![
+        format!("{t}/root/usr/share/perl5"),
+        format!("{t}/root/usr/share/perl/5.36"),
+        format!("{t}/root/usr/lib/x86_64-linux-gnu/perl/5.36"),
+        format!("{t}/root/usr/lib/aarch64-linux-gnu/perl/5.36"),
+        format!("{t}/root/usr/lib/x86_64-linux-gnu/perl5/5.36"),
+        format!("{t}/root/usr/lib/aarch64-linux-gnu/perl5/5.36"),
+    ]);
     let pkgconfig = joined(
         triples
             .iter()
@@ -155,7 +165,7 @@ pub fn environment() -> Vec<(String, String)> {
         (
             "PATH",
             format!(
-                "{t}/python/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:{t}/bin:{t}/npm/bin:{t}/cargo/bin:{t}/go/bin:{t}/gopath/bin:{t}/root/usr/bin:{t}/root/bin"
+                "{t}/python/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:{t}/bin:{t}/npm/bin:{t}/cargo/bin:{t}/go/bin:{t}/gopath/bin:{t}/root/usr/bin:{t}/root/bin:{t}/root/usr/sbin:{t}/root/sbin:{t}/root/usr/games"
             ),
         ),
         ("NPM_CONFIG_PREFIX", format!("{t}/npm")),
@@ -174,7 +184,26 @@ pub fn environment() -> Vec<(String, String)> {
         ("GOTOOLCHAIN", "local".into()),
         ("LD_LIBRARY_PATH", libs.clone()),
         ("LIBRARY_PATH", libs),
-        ("CPATH", includes),
+        ("C_INCLUDE_PATH", includes),
+        // Debian 12's Perl; tools such as exiftool are Perl modules.
+        ("PERL5LIB", perl),
+        // Two that people ask for and that look for their own files at
+        // fixed paths. The sandbox has the host's processor type.
+        (
+            "TESSDATA_PREFIX",
+            format!("{t}/root/usr/share/tesseract-ocr/5/tessdata"),
+        ),
+        (
+            "MAGICK_CONFIGURE_PATH",
+            format!("{t}/root/etc/ImageMagick-6:{t}/root/usr/share/ImageMagick-6"),
+        ),
+        (
+            "MAGICK_CODER_MODULE_PATH",
+            format!(
+                "{t}/root/usr/lib/{}-linux-gnu/ImageMagick-6.9.11/modules-Q16/coders",
+                std::env::consts::ARCH
+            ),
+        ),
         ("PKG_CONFIG_PATH", pkgconfig),
     ]
     .into_iter()
@@ -970,6 +999,9 @@ mod tests {
         assert_eq!(env["CARGO_HOME"], "/toolbox/cargo");
         assert_eq!(env["GOTOOLCHAIN"], "local");
         assert!(env["LD_LIBRARY_PATH"].contains("/toolbox/root/usr/lib/aarch64-linux-gnu"));
+        // With CPATH, C++ finds the C headers before its own and can't build.
+        assert!(!env.contains_key("CPATH"));
+        assert!(env["C_INCLUDE_PATH"].starts_with("/toolbox/root/usr/include:"));
     }
 
     #[test]
@@ -983,6 +1015,89 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// One function of the install script, to run by itself.
+    #[cfg(target_os = "linux")]
+    fn script_function(name: &str) -> &'static str {
+        let start = SCRIPT.find(&format!("\n{name}() {{\n")).expect(name) + 1;
+        let end = start + SCRIPT[start..].find("\n}\n").expect(name) + 3;
+        &SCRIPT[start..end]
+    }
+
+    /// exeat#54: `dpkg-deb -x` and plain tar write a link with ".." in it as
+    /// a file without permissions first, which a folder shared from macOS
+    /// refuses to open. The linker's package, which gcc needs, has two.
+    #[test]
+    fn system_packages_unpack_without_tars_placeholder_files() {
+        assert!(!SCRIPT.contains("\n        dpkg-deb -x"));
+        assert!(SCRIPT.contains("tar -x -P --no-same-owner"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_system_package_with_links_unpacks_and_gets_its_command_names() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        if std::process::Command::new("dpkg-deb")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = temp_dir("deb");
+        let pkg = dir.join("pkg");
+        for sub in ["DEBIAN", "usr/bin", "usr/lib/gold-ld"] {
+            fs::create_dir_all(pkg.join(sub)).unwrap();
+        }
+        fs::write(
+            pkg.join("DEBIAN/control"),
+            "Package: x\nVersion: 1\nArchitecture: all\nMaintainer: x <x@x>\nDescription: x\n",
+        )
+        .unwrap();
+        let postinst = pkg.join("DEBIAN/postinst");
+        fs::write(
+            &postinst,
+            "#!/bin/sh\nset -e\nfor p in exeat-pic; do\n  update-alternatives --install /usr/bin/$p \\\n    $p /usr/bin/$p-im6 10 --slave /usr/share/man/$p $p.gz /usr/share/man/$p-im6\ndone\n",
+        )
+        .unwrap();
+        fs::set_permissions(&postinst, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(pkg.join("usr/bin/exeat-pic-im6"), "x").unwrap();
+        fs::write(pkg.join("usr/bin/ld.gold"), "x").unwrap();
+        symlink("../../bin/ld.gold", pkg.join("usr/lib/gold-ld/ld")).unwrap();
+        let deb = dir.join("x.deb");
+        let toolbox = dir.join("toolbox");
+        fs::create_dir_all(toolbox.join("root")).unwrap();
+        fs::create_dir_all(toolbox.join("apt")).unwrap();
+        // The stand-in for update-alternatives names /toolbox itself.
+        let script = format!(
+            "set -eu\nT={t}\nA=$T/apt\n{}{}\ndpkg-deb -b {pkg} {deb} >/dev/null\nunpack {deb}\nlink_alternatives {deb}\n",
+            script_function("unpack"),
+            script_function("link_alternatives")
+                .replace("R=/toolbox/root", &format!("R={}/root", toolbox.display())),
+            t = toolbox.display(),
+            pkg = pkg.display(),
+            deb = deb.display(),
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .expect("sh");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let root = toolbox.join("root");
+        assert_eq!(
+            fs::read_link(root.join("usr/lib/gold-ld/ld")).unwrap(),
+            PathBuf::from("../../bin/ld.gold")
+        );
+        assert_eq!(
+            fs::read_link(root.join("usr/bin/exeat-pic")).unwrap(),
+            root.join("usr/bin/exeat-pic-im6")
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
