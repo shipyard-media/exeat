@@ -16,6 +16,92 @@ pub const OLLAMA_POLICY: &str = include_str!("../assets/policies/ollama.yaml");
 pub const GROK_POLICY: &str = include_str!("../assets/policies/grok.yaml");
 pub const AGY_POLICY: &str = include_str!("../assets/policies/agy.yaml");
 
+/// Each policy `init` writes, and the SHA-256 of every version of it exeat has shipped. A
+/// copy on disk that is one of those versions was never edited, so an update may replace it
+/// with the current one (#55); an edited copy is always kept. When a shipped policy changes,
+/// add its new hash here (a test checks that the current one is listed).
+const SHIPPED_POLICIES: &[(&str, &str, &[&str])] = &[
+    (
+        "claude.yaml",
+        CLAUDE_POLICY,
+        &[
+            "2779f5eb3a1300b592aaada015fb32b39723f8e89bcbe9596bbf699d603b9899",
+            "2cfe6800de986df79315e06a89f3a4b29df14fc4e197a44ba2c122297010c1bc",
+            "3002181830c5e69456fa123dab8fb0f3ba4f0fc6ef399fb9ebfb96566781cb11",
+            "3ffa5e23d36cf93cb7f2e30066cd8e79a9ebfc7aa527a103c9c2d35b6535e6fd",
+            "5e564879d791d2be9d7aeb3f7d965a3c325db881c0cb63f1cb1f289ab0b0ad56",
+            "610262a4f5da47980157b11a0fa8ce7f9f09c399d96ff0dbc3e243fe75b2098a",
+            "65e51f40c5138797aea24a4bfc0329ebad21f62218dc25e45b8299f3bcf30333",
+            "68d1c3bf40b0007a47e6840adc4cb50fc7449a3f73a04aa1c8fcde6720b46750",
+            "9e8d6d715ffa869c98e20853e93d17ae4e0fc4cde2388497a1413d7832f08087",
+            "a6117a4cd9affa80aa1eebbc2706afcd3e912f53961377b4eab55cad44058350",
+            "ce57368905fcf4725dea931c8269f6c5b24f690014c22b0a61f77ff6b9ed8082",
+            "f7822a9e9b426a3e4cac1095d06766e9190ac97041e7d49c2c07e7133403c888",
+        ],
+    ),
+    (
+        "codex.yaml",
+        CODEX_POLICY,
+        &[
+            "2996eeaac71ebfe0df0397cbe0cc76668982f00916bc455e34b83e6c558309d8",
+            "2d0616708966a1c56a9f354ad128a70fa56595eea6bee65a463a9a29b2ffce7f",
+            "6065676190ac285cbee885bcc69da4f0ed260405fc2179ff3332e39c64bb4015",
+            "686fe0946c80be6e0d0cf36fb8d07192eb4fd3f4bb5fe3071d72061539078407",
+            "748feb03fe9d0dea3c2ecf3533941082d6a590454a924cbf3e389be93aca0e81",
+            "91eb16e0f803c46803dbee778edf201c789f6ac684bcfbe0f1bc9fe694876f35",
+            "a9a73912cd9be45149e16beb534632715a5ffb6b0e3e456237de9090d7ee0792",
+            "c1b3efa328d8226f696f4a1efb2dd50d3aecdad54ac18e119f18df804511273c",
+            "d5b423ffc64ac14feea2da770d31fac02a887d5cb365445d7d00a89d0e7785b1",
+            "f310655a4f3ba83d9ccbd173471026329b321a094764771a69c77e67999d0d74",
+        ],
+    ),
+    (
+        "default.yaml",
+        DEFAULT_POLICY,
+        &[
+            "120928a01434e5430a02327454c7e0379c8db1b8050445617c3e6e0154277723",
+            "282ecc8a0d2eea50c6ce5ae91639210951133159298b915640434955982f9fa3",
+            "a52ee56e8c0a44c82a2b31d9953f43655ad6f792704b475ed99b93fe90d38aa3",
+        ],
+    ),
+    (
+        "ollama.yaml",
+        OLLAMA_POLICY,
+        &[
+            "02af705990902cf6053634807367bdb2370225693da0888decc3d32915ba3c8b",
+            "079210d83694265aee59d147c278b24049ebb3606e47011524fa46deec04c59e",
+            "0f7d42b4280c18063da956673753943849147dd649e4aa86dc1484817b53b7e7",
+            "20b1774431b96c2d6f3a509d98c1df42071a3115f2ba6447b6770ae3054028b9",
+            "239ea7a3df0ad19c40d0698d87ac19fec15084ada7795a14261f38d575ed82aa",
+            "7d94c48c5cc274a0fbe05514ef1136d1e9b406066fe843d3425fbc5c8356a1f9",
+            "f6353c8f46fca5dc4e1598958c1d7c710d1a16fe8ceae1bf843eb665a3d07a1f",
+        ],
+    ),
+    (
+        "grok.yaml",
+        GROK_POLICY,
+        &[
+            "2c625fb2727bd8ca365bc55aba38504ddd9ac27e2612c1ce4667e7c137f578f2",
+            "2e26cc1938c4a593dd652d3b29a42e3c8e98e9cd8c78797d9a5898f759fb2e56",
+            "2e4e0348f69331ee92ec58bc4c6487b8e330880252e703e88b50ff212970333c",
+            "62f142a34c3c72b034c73205e708c616c2026d4bf0003a22b316614304644494",
+            "c3c60c592df6d67edc51c6df501855aa811e6d10d0ced2f906f6b31bf5d15e89",
+            "fa5cb9ec4be51d2da3aa669e0b801f6316c1e6fb61a40cb3865575250e7b741d",
+        ],
+    ),
+    (
+        "agy.yaml",
+        AGY_POLICY,
+        &[
+            "13c83b653e3f923806f580c446e2297829825aedc6230cc51ece916ca1e943fc",
+            "2ed3cd7f2a9b402bf9e09340902b479a6b2297195d41cb10d9b221bf07dbebb5",
+            "890a7ecc2aab83304f66344e5504172b12552754aa27828bf36b1957ed12e71d",
+            "9cee18902e4b1c5840b221e13b5fe24f93a19f95fe8a6fff55581347de0504e2",
+            "d8984eff26711be801265734d55790aaa600c615efa0c0645d5caea6eb77ae77",
+        ],
+    ),
+];
+
 const SECRETS_TEMPLATE: &str = "\
 # Real keys stay in this file. The sandbox only sees a placeholder.
 # One KEY=value per line. Keep the mode at 0600.
@@ -653,8 +739,13 @@ pub fn explain_run_error(message: &str, agent: Option<&str>, backend: Option<&st
 
 /// First `exeat run` and `exeat daemon` call this when the Claude policy
 /// is not in the state directory yet. An existing secrets file is kept.
+/// Every call also brings unedited older copies of the shipped policies up
+/// to date (#55).
 pub fn ensure_initialized(state: &Path) -> Result<()> {
     if state.join("policies/claude.yaml").is_file() {
+        for note in refresh_unedited_policies(&state.join("policies"))? {
+            eprintln!("{NAME}: {note}");
+        }
         return Ok(());
     }
     let notes = init_state(state)?;
@@ -690,6 +781,7 @@ pub fn init_state(state: &Path) -> Result<Vec<String>> {
     )?;
     write_missing(&state.join("policies/grok.yaml"), GROK_POLICY, &mut notes)?;
     write_missing(&state.join("policies/agy.yaml"), AGY_POLICY, &mut notes)?;
+    notes.extend(refresh_unedited_policies(&state.join("policies"))?);
     let secrets = state.join("secrets.env");
     if secrets.exists() {
         notes.push(format!("kept {}", secrets.display()));
@@ -699,6 +791,45 @@ pub fn init_state(state: &Path) -> Result<Vec<String>> {
         notes.push(format!("wrote {}", secrets.display()));
     }
     Ok(notes)
+}
+
+/// Replaces each shipped policy in `dir` that is an unedited older version with the current
+/// one, keeping the old copy beside it as `<name>.previous`. After an update, an old copy and
+/// a newer one could define the same host differently, and the daemon wouldn't start (#55).
+/// A copy someone edited, or one that is already current, is left alone.
+pub fn refresh_unedited_policies(dir: &Path) -> Result<Vec<String>> {
+    refresh_policies_in(dir, SHIPPED_POLICIES)
+}
+
+fn refresh_policies_in(dir: &Path, table: &[(&str, &str, &[&str])]) -> Result<Vec<String>> {
+    let mut notes = Vec::new();
+    for (name, current, shipped) in table {
+        let path = dir.join(name);
+        let Ok(on_disk) = fs::read(&path) else {
+            continue;
+        };
+        let hash = sha256_hex(&on_disk);
+        if on_disk == current.as_bytes() || !shipped.contains(&hash.as_str()) {
+            continue;
+        }
+        let previous = dir.join(format!("{name}.previous"));
+        fs::write(&previous, &on_disk).with_context(|| format!("write {}", previous.display()))?;
+        fs::write(&path, current).with_context(|| format!("write {}", path.display()))?;
+        notes.push(format!(
+            "updated {} to this version's (it was an unedited older copy; the old one is {})",
+            path.display(),
+            previous.display()
+        ));
+    }
+    Ok(notes)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn write_missing(path: &Path, contents: &str, notes: &mut Vec<String>) -> Result<()> {
@@ -907,6 +1038,52 @@ fn command_stdout(bin: &str, args: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #55: every policy exeat writes has its current version listed as shipped.
+    #[test]
+    fn the_current_version_of_each_shipped_policy_is_listed() {
+        for (name, current, shipped) in SHIPPED_POLICIES {
+            let hash = sha256_hex(current.as_bytes());
+            assert!(
+                shipped.contains(&hash.as_str()),
+                "add {hash} for {name} to SHIPPED_POLICIES"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unedited_old_policy_is_updated_and_an_edited_one_kept() {
+        let dir = std::env::temp_dir().join(format!("exeat-refresh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let old = "version: 1\n# old\n";
+        let old_hash = sha256_hex(old.as_bytes());
+        let table: &[(&str, &str, &[&str])] = &[
+            ("a.yaml", "version: 1\n# new\n", &[old_hash.as_str()]),
+            ("b.yaml", "version: 1\n# new\n", &[old_hash.as_str()]),
+            ("c.yaml", "version: 1\n# new\n", &[old_hash.as_str()]),
+        ];
+        fs::write(dir.join("a.yaml"), old).unwrap();
+        fs::write(dir.join("b.yaml"), "version: 1\n# old, with my own line\n").unwrap();
+        fs::write(dir.join("c.yaml"), "version: 1\n# new\n").unwrap();
+        let notes = refresh_policies_in(&dir, table).unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(
+            fs::read_to_string(dir.join("a.yaml")).unwrap(),
+            "version: 1\n# new\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("a.yaml.previous")).unwrap(),
+            old
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("b.yaml")).unwrap(),
+            "version: 1\n# old, with my own line\n"
+        );
+        assert!(!dir.join("b.yaml.previous").exists());
+        assert!(!dir.join("c.yaml.previous").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn ready() -> Snapshot {
         let mut snapshot = Snapshot::unavailable();

@@ -24,6 +24,52 @@ pub fn load_policy_files(paths: &[PathBuf]) -> Result<Policy> {
     merge_policies(loaded)
 }
 
+/// A policy left out of a merge because it can't be merged, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    pub path: PathBuf,
+    pub why: String,
+}
+
+/// Like [`load_policy_files`], but only the first file (the main policy) must load. Each
+/// further one is merged on its own: one that is invalid or conflicts with what is already
+/// merged is left out, and the rest still load (#59). So one add-on agent's policy never
+/// stops the daemon.
+pub fn load_policy_files_leaving_out_conflicts(
+    paths: &[PathBuf],
+) -> Result<(Policy, Vec<LeftOut>)> {
+    let Some((main, rest)) = paths.split_first() else {
+        return Err(Error::new("no policy files to load"));
+    };
+    let mut merged = crate::load_policy_file(main)?;
+    let mut sources: Vec<String> = merged.source.iter().cloned().collect();
+    let mut left_out = Vec::new();
+    for path in rest {
+        let attempt = crate::load_policy_file(path).and_then(|next| {
+            let source = next.source.clone();
+            let mut candidate = merged.clone();
+            merge_into(&mut candidate, next)?;
+            candidate.normalize_and_validate()?;
+            Ok((candidate, source))
+        });
+        match attempt {
+            Ok((candidate, source)) => {
+                merged = candidate;
+                sources.extend(source);
+            }
+            Err(err) => left_out.push(LeftOut {
+                path: path.clone(),
+                why: err.to_string(),
+            }),
+        }
+    }
+    if !sources.is_empty() {
+        merged.source = Some(sources.join(", "));
+    }
+    merged.normalize_and_validate()?;
+    Ok((merged, left_out))
+}
+
 /// Regular `.yaml` / `.yml` files in `dir`, sorted by file name.
 ///
 /// Dotfiles are skipped. A symlink whose name looks like a policy file is
@@ -339,6 +385,55 @@ hosts:
         let b = "version: 1\nagents:\n  claude:\n    image: b\n    command: [claude]\n";
         let err = merge_policy_strs(&[a, b]).unwrap_err().to_string();
         assert!(err.contains("conflicting agent 'claude'"), "{err}");
+    }
+
+    /// #59: one add-on policy that conflicts is left out; the main one and the rest load.
+    #[test]
+    fn a_conflicting_add_on_policy_is_left_out_and_the_rest_load() {
+        let dir = temp_dir("leave-out");
+        write(
+            &dir,
+            "main.yaml",
+            "version: 1\nhosts:\n  - host: github.com\n    action: allow\n",
+        );
+        write(
+            &dir,
+            "claude.yaml",
+            "version: 1\nhosts:\n  - host: github.com\n    action: allow\n  - host: api.anthropic.com\n    action: allow\n",
+        );
+        write(
+            &dir,
+            "agy.yaml",
+            "version: 1\nhosts:\n  - host: github.com\n    action: allow\n    mitm: true\n    inspect: github-git\n  - host: example.com\n    action: allow\n",
+        );
+        write(&dir, "broken.yaml", "version: [\n");
+        let paths: Vec<PathBuf> = ["main.yaml", "agy.yaml", "claude.yaml", "broken.yaml"]
+            .iter()
+            .map(|n| dir.join(n))
+            .collect();
+        let (policy, left_out) = load_policy_files_leaving_out_conflicts(&paths).unwrap();
+        let hosts: Vec<&str> = policy.hosts.iter().map(|h| h.host.as_str()).collect();
+        assert!(hosts.contains(&"api.anthropic.com"), "{hosts:?}");
+        assert!(
+            !hosts.contains(&"example.com"),
+            "nothing of the left-out file: {hosts:?}"
+        );
+        let names: Vec<String> = left_out
+            .iter()
+            .map(|l| l.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["agy.yaml", "broken.yaml"]);
+        assert!(
+            left_out[0].why.contains("conflicting host 'github.com'"),
+            "{}",
+            left_out[0].why
+        );
+        // The main policy itself must still load.
+        let bad_main = [dir.join("broken.yaml"), dir.join("main.yaml")];
+        assert!(load_policy_files_leaving_out_conflicts(&bad_main).is_err());
+        // The strict loader still refuses the conflict.
+        assert!(load_policy_files(&paths[..3]).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

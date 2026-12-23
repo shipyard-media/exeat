@@ -113,6 +113,10 @@ Per-container VMs are the part that is stronger than Docker: the forwarder canno
 
 `container inspect` in 1.7.1 has no exit code. The agent runs under a small `sh` wrapper that writes `ipv6=off|on` and `exit=<code>` to a status file mounted from a per-sandbox directory, and exits with the same code. A signal death is 128+n. `exeat run` exits with that code; with no status it reports the exit as unknown and exits 1. The daemon polls `container inspect` until the state is `stopped`, with no time limit. `container logs -f` never exits on its own, so three seconds after the stop it is killed and reaped, and anything it had not written yet is copied from `container logs` before the session is marked exited.
 
+## Subscription sign-in
+
+1.7.1 has no `container attach`, and the daemon has no terminal to give `container run --interactive --tty`. So a login sandbox is started detached and only waits (`sleep`), and the vendor's CLI runs its sign-in through `container exec --interactive`, on plain pipes. The daemon reads the page's address from its output and writes a pasted code to its input. `exeat login <agent> --subscription` does the same and adds `--tty` when it has a terminal. The sandbox is deleted when the CLI ends, and stops by itself after 20 minutes.
+
 ## Ollama
 
 `policies/ollama.yaml` allows exactly one host socket, `127.0.0.1:11434`, through the proxy. The proxy dials that socket. The call is an ordinary audit line. Port 22 on the same host, and every other address, is denied. This is enforced in the daemon, so Docker and Apple container behave the same. Nothing else on the Mac becomes reachable.

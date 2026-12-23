@@ -222,6 +222,9 @@ pub struct Shared {
     /// Degraded protections the human should know about. Shown by
     /// `/v1/health` and printed once on stderr.
     pub warnings: Mutex<Vec<String>>,
+    /// Policies given at startup that were left out because they conflict (#59): the file
+    /// name and why. Their agents are not available, and setup says why.
+    pub policies_left_out: Mutex<Vec<(String, String)>>,
     /// Collapses repeated DNS lookups and firewall drops.
     pub dedup: crate::auditlog::Dedup,
     /// One sender per running sandbox. `stop_session` sends `Stopped` after
@@ -246,6 +249,8 @@ pub struct Shared {
     pub creds: crate::credhealth::CredentialHealth,
     /// In-flight consumer-subscription logins started from `/v1/sign-in`.
     pub subscription_login: Mutex<crate::subscription_login::LoginHub>,
+    /// Remote MCP servers the person added, with their tokens.
+    pub mcp_remotes: crate::mcp_remote::McpRemotes,
 }
 
 impl Shared {

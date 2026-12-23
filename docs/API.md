@@ -41,7 +41,7 @@ the 0600 socket, not a secret. With it:
   "audit": "/Users/me/.exeat/audit.jsonl",
   "policy": "/Users/me/.exeat/claude.yaml",
   "socket": "/Users/me/.exeat/exeat.sock",
-  "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress"],
+  "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress"],
   "egress": { "providers": ["anthropic", "openai"] }
 }
 ```
@@ -174,7 +174,7 @@ clients:
 {"error":{"type":"egress_denied","code":"subscription_token","message":"exeat does not proxy a Claude consumer OAuth token. Store an Anthropic API key: `exeat login claude`."}}
 ```
 
-Caps are per client, per UTC day, and are stored under the state directory in `egress-usage.json` (mode `0600`) so they survive a daemon restart. An app can change the token limit, or raise it for today, with `PUT /v1/usage/limit` and `POST /v1/usage/raise`; that replaces `daily_token_cap` without editing the policy. The check happens before the request is forwarded. When `used >= limit`, the response is `429` with `Retry-After` set to the seconds until the next UTC midnight:
+Caps are per client, per day on the computer's own clock (midnight to midnight, local time), and are stored under the state directory in `egress-usage.json` (mode `0600`) so they survive a daemon restart. An app can change the token limit, or raise it for today, with `PUT /v1/usage/limit` and `POST /v1/usage/raise`; that replaces `daily_token_cap` without editing the policy. The check happens before the request is forwarded. When `used >= limit`, the response is `429` with `Retry-After` set to the seconds until the next local midnight:
 
 ```json
 {"error":{"type":"egress_cap_exceeded","code":"daily_tokens","limit":2000000,"used":2000000,"resets_at":"2026-12-12T00:00:00Z"}}
@@ -330,6 +330,51 @@ cargo build -p exeat-daemon --example planloop_e2e --features test-harness
 ```
 
 It prints `READY <socket path>`. A request to `/v1/egress` on that socket is recorded in `$STATE_DIR/upstream.jsonl` as `injected_credential_ok`, with header names only. The credential value is not written.
+
+## Remote MCP egress (`/v1/egress/mcp`)
+
+A trusted local client (planloopd) talks to a remote MCP server over the
+Streamable HTTP transport without holding its token. The person adds the
+server first (see [Remote MCP servers](#remote-mcp-servers-v1connectionsmcp)).
+
+### Routes
+
+`POST`, `GET` and `DELETE /v1/egress/mcp/{name}`, on the host Unix socket only.
+The path is exactly that: no extra segments and no query. A TCP listener
+answers 404.
+
+### Credential
+
+The client sends `Authorization: Bearer exeat-egress-mcp-placeholder` exactly
+once. The daemon strips it and sends `Authorization: Bearer <token>` when the
+server has a token, and no `Authorization` header when it does not. The policy
+`clients` table must list the caller with `mcp` in `providers`.
+
+### Headers and bodies
+
+Only `content-type`, `accept`, `mcp-session-id`, `mcp-protocol-version` and
+`last-event-id` go upstream, with the stored host as `Host`. Only
+`content-type`, `mcp-session-id`, `mcp-protocol-version`, `retry-after` and
+`www-authenticate` come back. Interim `1xx` answers are skipped. A JSON body is
+read whole, redacted and sent with its `Content-Length`; one cut short (early
+close, or a broken chunked framing) is a `502 connect_failed`, never a short
+`200`. A `text/event-stream` body is sent event by event, each redacted, and is
+close-delimited. A chunk-size line longer than 8 KiB ends the request. The upstream must resolve to a public
+address. Calls do not move token or dollar caps.
+
+### Denials
+
+`403` with `bad_credential`, `client_not_allowed`, `provider_not_allowed`,
+`unknown_provider` (no server by that name) or `path_not_allowed` (another
+method or path). `502 connect_failed` when the server cannot be reached.
+
+## Remote MCP servers (`/v1/connections/mcp`)
+
+Host API only.
+
+- `GET /v1/connections/mcp`: `{"servers": [{"name", "url", "host", "has_token", "added"}]}`. Never the token.
+- `PUT /v1/connections/mcp/{name}`: `{"url": "https://mcp.example.com/mcp", "token": "…"}`. The name is a lowercase letter, then up to 31 lowercase letters, digits or `_`. The address must be `https://` with a host name (no IP literal, `localhost` or `.local`). Leave `token` out to keep the current one while the address stays the same; send `""` or `null` to clear it. A token is 12 to 8192 printable characters with no spaces; every token is redacted daemon-wide, and one replaced or removed stays redacted until the daemon restarts. A hand-edited `mcp-remotes.json` goes through the same checks when it is read. At most 32 servers.
+- `DELETE /v1/connections/mcp/{name}`.
 
 ## `GET /v1/sessions`
 
@@ -595,7 +640,7 @@ Which coding agents this Mac has, and adding or removing them one at a time. Hos
 }
 ```
 
-- `agents` are exeat's own: Claude Code (the default, `default: true`), Grok Build, Codex, and Antigravity. `installed` is whether the image is on this Mac (left out with no container backend). `signed_in` is whether a usable key or sign-in is on this Mac: a stored credential the API rejected, or a Grok session whose refresh already failed, is not signed in. `detail` explains that when it applies. Only names are read.
+- `agents` are exeat's own: Claude Code (the default, `default: true`), Grok Build, Codex, and Antigravity. `installed` is whether the image is on this Mac (left out with no container backend, or when the engine is too busy to say). `outdated: true` means that image was built from an older recipe than this exeat ships, so parts of it (such as the MCP relay) may be missing; `POST /v1/addons/{name}/update` rebuilds it. exeat never rebuilds one by itself. It is left out otherwise. `signed_in` is whether a usable key or sign-in is on this Mac: a stored credential the API rejected, or a Grok session whose refresh already failed, is not signed in. `detail` explains that when it applies. Only names are read.
 - `addons` are recipes: the ones exeat ships (`checked: true`) and any installed one. `signed_in` lists the recipe's providers with a usable key on this Mac. `active` is true when the daemon's loaded policy is the add-on's.
 - `build` appears while an image builds (`building`), after (`ready`), or when it failed (`failed`, with the last lines of the build's output in `error`).
 
@@ -845,7 +890,7 @@ Today's egress use and the daily token limit for each client in the policy, on t
 
 ## `POST /v1/usage/raise`
 
-`{"client":"planloopd","tokens":1000000}` adds tokens to the limit for the current UTC day only. Two raises on one day add up. Same range, answer and errors as `PUT /v1/usage/limit`.
+`{"client":"planloopd","tokens":1000000}` adds tokens to the limit for the current local day only. Two raises on one day add up. Same range, answer and errors as `PUT /v1/usage/limit`.
 
 ## `GET /v1/decisions?limit=50`
 

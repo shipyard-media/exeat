@@ -10,7 +10,7 @@
 
 use crate::audit::format_usd;
 use crate::policy::{ClientRule, Policy};
-use chrono::{DateTime, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Local, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -582,12 +582,25 @@ pub struct CapExceeded {
     pub retry_after: u64,
 }
 
-/// Next UTC midnight, strictly after `now` unless `now` is already midnight,
-/// in which case it is the following midnight (86400 seconds later).
-pub fn next_utc_midnight(now: DateTime<Utc>) -> DateTime<Utc> {
-    let day = now.date_naive() + chrono::Duration::days(1);
-    let naive = day.and_time(NaiveTime::MIN);
-    Utc.from_utc_datetime(&naive)
+/// When the daily counts start again: the next midnight on the Mac's own
+/// clock, so "today" is the person's day, not UTC's (#72).
+pub fn next_local_midnight(now: DateTime<Utc>) -> DateTime<Utc> {
+    next_midnight_in(now, &Local)
+}
+
+/// The next midnight in `tz` after `now` (at midnight, the following one). On
+/// a day whose midnight the clocks skip, the day starts at the first moment
+/// that exists; a day the clocks change is 23 or 25 hours long.
+pub fn next_midnight_in<Tz: TimeZone>(now: DateTime<Utc>, tz: &Tz) -> DateTime<Utc> {
+    let day = now.with_timezone(tz).date_naive() + chrono::Duration::days(1);
+    let midnight = day.and_time(NaiveTime::MIN);
+    (0..=3)
+        .find_map(|hours| {
+            tz.from_local_datetime(&(midnight + chrono::Duration::hours(hours)))
+                .earliest()
+        })
+        .map(|t| t.with_timezone(&Utc))
+        .unwrap_or_else(|| Utc.from_utc_datetime(&midnight))
 }
 
 pub fn seconds_until(now: DateTime<Utc>, then: DateTime<Utc>) -> u64 {
@@ -601,7 +614,17 @@ pub fn check_caps(
     used: &ClientUsage,
     now: DateTime<Utc>,
 ) -> Result<(), CapExceeded> {
-    let resets = next_utc_midnight(now);
+    check_caps_in(rule, used, now, &Local)
+}
+
+/// [`check_caps`] with the day in `tz`.
+pub fn check_caps_in<Tz: TimeZone>(
+    rule: &ClientRule,
+    used: &ClientUsage,
+    now: DateTime<Utc>,
+    tz: &Tz,
+) -> Result<(), CapExceeded> {
+    let resets = next_midnight_in(now, tz);
     let resets_at = resets.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let retry_after = seconds_until(now, resets);
     let tokens = used.input_tokens.saturating_add(used.output_tokens);
@@ -701,7 +724,7 @@ impl ClientUsage {
     }
 }
 
-/// On-disk counters. `days` is `YYYY-MM-DD` (UTC) → client name → usage.
+/// On-disk counters. `days` is `YYYY-MM-DD` (the Mac's own day) → client name → usage.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UsageFile {
     #[serde(default)]
@@ -709,8 +732,16 @@ pub struct UsageFile {
 }
 
 impl UsageFile {
-    pub fn utc_day(now: DateTime<Utc>) -> String {
-        now.format("%Y-%m-%d").to_string()
+    /// Today's key, on the Mac's own clock (#72).
+    pub fn local_day(now: DateTime<Utc>) -> String {
+        Self::day_in(now, &Local)
+    }
+
+    pub fn day_in<Tz: TimeZone>(now: DateTime<Utc>, tz: &Tz) -> String
+    where
+        Tz::Offset: std::fmt::Display,
+    {
+        now.with_timezone(tz).format("%Y-%m-%d").to_string()
     }
 
     pub fn client(&self, day: &str, client: &str) -> ClientUsage {
@@ -762,7 +793,7 @@ impl UsageFile {
 /// The token limit a person set from an app, kept beside the policy in
 /// `egress-limits.json`. The policy's `daily_token_cap` is the limit until a person changes
 /// it; `daily_token_cap` here then replaces it for every day, and `extra` adds tokens for
-/// one UTC day only ("raise it for today").
+/// one day only ("raise it for today").
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LimitsFile {
     #[serde(default)]
@@ -1385,9 +1416,9 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\
             .unwrap()
             .with_timezone(&Utc);
         let mut used = ClientUsage::default();
-        assert!(check_caps(rule, &used, now).is_ok());
+        assert!(check_caps_in(rule, &used, now, &Utc).is_ok());
         used.input_tokens = 2_000_000;
-        let err = check_caps(rule, &used, now).unwrap_err();
+        let err = check_caps_in(rule, &used, now, &Utc).unwrap_err();
         assert_eq!(err.code, CapCode::DailyTokens);
         assert_eq!(err.limit, 2_000_000.0);
         assert_eq!(err.used, 2_000_000.0);
@@ -1398,10 +1429,46 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\
             cost_micros: usd_to_micros(20.0),
             ..ClientUsage::default()
         };
-        let err = check_caps(rule, &used, now).unwrap_err();
+        let err = check_caps_in(rule, &used, now, &Utc).unwrap_err();
         assert_eq!(err.code, CapCode::DailyCost);
         assert_eq!(err.limit, 20.0);
         assert!((err.used - 20.0).abs() < 0.000_001);
+    }
+
+    #[test]
+    fn the_day_starts_at_the_person_s_midnight_not_utc_s() {
+        // 5 PM in California is already the next day in UTC.
+        let pacific = chrono::FixedOffset::west_opt(8 * 3600).unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-23T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(UsageFile::day_in(now, &pacific), "2026-12-22");
+        assert_eq!(UsageFile::day_in(now, &Utc), "2026-12-23");
+        let resets = next_midnight_in(now, &pacific);
+        assert_eq!(
+            resets.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "2026-12-23T08:00:00Z"
+        );
+        let policy = policy();
+        let rule = crate::policy::client_rule(&policy, "skipperd").unwrap();
+        let used = ClientUsage {
+            input_tokens: 2_000_000,
+            ..ClientUsage::default()
+        };
+        let err = check_caps_in(rule, &used, now, &pacific).unwrap_err();
+        assert_eq!(err.resets_at, "2026-12-23T08:00:00Z");
+        assert_eq!(err.retry_after, 7 * 3600, "seven hours, not twenty-three");
+        // At midnight itself, the day that just began runs a full day.
+        let midnight = DateTime::parse_from_rfc3339("2026-12-23T08:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            next_midnight_in(midnight, &pacific),
+            midnight + chrono::Duration::days(1)
+        );
+        // The daemon uses the Mac's own clock.
+        assert_eq!(UsageFile::local_day(now), UsageFile::day_in(now, &Local));
+        assert_eq!(next_local_midnight(now), next_midnight_in(now, &Local));
     }
 
     #[test]

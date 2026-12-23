@@ -136,6 +136,8 @@ fn handle_stream<S: Read + Write>(
                 crate::github_egress::handle(&mut stream, &request, &ctx);
             } else if crate::google_egress::is_target(&request.target) {
                 crate::google_egress::handle(&mut stream, &request, &ctx);
+            } else if crate::mcp_remote::is_target(&request.target) {
+                crate::mcp_remote::handle(&mut stream, &request, &ctx);
             } else {
                 crate::egress::handle(&mut stream, &request, &ctx);
             }
@@ -301,6 +303,9 @@ fn route(
         ("GET", path, Surface::Host) if path.starts_with("/v1/sessions/") => {
             session_status(ctx, path)
         }
+        (method, path, Surface::Host) if crate::mcp_remote::is_connections_path(path) => {
+            crate::mcp_remote::connections_route(ctx, method, path, &request.body)
+        }
         (method, path, Surface::Host) if path.starts_with("/v1/connections") => {
             crate::google::connections_route(ctx, method, path, &request.body).unwrap_or_else(
                 || crate::github::connections_route(ctx, method, path, &request.body),
@@ -390,7 +395,7 @@ fn health(ctx: &Shared) -> crate::httpx::HttpResponse {
             "net_mode": ctx.net_mode.lock().expect("mode").clone(),
             "backend": ctx.backend_name.lock().expect("backend").clone(),
             "warnings": ctx.warnings.lock().expect("warnings").clone(),
-            "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress"],
+            "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress"],
             "egress": {
                 "providers": crate::egress::configured_providers(ctx),
             },
@@ -2069,6 +2074,11 @@ fn launch(
     let Some(backend) = backend else {
         return Err((503, "no container backend".into()));
     };
+    // The sign-in itself is started in the waiting sandbox afterwards.
+    let login_by_exec = body.login && backend.login_by_exec();
+    if login_by_exec {
+        command = vec!["sleep".into(), LOGIN_HOLD_SECS.to_string()];
+    }
     // An installed add-on names a hosted model its own way
     // (`opencode run … --model openrouter/qwen/qwen3-coder`).
     let addon = if local.is_none() && !body.agent.is_empty() {
@@ -2448,7 +2458,7 @@ fn launch(
         mounts,
         command,
         forbidden_substrings: ctx.secrets.needles(),
-        interactive: body.login,
+        interactive: body.login && !login_by_exec,
     };
     let egress = match &local {
         Some((_, _, endpoint)) => crate::state::RunEgress::Local {
@@ -2835,6 +2845,9 @@ fn write_events<S: Write>(stream: &mut S, ctx: &Shared) -> std::io::Result<()> {
 /// read-only to a non-root guest ("can't create /run/exeat/exit: Permission
 /// denied" even at mode 0666), but a directory mount is writable.
 pub const GUEST_STATUS_DIR: &str = "/run/exeat-out";
+/// How long a login sandbox waits for a sign-in that runs through `exec`:
+/// longer than the sign-in may take, so it also ends if the daemon is gone.
+const LOGIN_HOLD_SECS: u32 = 20 * 60;
 pub const GUEST_STATUS_PATH: &str = "/run/exeat-out/exit";
 
 /// How long the guest waits for the host to register its address. The host
