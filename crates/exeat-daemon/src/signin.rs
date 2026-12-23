@@ -285,19 +285,19 @@ fn subscription_method(agent: &str) -> Method {
     let (title, help) = match agent {
         "claude" => (
             "Claude subscription",
-            "Sign in with Claude Pro or Max. The official CLI opens Anthropic's own login.",
+            "Sign in with your Claude plan. Anthropic's own sign-in page opens in your browser.",
         ),
         "agy" => (
             "Google account subscription",
-            "Sign in with a Google AI Ultra account. The official CLI opens Google's own login.",
+            "Sign in with a Google AI Ultra account. Google's own sign-in page opens in your browser.",
         ),
         "codex" => (
             "ChatGPT subscription",
-            "Sign in with ChatGPT. The official CLI uses device-code login.",
+            "Sign in with your ChatGPT plan. OpenAI's own sign-in page opens in your browser and asks for a short code.",
         ),
         _ => (
             "Subscription",
-            "Sign in with the vendor CLI inside the sandbox.",
+            "Sign in with your account in your browser.",
         ),
     };
     Method {

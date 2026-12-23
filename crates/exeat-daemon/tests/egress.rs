@@ -757,10 +757,9 @@ fn caps_return_retry_after_and_survive_restart() {
     assert_eq!(value["error"]["type"], "egress_cap_exceeded");
     assert_eq!(value["error"]["limit"], serde_json::json!(5));
     assert_eq!(value["error"]["used"], serde_json::json!(5));
-    assert!(value["error"]["resets_at"]
-        .as_str()
-        .unwrap()
-        .ends_with("T00:00:00Z"));
+    assert!(at_local_midnight(
+        value["error"]["resets_at"].as_str().unwrap()
+    ));
 
     // OpenAI does not report a dollar cost. 100k tokens used to be priced at
     // $3 and trip the $1 cap. They no longer do. The token cap above still does.
@@ -1860,7 +1859,7 @@ fn the_daily_limit_can_be_read_changed_and_raised_for_today_without_a_restart() 
     assert_eq!(tiny["models"]["gpt-4o-mini"]["input_tokens"], 4);
     assert_eq!(tiny["models"]["gpt-4o-mini"]["output_tokens"], 1);
     assert_eq!(v["clients"]["planloopd"]["limit"], 2_000_000);
-    assert!(v["resets_at"].as_str().unwrap().ends_with("T00:00:00Z"));
+    assert!(at_local_midnight(v["resets_at"].as_str().unwrap()));
 
     // Raised for today: the next call goes through at once.
     let raised = unix(
@@ -1931,4 +1930,13 @@ fn the_usage_routes_are_not_on_the_sandbox_control_api() {
         &api("POST", "/v1/usage/raise", r#"{"tokens":10000}"#),
     );
     assert_eq!(status_of(&r), 404, "{r}");
+}
+
+/// The daily counts start again at midnight on this computer's clock (#72).
+fn at_local_midnight(resets_at: &str) -> bool {
+    use chrono::Timelike;
+    let t = chrono::DateTime::parse_from_rfc3339(resets_at)
+        .unwrap()
+        .with_timezone(&chrono::Local);
+    t > chrono::Local::now() && t.hour() == 0 && t.minute() == 0
 }

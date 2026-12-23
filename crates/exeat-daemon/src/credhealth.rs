@@ -212,6 +212,36 @@ pub fn observe_status(ctx: &Shared, secret_id: &str, status: u16) {
     }
 }
 
+/// [`observe_status`] with the reply's body too. Some services answer a bad
+/// key with 400, not 401: xAI says "Incorrect API key provided", Gemini
+/// "API key not valid". Such a 400 marks the key rejected; any other 400,
+/// such as a malformed request, leaves the record alone.
+pub fn observe_reply(ctx: &Shared, secret_id: &str, status: u16, body: &[u8]) {
+    if status == 400 && says_key_refused(body) {
+        if tracked(ctx, secret_id) {
+            ctx.creds.mark_rejected(ctx, secret_id);
+        }
+        return;
+    }
+    observe_status(ctx, secret_id, status);
+}
+
+/// Whether an error body says the key itself was refused. Only the first
+/// few KiB are read; the phrases are the services' own.
+pub(crate) fn says_key_refused(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(&body[..body.len().min(8 * 1024)]).to_ascii_lowercase();
+    [
+        "incorrect api key",
+        "invalid api key",
+        "invalid_api_key",
+        "invalid x-api-key",
+        "api key not valid",
+        "api_key_invalid",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+}
+
 /// The host has `id` and it is not known to be expired or rejected.
 pub fn usable(ctx: &Shared, id: &str) -> bool {
     if !ctx.secrets.has(id) {
@@ -472,6 +502,58 @@ mod tests {
         observe_status(&ctx, "anthropic", 200);
         assert!(usable(&ctx, "anthropic"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_400_that_says_the_key_is_wrong_marks_it_and_another_400_does_not() {
+        let (ctx, dir) = ctx_with_secrets("xai400", "MY_GROK_CUSTOM_KEY=xai-health-test-secret\n");
+        assert!(usable(&ctx, "my_grok_custom_key"));
+        observe_reply(
+            &ctx,
+            "my_grok_custom_key",
+            400,
+            br#"{"code":"invalid-argument","error":"Model not found: grok-9"}"#,
+        );
+        assert!(
+            usable(&ctx, "my_grok_custom_key"),
+            "a malformed request is no bad key"
+        );
+        observe_reply(
+            &ctx,
+            "my_grok_custom_key",
+            400,
+            br#"{"code":"invalid-argument","error":"Incorrect API key provided: xa***. You can obtain an API key from https://console.x.ai."}"#,
+        );
+        assert!(!usable(&ctx, "my_grok_custom_key"));
+        assert!(unusable_reason(&ctx, "my_grok_custom_key")
+            .unwrap()
+            .contains("rejected"));
+        observe_reply(&ctx, "my_grok_custom_key", 500, b"");
+        assert!(!usable(&ctx, "my_grok_custom_key"));
+        observe_reply(&ctx, "my_grok_custom_key", 200, b"{}");
+        assert!(
+            usable(&ctx, "my_grok_custom_key"),
+            "a later success clears it"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_services_own_words_for_a_refused_key_are_known() {
+        for body in [
+            r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#,
+            r#"{"error":{"message":"Incorrect API key provided: sk-...","code":"invalid_api_key"}}"#,
+            r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+        ] {
+            assert!(says_key_refused(body.as_bytes()), "{body}");
+        }
+        for body in [
+            r#"{"error":{"message":"max_tokens is too large"}}"#,
+            r#"{"error":"Bad request: messages must not be empty"}"#,
+            "",
+        ] {
+            assert!(!says_key_refused(body.as_bytes()), "{body}");
+        }
     }
 
     #[test]

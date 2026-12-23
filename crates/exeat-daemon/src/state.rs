@@ -218,6 +218,9 @@ pub struct Shared {
     /// Degraded protections the human should know about. Shown by
     /// `/v1/health` and printed once on stderr.
     pub warnings: Mutex<Vec<String>>,
+    /// Policies given at startup that were left out because they conflict (#59): the file
+    /// name and why. Their agents are not available, and setup says why.
+    pub policies_left_out: Mutex<Vec<(String, String)>>,
     /// Collapses repeated DNS lookups and firewall drops.
     pub dedup: crate::auditlog::Dedup,
     /// One sender per running sandbox. `stop_session` sends `Stopped` after
