@@ -86,6 +86,12 @@ const ENTRYPOINT: (&str, &str) = (
     include_str!("../assets/agent-images/demo/entrypoint.sh"),
 );
 
+/// Python 3 with pip and venv and the other basics every agent image has.
+const BASE_PACKAGES: (&str, &str) = (
+    "images/base-packages.sh",
+    include_str!("../assets/agent-images/images/base-packages.sh"),
+);
+
 /// Claude Code first: it is the default coding agent.
 /// Grok Build is the first fallback.
 pub const AGENTS: &[AgentImage] = &[
@@ -101,6 +107,7 @@ pub const AGENTS: &[AgentImage] = &[
                 include_str!("../assets/agent-images/images/Dockerfile.claude"),
             ),
             ENTRYPOINT,
+            BASE_PACKAGES,
             (
                 "images/exeat-mcp-relay.c",
                 include_str!("../assets/agent-images/images/exeat-mcp-relay.c"),
@@ -119,6 +126,7 @@ pub const AGENTS: &[AgentImage] = &[
                 include_str!("../assets/agent-images/images/Dockerfile.grok"),
             ),
             ENTRYPOINT,
+            BASE_PACKAGES,
             (
                 "images/grok/entrypoint.sh",
                 include_str!("../assets/agent-images/images/grok/entrypoint.sh"),
@@ -141,6 +149,7 @@ pub const AGENTS: &[AgentImage] = &[
                 include_str!("../assets/agent-images/images/Dockerfile.codex"),
             ),
             ENTRYPOINT,
+            BASE_PACKAGES,
         ],
     },
     AgentImage {
@@ -155,6 +164,7 @@ pub const AGENTS: &[AgentImage] = &[
                 include_str!("../assets/agent-images/images/Dockerfile.agy"),
             ),
             ENTRYPOINT,
+            BASE_PACKAGES,
             (
                 "images/agy/entrypoint.sh",
                 include_str!("../assets/agent-images/images/agy/entrypoint.sh"),
@@ -350,6 +360,51 @@ mod tests {
         fs::write(note_path(&state, "container", claude), "older").unwrap();
         assert!(claude.outdated(&state, "container", "[]"));
         let _ = fs::remove_dir_all(&state);
+    }
+
+    /// Every agent image gets Python 3 with pip and venv and the other basics from one
+    /// script, and the packaged copies match the repository's (receipt test, Dec 22).
+    #[test]
+    fn every_agent_image_has_the_base_packages_and_matches_the_repo() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for agent in AGENTS {
+            assert!(
+                agent
+                    .files
+                    .iter()
+                    .any(|(p, _)| *p == "images/base-packages.sh"),
+                "{} has no base packages",
+                agent.name
+            );
+            let dockerfile = agent
+                .files
+                .iter()
+                .find(|(p, _)| *p == agent.dockerfile)
+                .unwrap()
+                .1;
+            assert!(
+                dockerfile.contains("RUN sh /tmp/base-packages.sh"),
+                "{}",
+                agent.name
+            );
+            for (path, text) in agent.files {
+                let on_disk = std::fs::read_to_string(repo.join(path)).unwrap();
+                assert_eq!(&on_disk, text, "{path} differs from the packaged copy");
+            }
+        }
+        let tools = std::fs::read_to_string(repo.join("images/Dockerfile.tools")).unwrap();
+        assert!(tools.contains("RUN sh /tmp/base-packages.sh"));
+        let base = std::fs::read_to_string(repo.join("images/base-packages.sh")).unwrap();
+        for package in [
+            "python3-pip",
+            "python3-venv",
+            "jq",
+            "ripgrep",
+            "sqlite3",
+            "poppler-utils",
+        ] {
+            assert!(base.contains(package), "{package}");
+        }
     }
 
     #[test]
