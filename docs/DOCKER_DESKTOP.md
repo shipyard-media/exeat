@@ -1,6 +1,6 @@
 # Docker Desktop
 
-Apple container is the default on a Mac that can run it. This page is the Docker Desktop fallback, and the path `EXEAT_BACKEND=docker` forces.
+Apple container is the default on a Mac that can run it. This page is for people who choose Docker Desktop with `--backend docker` or `EXEAT_BACKEND=docker`. exeat never picks it by itself on a Mac.
 
 `exeat daemon` on a Mac with Docker Desktop used to die at startup:
 

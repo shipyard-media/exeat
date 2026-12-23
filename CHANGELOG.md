@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Docker on a Mac is a choice
+
+- A Mac uses Apple container, or the daemon says what is missing and stops. It no longer falls back to Docker by itself. `--backend docker` and `EXEAT_BACKEND=docker` still choose Docker, and Linux still uses it (shipyard-media/kip#135).
+- `exeat engine` prints JSON that says whether Apple container can run a sandbox on this Mac and the first thing in the way: `unsupported`, `not_installed`, `not_running`, `unprotected` or `ready`. It needs no daemon.
+- With `--backend apple` the daemon runs no Docker command.
+- `sudo exeat setup-firewall` also installs a small launchd job that turns the firewall on again at every start of the Mac, so it asks for a password once and not after each restart. `sudo exeat remove-firewall` removes it.
+
 ### System packages install on a Mac
 
 - Installing a system package such as `gcc` works in a toolbox shared from macOS. A package whose links lead through `..` stopped the unpacking there, because GNU tar first writes such a link as a file without permissions, which macOS's shared folders refuse to open (#54, apple/container#1209).

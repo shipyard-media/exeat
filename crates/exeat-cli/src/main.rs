@@ -52,6 +52,7 @@ fn run() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("init") => cmd_init(&state),
         Some("doctor") => cmd_doctor(&state),
+        Some("engine") => cmd_engine(&state),
         Some("daemon") => cmd_daemon(&args[1..], state),
         Some("health") => {
             outln!("{}", api(&state, "GET", "/v1/health", None)?);
@@ -135,6 +136,7 @@ fn print_usage() {
   {NAME} inbox
   {NAME} setup-firewall [--iface bridge100] [--print | --print-conf]
   {NAME} prepare-network
+  {NAME} engine                               (JSON: can Apple container run a sandbox here, and what is missing)
   {NAME} remove-firewall
   {NAME} approvals
   {NAME} approve <id>
@@ -142,7 +144,7 @@ fn print_usage() {
   {NAME} health
 
 `init` writes a private state directory, the Claude and Codex policies, and a secrets file.
-`doctor` checks Docker, the daemon, socket permissions, and the agent images."
+`doctor` checks the container engine, the daemon, socket permissions, and the agent images."
     );
 }
 
@@ -604,6 +606,21 @@ fn cmd_doctor(state: &std::path::Path) -> Result<()> {
     if doctor::has_failure(&findings) {
         return Err(anyhow!("doctor found a problem"));
     }
+    Ok(())
+}
+
+/// `exeat engine`: one JSON object saying whether Apple container can run a
+/// sandbox here, and what is missing. Needs no daemon and never runs Docker.
+fn cmd_engine(state: &std::path::Path) -> Result<()> {
+    use exeat_daemon::pf::{live_bridge_check, BridgeCheck, STATUS_PATH};
+    // While a sandbox bridge is up, it can be compared with the firewall now.
+    let refused = match live_bridge_check() {
+        check @ BridgeCheck::Mismatch { .. } => Some(check.message()),
+        BridgeCheck::Covered(_) => None,
+        _ => exeat_daemon::standing_refusal(state, std::path::Path::new(STATUS_PATH)),
+    };
+    let report = exeat_daemon::engine_report(&exeat_daemon::apple_facts(), refused.as_deref());
+    outln!("{}", serde_json::to_string(&report)?);
     Ok(())
 }
 

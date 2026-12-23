@@ -938,9 +938,10 @@ pub fn prepare(
     let listener = wait_for_channel(&format!("{}:{port}", info.gateway))?;
     // The bridge exists now. It must be the interface the loaded anchor
     // blocks IPv6 on, with pf enforcing it, or this backend is refused for
-    // the run. The caller falls back to Docker unless apple was forced.
+    // this start.
     let check = crate::pf::live_bridge_check();
     if !check.ok() {
+        super::select::note_refusal(&ctx.state_dir, &check.message());
         return Err(anyhow!("apple container refused: {}", check.message()));
     }
     eprintln!("{NAME}: {}", check.message());
