@@ -309,6 +309,11 @@ fn route(
         {
             session_log(ctx, request)
         }
+        ("DELETE", path, Surface::Host)
+            if path.starts_with("/v1/sessions/") && path.ends_with("/log") =>
+        {
+            remove_session_log(ctx, path)
+        }
         ("GET", path, Surface::Host) if path.starts_with("/v1/sessions/") => {
             session_status(ctx, path)
         }
@@ -2793,6 +2798,36 @@ fn session_log(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpRespons
     log_response(200, &text, start > 0)
 }
 
+/// `DELETE /v1/sessions/{id}/log`: remove what a finished run printed. A
+/// chat's log holds what its tools read, and the app that asked has read it
+/// by now. A running sandbox still writes its log, so that is a 409.
+fn remove_session_log(ctx: &Shared, path: &str) -> crate::httpx::HttpResponse {
+    let id = path
+        .trim_start_matches("/v1/sessions/")
+        .trim_end_matches("/log")
+        .trim_matches('/');
+    let record = ctx.sandboxes.lock().expect("sandboxes").get(id).cloned();
+    let Some(record) = record else {
+        return json_response(404, &json!({"error":"no such session"}).to_string());
+    };
+    if record.status == "running" {
+        return json_response(
+            409,
+            &json!({"error": format!("session {id} is running")}).to_string(),
+        );
+    }
+    match std::fs::remove_file(&record.log_path) {
+        Ok(()) => json_response(200, &json!({"ok": true}).to_string()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            json_response(200, &json!({"ok": true}).to_string())
+        }
+        Err(err) => json_response(
+            500,
+            &json!({"error": format!("remove the log of {id}: {err}")}).to_string(),
+        ),
+    }
+}
+
 fn log_response(status: u16, body: &str, truncated: bool) -> crate::httpx::HttpResponse {
     let mut headers = vec![("content-type".into(), "text/plain; charset=utf-8".into())];
     if truncated {
@@ -3517,6 +3552,38 @@ mod tests {
             .headers
             .iter()
             .any(|(name, value)| name == "x-exeat-truncated" && value == "true"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_finished_run_s_log_can_be_removed_and_a_running_one_s_cannot() {
+        let (ctx, dir) = bare_ctx("remove-log");
+        let log = dir.join("sbx_gone.log");
+        std::fs::write(&log, "a made-up message\n").unwrap();
+        ctx.sandboxes
+            .lock()
+            .unwrap()
+            .insert("sbx_gone".into(), running("sbx_gone", &log));
+        let path = "/v1/sessions/sbx_gone/log";
+        assert_eq!(remove_session_log(&ctx, path).status, 409);
+        assert!(log.exists());
+        ctx.sandboxes
+            .lock()
+            .unwrap()
+            .get_mut("sbx_gone")
+            .unwrap()
+            .status = "exited".into();
+        assert_eq!(remove_session_log(&ctx, path).status, 200);
+        assert!(!log.exists());
+        assert_eq!(remove_session_log(&ctx, path).status, 200, "already gone");
+        assert_eq!(
+            remove_session_log(&ctx, "/v1/sessions/sbx_none/log").status,
+            404
+        );
+        let list = list_sessions(&ctx, None);
+        let list = String::from_utf8(list.body).unwrap();
+        assert!(list.contains("sbx_gone"), "the run itself stays: {list}");
+        assert!(!list.contains("made-up"), "{list}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
