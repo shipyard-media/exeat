@@ -2159,8 +2159,7 @@ fn launch(
         ));
     }
     // Every apple sandbox start re-checks that the bridge still matches the
-    // loaded pf anchor and that pf is enforcing it. A Docker fallback is not
-    // possible mid-daemon, so the start is refused.
+    // loaded pf anchor and that pf is enforcing it. If not, the start is refused.
     if backend.name() == "container" && cfg!(target_os = "macos") {
         let check = crate::pf::live_bridge_check();
         if !check.ok() {

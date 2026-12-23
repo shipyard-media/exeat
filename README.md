@@ -14,7 +14,7 @@ Default deny. A destination that is not in the policy is refused at the proxy an
 
 Real keys stay in `~/.exeat/secrets.env` (mode 0600, inside a 0700 directory). Inside the sandbox a hosted credential is a placeholder. The proxy inserts the real value only when the request host is one bound to that secret and the header is exactly the placeholder. The same placeholder on any other host or header is a deny. Response redaction is a literal string match. `SECURITY.md` is the threat model, including the gaps that are still real: literal redaction, clients that pin their own CA, and the Apple container bridge until the pf anchor is loaded.
 
-On Linux, iptables drops forwarded traffic from the sandbox subnet except the proxy, the control port, and DNS. On Docker Desktop the agent joins only an internal network, and a forwarder copies bytes to the daemon on the host. On Apple container the agent and the forwarder share one host-only network. That path is the default only after `sudo exeat setup-firewall` loads a pf anchor that blocks every other host port, forwarding off the subnet, and the IPv6 prefix. Without the anchor, a Mac uses Docker. `docs/APPLE_CONTAINER.md` and `docs/DOCKER_DESKTOP.md` are the two designs.
+On Linux, iptables drops forwarded traffic from the sandbox subnet except the proxy, the control port, and DNS. On Docker Desktop the agent joins only an internal network, and a forwarder copies bytes to the daemon on the host. On Apple container the agent and the forwarder share one host-only network. That path is the default only after `sudo exeat setup-firewall` loads a pf anchor that blocks every other host port, forwarding off the subnet, and the IPv6 prefix. Without the anchor, the daemon says so and stops. A Mac uses Docker only when you choose it with `--backend docker`. `docs/APPLE_CONTAINER.md` and `docs/DOCKER_DESKTOP.md` are the two designs.
 
 A local-model run gets no placeholder and no key. The proxy dials exactly one port on `127.0.0.1` and denies every other port on the host. The default is Ollama at 11434. `exeat local-server set` or `exeat run --server` moves that single allowance. The allow and the deny are audited. Model traffic stays on this machine.
 
@@ -135,7 +135,7 @@ A recipe has no say over the sandbox. It cannot name hosts, mounts, secrets or c
 
 Version 0.1.0. Install with Homebrew or the signed and notarized disk image. Building from source is below.
 
-You need Rust 1.85 or newer. Cargo 1.83 stops because current dependencies use edition 2024. To start a sandbox you also need Docker, or, on Apple silicon with macOS 26 or later, Apple's `container` CLI and an active pf anchor. Linux uses Docker. The menu-bar app needs macOS 14 or later. Ollama, MLX, and LM Studio are installed on their own. exeat will not pull a model for you.
+You need Rust 1.85 or newer. Cargo 1.83 stops because current dependencies use edition 2024. To start a sandbox on a Mac you also need Apple silicon, macOS 26 or later, Apple's `container` CLI, and an active pf anchor (`exeat engine` prints what is missing). Linux uses Docker. A Mac can use Docker too, if you choose it with `--backend docker` or `EXEAT_BACKEND=docker`. The menu-bar app needs macOS 14 or later. Ollama, MLX, and LM Studio are installed on their own. exeat will not pull a model for you.
 
 ### Homebrew
 
@@ -216,7 +216,7 @@ swift run ExeatApp
 | `web_screenshot` | Save a PNG of a web page in the project folder (headless Chromium in the tools image; `.screenshots/` by default, kept out of git) |
 
 ```sh
-docker build -f images/Dockerfile.tools -t exeat-tools:local .
+container build -f images/Dockerfile.tools -t exeat-tools:local .   # `docker build` on Linux
 exeat mcp --project ~/code/app
 ```
 
