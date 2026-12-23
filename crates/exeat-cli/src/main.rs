@@ -207,23 +207,33 @@ fn cmd_mcp(state: PathBuf, args: &[String]) -> Result<()> {
 fn cmd_policy(state: &std::path::Path, args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("check") => {
-            let mut policy_path = None;
+            // Every --policy counts, merged the way the daemon merges them, so a host two
+            // files define differently fails here and not only when the daemon starts (#58).
+            let mut policy_paths = Vec::new();
             let mut index = 1;
             while index < args.len() {
                 if args[index] == "--policy" {
                     let value = args
                         .get(index + 1)
-                        .ok_or_else(|| anyhow!("usage: {NAME} policy check [--policy FILE]"))?;
-                    policy_path = Some(PathBuf::from(value));
+                        .ok_or_else(|| anyhow!("usage: {NAME} policy check [--policy FILE]..."))?;
+                    policy_paths.push(PathBuf::from(value));
                     index += 2;
                     continue;
                 }
-                return Err(anyhow!("usage: {NAME} policy check [--policy FILE]"));
+                return Err(anyhow!("usage: {NAME} policy check [--policy FILE]..."));
             }
-            let path = resolve_policy(policy_path.as_deref(), state).map_err(|err| anyhow!(err))?;
-            let warnings = policy_check_warnings(&path)?;
+            let paths = if policy_paths.len() > 1 {
+                policy_paths
+            } else {
+                vec![
+                    resolve_policy(policy_paths.first().map(PathBuf::as_path), state)
+                        .map_err(|err| anyhow!(err))?,
+                ]
+            };
+            let warnings = policy_check_warnings(&paths)?;
             if warnings.is_empty() {
-                outln!("ok  {}", path.display());
+                let shown: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+                outln!("ok  {}", shown.join(", "));
             } else {
                 for warning in &warnings {
                     eprintln!("{NAME}: {warning}");
@@ -232,14 +242,18 @@ fn cmd_policy(state: &std::path::Path, args: &[String]) -> Result<()> {
             }
             Ok(())
         }
-        _ => Err(anyhow!("usage: {NAME} policy check [--policy FILE]")),
+        _ => Err(anyhow!("usage: {NAME} policy check [--policy FILE]...")),
     }
 }
 
-/// Warnings from a policy file that loaded. An unreadable or invalid file
-/// is an error. A dollar cap that cannot move is a warning, not a refusal.
-fn policy_check_warnings(path: &std::path::Path) -> Result<Vec<String>> {
-    let policy = exeat_core::load_policy_file(path)?;
+/// Warnings from policy files that loaded and merged. An unreadable or
+/// invalid file, or two that disagree, is an error. A dollar cap that cannot
+/// move is a warning, not a refusal.
+fn policy_check_warnings(paths: &[PathBuf]) -> Result<Vec<String>> {
+    let policy = match paths {
+        [one] => exeat_core::load_policy_file(one)?,
+        many => exeat_core::load_policy_files(many)?,
+    };
     Ok(exeat_core::policy::cost_cap_warnings(&policy))
 }
 
@@ -1457,7 +1471,7 @@ mod tests {
             "version: 1\ndefault: deny\nclients:\n  costly:\n    providers: [openai]\n    daily_cost_cap_usd: 1\n",
         )
         .unwrap();
-        let warnings = policy_check_warnings(&path).unwrap();
+        let warnings = policy_check_warnings(std::slice::from_ref(&path)).unwrap();
         assert!(
             warnings
                 .iter()
@@ -1470,8 +1484,44 @@ mod tests {
             "version: 1\ndefault: deny\nclients:\n  bench:\n    providers: [openrouter]\n    daily_cost_cap_usd: 1\n",
         )
         .unwrap();
-        assert!(policy_check_warnings(&priced).unwrap().is_empty());
-        assert!(policy_check_warnings(&dir.join("missing.yaml")).is_err());
+        assert!(policy_check_warnings(std::slice::from_ref(&priced))
+            .unwrap()
+            .is_empty());
+        assert!(policy_check_warnings(&[dir.join("missing.yaml")]).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #58: several --policy files are checked together, the way the daemon loads them.
+    #[test]
+    fn policy_check_merges_every_file_and_finds_a_conflicting_host() {
+        let dir = std::env::temp_dir().join(format!("exeat-policy-merge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("claude.yaml");
+        fs::write(
+            &plain,
+            "version: 1\ndefault: deny\nhosts:\n  - host: github.com\n    action: allow\n",
+        )
+        .unwrap();
+        let same = dir.join("codex.yaml");
+        fs::write(
+            &same,
+            "version: 1\ndefault: deny\nhosts:\n  - host: github.com\n    action: allow\n",
+        )
+        .unwrap();
+        let other = dir.join("agy.yaml");
+        fs::write(
+            &other,
+            "version: 1\ndefault: deny\nhosts:\n  - host: github.com\n    action: allow\n    mitm: true\n    inspect: github-git\n",
+        )
+        .unwrap();
+        assert!(policy_check_warnings(&[plain.clone(), same.clone()]).is_ok());
+        let err = policy_check_warnings(&[plain.clone(), same, other.clone()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("github.com"), "{err}");
+        // Each file alone still checks.
+        assert!(policy_check_warnings(&[other]).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 
