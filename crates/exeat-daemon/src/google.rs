@@ -279,7 +279,7 @@ pub fn base64url(bytes: &[u8]) -> String {
     out
 }
 
-fn random_text(bytes: usize) -> Result<String> {
+pub(crate) fn random_text(bytes: usize) -> Result<String> {
     let mut buf = vec![0u8; bytes];
     SystemRandom::new()
         .fill(&mut buf)
@@ -292,7 +292,7 @@ pub fn challenge(verifier: &str) -> String {
     base64url(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref())
 }
 
-fn percent_decode(text: &str) -> Option<String> {
+pub(crate) fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -317,7 +317,7 @@ fn percent_decode(text: &str) -> Option<String> {
 }
 
 /// Constant-time comparison for the `state` value.
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.len() == b.len()
         && a.bytes()
             .zip(b.bytes())

@@ -373,16 +373,25 @@ address. Calls do not move token or dollar caps.
 ### Denials
 
 `403` with `bad_credential`, `client_not_allowed`, `provider_not_allowed`,
-`unknown_provider` (no server by that name) or `path_not_allowed` (another
-method or path). `502 connect_failed` when the server cannot be reached.
+`unknown_provider` (no server by that name), `path_not_allowed` (another
+method or path) or `needs_sign_in` (the server wants the person to sign in, or
+to sign in again). `502 connect_failed` when the server cannot be reached.
 
 ## Remote MCP servers (`/v1/connections/mcp`)
 
 Host API only.
 
-- `GET /v1/connections/mcp`: `{"servers": [{"name", "url", "host", "has_token", "added"}]}`. Never the token.
+- `GET /v1/connections/mcp`: `{"servers": [{"name", "title", "url", "host", "has_token", "signed_in", "needs_sign_in", "added"}], "services": [{"id", "title", "about", "host"}]}`. Never a token. `services` is the built-in list a person can pick from; `title` is set for a server that came from it.
 - `PUT /v1/connections/mcp/{name}`: `{"url": "https://mcp.example.com/mcp", "token": "…"}`. The name is a lowercase letter, then up to 31 lowercase letters, digits or `_`. The address must be `https://` with a host name (no IP literal, `localhost` or `.local`). Leave `token` out to keep the current one while the address stays the same; send `""` or `null` to clear it. A token is 12 to 8192 printable characters with no spaces; every token is redacted daemon-wide, and one replaced or removed stays redacted until the daemon restarts. A hand-edited `mcp-remotes.json` goes through the same checks when it is read. At most 32 servers.
-- `DELETE /v1/connections/mcp/{name}`.
+- `DELETE /v1/connections/mcp/{name}`. A sign-in is also ended at the service, when it says how (RFC 7009).
+
+### Signing in on the service's page
+
+- `POST /v1/connections/mcp/{name}/sign-in` with `{"redirect_uri": "http://localhost:<port>/callback"}`. `{name}` is a service on the built-in list or a server already kept; no other address can be given. The answer is the list above with `sign_in.auth_url`, the page to open, or without `sign_in` when the server needs no sign-in. The app listens on that port, on the device that shows the page.
+- `POST /v1/connections/mcp/{name}/sign-in/finish` with `{"callback_url": "…"}`, the whole address the browser was sent back to. exeat checks it and trades the code; a service from the list is added now. One try per sign-in, within 15 minutes.
+- `DELETE /v1/connections/mcp/{name}/sign-in` forgets a sign-in the person gave up on.
+
+A sign-in that can't go on is a `409` whose `error` is a sentence for the person. exeat follows the MCP authorization specification (2026-07-28): protected resource metadata, authorization server metadata with its `issuer` checked, dynamic client registration for each sign-in, PKCE with S256 (a server without it is refused), `state`, `iss` and the `resource` parameter. Every endpoint must be `https` on a public address, and redirects are not followed. Tokens, a client secret and the PKCE verifier stay in the daemon and are redacted like any other token. An access token is renewed a minute before it runs out and once after a 401, one renewal at a time per server. When the service refuses to renew it, `needs_sign_in` is set.
 
 ## `GET /v1/sessions`
 

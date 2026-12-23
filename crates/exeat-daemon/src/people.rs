@@ -265,6 +265,8 @@ mod tests {
             ("DELETE", "/v1/addons/gh"),
             ("GET", "/v1/connections/github"),
             ("POST", "/v1/connections/mcp"),
+            ("POST", "/v1/connections/mcp/notion/sign-in"),
+            ("POST", "/v1/connections/mcp/notion/sign-in/finish"),
             ("GET", "/v1/audit"),
             ("GET", "/v1/decisions"),
             ("GET", "/v1/stats"),

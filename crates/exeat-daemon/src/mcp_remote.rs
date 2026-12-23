@@ -13,9 +13,13 @@
 //! pass in either direction, JSON and Server-Sent Events responses stream back,
 //! and every value exeat knows to be secret is redacted from them. The policy
 //! `clients` table must list the caller with the `mcp` provider.
+//!
+//! Instead of pasting a token, a person can sign in on the service's own page:
+//! see `mcp_oauth.rs`.
 
 use crate::egress::{BodyDecoder, Framing};
 use crate::httpx::{self, encode_request, write_response, HttpRequest, HttpResponse};
+use crate::mcp_oauth::{Grant, NoToken, Pending, Started};
 use crate::secrets::DynamicSecret;
 use crate::state::Shared;
 use exeat_core::egress::{client_name, EgressCode};
@@ -42,6 +46,8 @@ const MAX_TOKEN_LEN: usize = 8192;
 /// a few characters would scrub ordinary words from sandbox output, logs and audit lines.
 const MIN_TOKEN_LEN: usize = 12;
 const MAX_HEAD_BYTES: usize = 64 * 1024;
+/// Replaced tokens kept for redaction. The oldest ran out long ago.
+const MAX_RETIRED: usize = 256;
 
 /// Request headers passed upstream. Everything else is dropped.
 const PASS_HEADERS: &[&str] = &[
@@ -61,11 +67,18 @@ const PASS_RESPONSE_HEADERS: &[&str] = &[
     "www-authenticate",
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Stored {
-    url: String,
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Stored {
+    pub(crate) url: String,
+    /// A token the person pasted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    token: Option<String>,
+    pub(crate) token: Option<String>,
+    /// A sign-in on the service's own page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) grant: Option<Grant>,
+    /// The service wants the person to sign in, or to sign in again.
+    #[serde(default)]
+    pub(crate) needs_sign_in: bool,
     #[serde(default)]
     added: String,
 }
@@ -166,7 +179,15 @@ pub fn parse_url(url: &str) -> Result<Target, String> {
     Ok(Target { host, port, path })
 }
 
-fn token_ok(token: &str) -> bool {
+impl Stored {
+    fn secrets(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.token.iter().cloned().collect();
+        out.extend(self.grant.iter().flat_map(Grant::secrets));
+        out
+    }
+}
+
+pub(crate) fn token_ok(token: &str) -> bool {
     token.len() >= MIN_TOKEN_LEN
         && token.len() <= MAX_TOKEN_LEN
         && token.bytes().all(|b| (0x21..0x7f).contains(&b))
@@ -187,6 +208,10 @@ pub struct McpRemotes {
     /// Tokens replaced or removed since the daemon started. They stay redacted until a
     /// restart, like the audit log's needles, so a rotated token never shows up in output.
     retired: Arc<Mutex<Vec<String>>>,
+    /// Sign-ins waiting for the person, by server name.
+    pending: Arc<Mutex<BTreeMap<String, Pending>>>,
+    /// One token renewal at a time per server.
+    renewals: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
 }
 
 impl McpRemotes {
@@ -204,6 +229,7 @@ impl McpRemotes {
             .filter(|(name, stored)| valid_name(name) && parse_url(&stored.url).is_ok())
             .map(|(name, mut stored)| {
                 stored.token = stored.token.filter(|t| token_ok(t));
+                stored.grant = stored.grant.filter(Grant::usable);
                 (name, stored)
             })
             .take(MAX_SERVERS)
@@ -212,16 +238,20 @@ impl McpRemotes {
             path,
             map: Arc::new(Mutex::new(map)),
             retired: Arc::default(),
+            pending: Arc::default(),
+            renewals: Mutex::default(),
         }
     }
 
-    fn retire(&self, token: Option<String>) {
-        if let Some(token) = token {
-            let mut retired = self.retired.lock().expect("mcp retired");
+    fn retire(&self, tokens: Vec<String>) {
+        let mut retired = self.retired.lock().expect("mcp retired");
+        for token in tokens {
             if !retired.contains(&token) {
                 retired.push(token);
             }
         }
+        let extra = retired.len().saturating_sub(MAX_RETIRED);
+        retired.drain(..extra);
     }
 
     /// The servers, without their tokens.
@@ -235,14 +265,19 @@ impl McpRemotes {
                     "name": name,
                     "url": stored.url,
                     "host": parse_url(&stored.url).map(|t| t.host).unwrap_or_default(),
-                    "has_token": stored.token.is_some(),
+                    "title": crate::mcp_oauth::service(name)
+                        .filter(|s| s.url == stored.url)
+                        .map(|s| s.title),
+                    "has_token": stored.token.is_some() || stored.grant.is_some(),
+                    "signed_in": stored.grant.is_some() && !stored.needs_sign_in,
+                    "needs_sign_in": stored.needs_sign_in,
                     "added": stored.added,
                 })
             })
             .collect()
     }
 
-    fn get(&self, name: &str) -> Option<Stored> {
+    pub(crate) fn get(&self, name: &str) -> Option<Stored> {
         self.map.lock().expect("mcp remotes").get(name).cloned()
     }
 
@@ -262,6 +297,7 @@ impl McpRemotes {
             return Err(format!("exeat keeps at most {MAX_SERVERS} remote servers"));
         }
         let previous = map.get(name).cloned();
+        let kept = matches!(token, TokenChange::Keep);
         let token = match token {
             TokenChange::Set(value) => {
                 if !token_ok(&value) {
@@ -282,25 +318,185 @@ impl McpRemotes {
             .map(|p| p.added)
             .filter(|a| !a.is_empty())
             .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+        // A sign-in stays only while nothing about the server changes.
+        let (grant, needs_sign_in) = previous
+            .as_ref()
+            .filter(|p| kept && p.url == url)
+            .map(|p| (p.grant.clone(), p.needs_sign_in))
+            .unwrap_or_default();
         let mut next = map.clone();
         next.insert(
             name.to_string(),
             Stored {
                 url,
                 token: token.clone(),
+                grant,
+                needs_sign_in,
                 added,
             },
         );
-        crate::egress::save_json(&self.path, &next).map_err(|e| format!("could not save: {e}"))?;
-        *map = next;
-        drop(map);
-        if let Some(old) = previous
-            .and_then(|p| p.token)
-            .filter(|t| Some(t) != token.as_ref())
-        {
-            self.retire(Some(old));
-        }
+        self.keep(&mut map, next)?;
         Ok(token)
+    }
+
+    /// Save `next` and make it the current map. Secrets no longer in it stay redacted.
+    fn keep(
+        &self,
+        map: &mut BTreeMap<String, Stored>,
+        next: BTreeMap<String, Stored>,
+    ) -> Result<(), String> {
+        crate::egress::save_json(&self.path, &next).map_err(|e| format!("could not save: {e}"))?;
+        self.replace(map, next);
+        Ok(())
+    }
+
+    fn replace(&self, map: &mut BTreeMap<String, Stored>, next: BTreeMap<String, Stored>) {
+        let now: Vec<String> = next.values().flat_map(Stored::secrets).collect();
+        let gone = map
+            .values()
+            .flat_map(Stored::secrets)
+            .filter(|s| !now.contains(s))
+            .collect();
+        self.retire(gone);
+        *map = next;
+    }
+
+    /// Whether another server fits.
+    pub(crate) fn room_for_one_more(&self) -> Result<(), String> {
+        if self.map.lock().expect("mcp remotes").len() >= MAX_SERVERS {
+            return Err(format!(
+                "Kip keeps at most {MAX_SERVERS} connectors. Remove one first."
+            ));
+        }
+        Ok(())
+    }
+
+    /// A sign-in page is open for `name`. A server kept with no way in yet shows that it
+    /// wants one, so the person can come back to it.
+    pub(crate) fn wait_for(&self, name: &str, pending: Pending) {
+        self.pending
+            .lock()
+            .expect("mcp pending")
+            .insert(name.to_string(), pending);
+        let mut map = self.map.lock().expect("mcp remotes");
+        if map
+            .get(name)
+            .is_some_and(|s| s.token.is_none() && s.grant.is_none() && !s.needs_sign_in)
+        {
+            self.flag(&mut map, name);
+        }
+    }
+
+    pub(crate) fn take_pending(&self, name: &str) -> Option<Pending> {
+        self.pending.lock().expect("mcp pending").remove(name)
+    }
+
+    /// Mark `name` as wanting a sign-in. In memory even when it can't be saved: the service
+    /// will say the same again after a restart.
+    fn flag(&self, map: &mut BTreeMap<String, Stored>, name: &str) {
+        if let Some(stored) = map.get_mut(name) {
+            stored.needs_sign_in = true;
+        }
+        if let Err(err) = crate::egress::save_json(&self.path, &*map) {
+            eprintln!("{NAME}: could not save the remote servers: {err}");
+        }
+    }
+
+    /// Keep a finished sign-in, adding the server when it is a service on the list. With no
+    /// grant, the server works without one. Returns the sign-in this one replaces.
+    pub(crate) fn signed_in(
+        &self,
+        name: &str,
+        url: &str,
+        grant: Option<Grant>,
+    ) -> Result<Option<Grant>, String> {
+        let mut map = self.map.lock().expect("mcp remotes");
+        let mut next = map.clone();
+        let full = next.len() >= MAX_SERVERS;
+        let mut old = None;
+        match next.get_mut(name) {
+            Some(stored) if stored.url != url => {
+                return Err("The connector changed while you signed in. Try again.".into())
+            }
+            Some(stored) => {
+                stored.needs_sign_in = false;
+                if grant.is_some() {
+                    stored.token = None;
+                    old = std::mem::replace(&mut stored.grant, grant);
+                }
+            }
+            None if crate::mcp_oauth::service(name).is_none_or(|s| s.url != url) => {
+                return Err("The connector was removed while you signed in.".into())
+            }
+            None if full => {
+                return Err(format!(
+                    "Kip keeps at most {MAX_SERVERS} connectors. Remove one first."
+                ))
+            }
+            None => {
+                next.insert(
+                    name.to_string(),
+                    Stored {
+                        url: url.to_string(),
+                        token: None,
+                        grant,
+                        needs_sign_in: false,
+                        added: chrono::Utc::now().to_rfc3339(),
+                    },
+                );
+            }
+        }
+        self.keep(&mut map, next)?;
+        Ok(old)
+    }
+
+    /// The service won't take `used` any more, or wants a sign-in there never was.
+    pub(crate) fn signed_out(&self, name: &str, used: &str) {
+        let mut map = self.map.lock().expect("mcp remotes");
+        let current = map.get(name).is_some_and(|s| {
+            s.token.is_none()
+                && !s.needs_sign_in
+                && s.grant
+                    .as_ref()
+                    .map(|g| g.access_token.as_str())
+                    .unwrap_or("")
+                    == used
+        });
+        if current {
+            self.flag(&mut map, name);
+        }
+    }
+
+    /// Keep renewed tokens, if the sign-in they belong to is still the current one. The service
+    /// may have ended the old refresh token already, so they are kept even if saving fails.
+    pub(crate) fn renewed(&self, name: &str, used: &str, fresh: Grant) -> bool {
+        let mut map = self.map.lock().expect("mcp remotes");
+        let mut next = map.clone();
+        let Some(grant) = next
+            .get_mut(name)
+            .and_then(|s| s.grant.as_mut())
+            .filter(|g| g.access_token == used)
+        else {
+            drop(map);
+            self.retire(fresh.secrets());
+            return false;
+        };
+        *grant = fresh;
+        if let Err(err) = crate::egress::save_json(&self.path, &next) {
+            eprintln!("{NAME}: could not save a renewed connector sign-in: {err}");
+        }
+        self.replace(&mut map, next);
+        true
+    }
+
+    pub(crate) fn renewal(&self, name: &str) -> Arc<Mutex<()>> {
+        Arc::clone(
+            self.renewals
+                .lock()
+                .expect("mcp renewals")
+                .entry(name.to_string())
+                .or_default(),
+        )
     }
 
     pub fn remove(&self, name: &str) -> Result<bool, String> {
@@ -309,31 +505,41 @@ impl McpRemotes {
             return Ok(false);
         }
         let mut next = map.clone();
-        let gone = next.remove(name).and_then(|s| s.token);
-        crate::egress::save_json(&self.path, &next).map_err(|e| format!("could not save: {e}"))?;
-        *map = next;
+        next.remove(name);
+        self.keep(&mut map, next)?;
         drop(map);
-        self.retire(gone);
+        self.take_pending(name);
         Ok(true)
     }
 
     /// Every stored token, and those replaced or removed since the daemon started.
     pub fn needles(&self) -> Vec<String> {
-        all_needles(&self.map, &self.retired)
+        all_needles(&self.map, &self.retired, &self.pending)
     }
 
     /// A secret source that only redacts: the tokens are in the secret
     /// store's needles, so sandbox output and logs never show them.
     pub fn redaction_source(&self) -> Arc<dyn DynamicSecret> {
-        Arc::new(Redaction(Arc::clone(&self.map), Arc::clone(&self.retired)))
+        Arc::new(Redaction(
+            Arc::clone(&self.map),
+            Arc::clone(&self.retired),
+            Arc::clone(&self.pending),
+        ))
     }
 }
 
-fn all_needles(map: &Mutex<BTreeMap<String, Stored>>, retired: &Mutex<Vec<String>>) -> Vec<String> {
+fn all_needles(
+    map: &Mutex<BTreeMap<String, Stored>>,
+    retired: &Mutex<Vec<String>>,
+    pending: &Mutex<BTreeMap<String, Pending>>,
+) -> Vec<String> {
     let mut out: Vec<String> = map
         .lock()
-        .map(|m| m.values().filter_map(|s| s.token.clone()).collect())
+        .map(|m| m.values().flat_map(Stored::secrets).collect())
         .unwrap_or_default();
+    if let Ok(p) = pending.lock() {
+        out.extend(p.values().flat_map(Pending::secrets));
+    }
     if let Ok(r) = retired.lock() {
         out.extend(r.iter().cloned());
     }
@@ -343,6 +549,7 @@ fn all_needles(map: &Mutex<BTreeMap<String, Stored>>, retired: &Mutex<Vec<String
 struct Redaction(
     Arc<Mutex<BTreeMap<String, Stored>>>,
     Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<BTreeMap<String, Pending>>>,
 );
 
 impl DynamicSecret for Redaction {
@@ -353,7 +560,7 @@ impl DynamicSecret for Redaction {
         None
     }
     fn needles(&self) -> Vec<String> {
-        all_needles(&self.0, &self.1)
+        all_needles(&self.0, &self.1, &self.2)
     }
 }
 
@@ -367,20 +574,73 @@ fn trouble(status: u16, err: impl std::fmt::Display) -> HttpResponse {
 
 /// `/v1/connections/mcp…` on the host API. A sandbox never reaches these.
 ///
-/// - `GET /v1/connections/mcp`: the servers, without tokens.
+/// - `GET /v1/connections/mcp`: the servers, without tokens, and the services to pick from.
 /// - `PUT /v1/connections/mcp/{name}`: `{"url": "https://…", "token": "…"}`
 ///   adds or replaces one. Leave `token` out to keep the current token (only
 ///   while the address stays the same); send `""` or `null` to clear it.
-/// - `DELETE /v1/connections/mcp/{name}`: remove one.
+/// - `DELETE /v1/connections/mcp/{name}`: remove one, and ask its service to end the sign-in.
+/// - `POST /v1/connections/mcp/{name}/sign-in`: `{"redirect_uri": "http://localhost:<port>/callback"}`
+///   starts signing in to a service on the list, or to a server already kept. The answer has the
+///   page to open as `sign_in.auth_url`, or no `sign_in` when the server needs none.
+/// - `POST /v1/connections/mcp/{name}/sign-in/finish`: `{"callback_url": "…"}`, the address the
+///   browser was sent back to.
+/// - `DELETE /v1/connections/mcp/{name}/sign-in`: the person closed the page.
 pub fn is_connections_path(path: &str) -> bool {
     path == "/v1/connections/mcp" || path.starts_with("/v1/connections/mcp/")
 }
 
 pub fn connections_route(ctx: &Shared, method: &str, path: &str, body: &[u8]) -> HttpResponse {
+    let listed = || {
+        json!({
+            "servers": ctx.mcp_remotes.list(),
+            "services": crate::mcp_oauth::services(),
+        })
+    };
+    let audit = |what: String| {
+        ctx.publish_audit(&AuditEvent::new(&ctx.session.id, "allow", what, "mcp"));
+    };
+    let field = |name: &str| -> Option<String> {
+        serde_json::from_slice::<Value>(body).ok()?[name]
+            .as_str()
+            .map(str::to_string)
+    };
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (method, parts.as_slice()) {
-        ("GET", ["v1", "connections", "mcp"]) => {
-            reply(200, json!({"servers": ctx.mcp_remotes.list()}))
+        ("GET", ["v1", "connections", "mcp"]) => reply(200, listed()),
+        ("POST", ["v1", "connections", "mcp", name, "sign-in"]) => {
+            let Some(redirect_uri) = field("redirect_uri") else {
+                return trouble(400, "give the return address as redirect_uri");
+            };
+            match crate::mcp_oauth::start(ctx, name, &redirect_uri) {
+                Ok(started) => {
+                    let mut out = listed();
+                    match started {
+                        Started::Page(page) => out["sign_in"] = json!({"auth_url": page}),
+                        Started::NotNeeded => audit(format!("remote MCP server {name} added")),
+                    }
+                    reply(200, out)
+                }
+                Err(err) => trouble(409, err),
+            }
+        }
+        ("POST", ["v1", "connections", "mcp", name, "sign-in", "finish"]) => {
+            let Some(callback_url) = field("callback_url") else {
+                return trouble(
+                    400,
+                    "give the address the browser came back to as callback_url",
+                );
+            };
+            match crate::mcp_oauth::finish(ctx, name, &callback_url) {
+                Ok(()) => {
+                    audit(format!("signed in to remote MCP server {name}"));
+                    reply(200, listed())
+                }
+                Err(err) => trouble(409, err),
+            }
+        }
+        ("DELETE", ["v1", "connections", "mcp", name, "sign-in"]) => {
+            ctx.mcp_remotes.take_pending(name);
+            reply(200, listed())
         }
         ("PUT", ["v1", "connections", "mcp", name]) => {
             let input: Value = match serde_json::from_slice(body) {
@@ -397,36 +657,37 @@ pub fn connections_route(ctx: &Shared, method: &str, path: &str, body: &[u8]) ->
                 Some(Value::String(s)) => TokenChange::Set(s.trim().to_string()),
                 Some(_) => return trouble(400, "token must be text"),
             };
+            let before = ctx.mcp_remotes.get(name).and_then(|s| s.grant);
             match ctx.mcp_remotes.set(name, url, token) {
                 Ok(token) => {
+                    let after = ctx.mcp_remotes.get(name).and_then(|s| s.grant);
+                    if let (Some(old), None) = (before, after) {
+                        crate::mcp_oauth::revoke(ctx, &old);
+                    }
                     if let Some(token) = token {
                         ctx.audit.add_needle(&token);
                     }
                     let host = parse_url(url).map(|t| t.host).unwrap_or_default();
-                    ctx.publish_audit(&AuditEvent::new(
-                        &ctx.session.id,
-                        "allow",
-                        format!("remote MCP server {name} saved: {host}"),
-                        "mcp",
-                    ));
-                    reply(200, json!({"servers": ctx.mcp_remotes.list()}))
+                    audit(format!("remote MCP server {name} saved: {host}"));
+                    reply(200, listed())
                 }
                 Err(err) => trouble(400, err),
             }
         }
-        ("DELETE", ["v1", "connections", "mcp", name]) => match ctx.mcp_remotes.remove(name) {
-            Ok(true) => {
-                ctx.publish_audit(&AuditEvent::new(
-                    &ctx.session.id,
-                    "allow",
-                    format!("remote MCP server {name} removed"),
-                    "mcp",
-                ));
-                reply(200, json!({"servers": ctx.mcp_remotes.list()}))
+        ("DELETE", ["v1", "connections", "mcp", name]) => {
+            let before = ctx.mcp_remotes.get(name).and_then(|s| s.grant);
+            match ctx.mcp_remotes.remove(name) {
+                Ok(true) => {
+                    if let Some(old) = before {
+                        crate::mcp_oauth::revoke(ctx, &old);
+                    }
+                    audit(format!("remote MCP server {name} removed"));
+                    reply(200, listed())
+                }
+                Ok(false) => trouble(404, "there is no remote server by that name"),
+                Err(err) => trouble(500, err),
             }
-            Ok(false) => trouble(404, "there is no remote server by that name"),
-            Err(err) => trouble(500, err),
-        },
+        }
         _ => httpx::text_response(404, "Not Found", "not found\n"),
     }
 }
@@ -454,21 +715,60 @@ struct Ready {
     client: String,
     name: String,
     target: Target,
-    payload: Vec<u8>,
+    method: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
     token: Option<String>,
+    /// The token comes from a sign-in, so a refused one can be renewed.
+    signed_in: bool,
+}
+
+impl Ready {
+    fn payload(&self) -> Vec<u8> {
+        let mut headers = self.headers.clone();
+        if let Some(token) = &self.token {
+            headers.push(("authorization".into(), format!("Bearer {token}")));
+        }
+        encode_request(&self.method, &self.target.path, &headers, &self.body)
+    }
+}
+
+/// Why nothing was sent back to the client yet.
+enum Unsent {
+    /// The server answered 401.
+    Refused,
+    Failed,
 }
 
 pub fn handle(client: &mut impl Write, request: &HttpRequest, ctx: &Shared) {
     let caller = client_name(request.header("x-exeat-client"));
     match prepare(request, ctx, &caller) {
-        Ok(ready) => {
-            let outcome = forward(client, ctx, &ready);
+        Ok(mut ready) => {
+            // A refused sign-in is renewed and tried once more. A pasted token that is refused
+            // can't be, so its 401 goes back as it is.
+            let renewable = ready.signed_in || ready.token.is_none();
+            let mut outcome = forward(client, ctx, &ready, renewable);
+            if let (true, Err(Unsent::Refused)) = (ready.signed_in, &outcome) {
+                let used = ready.token.clone().unwrap_or_default();
+                outcome = match crate::mcp_oauth::renew(ctx, &ready.name, &used, true) {
+                    Ok(token) => {
+                        ready.token = Some(token);
+                        forward(client, ctx, &ready, true)
+                    }
+                    Err(NoToken::SignIn) => Err(Unsent::Refused),
+                    Err(NoToken::Unreachable) => Err(Unsent::Failed),
+                };
+            }
             let (status, decision, code) = match outcome {
                 Ok(status) => (status, "allow", None),
-                Err(started) => {
-                    if !started {
-                        let _ = write_response(client, &upstream_error(&ready.target.host));
-                    }
+                Err(Unsent::Refused) => {
+                    let used = ready.token.clone().unwrap_or_default();
+                    ctx.mcp_remotes.signed_out(&ready.name, &used);
+                    let _ = write_response(client, &sign_in_needed());
+                    (403, "deny", Some(NEEDS_SIGN_IN))
+                }
+                Err(Unsent::Failed) => {
+                    let _ = write_response(client, &upstream_error(&ready.target.host));
                     (502, "deny", Some("connect_failed"))
                 }
             };
@@ -519,6 +819,21 @@ fn prepare(request: &HttpRequest, ctx: &Shared, caller: &str) -> Result<Ready, B
     let Ok(target) = parse_url(&stored.url) else {
         return Err(reject(EgressCode::UnknownProvider, caller, Some(&name)));
     };
+    let token = match crate::mcp_oauth::token(ctx, &name, &stored) {
+        Ok(token) => token,
+        Err(why) => {
+            let (response, code) = match why {
+                NoToken::SignIn => (sign_in_needed(), NEEDS_SIGN_IN),
+                NoToken::Unreachable => (upstream_error(&target.host), "connect_failed"),
+            };
+            return Err(Box::new(Rejection {
+                status: response.status,
+                response,
+                code: code.into(),
+                name: Some(name),
+            }));
+        }
+    };
     let mut headers: Vec<(String, String)> = vec![("host".into(), target.authority())];
     headers.extend(
         request
@@ -532,18 +847,23 @@ fn prepare(request: &HttpRequest, ctx: &Shared, caller: &str) -> Result<Ready, B
     );
     headers.push(("user-agent".into(), NAME.into()));
     headers.push(("accept-encoding".into(), "identity".into()));
-    if let Some(token) = &stored.token {
+    if let Some(token) = &token {
         ctx.audit.add_needle(token);
-        headers.push(("authorization".into(), format!("Bearer {token}")));
     }
-    let body: &[u8] = if method == "POST" { &request.body } else { &[] };
-    let payload = encode_request(&method, &target.path, &headers, body);
+    let body = if method == "POST" {
+        request.body.clone()
+    } else {
+        vec![]
+    };
     Ok(Ready {
         client: caller.to_string(),
         name,
         target,
-        payload,
-        token: stored.token,
+        method,
+        headers,
+        body,
+        token,
+        signed_in: stored.token.is_none() && stored.grant.is_some(),
     })
 }
 
@@ -586,6 +906,25 @@ fn reject(code: EgressCode, client: &str, name: Option<&str>) -> Box<Rejection> 
     })
 }
 
+/// The code of a call refused because the person has to sign in to the service first.
+pub const NEEDS_SIGN_IN: &str = "needs_sign_in";
+
+fn sign_in_needed() -> HttpResponse {
+    let body = json!({
+        "error": {
+            "type": "egress_denied",
+            "code": NEEDS_SIGN_IN,
+            "message": "the person has to sign in to this service",
+        }
+    });
+    HttpResponse {
+        status: 403,
+        reason: "Forbidden".into(),
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: body.to_string().into_bytes(),
+    }
+}
+
 fn upstream_error(host: &str) -> HttpResponse {
     let body = json!({
         "error": {
@@ -616,13 +955,20 @@ fn needles(ctx: &Shared, token: Option<&str>) -> Vec<String> {
 }
 
 /// Forward one request and stream the answer back. `Ok(status)` once a
-/// response head was written to the client; `Err(started)` otherwise, where
-/// `started` says whether the client already got some of an answer.
-fn forward(client: &mut impl Write, ctx: &Shared, ready: &Ready) -> Result<u16, bool> {
+/// response head was written to the client; `Err` when nothing was. With
+/// `hold_401`, a 401 is not passed on but reported as [`Unsent::Refused`].
+fn forward(
+    client: &mut impl Write,
+    ctx: &Shared,
+    ready: &Ready,
+    hold_401: bool,
+) -> Result<u16, Unsent> {
     let mut upstream = crate::egress::dial_host_port(ctx, &ready.target.host, ready.target.port)
-        .map_err(|_| false)?;
-    upstream.write_all(&ready.payload).map_err(|_| false)?;
-    upstream.flush().map_err(|_| false)?;
+        .map_err(|_| Unsent::Failed)?;
+    upstream
+        .write_all(&ready.payload())
+        .map_err(|_| Unsent::Failed)?;
+    upstream.flush().map_err(|_| Unsent::Failed)?;
 
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
@@ -630,19 +976,19 @@ fn forward(client: &mut impl Write, ctx: &Shared, ready: &Ready) -> Result<u16, 
     let (status, reason, headers, rest) = loop {
         let Some(head_end) = httpx::find_header_end(&raw) else {
             if raw.len() > MAX_HEAD_BYTES {
-                return Err(false);
+                return Err(Unsent::Failed);
             }
-            let n = upstream.read(&mut buf).map_err(|_| false)?;
+            let n = upstream.read(&mut buf).map_err(|_| Unsent::Failed)?;
             if n == 0 {
-                return Err(false);
+                return Err(Unsent::Failed);
             }
             raw.extend_from_slice(&buf[..n]);
             continue;
         };
         let (_, status, reason, headers) =
-            httpx::parse_response_head(&raw[..head_end]).ok_or(false)?;
+            httpx::parse_response_head(&raw[..head_end]).ok_or(Unsent::Failed)?;
         if status == 101 {
-            return Err(false);
+            return Err(Unsent::Failed);
         }
         if (100..200).contains(&status) {
             raw.drain(..head_end);
@@ -650,6 +996,9 @@ fn forward(client: &mut impl Write, ctx: &Shared, ready: &Ready) -> Result<u16, 
         }
         break (status, reason, headers, raw[head_end..].to_vec());
     };
+    if status == 401 && hold_401 {
+        return Err(Unsent::Refused);
+    }
     let header = |name: &str| {
         headers
             .iter()
@@ -659,7 +1008,7 @@ fn forward(client: &mut impl Write, ctx: &Shared, ready: &Ready) -> Result<u16, 
     let sse = header("content-type").is_some_and(|v| v.starts_with("text/event-stream"));
     let encodings = httpx::content_encodings(&headers);
     if sse && !encodings.is_empty() {
-        return Err(false);
+        return Err(Unsent::Failed);
     }
     let no_body = status == 204 || status == 304;
     let framing = if no_body {
@@ -704,22 +1053,23 @@ fn forward(client: &mut impl Write, ctx: &Shared, ready: &Ready) -> Result<u16, 
         let mut eof = false;
         while !done(&decoder) {
             if pending.len() > httpx::MAX_BODY_BYTES {
-                return Err(false);
+                return Err(Unsent::Failed);
             }
             match upstream.read(&mut buf) {
                 Ok(0) => {
                     eof = true;
                     break;
                 }
-                Err(_) => return Err(false),
+                Err(_) => return Err(Unsent::Failed),
                 Ok(n) => pending.extend(decoder.push(&buf[..n])),
             }
         }
         if decoder.failed() || (eof && !matches!(framing, Framing::Eof)) {
-            return Err(false);
+            return Err(Unsent::Failed);
         }
         if !encodings.is_empty() && !pending.is_empty() {
-            pending = httpx::decode_content_encodings(&pending, &encodings).map_err(|_| false)?;
+            pending = httpx::decode_content_encodings(&pending, &encodings)
+                .map_err(|_| Unsent::Failed)?;
         }
         let body = httpx::redact_bytes(&pending, &needles);
         head.push_str(&format!(

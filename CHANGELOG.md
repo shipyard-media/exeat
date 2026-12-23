@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Sign in to a remote MCP server on its own page
+
+- `GET /v1/connections/mcp` also lists `services` a person can pick, and `POST /v1/connections/mcp/{name}/sign-in` and `…/sign-in/finish` sign in to one on the service's own page, or to a server added by address. exeat finds the service's sign-in, registers for it, keeps the PKCE verifier and the tokens, renews them, and asks the service to end the sign-in when the server is removed. The app that shows the page only passes on the address the browser came back to. A call to a server that wants a sign-in is a `403 needs_sign_in`. (kip#178)
+
 ### Docker on a Mac is a choice
 
 - A Mac uses Apple container, or the daemon says what is missing and stops. It no longer falls back to Docker by itself. `--backend docker` and `EXEAT_BACKEND=docker` still choose Docker, and Linux still uses it (shipyard-media/kip#135).
