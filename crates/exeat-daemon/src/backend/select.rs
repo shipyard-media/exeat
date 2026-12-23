@@ -1,10 +1,14 @@
 //! Which container engine the daemon uses.
 //!
-//! On macOS 26 or later, Apple silicon, with `container` installed and
-//! its API server answering, Apple container is the default.
-//! Docker is the default on Linux and the fallback everywhere else.
+//! A Mac uses Apple container (macOS 26 or later, Apple silicon, with
+//! `container` installed, its API server answering, and the pf anchor
+//! active). When something is missing the daemon says what and stops: it
+//! never picks Docker by itself there. Docker on a Mac is a choice, made with
+//! `--backend docker` or `EXEAT_BACKEND=docker`. Linux uses Docker.
 
 use anyhow::{anyhow, Result};
+use serde::Serialize;
+use std::path::Path;
 
 pub const APPLE_RELEASES: &str = "https://github.com/apple/container/releases/latest";
 pub const DESIGNED_AGAINST: &str =
@@ -82,19 +86,26 @@ pub fn choose(explicit: Option<&str>, facts: &Facts) -> Result<Choice> {
             reason: "macOS 26+ on Apple silicon, the container service answers, and the pf anchor is active".into(),
         });
     }
+    if facts.os == "macos" {
+        let hint = if facts.apple_cli {
+            String::new()
+        } else {
+            format!(" {}", install_hint())
+        };
+        return Err(anyhow!(
+            "Apple container cannot run sandboxes on this Mac yet: {}.{hint} To use Docker instead, choose it with `--backend docker` or EXEAT_BACKEND=docker.",
+            facts.apple_gap()
+        ));
+    }
     if facts.docker_ok {
         return Ok(Choice {
             backend: ChosenBackend::Docker,
-            reason: format!("docker is available ({})", facts.apple_gap()),
+            reason: "docker is available".into(),
         });
     }
-    if facts.apple_runtime() {
-        return Err(anyhow!(
-            "Apple container is installed but the pf anchor is not active, and Docker is not available. The weaker lockdown is not the default. Run `sudo exeat setup-firewall`, or install Docker. {}",
-            install_hint()
-        ));
-    }
-    Err(anyhow!("no container engine is usable. {}", install_hint()))
+    Err(anyhow!(
+        "no container engine is usable. Install Docker or Podman and start it."
+    ))
 }
 
 impl Facts {
@@ -133,7 +144,10 @@ impl Facts {
     }
 }
 
-pub fn current_facts() -> Facts {
+/// [`Facts`] for Apple container alone. Runs no Docker command, so
+/// `docker_ok` is always false: for a daemon told to use Apple container,
+/// and for [`engine_report`].
+pub fn apple_facts() -> Facts {
     let bin = crate::backend::apple::container_bin();
     let apple_cli = std::process::Command::new(&bin)
         .arg("--version")
@@ -143,6 +157,27 @@ pub fn current_facts() -> Facts {
         .map(|status| status.success())
         .unwrap_or(false);
     let apple_status_ok = apple_cli && apple_service_ok(&bin);
+    Facts {
+        os: if cfg!(target_os = "macos") {
+            "macos".into()
+        } else {
+            "linux".into()
+        },
+        arch: std::env::consts::ARCH.into(),
+        macos_major: macos_product_major(),
+        apple_cli,
+        apple_status_ok,
+        docker_ok: false,
+        pf_anchor_ok: cfg!(target_os = "macos") && crate::pf::anchor_active(),
+    }
+}
+
+/// [`Facts`] for this host. Docker is looked for only off macOS, where it can
+/// be picked without being asked for.
+pub fn current_facts() -> Facts {
+    if cfg!(target_os = "macos") {
+        return apple_facts();
+    }
     let docker_ok = std::process::Command::new("docker")
         .arg("info")
         .stdout(std::process::Stdio::null())
@@ -158,18 +193,93 @@ pub fn current_facts() -> Facts {
             .map(|status| status.success())
             .unwrap_or(false);
     Facts {
-        os: if cfg!(target_os = "macos") {
-            "macos".into()
-        } else {
-            "linux".into()
-        },
-        arch: std::env::consts::ARCH.into(),
-        macos_major: macos_product_major(),
-        apple_cli,
-        apple_status_ok,
         docker_ok,
-        pf_anchor_ok: cfg!(target_os = "macos") && crate::pf::anchor_active(),
+        ..apple_facts()
     }
+}
+
+/// The first thing that keeps Apple container from running a sandbox here,
+/// in the order a person fixes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineState {
+    /// Not Apple silicon, or macOS older than 26.
+    Unsupported,
+    NotInstalled,
+    NotRunning,
+    /// The pf anchor is not in force, so sandboxes are refused.
+    Unprotected,
+    Ready,
+}
+
+/// What `exeat engine` prints: whether Apple container can run a sandbox on
+/// this Mac, without a daemon. An app that only ever uses Apple container
+/// asks this to say what is missing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EngineReport {
+    pub name: &'static str,
+    pub state: EngineState,
+    pub detail: String,
+    pub arch: String,
+    pub macos_major: u32,
+    pub install_url: &'static str,
+}
+
+/// Pure. `refused` is why the last daemon start refused Apple container, if
+/// that still stands ([`standing_refusal`]).
+pub fn engine_report(facts: &Facts, refused: Option<&str>) -> EngineReport {
+    let state = if facts.os != "macos" || facts.arch != "aarch64" || facts.macos_major < 26 {
+        EngineState::Unsupported
+    } else if !facts.apple_cli {
+        EngineState::NotInstalled
+    } else if !facts.apple_status_ok {
+        EngineState::NotRunning
+    } else if !facts.pf_anchor_ok || refused.is_some() {
+        EngineState::Unprotected
+    } else {
+        EngineState::Ready
+    };
+    let detail = match refused {
+        Some(why) if state == EngineState::Unprotected && facts.pf_anchor_ok => why.to_string(),
+        _ => facts.apple_gap(),
+    };
+    EngineReport {
+        name: "apple",
+        state,
+        detail,
+        arch: facts.arch.clone(),
+        macos_major: facts.macos_major,
+        install_url: APPLE_RELEASES,
+    }
+}
+
+const REFUSAL_FILE: &str = "apple-refused";
+
+/// Keep why a daemon start refused Apple container. Some reasons show only
+/// while the sandbox bridge is up (it has another name than the one the
+/// firewall protects), and the bridge goes away with the daemon.
+pub fn note_refusal(state_dir: &Path, why: &str) {
+    let _ = std::fs::write(state_dir.join(REFUSAL_FILE), why);
+}
+
+pub fn clear_refusal(state_dir: &Path) {
+    let _ = std::fs::remove_file(state_dir.join(REFUSAL_FILE));
+}
+
+/// The kept refusal, unless `setup-firewall` ran after it (`pf_status` is
+/// the file setup writes).
+pub fn standing_refusal(state_dir: &Path, pf_status: &Path) -> Option<String> {
+    let path = state_dir.join(REFUSAL_FILE);
+    let modified = |path: &Path| {
+        std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()
+    };
+    let refused = modified(&path)?;
+    if modified(pf_status).is_some_and(|setup| setup > refused) {
+        return None;
+    }
+    std::fs::read_to_string(&path).ok()
 }
 
 /// The user's container API server answers. `container system status`
@@ -244,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn linux_and_a_mac_without_container_use_docker() {
+    fn linux_uses_docker_and_a_mac_never_picks_it() {
         let linux = Facts {
             os: "linux".into(),
             arch: "x86_64".into(),
@@ -255,12 +365,26 @@ mod tests {
             pf_anchor_ok: false,
         };
         assert_eq!(choose(None, &linux).unwrap().backend, ChosenBackend::Docker);
+        let mut no_engine = linux.clone();
+        no_engine.docker_ok = false;
+        let err = choose(None, &no_engine).unwrap_err().to_string();
+        assert!(err.contains("Install Docker"), "{err}");
+
+        // Docker is up on this Mac, and still isn't used unless asked for.
         let mut mac_no_cli = mac();
         mac_no_cli.apple_cli = false;
         mac_no_cli.apple_status_ok = false;
-        let choice = choose(None, &mac_no_cli).unwrap();
-        assert_eq!(choice.backend, ChosenBackend::Docker);
-        assert!(choice.reason.contains("not on PATH"));
+        let err = choose(None, &mac_no_cli).unwrap_err().to_string();
+        assert!(err.contains("not on PATH"), "{err}");
+        assert!(err.contains(APPLE_RELEASES), "{err}");
+        assert!(err.contains("--backend docker"), "{err}");
+        let mut old = mac();
+        old.macos_major = 15;
+        assert!(choose(None, &old).is_err());
+        assert_eq!(
+            choose(Some("docker"), &mac_no_cli).unwrap().backend,
+            ChosenBackend::Docker
+        );
     }
 
     #[test]
@@ -280,15 +404,69 @@ mod tests {
     fn apple_without_the_pf_anchor_is_not_the_default() {
         let mut facts = mac();
         facts.pf_anchor_ok = false;
-        let choice = choose(None, &facts).unwrap();
-        assert_eq!(choice.backend, ChosenBackend::Docker);
-        assert!(choice.reason.contains("setup-firewall"));
-        facts.docker_ok = false;
-        let err = choose(None, &facts).unwrap_err();
-        assert!(err.to_string().contains("weaker lockdown"));
+        let err = choose(None, &facts).unwrap_err().to_string();
+        assert!(err.contains("setup-firewall"), "{err}");
+        assert!(!err.contains(APPLE_RELEASES), "it is installed: {err}");
         let forced = choose(Some("apple"), &mac_without_pf()).unwrap();
         assert_eq!(forced.backend, ChosenBackend::Apple);
         assert!(forced.reason.contains("WITHOUT the pf anchor"));
+    }
+
+    #[test]
+    fn the_engine_report_names_the_first_thing_missing() {
+        let state = |facts: &Facts| engine_report(facts, None).state;
+        assert_eq!(state(&mac()), EngineState::Ready);
+        assert_eq!(state(&mac_without_pf()), EngineState::Unprotected);
+        let mut facts = mac_without_pf();
+        facts.apple_status_ok = false;
+        assert_eq!(state(&facts), EngineState::NotRunning);
+        facts.apple_cli = false;
+        assert_eq!(state(&facts), EngineState::NotInstalled);
+        facts.macos_major = 15;
+        let old = engine_report(&facts, Some("kept from before"));
+        assert_eq!(old.state, EngineState::Unsupported);
+        assert!(old.detail.contains("older than 26"), "{}", old.detail);
+        let mut intel = mac();
+        intel.arch = "x86_64".into();
+        assert_eq!(state(&intel), EngineState::Unsupported);
+
+        let refused = engine_report(&mac(), Some("the bridge is now bridge101"));
+        assert_eq!(refused.state, EngineState::Unprotected);
+        assert_eq!(refused.detail, "the bridge is now bridge101");
+        let json = serde_json::to_value(&refused).unwrap();
+        assert_eq!(json["state"], "unprotected");
+        assert_eq!(json["name"], "apple");
+        assert_eq!(json["install_url"], APPLE_RELEASES);
+    }
+
+    #[test]
+    fn a_refusal_stands_until_setup_runs_or_a_start_works() {
+        let dir = std::env::temp_dir().join(format!("exeat-refusal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = dir.join("pf.status");
+        assert_eq!(standing_refusal(&dir, &status), None);
+        std::fs::write(&status, "active").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&status)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        note_refusal(&dir, "moved");
+        assert_eq!(standing_refusal(&dir, &status).as_deref(), Some("moved"));
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&status)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert_eq!(standing_refusal(&dir, &status), None);
+        clear_refusal(&dir);
+        assert_eq!(standing_refusal(&dir, &dir.join("none")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn mac_without_pf() -> Facts {
