@@ -48,7 +48,10 @@ pub use policy::{
     Action, AgentProfile, Policy, SecretRule, Session, CREDENTIAL_KINDS,
     FORBIDDEN_CONSUMER_OAUTH_ENV,
 };
-pub use policy_merge::{collect_policy_dir, load_policy_dir, load_policy_files, merge_policies};
+pub use policy_merge::{
+    collect_policy_dir, load_policy_dir, load_policy_files,
+    load_policy_files_leaving_out_conflicts, merge_policies, LeftOut,
+};
 pub use recipe::Recipe;
 pub use redact::redact;
 

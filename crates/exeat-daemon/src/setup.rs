@@ -73,6 +73,10 @@ pub struct AgentStatus {
     /// The command that starts a daemon with that policy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<String>,
+    /// Why an agent isn't available, when its policy was given but left out because it
+    /// conflicts with another (#59).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// How the agent signs in, for an agent the policy defines:
     /// `subscription`, `api-key`, `none` (nothing configured), or
     /// `not-needed` (a local model).
@@ -415,6 +419,7 @@ pub fn agent_statuses(
                     available: true,
                     policy: None,
                     fix: None,
+                    reason: None,
                     auth: Some(auth),
                     auth_detail: Some(detail),
                     subscription_signed_in: crate::subscription::supports_subscription(&name)
@@ -428,6 +433,7 @@ pub fn agent_statuses(
                     description: String::new(),
                     image: String::new(),
                     available: false,
+                    reason: None,
                     fix: found.as_ref().map(|_| {
                         format!(
                             "{NAME} daemon --policy-dir {}",
@@ -665,6 +671,18 @@ pub fn report(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> SetupReport {
         }
     }
     let mut agents = agent_statuses(&ctx.policy, &ctx.state_dir, &usable);
+    // An agent whose own policy was left out at startup says why it's off (#59).
+    for agent in agents.iter_mut().filter(|a| !a.available) {
+        let left_out = ctx.policies_left_out.lock().expect("policies left out");
+        if let Some((file, why)) = left_out.iter().find(|(file, _)| {
+            std::path::Path::new(file)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                == Some(agent.name.as_str())
+        }) {
+            agent.reason = Some(format!("Its policy {file} was left out: {why}"));
+        }
+    }
     for agent in &mut agents {
         if agent.auth.as_deref() != Some("none") {
             continue;
@@ -729,6 +747,50 @@ pub fn setup_response(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> HttpR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #59: an agent whose own policy was left out at startup is off, and says why.
+    #[test]
+    fn an_agent_whose_policy_was_left_out_says_why() {
+        let dir = std::env::temp_dir().join(format!("exeat-left-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy = exeat_core::load_policy_str(
+            "version: 1\nagents:\n  claude:\n    image: exeat-claude:local\n    command: [claude]\n",
+        )
+        .unwrap();
+        let secrets =
+            crate::secrets::SecretStore::load_with_state(&policy, None, Some(&dir)).unwrap();
+        let ctx = crate::harness::assemble(
+            policy,
+            secrets,
+            dir.clone(),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        crate::serve::note_policies_left_out(
+            &ctx,
+            &[exeat_core::LeftOut {
+                path: dir.join("policies/agy.yaml"),
+                why: "conflicting host 'github.com' between claude.yaml and agy.yaml".into(),
+            }],
+        );
+        let report = report(&ctx, None);
+        let agy = report.agents.iter().find(|a| a.name == "agy").unwrap();
+        assert!(!agy.available);
+        let reason = agy.reason.as_deref().unwrap();
+        assert!(
+            reason.contains("agy.yaml") && reason.contains("github.com"),
+            "{reason}"
+        );
+        let claude = report.agents.iter().find(|a| a.name == "claude").unwrap();
+        assert!(claude.available && claude.reason.is_none());
+        let warnings = ctx.warnings.lock().unwrap().clone();
+        assert!(
+            warnings.iter().any(|w| w.contains("agy.yaml")),
+            "{warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn claude_reports_how_it_signs_in() {
