@@ -247,7 +247,7 @@ fn cmd_egress(state: &std::path::Path, args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("status") => {
             let (day, clients) = exeat_daemon::egress::today_usage(state);
-            outln!("{day} UTC");
+            outln!("{day}");
             if clients.is_empty() {
                 outln!("no egress usage recorded");
                 return Ok(());

@@ -246,7 +246,7 @@ fn prepare(
     let rule =
         exeat_core::policy::client_rule(&ctx.policy, caller).expect("decide allowed the client");
     let now = chrono::Utc::now();
-    let day = UsageFile::utc_day(now);
+    let day = UsageFile::local_day(now);
     let (used, rule) = {
         let runtime = ctx.egress.lock().expect("egress");
         (
@@ -1128,7 +1128,7 @@ fn loopback_base(base: &str) -> Result<std::net::SocketAddr> {
 
 fn remember(ctx: &Shared, client: &str, model: Option<&str>, usage: TokenUse, cost_micros: i64) {
     let mut runtime = ctx.egress.lock().expect("egress");
-    let day = UsageFile::utc_day(chrono::Utc::now());
+    let day = UsageFile::local_day(chrono::Utc::now());
     runtime
         .usage
         .add_for_model(&day, client, model, usage, cost_micros);
@@ -1286,7 +1286,7 @@ fn safe_model(model: Option<&str>) -> Option<String> {
 
 /// Today's counters, for `exeat egress status`.
 pub fn today_usage(dir: &Path) -> (String, Vec<(String, ClientUsage)>) {
-    let day = UsageFile::utc_day(chrono::Utc::now());
+    let day = UsageFile::local_day(chrono::Utc::now());
     let path = dir.join("egress-usage.json");
     let file = std::fs::read_to_string(path)
         .ok()

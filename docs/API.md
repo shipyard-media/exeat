@@ -148,7 +148,7 @@ clients:
 {"error":{"type":"egress_denied","code":"subscription_token","message":"exeat does not proxy a Claude consumer OAuth token. Store an Anthropic API key: `exeat login claude`."}}
 ```
 
-Caps are per client, per UTC day, and are stored under the state directory in `egress-usage.json` (mode `0600`) so they survive a daemon restart. An app can change the token limit, or raise it for today, with `PUT /v1/usage/limit` and `POST /v1/usage/raise`; that replaces `daily_token_cap` without editing the policy. The check happens before the request is forwarded. When `used >= limit`, the response is `429` with `Retry-After` set to the seconds until the next UTC midnight:
+Caps are per client, per day on the computer's own clock (midnight to midnight, local time), and are stored under the state directory in `egress-usage.json` (mode `0600`) so they survive a daemon restart. An app can change the token limit, or raise it for today, with `PUT /v1/usage/limit` and `POST /v1/usage/raise`; that replaces `daily_token_cap` without editing the policy. The check happens before the request is forwarded. When `used >= limit`, the response is `429` with `Retry-After` set to the seconds until the next local midnight:
 
 ```json
 {"error":{"type":"egress_cap_exceeded","code":"daily_tokens","limit":2000000,"used":2000000,"resets_at":"2026-12-12T00:00:00Z"}}
@@ -864,7 +864,7 @@ Today's egress use and the daily token limit for each client in the policy, on t
 
 ## `POST /v1/usage/raise`
 
-`{"client":"planloopd","tokens":1000000}` adds tokens to the limit for the current UTC day only. Two raises on one day add up. Same range, answer and errors as `PUT /v1/usage/limit`.
+`{"client":"planloopd","tokens":1000000}` adds tokens to the limit for the current local day only. Two raises on one day add up. Same range, answer and errors as `PUT /v1/usage/limit`.
 
 ## `GET /v1/decisions?limit=50`
 
