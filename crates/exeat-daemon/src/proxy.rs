@@ -613,7 +613,13 @@ fn forward_and_audit(
         Ok(reply) => {
             if let Some(id) = &injected {
                 if let Some(status) = crate::credhealth::reply_status(&reply) {
-                    crate::credhealth::observe_status(ctx, id, status);
+                    // A whole reply has its body, which tells a refused key on a 400.
+                    let body = match &reply {
+                        Reply::Bytes(bytes) => crate::httpx::find_header_end(bytes)
+                            .map_or(&[][..], |end| &bytes[end..]),
+                        Reply::Stream(_) => &[][..],
+                    };
+                    crate::credhealth::observe_reply(ctx, id, status, body);
                 }
             }
             record(
