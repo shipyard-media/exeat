@@ -13,6 +13,10 @@
 - With `--backend apple` the daemon runs no Docker command.
 - `sudo exeat setup-firewall` also installs a small launchd job that turns the firewall on again at every start of the Mac, so it asks for a password once and not after each restart. `sudo exeat remove-firewall` removes it.
 
+### `python` and pytest in every image
+
+- `python` runs Python 3 in the sandbox images, and pytest is there from the start. Debian names only `python3`, so a check such as `python -m pytest` failed on finished work. An image built before this lacks both until it is rebuilt.
+
 ### System packages install on a Mac
 
 - Installing a system package such as `gcc` works in a toolbox shared from macOS. A package whose links lead through `..` stopped the unpacking there, because GNU tar first writes such a link as a file without permissions, which macOS's shared folders refuse to open (#54, apple/container#1209).
