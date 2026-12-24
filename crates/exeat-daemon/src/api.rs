@@ -3413,9 +3413,15 @@ mod tests {
             None,
         );
         assert_eq!(r.status, 200);
-        assert_eq!(body_of(&r)["keys"].as_array().unwrap().len(), 6);
+        let listed = body_of(&r);
+        let of = |kind: &str| {
+            let rows = listed["keys"].as_array().unwrap();
+            rows.iter().filter(|r| r["used_for"] == kind).count()
+        };
+        assert_eq!((of("model"), of("search")), (6, 3));
         for (method, target, status) in [
             ("PUT", "/v1/keys/openrouter", 400),
+            ("PUT", "/v1/keys/tavily", 400),
             ("PUT", "/v1/keys/nobody", 404),
             ("DELETE", "/v1/keys/nobody", 404),
         ] {

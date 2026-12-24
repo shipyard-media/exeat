@@ -1117,24 +1117,58 @@ fn forget_value(ctx: &Shared, method: &Method) -> std::result::Result<bool, Box<
     Ok(removed)
 }
 
+/// The API key method of a web-search service. No agent signs in with one, so they are apart
+/// from [`key_method`]'s.
+fn search_key_method(id: &str) -> Option<Method> {
+    let service = exeat_core::egress::search_service(id)?;
+    let (help, prefix) = match service.id {
+        "tavily" => ("Create one at app.tavily.com.", "tvly-"),
+        "exa" => ("Create one at dashboard.exa.ai.", ""),
+        "brave" => ("Create one at api-dashboard.search.brave.com.", ""),
+        _ => ("", ""),
+    };
+    Some(Method {
+        id: service.id.to_string(),
+        kind: "key",
+        title: format!("{} API key", service.title),
+        help: help.to_string(),
+        prefix,
+        env: service.env,
+        strict: false,
+        signed_in: false,
+        detail: None,
+    })
+}
+
+/// The key method of a service in `/v1/keys`: one for models or one for web search.
+fn service_key_method(id: &str) -> Option<Method> {
+    key_method(id).or_else(|| search_key_method(id))
+}
+
 /// The service in `/v1/keys/{provider}`.
 pub fn parse_key_path(path: &str) -> Option<&str> {
     let id = path.strip_prefix("/v1/keys/")?;
-    exeat_core::recipe::provider(id).map(|p| p.id)
+    service_key_method(id).map(|_| id)
 }
 
-/// Every model service that takes an API key, with whether one is saved. No
-/// coding agent has to be installed: chat uses these keys too.
+/// Every service that takes an API key, for models and then for web search, with whether one is
+/// saved. No coding agent has to be installed: chat uses these keys too.
 fn keys_with_status(ctx: &Shared) -> Vec<serde_json::Value> {
-    exeat_core::recipe::PROVIDERS
+    let models = exeat_core::recipe::PROVIDERS
         .iter()
-        .filter_map(|p| Some((p, key_method(p.id)?)))
-        .map(|(p, mut method)| {
+        .filter_map(|p| Some(("model", p.id, p.title, key_method(p.id)?)));
+    let search = exeat_core::egress::SEARCH_SERVICES
+        .iter()
+        .filter_map(|s| Some(("search", s.id, s.title, search_key_method(s.id)?)));
+    models
+        .chain(search)
+        .map(|(used_for, id, title, mut method)| {
             let saved = env_saved_in(ctx, method.env);
             method.signed_in = saved && crate::credhealth::env_usable(ctx, method.env);
             let mut row = json!({
-                "id": p.id,
-                "title": p.title,
+                "id": id,
+                "title": title,
+                "used_for": used_for,
                 "help": method.help,
                 "prefix": method.prefix,
                 "saved": saved,
@@ -1162,8 +1196,8 @@ struct KeyBody {
 /// `PUT /v1/keys/{provider}` with `{"value": "…"}`: saves a service's key
 /// under the name every agent and chat already reads it by.
 pub fn save_key_response(ctx: &Shared, request: &HttpRequest, provider: &str) -> HttpResponse {
-    let Some(method) = key_method(provider) else {
-        return error(404, "there's no model service with that name");
+    let Some(method) = service_key_method(provider) else {
+        return error(404, "there's no service with that name");
     };
     let body: KeyBody = match serde_json::from_slice(&request.body) {
         Ok(body) => body,
@@ -1181,8 +1215,8 @@ pub fn save_key_response(ctx: &Shared, request: &HttpRequest, provider: &str) ->
 
 /// `DELETE /v1/keys/{provider}`.
 pub fn remove_key_response(ctx: &Shared, provider: &str) -> HttpResponse {
-    let Some(method) = key_method(provider) else {
-        return error(404, "there's no model service with that name");
+    let Some(method) = service_key_method(provider) else {
+        return error(404, "there's no service with that name");
     };
     match forget_value(ctx, &method) {
         Ok(removed) => json_response(
@@ -1283,8 +1317,13 @@ mod tests {
     const POLICY: &str = "version: 1\ndefault: deny\nsecrets:\n  - id: xai\n    env: XAI_API_KEY\n    header: authorization\n    prefix: \"Bearer \"\n    hosts: [api.x.ai]\n    optional: true\n";
 
     fn ctx(tag: &str) -> (Arc<Shared>, PathBuf) {
+        ctx_with(tag, POLICY)
+    }
+
+    fn ctx_with(tag: &str, policy: &str) -> (Arc<Shared>, PathBuf) {
         let dir = temp_dir(tag);
-        let policy = exeat_core::load_policy_str(POLICY).unwrap();
+        let mut policy = exeat_core::load_policy_str(policy).unwrap();
+        exeat_core::egress::bind_search_keys(&mut policy);
         let file = dir.join("secrets.env");
         let secrets =
             crate::secrets::SecretStore::load_with_state(&policy, None, Some(&dir)).unwrap();
@@ -1370,6 +1409,42 @@ mod tests {
         assert_eq!(row(&response.body, "xai")["saved"], false);
         assert_eq!(row(&response.body, "openrouter")["saved"], true);
         assert!(!ctx.secrets.has("xai"));
+    }
+
+    #[test]
+    fn a_search_key_is_saved_and_ready_to_send_with_no_binding_in_the_policy() {
+        let (ctx, _dir) = ctx_with(
+            "keys-search",
+            &format!("{POLICY}clients:\n  planloopd:\n    providers: [tavily, exa, brave]\n"),
+        );
+        let row = |id: &str| {
+            keys_with_status(&ctx)
+                .into_iter()
+                .find(|r| r["id"] == id)
+                .unwrap()
+        };
+        for id in ["tavily", "exa", "brave"] {
+            assert_eq!(row(id)["used_for"], "search", "{id}");
+            assert_eq!(row(id)["saved"], false, "{id}");
+        }
+        assert_eq!(row("openrouter")["used_for"], "model");
+
+        let key = "tvly-test-key-AbC123456789";
+        let response = save_key_response(&ctx, &post(json!({"value": key})), "tavily");
+        let text = String::from_utf8(response.body.clone()).unwrap();
+        assert_eq!(response.status, 200, "{text}");
+        assert!(!text.contains(key), "{text}");
+        assert_eq!(row("tavily")["saved"], true);
+        assert_eq!(row("tavily")["usable"], true);
+        // Loaded at once, and the one egress sends to the service.
+        assert_eq!(ctx.secrets.get("tavily").as_deref(), Some(key));
+        assert_eq!(crate::egress::configured_providers(&ctx), ["tavily"]);
+
+        crate::credhealth::observe_status(&ctx, "tavily", 401);
+        assert_eq!(row("tavily")["usable"], false);
+        assert_eq!(remove_key_response(&ctx, "tavily").status, 200);
+        assert_eq!(row("tavily")["saved"], false);
+        assert_eq!(parse_key_path("/v1/keys/brave"), Some("brave"));
     }
 
     #[test]

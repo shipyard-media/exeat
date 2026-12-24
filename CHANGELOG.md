@@ -6,6 +6,11 @@
 
 - `GET /v1/keys`, `PUT /v1/keys/{id}` and `DELETE /v1/keys/{id}` list, save and remove the API key of a model service (Anthropic, OpenAI, OpenRouter, xAI, Groq, Gemini) with no coding agent named or installed. They are the keys `/v1/sign-in/{agent}` saves, so one saved either way shows in both. OpenRouter and Groq could be saved only after adding OpenCode. (kip#195)
 
+### Search keys need no policy change
+
+- `/v1/keys` also holds the keys of the web-search services: Tavily, Exa and Brave Search. Each row says what it is `used_for`: `model` or `search`. (shipyard-media/kip#201)
+- A policy that lets a client use a search service no longer has to bind its key as well. The daemon adds the binding, so a key saved on a Mac set up before search existed is read and used. A policy with a binding of its own is left as it is.
+
 ### Sign in to a remote MCP server on its own page
 
 - `GET /v1/connections/mcp` also lists `services` a person can pick, and `POST /v1/connections/mcp/{name}/sign-in` and `…/sign-in/finish` sign in to one on the service's own page, or to a server added by address. exeat finds the service's sign-in, registers for it, keeps the PKCE verifier and the tokens, renews them, and asks the service to end the sign-in when the server is removed. The app that shows the page only passes on the address the browser came back to. A call to a server that wants a sign-in is a `403 needs_sign_in`. (kip#178)
