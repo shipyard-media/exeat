@@ -240,7 +240,22 @@ pub enum MemberRoute {
     /// One of their own sandboxes (`/v1/sessions/{id}…`): allowed only when
     /// the sandbox is theirs.
     Session(String),
+    /// `POST /v1/addons`: allowed only for the tool a plan signs in with
+    /// ([`plan_tool`]).
+    PlanTool,
     OwnerOnly,
+}
+
+/// The tool a family member's request adds, when it is one of exeat's own
+/// that a plan of theirs signs in with: `{"name": "claude"}` and nothing else.
+/// The list is fixed, so a member can add no other software and no recipe.
+/// Grok Build isn't on it: it signs in with a copy on the Mac itself.
+fn plan_tool(body: &[u8]) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let fields = body.as_object()?;
+    let name = fields.get("name")?.as_str()?;
+    (fields.len() == 1 && crate::subscription::supports_subscription(name))
+        .then(|| name.to_string())
 }
 
 pub fn member_route(method: &str, path: &str) -> MemberRoute {
@@ -266,6 +281,7 @@ pub fn member_route(method: &str, path: &str) -> MemberRoute {
     match method {
         "GET" if READS.contains(&path) => return MemberRoute::Allowed,
         "POST" if path == "/v1/sessions" || path == "/v1/runs" => return MemberRoute::Allowed,
+        "POST" if path == "/v1/addons" => return MemberRoute::PlanTool,
         "POST"
             if path.starts_with("/v1/approvals/")
                 && (path.ends_with("/approve") || path.ends_with("/deny")) =>
@@ -294,6 +310,8 @@ pub fn refuse_member(ctx: &crate::state::Shared, request: &HttpRequest) -> Optio
     let path = request.target.split('?').next().unwrap_or("/");
     match member_route(&request.method, path) {
         MemberRoute::Allowed => None,
+        MemberRoute::PlanTool if plan_tool(&request.body).is_some() => None,
+        MemberRoute::PlanTool => Some(owner_only("add that")),
         MemberRoute::Session(id) if ctx.sandbox_person(&id).as_deref() == Some(me.as_str()) => None,
         MemberRoute::Session(_) => Some(json_response(
             404,
@@ -404,8 +422,8 @@ mod tests {
             ("POST", "/v1/usage/raise"),
             ("DELETE", "/v1/sites/example.com"),
             ("DELETE", "/v1/installs/brew"),
-            ("POST", "/v1/addons"),
             ("DELETE", "/v1/addons/gh"),
+            ("POST", "/v1/addons/claude/update"),
             ("GET", "/v1/connections/github"),
             ("POST", "/v1/connections/mcp"),
             ("POST", "/v1/connections/mcp/notion/sign-in"),
@@ -421,6 +439,26 @@ mod tests {
         ] {
             assert_eq!(member_route(method, path), OwnerOnly, "{method} {path}");
         }
+    }
+
+    #[test]
+    fn a_member_adds_only_the_tool_their_plan_signs_in_with() {
+        assert_eq!(member_route("POST", "/v1/addons"), MemberRoute::PlanTool);
+        for name in ["claude", "codex", "agy"] {
+            let body = json!({"name": name}).to_string();
+            assert_eq!(plan_tool(body.as_bytes()).as_deref(), Some(name));
+        }
+        for body in [
+            json!({"name": "grok"}),
+            json!({"name": "opencode"}),
+            json!({"name": "claude", "unchecked": true}),
+            json!({"recipe": "name: claude"}),
+            json!({"name": "claude", "recipe": "name: x"}),
+            json!([]),
+        ] {
+            assert_eq!(plan_tool(body.to_string().as_bytes()), None, "{body}");
+        }
+        assert_eq!(plan_tool(b"not json"), None);
     }
 
     #[test]

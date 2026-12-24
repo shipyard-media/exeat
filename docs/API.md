@@ -25,7 +25,7 @@ the 0600 socket, not a secret. With it:
   approvals, starting sessions and runs, their own `/v1/sign-in/…`, and their own sandboxes' `/v1/sessions/{id}`,
   `…/log`, `…/stop`, `…/exec` and `…/install` (anyone else's answers 404). Every other
   route, including any added later, answers 403 `owner_only`: for example the daily limit,
-  removing allowed sites and installs, add-ons, `/v1/keys`, all of `/v1/connections…` (GitHub, Google,
+  removing allowed sites and installs, add-ons other than a plan's own tool (below), `/v1/keys`, all of `/v1/connections…` (GitHub, Google,
   connectors), the audit, decisions and stats, and the local model servers. `GET /v1/sessions`
   and `GET /v1/events` show a family member only their own sandboxes.
 - Egress for a family member is model and search providers only, on API keys: the owner's
@@ -46,6 +46,9 @@ the 0600 socket, not a secret. With it:
 - `GET /v1/setup` and `GET /v1/addons` answer a family member with `person` (their id) and their
   own `subscription_signed_in` for each agent, `grok` included, and leave out the owner's
   accounts. An exeat without `person` in the answer is reporting the owner's.
+- A family member may add the tool a plan of theirs signs in with: `POST /v1/addons` with exactly
+  `{"name": "claude"}`, `codex` or `agy`. One that is already here is left alone (200). Every
+  other add-on, recipe, update and removal stays the owner's (403 `owner_only`).
 - `DELETE /v1/people/{id}` (the owner) stops that person's sandboxes and sign-ins under way and
   removes their sign-ins from this Mac: `{"person": "p_…", "removed": true}`.
 - A run can't mount a folder that holds sign-ins.
@@ -732,7 +735,7 @@ When a subscription login is running or just finished, top-level `account` is:
 {"status":"pending","url":"https://…","user_code":null,"needs_code":false,"error":null}
 ```
 
-`status` is `pending`, `needs_code`, `signed_in`, `failed`, or `cancelled`. `account` is `null` when no login is active. Only an https URL on the vendor's sign-in hosts and an optional user code are passed on. CLI token output is never returned.
+`status` is `pending`, `needs_code`, `signed_in`, `failed`, or `cancelled`. `account` is `null` when no login is active. While one is, `expires_in` is the seconds left to finish it (a login lasts 15 minutes). Only an https URL on the vendor's sign-in hosts and an optional user code are passed on. CLI token output is never returned.
 
 ### `POST /v1/sign-in/{agent}`
 

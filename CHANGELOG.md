@@ -5,6 +5,7 @@
 ### Everyone's own plans
 
 - Each person on a shared Mac signs in to their own Claude, ChatGPT, Google or xAI account (`/v1/sign-in/{agent}` with `X-Exeat-Person`). Sign-ins are kept, used and removed per person, the owner's stay where they are, and nobody's work ever runs on somebody else's account. `DELETE /v1/people/{id}` removes a person's sign-ins when they leave (shipyard-media/kip#137).
+- A family member may add the tool their own plan signs in with (Claude Code, Codex or Antigravity), and nothing else. A sign-in under way says how long it has left (`expires_in`). (shipyard-media/kip#137)
 
 ### API keys by service
 

@@ -27,6 +27,9 @@ pub struct AccountView {
     pub user_code: Option<String>,
     pub needs_code: bool,
     pub error: Option<String>,
+    /// Seconds left to finish a sign-in under way, so an app can say until when.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<u64>,
 }
 
 /// How long `POST` waits for a URL or completion before returning.
@@ -135,7 +138,14 @@ pub fn account_view(ctx: &Shared, person: Option<&str>, agent: &str) -> Option<A
         .expect("subscription login")
         .jobs
         .get(&key(person, agent))
-        .map(|job| job.view.clone())
+        .map(|job| {
+            let mut view = job.view.clone();
+            if active(&view.status) {
+                let left = LOGIN_TIMEOUT.saturating_sub(job.started.elapsed());
+                view.expires_in = Some(left.as_secs());
+            }
+            view
+        })
 }
 
 fn ensure_reaper(ctx: &Arc<Shared>) {
@@ -280,6 +290,7 @@ pub fn start(
                     user_code: None,
                     needs_code: false,
                     error: None,
+                    expires_in: None,
                 },
                 session: None,
                 started: Instant::now(),
@@ -344,6 +355,7 @@ pub fn start(
             user_code: None,
             needs_code: false,
             error: None,
+            expires_in: None,
         }));
     }
     let deadline = Instant::now() + start_wait();
@@ -355,6 +367,7 @@ pub fn start(
             user_code: None,
             needs_code: false,
             error: Some("the sign-in didn't finish".into()),
+            expires_in: None,
         });
         if view.url.is_some()
             || view.user_code.is_some()
@@ -427,6 +440,7 @@ pub fn cancel(
         user_code: None,
         needs_code: false,
         error: None,
+        expires_in: None,
     };
     let session = {
         let mut hub = ctx.subscription_login.lock().expect("subscription login");

@@ -492,6 +492,18 @@ pub fn add_response(
             let Some(backend) = backend else {
                 return json_response(503, &json!({"error": "no container backend"}).to_string());
             };
+            // A family member may ask for a plan's tool. One that is here is
+            // everybody's, so asking again never downloads it again.
+            let here = crate::people::of_request(request).is_some()
+                && agent_statuses(ctx, Some(backend))
+                    .iter()
+                    .any(|a| a.name == agent.name && a.installed == Some(true));
+            if here {
+                return json_response(
+                    200,
+                    &json!({"agent": agent.name, "building": false}).to_string(),
+                );
+            }
             crate::toolimages::start_build(&ctx.state_dir, backend.name(), agent, false);
             return json_response(
                 202,

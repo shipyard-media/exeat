@@ -204,6 +204,8 @@ fn two_people_sign_in_to_the_same_agent_at_once_and_each_gets_their_own() {
     claude_waits_for(&h, "sam", "sams-code");
     let (s, sam) = ask(&h, SAM, "POST", "/v1/sign-in/claude", CLAUDE);
     assert_eq!(s, 200, "{sam}");
+    let left = sam["account"]["expires_in"].as_u64().unwrap();
+    assert!((890..=900).contains(&left), "{sam}");
     claude_waits_for(&h, "alex", "alexs-code");
     let (_, alex) = ask(&h, ALEX, "POST", "/v1/sign-in/claude", CLAUDE);
     assert_eq!(
@@ -227,6 +229,7 @@ fn two_people_sign_in_to_the_same_agent_at_once_and_each_gets_their_own() {
     );
     assert_eq!(done["account"]["status"], "signed_in", "{done}");
     assert_eq!(done["person"], "p_sam1");
+    assert!(done["account"].get("expires_in").is_none(), "{done}");
     assert!(signed_in(&h, SAM, "claude"));
     assert!(!signed_in(&h, ALEX, "claude"));
     assert!(!signed_in(&h, OWNER, "claude"));
@@ -346,6 +349,11 @@ fn a_member_signs_in_with_accounts_and_never_touches_a_key() {
         r#"{"agent":"claude","auth":"subscription","login":true}"#,
     );
     assert_eq!(s, 403);
+    // A plan's own tool may be added for them, and no other software.
+    for body in [r#"{"name":"opencode"}"#, r#"{"name":"grok"}"#] {
+        let (s, v) = ask(&h, SAM, "POST", "/v1/addons", body);
+        assert_eq!((s, &v["code"]), (403, &json!("owner_only")), "{body}");
+    }
 }
 
 #[test]
