@@ -14,7 +14,7 @@ Default deny. A destination that is not in the policy is refused at the proxy an
 
 Real keys stay in `~/.exeat/secrets.env` (mode 0600, inside a 0700 directory). Inside the sandbox a hosted credential is a placeholder. The proxy inserts the real value only when the request host is one bound to that secret and the header is exactly the placeholder. The same placeholder on any other host or header is a deny. Response redaction is a literal string match. `SECURITY.md` is the threat model, including the gaps that are still real: literal redaction, clients that pin their own CA, and the Apple container bridge until the pf anchor is loaded.
 
-On Linux, iptables drops forwarded traffic from the sandbox subnet except the proxy, the control port, and DNS. On Docker Desktop the agent joins only an internal network, and a forwarder copies bytes to the daemon on the host. On Apple container the agent and the forwarder share one host-only network. That path is the default only after `sudo exeat setup-firewall` loads a pf anchor that blocks every other host port, forwarding off the subnet, and the IPv6 prefix. Without the anchor, a Mac uses Docker. `docs/APPLE_CONTAINER.md` and `docs/DOCKER_DESKTOP.md` are the two designs.
+On Linux, iptables drops forwarded traffic from the sandbox subnet except the proxy, the control port, and DNS. On Docker Desktop the agent joins only an internal network, and a forwarder copies bytes to the daemon on the host. On Apple container the agent and the forwarder share one host-only network. That path is the default only after `sudo exeat setup-firewall` loads a pf anchor that blocks every other host port, forwarding off the subnet, and the IPv6 prefix. Without the anchor, the daemon says so and stops. A Mac uses Docker only when you choose it with `--backend docker`. `docs/APPLE_CONTAINER.md` and `docs/DOCKER_DESKTOP.md` are the two designs.
 
 A local-model run gets no placeholder and no key. The proxy dials exactly one port on `127.0.0.1` and denies every other port on the host. The default is Ollama at 11434. `exeat local-server set` or `exeat run --server` moves that single allowance. The allow and the deny are audited. Model traffic stays on this machine.
 
@@ -33,7 +33,7 @@ Policies are YAML with `default: deny`. `exeat init` writes these under `~/.exea
 | `grok.yaml` | The same shape, with `api.x.ai`, and `cli-chat-proxy.grok.com` for a Grok subscription. |
 | `agy.yaml` | Google's Antigravity CLI (`agy`), with `generativelanguage.googleapis.com`, package registries, and GitHub. No local model. |
 
-`policies/demo.yaml` is for `./demo/demo.sh`. Init does not copy it. `exeat daemon` loads the copy under `~/.exeat/policies/`. `--policy` may be repeated, and `--policy-dir ~/.exeat/policies` merges every policy file in that directory so `claude`, `agy`, and `codex` can run from one daemon. A later `exeat init` leaves a file that is already there.
+`policies/demo.yaml` is for `./demo/demo.sh`. Init does not copy it. `exeat daemon` loads the copy under `~/.exeat/policies/`. `--policy` may be repeated, and `--policy-dir ~/.exeat/policies` merges every policy file in that directory so `claude`, `agy`, and `codex` can run from one daemon. A later `exeat init` leaves a file that is already there, with one exception: a shipped policy that was never edited and is an older version is replaced by the current one (the old copy is kept as `<name>.previous`), so an old copy and a newer one never disagree after an update. `exeat init` and `exeat daemon` both do this. `--policy` may be repeated in `exeat policy check` too, which checks the files merged, as the daemon loads them. Given several `--policy` files, the daemon needs only the first to load: a further one that conflicts is left out, `/v1/health` warns about it, and `/v1/setup` gives its agent a `reason`.
 
 ### Egress
 
@@ -51,14 +51,17 @@ Frontier egress is a second door, only on the Unix socket `~/.exeat/exeat.sock`.
 | Tavily | `Authorization: Bearer exeat-egress-tavily-placeholder` | `https://api.tavily.com` |
 | xAI | `Authorization: Bearer exeat-egress-xai-placeholder` | `https://api.x.ai` |
 | GitHub (read-only) | `Authorization: Bearer exeat-egress-github-placeholder` | `https://api.github.com` |
+| Gmail and Google Calendar | `Authorization: Bearer exeat-egress-google-placeholder` | `https://gmail.googleapis.com`, `https://www.googleapis.com/calendar/v3` |
 
 Groq and OpenRouter use the OpenAI chat-completions paths. The client calls `/v1/egress/groq/v1/chat/completions` or `/v1/egress/openrouter/v1/chat/completions`. The daemon sends `/openai/v1/...` to `api.groq.com`, or `/api/v1/...` to `openrouter.ai`. Gemini uses its OpenAI-compatible API: the client calls `/v1/egress/gemini/v1/chat/completions`, and the daemon sends `/v1beta/openai/chat/completions` to `generativelanguage.googleapis.com`. Tavily and Exa search are `POST /v1/egress/tavily/search` and `POST /v1/egress/exa/search`. Brave Search is `GET /v1/egress/brave/res/v1/web/search` with the query string forwarded. Groq, OpenRouter, Tavily, Exa, and Brave are egress-only hosts. The shipped sandbox policies allow Anthropic, OpenAI, and xAI as hosted APIs, for Claude Code, Codex, and Grok Build.
 
-Egress stays denied until the policy you pass to `exeat daemon` has a `clients` entry. Caps, allowed paths, and the audit line are in `docs/API.md`. `exeat egress status` prints today's totals. With none recorded it prints the UTC date and `no egress usage recorded`.
+Egress stays denied until the policy you pass to `exeat daemon` has a `clients` entry. Caps, allowed paths, and the audit line are in `docs/API.md`. `exeat egress status` prints today's totals. With none recorded it prints the date and `no egress usage recorded`. A day runs from midnight to midnight on the computer's own clock.
 
 `exeat init` writes commented `GROQ_API_KEY=`, `OPENROUTER_API_KEY=`, `TAVILY_API_KEY=`, `EXA_API_KEY=`, and `BRAVE_SEARCH_API_KEY=` lines in `secrets.env` and leaves the values empty. `exeat login grok` stores the xAI key.
 
 GitHub reads use `GET /v1/egress/github/<rest-path>` and `POST /v1/egress/github/graphql` on the same socket. The policy `clients` entry for that caller must include `github`. The daemon injects the GitHub App user token when GitHub is connected, or `GITHUB_TOKEN` from `secrets.env` otherwise. Writes, GraphQL mutations, and any method other than `GET` (or `POST` to `/graphql`) are refused. `GET /v1/health` lists `github_egress` and `search_egress` in `capabilities`, and `GET /v1/setup` reports `"github_egress": true` and `"search_egress": true`.
+
+Gmail and Google Calendar use `/v1/egress/google/gmail/<rest>` and `/v1/egress/google/calendar/<rest>` on the same socket, with the token of the Google connection (`docs/GOOGLE_OAUTH.md`). The policy `clients` entry must include `google`. Only reading, drafts, sending, labels, trash and event changes pass; permanent delete, filters, forwarding, delegates and calendar sharing are refused. `GET /v1/health` lists `google_egress`.
 
 ## Open models
 
@@ -132,7 +135,7 @@ A recipe has no say over the sandbox. It cannot name hosts, mounts, secrets or c
 
 Version 0.1.0. Install with Homebrew or the signed and notarized disk image. Building from source is below.
 
-You need Rust 1.85 or newer. Cargo 1.83 stops because current dependencies use edition 2024. To start a sandbox you also need Docker, or, on Apple silicon with macOS 26 or later, Apple's `container` CLI and an active pf anchor. Linux uses Docker. The menu-bar app needs macOS 14 or later. Ollama, MLX, and LM Studio are installed on their own. exeat will not pull a model for you.
+You need Rust 1.85 or newer. Cargo 1.83 stops because current dependencies use edition 2024. To start a sandbox on a Mac you also need Apple silicon, macOS 26 or later, Apple's `container` CLI, and an active pf anchor (`exeat engine` prints what is missing). Linux uses Docker. A Mac can use Docker too, if you choose it with `--backend docker` or `EXEAT_BACKEND=docker`. The menu-bar app needs macOS 14 or later. Ollama, MLX, and LM Studio are installed on their own. exeat will not pull a model for you.
 
 ### Homebrew
 
@@ -214,7 +217,7 @@ swift run ExeatApp
 | `browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_select`, `browser_scroll`, `browser_back`, `browser_screenshot` | Use a site the way a person does, in one browser that stays open between calls (a search, a size, a cart). Each answer is the page as text with a ref like `[e12]` for each link, button and box |
 
 ```sh
-docker build -f images/Dockerfile.tools -t exeat-tools:local .
+container build -f images/Dockerfile.tools -t exeat-tools:local .   # `docker build` on Linux
 exeat mcp --project ~/code/app
 ```
 

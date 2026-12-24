@@ -7,6 +7,8 @@
 # newest agy; rebuild the image to update it, since the sandbox cannot reach
 # agy's update host.
 FROM debian:bookworm-slim
+COPY images/base-packages.sh /tmp/base-packages.sh
+RUN sh /tmp/base-packages.sh && rm /tmp/base-packages.sh
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates git curl gcc libc6-dev \
   && rm -rf /var/lib/apt/lists/*

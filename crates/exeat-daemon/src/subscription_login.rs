@@ -9,7 +9,7 @@ use crate::state::Shared;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -47,6 +47,8 @@ pub fn start_wait() -> Duration {
 pub trait LoginSession: Send {
     fn poll_output(&mut self) -> String;
     fn flush_output(&mut self) -> String;
+    /// The unfinished line, such as a prompt that waits on its own line.
+    fn open_line(&mut self) -> String;
     fn write_code(&mut self, code: &str) -> Result<(), String>;
     fn try_done(&mut self) -> Option<Result<(), String>>;
     fn cancel(&mut self);
@@ -188,14 +190,14 @@ pub fn refresh(ctx: &Shared, agent: &str) {
     let Some((generation, session)) = snapshot else {
         return;
     };
-    let (chunk, done) = {
+    let (chunk, open_line, done) = {
         let mut session = session.lock().expect("login session");
         let mut chunk = session.poll_output();
         let done = session.try_done();
         if done.is_some() {
             chunk.push_str(&session.flush_output());
         }
-        (chunk, done)
+        (chunk, session.open_line(), done)
     };
     let mut finished = None;
     {
@@ -207,13 +209,23 @@ pub fn refresh(ctx: &Shared, agent: &str) {
             return;
         }
         apply_output(agent, &mut job.view, &chunk);
+        // Claude Code asks with `Paste code here if prompted > ` and no
+        // newline. A page is read from finished lines only.
+        if waiting_for_code(&open_line) {
+            ask_for_code(&mut job.view);
+        }
         if let Some(done) = done {
             match done {
                 Ok(()) if crate::subscription::subscription_signed_in(&ctx.state_dir, agent) => {
                     job.view.status = "signed_in".into();
                     job.view.error = None;
                 }
-                _ => {
+                done => {
+                    let why = match done {
+                        Ok(()) => "the CLI ended without saving a sign-in".to_string(),
+                        Err(why) => why,
+                    };
+                    log_failure(ctx, agent, "didn't finish", &why);
                     job.view.status = "failed".into();
                     job.view.error = Some("the sign-in didn't finish".into());
                 }
@@ -262,7 +274,8 @@ pub fn start(
         );
         generation
     };
-    if crate::subscription::prepare_auth_home(&ctx.state_dir, agent).is_err() {
+    if let Err(err) = crate::subscription::prepare_auth_home(&ctx.state_dir, agent) {
+        log_failure(ctx, agent, "couldn't start", &format!("{err:#}"));
         let _ = cancel(ctx, agent, false);
         return Err((500, "the sign-in couldn't be set up on this Mac".into()));
     }
@@ -279,6 +292,7 @@ pub fn start(
     let session = match spawned {
         Ok(session) => session,
         Err(err) => {
+            log_failure(ctx, agent, "couldn't start", &err.1);
             let mut hub = ctx.subscription_login.lock().expect("subscription login");
             if hub
                 .jobs
@@ -287,7 +301,7 @@ pub fn start(
             {
                 if let Some(job) = hub.jobs.get_mut(agent) {
                     job.view.status = "failed".into();
-                    job.view.error = Some("the sign-in didn't finish".into());
+                    job.view.error = Some("the sign-in couldn't start".into());
                     clear_secrets_from_view(&mut job.view);
                 }
             }
@@ -445,12 +459,36 @@ fn apply_output(agent: &str, view: &mut AccountView, chunk: &str) {
             view.user_code = login_user_code(line);
         }
         if waiting_for_code(line) {
-            view.needs_code = true;
+            ask_for_code(view);
         }
     }
-    if view.needs_code && view.status == "pending" {
+}
+
+fn ask_for_code(view: &mut AccountView) {
+    view.needs_code = true;
+    if view.status == "pending" {
         view.status = "needs_code".into();
     }
+}
+
+/// One line in the daemon's log for a sign-in that failed. The CLI's output
+/// is never logged: it can hold the page's address or a code.
+fn log_failure(ctx: &Shared, agent: &str, what: &str, why: &str) {
+    eprintln!("{}", failure_line(agent, what, why, &ctx.secrets.needles()));
+}
+
+fn failure_line(agent: &str, what: &str, why: &str, secrets: &[String]) -> String {
+    let mut why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        why = why.replace(secret.as_str(), "[redacted]");
+    }
+    if why.chars().count() > 600 {
+        why = format!("{}…", why.chars().take(600).collect::<String>());
+    }
+    format!(
+        "{}: the {agent} subscription sign-in {what}: {why}",
+        exeat_core::NAME
+    )
 }
 
 fn waiting_for_code(line: &str) -> bool {
@@ -459,6 +497,8 @@ fn waiting_for_code(line: &str) -> bool {
         || lower.contains("authorization code")
         || lower.contains("enter the code")
         || lower.contains("enter code")
+        // Claude Code, after a code that was cut short: it waits for another.
+        || lower.contains("the full code")
 }
 
 /// An https URL on a vendor sign-in host. Nothing else is passed on.
@@ -598,6 +638,11 @@ impl LineBuffer {
     fn flush(&mut self) -> String {
         std::mem::take(&mut self.pending)
     }
+
+    /// The person answered the open line, so it no longer asks for anything.
+    fn answered(&mut self) {
+        self.pending.clear();
+    }
 }
 
 struct ContainerSession {
@@ -623,14 +668,22 @@ impl ContainerSession {
             return Err((503, "no container backend".into()));
         };
         let record = crate::api::start_login_sandbox(ctx, backend, agent)?;
-        let mut command = attach_command(backend.name(), &record.container_id);
+        let client = crate::subscription::login_command(agent)
+            .and_then(|login| backend.login_client(&record.container_id, &login));
+        let mut command = match client {
+            Ok(command) => command,
+            Err(err) => {
+                let _ = crate::api::stop_login_sandbox(ctx, backend, &record.id);
+                return Err((500, format!("{err:#}")));
+            }
+        };
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|_| {
+        let mut child = command.spawn().map_err(|err| {
             let _ = crate::api::stop_login_sandbox(ctx, backend, &record.id);
-            (500, "the sign-in CLI couldn't start".into())
+            (500, format!("the sign-in CLI couldn't start: {err}"))
         })?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -688,7 +741,12 @@ impl LoginSession for ContainerSession {
         out
     }
 
+    fn open_line(&mut self) -> String {
+        self.lines.lock().expect("login lines").pending.clone()
+    }
+
     fn write_code(&mut self, code: &str) -> Result<(), String> {
+        self.lines.lock().expect("login lines").answered();
         let mut stdin = self.stdin.lock().expect("login stdin");
         let Some(pipe) = stdin.as_mut() else {
             return Err("stdin closed".into());
@@ -712,7 +770,7 @@ impl LoginSession for ContainerSession {
                 if status.success() {
                     Some(Ok(()))
                 } else {
-                    Some(Err("exited".into()))
+                    Some(Err(format!("the CLI ended with {status}")))
                 }
             }
             Ok(None) => None,
@@ -733,18 +791,6 @@ impl LoginSession for ContainerSession {
 impl Drop for ContainerSession {
     fn drop(&mut self) {
         self.cancel();
-    }
-}
-
-fn attach_command(backend: &str, container_id: &str) -> Command {
-    if backend == "container" {
-        let mut command = Command::new(crate::backend::apple::container_bin());
-        command.args(["attach", container_id]);
-        command
-    } else {
-        let mut command = Command::new(backend);
-        command.args(["attach", "--sig-proxy=false", container_id]);
-        command
     }
 }
 
@@ -880,7 +926,12 @@ impl LoginSession for ScriptedSession {
         self.line_buf.flush()
     }
 
+    fn open_line(&mut self) -> String {
+        self.line_buf.pending.clone()
+    }
+
     fn write_code(&mut self, code: &str) -> Result<(), String> {
+        self.line_buf.answered();
         if self.expect_code.as_deref() == Some(code) {
             self.got_code = true;
             self.write_marker();
@@ -1017,6 +1068,20 @@ mod tests {
         assert_eq!(
             login_url("claude", &line).as_deref(),
             Some("https://claude.ai/oauth/authorize?x=1")
+        );
+    }
+
+    #[test]
+    fn a_failure_line_holds_the_reason_and_no_secret() {
+        let line = failure_line(
+            "claude",
+            "couldn't start",
+            "container run failed:\n key-123 refused",
+            &["key-123".into(), String::new()],
+        );
+        assert_eq!(
+            line,
+            "exeat: the claude subscription sign-in couldn't start: container run failed: [redacted] refused"
         );
     }
 }

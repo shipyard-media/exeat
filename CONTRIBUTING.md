@@ -11,6 +11,16 @@ cargo test --workspace
 cd apps/mac && swift test
 ```
 
+CI runs on Linux only. GitHub's Mac runners were a bottleneck, so before merging also run these on a Mac:
+
+```sh
+cargo clippy --workspace --all-targets --features test-harness -- -D warnings
+cargo test --workspace --features test-harness
+./scripts/build-xcframework.sh && (cd apps/mac && swift test)   # with the Mac app, which Linux leaves out
+cargo build -p exeat-cli
+./target/debug/exeat setup-firewall --print --iface bridge100 | sudo pfctl -nvf -   # parses the rules, loads nothing
+```
+
 Proxy tests do not need Docker. The containment tests skip themselves when `docker info` fails. `sh -n install.sh` is enough for the install script. `scripts/build-dmg.sh` and `scripts/build-xcframework.sh` run on macOS.
 
 ## Changes

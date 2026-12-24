@@ -29,16 +29,21 @@ pub mod gitguard;
 pub mod github;
 pub mod github_egress;
 pub mod github_gate;
+pub mod google;
+pub mod google_egress;
 pub mod grok_session;
 pub mod harness;
 pub mod httpx;
 pub mod installs;
 pub mod localserver;
 pub mod logtail;
+pub mod mcp_oauth;
+pub mod mcp_remote;
 pub mod mlx;
 pub mod mock;
 pub mod netmode;
 pub mod ollama;
+pub mod people;
 pub mod pf;
 pub mod proxy;
 pub mod pushinfo;
@@ -58,7 +63,8 @@ pub mod toolimages;
 pub mod usage;
 
 pub use backend::select::{
-    choose, current_facts, install_hint, Choice, ChosenBackend, Facts, APPLE_RELEASES,
+    apple_facts, choose, current_facts, engine_report, install_hint, standing_refusal, Choice,
+    ChosenBackend, EngineReport, EngineState, Facts, APPLE_RELEASES,
 };
 pub use pf::{anchor_active, install as install_pf, uninstall as uninstall_pf, ANCHOR};
 pub use serve::{serve, BackendChoice, ServeConfig};

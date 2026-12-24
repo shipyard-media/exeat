@@ -423,6 +423,23 @@ fn finish(
         crate::github_gate::apply(ctx, &policy, host, method, path, body, decision)
     };
     let (decision, gate) = authorize();
+    // The GitHub connection is the Mac's owner's: a family member's sandbox
+    // never gets its token, whatever the policy says.
+    let github = match &decision {
+        Decision::Allow { injections, .. } | Decision::Ask { injections, .. } => {
+            injections.iter().any(|plan| plan.secret_id == "github")
+        }
+        Decision::Deny { .. } => false,
+    };
+    if github
+        && crate::source::current()
+            .and_then(|sandbox| ctx.sandbox_person(&sandbox))
+            .is_some()
+    {
+        let reason = "GitHub is connected for the Mac's owner only";
+        record(ctx, "deny", host, path, method, reason, None, None, None);
+        return response_bytes(&text_response(403, "Forbidden", reason)).into();
+    }
     let (injections, upstream, label, approval_id) = match &decision {
         Decision::Deny { reason } => {
             record(ctx, "deny", host, path, method, reason, None, None, None);
@@ -613,7 +630,13 @@ fn forward_and_audit(
         Ok(reply) => {
             if let Some(id) = &injected {
                 if let Some(status) = crate::credhealth::reply_status(&reply) {
-                    crate::credhealth::observe_status(ctx, id, status);
+                    // A whole reply has its body, which tells a refused key on a 400.
+                    let body = match &reply {
+                        Reply::Bytes(bytes) => crate::httpx::find_header_end(bytes)
+                            .map_or(&[][..], |end| &bytes[end..]),
+                        Reply::Stream(_) => &[][..],
+                    };
+                    crate::credhealth::observe_reply(ctx, id, status, body);
                 }
             }
             record(
@@ -1206,8 +1229,17 @@ fn is_public(ip: IpAddr) -> bool {
                 || o[0] == 0)
         }
         IpAddr::V6(ip) => {
+            // An IPv4-mapped address (`::ffff:10.0.0.1`) is that IPv4 address.
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return is_public(IpAddr::V4(v4));
+            }
             let o = ip.octets();
-            !(ip.is_loopback()
+            let s = ip.segments();
+            // NAT64 (64:ff9b::/96 and the local-use 64:ff9b:1::/48) can reach any IPv4
+            // address, private ones included, so it is never public here.
+            let nat64 = s[0] == 0x64 && s[1] == 0xff9b && (s[2..6] == [0, 0, 0, 0] || s[2] == 1);
+            !(nat64
+                || ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_multicast()
                 || (o[0] & 0xfe) == 0xfc
@@ -1374,6 +1406,28 @@ mod refusal_header_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn mapped_and_nat64_ipv6_addresses_are_judged_by_their_ipv4() {
+        for private in [
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:192.168.1.2",
+            "64:ff9b::a00:1",
+            "64:ff9b::808:808",
+            "64:ff9b:1::1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            let ip: std::net::IpAddr = private.parse().unwrap();
+            assert!(!super::is_public(ip), "{private}");
+        }
+        for public in ["::ffff:8.8.8.8", "2606:4700:4700::1111", "8.8.8.8"] {
+            let ip: std::net::IpAddr = public.parse().unwrap();
+            assert!(super::is_public(ip), "{public}");
+        }
+    }
     use super::handle_client;
     use crate::harness::assemble;
     use crate::secrets::SecretStore;

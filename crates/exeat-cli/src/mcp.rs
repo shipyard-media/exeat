@@ -1858,8 +1858,18 @@ fn request(state: &Path, method: &str, path: &str, body: &str, timeout: Duration
         )
     })?;
     stream.set_read_timeout(Some(timeout))?;
+    // Started for a family member's space: their sandboxes are theirs.
+    let person = std::env::var("EXEAT_PERSON")
+        .ok()
+        .filter(|p| {
+            p.starts_with("p_")
+                && p.len() <= 34
+                && p[2..].chars().all(|c| c.is_ascii_alphanumeric())
+        })
+        .map(|p| format!("X-Exeat-Person: {p}\r\n"))
+        .unwrap_or_default();
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{person}Connection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes())?;

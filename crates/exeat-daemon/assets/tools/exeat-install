@@ -14,7 +14,8 @@
 # The root file system is read-only and the user has no privileges, so
 # system packages are downloaded with apt and unpacked into /toolbox/root,
 # not installed with dpkg. Their programs and libraries are on PATH,
-# LD_LIBRARY_PATH, CPATH and LIBRARY_PATH from the sandbox's environment.
+# LD_LIBRARY_PATH, C_INCLUDE_PATH and LIBRARY_PATH from the sandbox's
+# environment.
 set -eu
 
 kind=$1
@@ -86,19 +87,93 @@ fix_linker_scripts() {
     done
 }
 
-# Commands that a package's install script would have linked.
+# GNU tar, and dpkg-deb -x through it, writes a link that leads through ".."
+# or starts at "/" as an empty file without permissions first, and swaps it
+# for the link at the end. A folder shared from macOS refuses to open such a
+# file, so the unpacking stopped at the linker's package (apple/container
+# #1209). -P writes each link at once. The names in a package start with
+# "./", so everything still lands under the folder.
+unpack() {
+    dpkg-deb --fsys-tarfile "$1" >"$A/unpack.tar" || return 1
+    tar -x -P --no-same-owner --no-same-permissions --warning=no-timestamp \
+        -C "$T/root" -f "$A/unpack.tar"
+}
+
+# Many packages pick a command or library name in their install script, with
+# update-alternatives: "convert" for ImageMagick, libblas.so.3 for ffmpeg.
+# That script can't run for real here, so it runs with a stand-in that makes
+# those links in /toolbox/root. Anything else it tries fails harmlessly: the
+# system is read-only and the user has no privileges.
+link_alternatives() {
+    rm -f "$A/postinst"
+    dpkg-deb --ctrl-tarfile "$1" 2>/dev/null | tar -xO -f - ./postinst >"$A/postinst" 2>/dev/null || return 0
+    grep -q "update-alternatives.*--install" "$A/postinst" || return 0
+    mkdir -p "$A/bin"
+    cat >"$A/bin/update-alternatives" <<'EOF'
+#!/bin/sh
+R=/toolbox/root
+while [ $# -gt 3 ]; do
+    case "$1" in
+        --install | --slave)
+            if [ -e "$R$4" ] && [ ! -e "$2" ] && [ ! -e "$R$2" ]; then
+                mkdir -p "$R${2%/*}" && ln -sf "$R$4" "$R$2"
+            fi
+            shift 4
+            ;;
+        *) shift ;;
+    esac
+done
+exit 0
+EOF
+    chmod 755 "$A/bin/update-alternatives"
+    chmod 755 "$A/postinst"
+    DEBIAN_FRONTEND=noninteractive PATH="$A/bin:$PATH" \
+        timeout 20 "$A/postinst" configure "" </dev/null >/dev/null 2>&1 || true
+}
+
+# A link to an absolute path that only exists in /toolbox/root.
+fix_absolute_links() {
+    find "$T/root" -type l -lname '/*' 2>/dev/null | while IFS= read -r link; do
+        to=$(readlink "$link")
+        case "$to" in "$T"/*) continue ;; esac
+        if [ ! -e "$to" ] && [ -e "$T/root$to" ]; then
+            ln -sfn "$T/root$to" "$link"
+        fi
+    done
+}
+
+# gcc looks for the C headers in /usr/include, and C++ needs them after its
+# own, which no environment variable can say. So the compilers get a wrapper
+# that adds the ones in /toolbox/root last.
+wrap_compiler() {
+    real=$1
+    shift
+    [ -x "$T/root/usr/bin/$real" ] || return 0
+    for name in "$@"; do
+        [ ! -e "/usr/bin/$name" ] || continue
+        rm -f "$T/bin/$name"
+        cat >"$T/bin/$name" <<EOF
+#!/bin/sh
+exec $T/root/usr/bin/$real "\$@" -idirafter $T/root/usr/include/$triple -idirafter $T/root/usr/include
+EOF
+        chmod 755 "$T/bin/$name"
+    done
+}
+
+# Commands and libraries that a package's install script would have linked.
 link_commands() {
-    if [ -x "$T/root/usr/bin/gcc" ] && ! command -v cc >/dev/null 2>&1; then
-        ln -sf "$T/root/usr/bin/gcc" "$T/bin/cc"
-    fi
-    if [ -x "$T/root/usr/bin/g++" ] && ! command -v c++ >/dev/null 2>&1; then
-        ln -sf "$T/root/usr/bin/g++" "$T/bin/c++"
-    fi
+    wrap_compiler gcc gcc cc "$triple-gcc"
+    wrap_compiler g++ g++ c++ "$triple-g++"
     if [ -x "$T/root/usr/bin/x86_64-linux-gnu-pkg-config" ] || [ -x "$T/root/usr/bin/aarch64-linux-gnu-pkg-config" ]; then
         if ! command -v pkg-config >/dev/null 2>&1 && [ -x "$T/root/usr/bin/pkgconf" ]; then
             ln -sf "$T/root/usr/bin/pkgconf" "$T/bin/pkg-config"
         fi
     fi
+    # Found by its absolute path otherwise; ffmpeg needs it.
+    for lib in "$T/root/usr/lib/$triple/pulseaudio/"*.so; do
+        [ -e "$lib" ] || continue
+        ln -sf "$lib" "$T/root/usr/lib/$triple/${lib##*/}"
+    done
 }
 
 apt_install() {
@@ -129,10 +204,15 @@ apt_install() {
     unpacked=0
     for deb in "$A/cache/archives/"*.deb; do
         [ -e "$deb" ] || continue
-        dpkg-deb -x "$deb" "$T/root" || return 1
+        unpack "$deb" || return 1
         unpacked=$((unpacked + 1))
     done
-    rm -f "$A/cache/archives/"*.deb
+    for deb in "$A/cache/archives/"*.deb; do
+        [ -e "$deb" ] || continue
+        link_alternatives "$deb"
+    done
+    rm -f "$A/cache/archives/"*.deb "$A/unpack.tar" "$A/postinst"
+    fix_absolute_links
     fix_linker_scripts
     link_commands
     if [ "$unpacked" -eq 0 ]; then

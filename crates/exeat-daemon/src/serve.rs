@@ -10,7 +10,7 @@ use crate::proxy::proxy_loop;
 use crate::secrets::SecretStore;
 use crate::state::LiveNetwork;
 use anyhow::{anyhow, Context, Result};
-use exeat_core::{load_policy_files, NAME};
+use exeat_core::{load_policy_files_leaving_out_conflicts, NAME};
 use serde_json::json;
 use std::fs;
 use std::net::SocketAddr;
@@ -45,7 +45,9 @@ pub struct ServeConfig {
 }
 
 pub fn serve(config: ServeConfig) -> Result<()> {
-    let policy = load_policy_files(&config.policy_paths)?;
+    // The first --policy is the main one and must load. A further one that conflicts is left
+    // out, so one add-on agent's policy never stops everything else (#59).
+    let (policy, left_out) = load_policy_files_leaving_out_conflicts(&config.policy_paths)?;
     let secrets = SecretStore::load_with_state(
         &policy,
         config.secrets_path.as_deref(),
@@ -62,6 +64,7 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         .with_context(|| format!("chmod 700 {}", config.state_dir.display()))?;
     restrict_private_logs(&config.state_dir);
     let ctx = assemble(policy, secrets, config.state_dir.clone(), approval_timeout)?;
+    note_policies_left_out(&ctx, &left_out);
     ctx.mlx.set_state_dir(&config.state_dir);
     crate::mlx::reap_stale(&ctx);
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -70,7 +73,12 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         BackendChoice::Apple => Some("apple"),
         BackendChoice::Docker | BackendChoice::Podman => Some("docker"),
     };
-    let facts = crate::backend::select::current_facts();
+    // Told to use Apple container: never look for Docker.
+    let facts = if config.backend == BackendChoice::Apple {
+        crate::backend::select::apple_facts()
+    } else {
+        crate::backend::select::current_facts()
+    };
     let choice = crate::backend::select::choose(explicit, &facts)?;
     *ctx.backend_name.lock().expect("backend") = choice.backend.as_str().to_string();
     eprintln!(
@@ -82,7 +90,7 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         *ctx.net_mode.lock().expect("mode") = "apple-container".into();
         eprintln!("{NAME}: network mode apple-container");
         if config.prepare_network {
-            let auto = config.backend == BackendChoice::Auto;
+            crate::backend::select::clear_refusal(&config.state_dir);
             match crate::backend::apple::prepare(
                 crate::backend::apple::AppleBackend::new(),
                 Arc::clone(&ctx),
@@ -90,26 +98,9 @@ pub fn serve(config: ServeConfig) -> Result<()> {
                 &ctx.session.id.replace('_', "-"),
             ) {
                 Ok(guard) => Some(guard),
-                // Auto-selected: Docker gets the session. The guard inside
-                // prepare already removed the forwarder and the network.
-                // Forced with --backend apple or EXEAT_BACKEND=apple: the
-                // error below stops the daemon with the same message.
-                Err(err) if auto && facts.docker_ok => {
-                    eprintln!("{NAME}: {err:#}");
-                    eprintln!("{NAME}: falling back to docker for this run");
-                    *ctx.backend_name.lock().expect("backend") = "docker".into();
-                    *ctx.network.lock().expect("network") = None;
-                    None
-                }
-                Err(err) if auto => {
-                    return Err(err
-                        .context("apple container was auto-selected and Docker is not available"))
-                }
-                Err(err) => {
-                    return Err(err.context(
-                        "apple container was requested with --backend apple or EXEAT_BACKEND=apple",
-                    ))
-                }
+                // The guard inside prepare already removed the forwarder.
+                // Nothing falls back to Docker: on a Mac that is a choice.
+                Err(err) => return Err(err.context("Apple container could not start")),
             }
         } else {
             None
@@ -117,11 +108,11 @@ pub fn serve(config: ServeConfig) -> Result<()> {
     } else {
         None
     };
-    let docker = DockerBackend::detect();
     let mut firewall = None;
     let mut network_name = None;
     let mut plane = None;
     let mode_name = if apple_guard.is_none() {
+        let docker = DockerBackend::detect();
         let mode = netmode::select(
             config.net_mode.as_deref(),
             netmode::host_os(),
@@ -396,5 +387,25 @@ struct RemoveOnDrop(PathBuf);
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Says which policies were left out at startup and why, in `/v1/health` warnings and on
+/// stderr, and keeps them for `/v1/setup` (#59).
+pub fn note_policies_left_out(ctx: &crate::state::Shared, left_out: &[exeat_core::LeftOut]) {
+    for item in left_out {
+        let file = item
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| item.path.display().to_string());
+        ctx.warn(format!(
+            "Left out the policy {file}, so its agent is off: {}",
+            item.why
+        ));
+        ctx.policies_left_out
+            .lock()
+            .expect("policies left out")
+            .push((file, item.why.clone()));
     }
 }

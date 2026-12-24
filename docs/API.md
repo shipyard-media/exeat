@@ -4,6 +4,40 @@ The human API is HTTP/1.1 on `127.0.0.1` and on the Unix socket `~/.exeat/exeat.
 
 Responses are JSON unless noted. A non-2xx body is `{"error":"..."}`, except egress, whose error object is documented below.
 
+## Family members (`X-Exeat-Person`)
+
+On a Mac that a family shares, each family member's agent (a planloopd space) sends
+`X-Exeat-Person: p_…` with every request on the host socket, and `exeat mcp` sends the same
+when `EXEAT_PERSON` is set. The Mac's owner sends none. It is a label from a trusted caller on
+the 0600 socket, not a secret. With it:
+
+- A sandbox started by the request records `person` (`GET /v1/sessions` shows it).
+- `GET /v1/approvals` lists only the asker's own (an approval is its sandbox's person's; one
+  from no sandbox is the owner's), each with `person` when it isn't the owner's. Approving or
+  denying someone else's answers 404. A family member's `always` answers once: the allowed
+  sites, Always Allow installs and hosts are the owner's to change.
+- Egress use is counted toward the family's one daily limit as before, and also under
+  `<client>@<person>`; `GET /v1/usage` adds `person` (who asked) and `people` (each member's
+  tokens today by client).
+- Deny by default: a family member reaches only the shared reads (`GET` of `/v1/health`,
+  `/v1/setup`, `/v1/addons`, `/v1/sites`, `/v1/installs`, `/v1/usage`, `/v1/ollama`,
+  `/v1/local-server`, `/v1/mlx`, `/v1/approvals`, `/v1/sessions`, `/v1/events`), answering
+  approvals, starting sessions and runs, and their own sandboxes' `/v1/sessions/{id}`,
+  `…/log`, `…/stop`, `…/exec` and `…/install` (anyone else's answers 404). Every other
+  route, including any added later, answers 403 `owner_only`: for example the daily limit,
+  removing allowed sites and installs, add-ons, all of `/v1/connections…` (GitHub, Google,
+  connectors), the audit, decisions and stats, and the local model servers. `GET /v1/sessions`
+  and `GET /v1/events` show a family member only their own sandboxes.
+- Egress for a family member is model and search providers only, on API keys: the owner's
+  GitHub, Google and connectors (`/v1/egress/github/…`, `/v1/egress/google/…`,
+  `/v1/egress/mcp/…`) and any other egress route answer 403 `owner_only`. A family member's sandbox never
+  gets the GitHub token: the guest gets no `GH_TOKEN`, and the proxy refuses to inject it.
+- Coding agents run for a family member only on API keys, never on an account sign-in
+  (`auth: subscription`, a `login`, or a policy secret whose `kind` isn't `api-key`):
+  providers' consumer terms don't let one person's account be used by someone else. Such a
+  run, and every `/v1/sign-in/…` route, answers 403 `own_sign_in_needed` with a sentence an
+  app can show.
+
 ## `GET /v1/health`
 
 ```json
@@ -15,12 +49,12 @@ Responses are JSON unless noted. A non-2xx body is `{"error":"..."}`, except egr
   "audit": "/Users/me/.exeat/audit.jsonl",
   "policy": "/Users/me/.exeat/claude.yaml",
   "socket": "/Users/me/.exeat/exeat.sock",
-  "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login"],
+  "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress"],
   "egress": { "providers": ["anthropic", "openai"] }
 }
 ```
 
-`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`, `mcp_bridge`, `github_egress`, `search_egress`, and `subscription_login`. `egress.providers` lists the providers that have a credential egress can send (`anthropic`, `brave`, `exa`, `gemini`, `groq`, `openai`, `openrouter`, `tavily`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
+`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`, `mcp_bridge`, `github_egress`, `search_egress`, `subscription_login`, and `google_egress`. `egress.providers` lists the providers that have a credential egress can send (`anthropic`, `brave`, `exa`, `gemini`, `groq`, `openai`, `openrouter`, `tavily`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
 
 ## Frontier egress (`/v1/egress`)
 
@@ -148,7 +182,7 @@ clients:
 {"error":{"type":"egress_denied","code":"subscription_token","message":"exeat does not proxy a Claude consumer OAuth token. Store an Anthropic API key: `exeat login claude`."}}
 ```
 
-Caps are per client, per UTC day, and are stored under the state directory in `egress-usage.json` (mode `0600`) so they survive a daemon restart. An app can change the token limit, or raise it for today, with `PUT /v1/usage/limit` and `POST /v1/usage/raise`; that replaces `daily_token_cap` without editing the policy. The check happens before the request is forwarded. When `used >= limit`, the response is `429` with `Retry-After` set to the seconds until the next UTC midnight:
+Caps are per client, per day on the computer's own clock (midnight to midnight, local time), and are stored under the state directory in `egress-usage.json` (mode `0600`) so they survive a daemon restart. An app can change the token limit, or raise it for today, with `PUT /v1/usage/limit` and `POST /v1/usage/raise`; that replaces `daily_token_cap` without editing the policy. The check happens before the request is forwarded. When `used >= limit`, the response is `429` with `Retry-After` set to the seconds until the next local midnight:
 
 ```json
 {"error":{"type":"egress_cap_exceeded","code":"daily_tokens","limit":2000000,"used":2000000,"resets_at":"2026-12-12T00:00:00Z"}}
@@ -262,6 +296,38 @@ curl --unix-socket ~/.exeat/exeat.sock \
   "http://exeat/v1/egress/github/repos/owner/repo/issues?state=open"
 ```
 
+## Google egress (`/v1/egress/google`)
+
+A local client reads and writes Gmail and Google Calendar for the connected Google account without holding a Google token. Like GitHub egress, these routes exist only on the daemon Unix socket.
+
+The client sends `Authorization: Bearer exeat-egress-google-placeholder` and `x-exeat-client`. The policy `clients` entry must include `google` in `providers`. The daemon injects the Google connection's token (refreshed when it is about to expire, and once more after a `401`). Not connected, or signed out by Google, is `403 no_upstream_key`. A service the person unticked on Google's consent page is `403 not_granted`.
+
+- `/v1/egress/google/gmail/<rest>` goes to `https://gmail.googleapis.com/gmail/v1/users/me/<rest>`.
+- `/v1/egress/google/calendar/<rest>` goes to `https://www.googleapis.com/calendar/v3/<rest>`.
+
+Allowed, everything else is `403 path_not_allowed` before the daemon dials Google:
+
+| Service | Calls |
+| --- | --- |
+| Gmail | `GET` `profile`, `labels`, `messages`, `messages/{id}`, `messages/{id}/attachments/{id}`, `threads`, `threads/{id}`, `drafts`, `drafts/{id}`. `POST drafts`, `PUT`/`DELETE drafts/{id}`. `POST drafts/send`, `POST messages/send`. `POST messages/{id}` or `threads/{id}` `/trash`, `/untrash`, `/modify`. |
+| Calendar | `GET calendars/{cal}/events`, `GET calendars/{cal}/events/{id}`. `POST calendars/{cal}/events`. `PUT`/`PATCH`/`DELETE calendars/{cal}/events/{id}`. |
+
+Refused on purpose: permanent delete (`DELETE messages/…`, `batchDelete`), `import`/`insert`, filters, forwarding, delegates and other `settings`, watch channels, calendar sharing (`acl`), creating or clearing calendars, and moving events. The query string is forwarded. Only `accept`, `content-type`, and `user-agent` are passed on. Responses are redacted like GitHub egress.
+
+exeat does not ask the person before a send or a change. planloopd does: its Google send, trash and calendar tools are built-in approvals that config can make stricter but never looser.
+
+### The Google connection (`/v1/connections/google`)
+
+Host API only. See `docs/GOOGLE_OAUTH.md` for registering Shipyard's Google sign-in.
+
+- `GET /v1/connections/google`: `state` is `not_set_up`, `not_connected`, `signing_in`, `connected`, or `needs_sign_in`, with `account` (the email), `mail` and `calendar` (what Google granted). Never a token.
+- `POST /v1/connections/google/sign-in`: adds `sign_in.auth_url` (open it in the system sign-in sheet) and `sign_in.callback_scheme`. The link carries a one-time `state` and a PKCE challenge; the verifier stays in the daemon. Good for 10 minutes.
+- `POST /v1/connections/google/sign-in/finish` with `{"callback_url": "<the address Google sent the app back to>"}`. The daemon checks `state` and trades the code itself. A wrong `state` or a cancel on Google ends the sign-in with `error` set.
+- `DELETE /v1/connections/google/sign-in`: stop waiting.
+- `DELETE /v1/connections/google`: forget the tokens on this Mac and ask Google to revoke them.
+
+`GET /v1/connections` lists both GitHub and Google.
+
 ### Local rig
 
 `planloop_e2e` runs this daemon's API router and egress handler in-process and answers providers with a mock, so another project's CI can open the Unix socket without a container engine. The upstream override would redirect provider traffic, so the rig is not in a normal or release build. Build it with the `test-harness` feature:
@@ -272,6 +338,60 @@ cargo build -p exeat-daemon --example planloop_e2e --features test-harness
 ```
 
 It prints `READY <socket path>`. A request to `/v1/egress` on that socket is recorded in `$STATE_DIR/upstream.jsonl` as `injected_credential_ok`, with header names only. The credential value is not written.
+
+## Remote MCP egress (`/v1/egress/mcp`)
+
+A trusted local client (planloopd) talks to a remote MCP server over the
+Streamable HTTP transport without holding its token. The person adds the
+server first (see [Remote MCP servers](#remote-mcp-servers-v1connectionsmcp)).
+
+### Routes
+
+`POST`, `GET` and `DELETE /v1/egress/mcp/{name}`, on the host Unix socket only.
+The path is exactly that: no extra segments and no query. A TCP listener
+answers 404.
+
+### Credential
+
+The client sends `Authorization: Bearer exeat-egress-mcp-placeholder` exactly
+once. The daemon strips it and sends `Authorization: Bearer <token>` when the
+server has a token, and no `Authorization` header when it does not. The policy
+`clients` table must list the caller with `mcp` in `providers`.
+
+### Headers and bodies
+
+Only `content-type`, `accept`, `mcp-session-id`, `mcp-protocol-version` and
+`last-event-id` go upstream, with the stored host as `Host`. Only
+`content-type`, `mcp-session-id`, `mcp-protocol-version`, `retry-after` and
+`www-authenticate` come back. Interim `1xx` answers are skipped. A JSON body is
+read whole, redacted and sent with its `Content-Length`; one cut short (early
+close, or a broken chunked framing) is a `502 connect_failed`, never a short
+`200`. A `text/event-stream` body is sent event by event, each redacted, and is
+close-delimited. A chunk-size line longer than 8 KiB ends the request. The upstream must resolve to a public
+address. Calls do not move token or dollar caps.
+
+### Denials
+
+`403` with `bad_credential`, `client_not_allowed`, `provider_not_allowed`,
+`unknown_provider` (no server by that name), `path_not_allowed` (another
+method or path) or `needs_sign_in` (the server wants the person to sign in, or
+to sign in again). `502 connect_failed` when the server cannot be reached.
+
+## Remote MCP servers (`/v1/connections/mcp`)
+
+Host API only.
+
+- `GET /v1/connections/mcp`: `{"servers": [{"name", "title", "url", "host", "has_token", "signed_in", "needs_sign_in", "added"}], "services": [{"id", "title", "about", "host"}]}`. Never a token. `services` is the built-in list a person can pick from; `title` is set for a server that came from it.
+- `PUT /v1/connections/mcp/{name}`: `{"url": "https://mcp.example.com/mcp", "token": "…"}`. The name is a lowercase letter, then up to 31 lowercase letters, digits or `_`. The address must be `https://` with a host name (no IP literal, `localhost` or `.local`). Leave `token` out to keep the current one while the address stays the same; send `""` or `null` to clear it. A token is 12 to 8192 printable characters with no spaces; every token is redacted daemon-wide, and one replaced or removed stays redacted until the daemon restarts. A hand-edited `mcp-remotes.json` goes through the same checks when it is read. At most 32 servers.
+- `DELETE /v1/connections/mcp/{name}`. A sign-in is also ended at the service, when it says how (RFC 7009).
+
+### Signing in on the service's page
+
+- `POST /v1/connections/mcp/{name}/sign-in` with `{"redirect_uri": "http://localhost:<port>/callback"}`. `{name}` is a service on the built-in list or a server already kept; no other address can be given. The answer is the list above with `sign_in.auth_url`, the page to open, or without `sign_in` when the server needs no sign-in. The app listens on that port, on the device that shows the page.
+- `POST /v1/connections/mcp/{name}/sign-in/finish` with `{"callback_url": "…"}`, the whole address the browser was sent back to. exeat checks it and trades the code; a service from the list is added now. One try per sign-in, within 15 minutes.
+- `DELETE /v1/connections/mcp/{name}/sign-in` forgets a sign-in the person gave up on.
+
+A sign-in that can't go on is a `409` whose `error` is a sentence for the person. exeat follows the MCP authorization specification (2026-07-28): protected resource metadata, authorization server metadata with its `issuer` checked, dynamic client registration for each sign-in, PKCE with S256 (a server without it is refused), `state`, `iss` and the `resource` parameter. Every endpoint must be `https` on a public address, and redirects are not followed. Tokens, a client secret and the PKCE verifier stay in the daemon and are redacted like any other token. An access token is renewed a minute before it runs out and once after a 401, one renewal at a time per server. When the service refuses to renew it, `needs_sign_in` is set.
 
 ## `GET /v1/sessions`
 
@@ -392,7 +512,7 @@ Installs software into the toolbox of a running sandbox whose profile sets `exec
 
 `kind` is `npm`, `pip`, `cargo` or `go` (packages for those tools), `apt` (Debian system packages), `rust` (rustup's stable toolchain, or the one version in `packages`, plus gcc and libc6-dev when there is no C compiler) or `golang` (the latest Go, or the one version in `packages`, from proxy.golang.org). With no packages, `npm`, `pip`, `cargo` and `go` install the dependencies of `project` (default `/work`). `global` is npm only (`npm install -g`). Package names may carry a version and may not hold spaces, start with `-` or hold `:`; at most 30. A bad request is `400`, before anyone is asked.
 
-The sandbox's root file system stays read-only and its user unprivileged. Every `exec: true` sandbox mounts a toolbox at `/toolbox`: its project's own (`~/.exeat/toolboxes/<id>`, where `<id>` comes from a SHA-256 of the project's canonical path, made on first use and kept from run to run), or for a sandbox without a project one of its own that goes away with the run. One project's toolbox is never mounted into another's sandbox. Its environment points npm (`NPM_CONFIG_PREFIX`), pip (a virtual environment at `/toolbox/python`), cargo and rustup, and Go there. System packages are downloaded with apt as the sandbox user and unpacked under `/toolbox/root`; `PATH`, `LD_LIBRARY_PATH`, `LIBRARY_PATH`, `CPATH` and `PKG_CONFIG_PATH` find them. System folders come before the toolbox on `PATH`, apart from the Python environment.
+The sandbox's root file system stays read-only and its user unprivileged. Every `exec: true` sandbox mounts a toolbox at `/toolbox`: its project's own (`~/.exeat/toolboxes/<id>`, where `<id>` comes from a SHA-256 of the project's canonical path, made on first use and kept from run to run), or for a sandbox without a project one of its own that goes away with the run. One project's toolbox is never mounted into another's sandbox. Its environment points npm (`NPM_CONFIG_PREFIX`), pip (a virtual environment at `/toolbox/python`), cargo and rustup, and Go there. System packages are downloaded with apt as the sandbox user and unpacked under `/toolbox/root`; `PATH`, `LD_LIBRARY_PATH`, `LIBRARY_PATH`, `C_INCLUDE_PATH`, `PERL5LIB` and `PKG_CONFIG_PATH` find them, and links a package's install script would make (`convert` for ImageMagick) are made there too. System folders come before the toolbox on `PATH`, apart from the Python environment.
 
 Unless the person chose "Always Allow" for that kind, the daemon raises an approval with `install: {kind, what, packages, project?, why}`, a label such as `install Node packages vite, three` and the command in `detail`, and waits for it. Nobody reading `/v1/events` is `409`. Don't Allow is `403` with `"denied": true`; nobody answering in time is `408`. Approving with `"always": true` keeps the kind in `allowed-installs.json`. Once allowed, the install runs as `exec` does, for up to 600 seconds, with the download sites of its kind opened for that sandbox for that command only (`npmjs.org` and `yarnpkg.com`, `pypi.org` and `pythonhosted.org`, `crates.io`, `golang.org`, `debian.org`, `rust-lang.org` and `debian.org`), even under `unlisted_sites: deny`. Installs in one sandbox run one at a time, and the opened sites never change the run's Allow Once or Don't Allow answers. Any other site it reaches is asked about as an unlisted site. The answer is the `exec` one plus `allowed` (`person` or `always`) and `label`. Each install writes an audit line on the `install` channel.
 
@@ -502,7 +622,8 @@ Whether this Mac can start an agent now. Key values are never returned, only pro
   "mcp_bridge": true,
   "github_egress": true,
   "search_egress": true,
-  "subscription_login": true
+  "subscription_login": true,
+  "google_egress": true
 }
 ```
 
@@ -511,7 +632,7 @@ Whether this Mac can start an agent now. Key values are never returned, only pro
 - `keys` lists the policy's secrets (`configured` is false for an optional one the host does not have; `kind` is `api-key`, `grok-subscription`, or `codex-access-token`), then any other `*_KEY` or `*_TOKEN` name with a value in `~/.exeat/secrets.env`, by provider and variable name, never a value. A leftover `CLAUDE_CODE_OAUTH_TOKEN` is not listed. `also_env` lists the other names the sandbox sees the same placeholder under (`CODEX_API_KEY` for Codex); a `CODEX_API_KEY` line in `secrets.env` is not listed as a second key. `usable` is false when the credential is stored but known to be expired or rejected; `detail` then says to sign in again. Status reads do not call the provider.
 - Each agent the policy defines has `auth`: `subscription`, `api-key`, `none` (nothing configured, or the stored credential is expired or rejected), or `not-needed` (a local model), and `auth_detail`, the same as a sentence: "Claude: API key", "Claude: not signed in. Run `exeat login claude`, or add an API key to ~/.exeat/secrets.env."
 - `agents` always includes `claude`, `codex`, and `ollama`, plus any other profile in the policy.
-- `mcp_bridge` is true: the daemon can mount a host Unix socket into a sandbox. `github_egress` is true: the host Unix socket can proxy read-only GitHub API calls. `search_egress` is true: the host Unix socket can proxy Tavily, Exa, and Brave Search. `subscription_login` is true: `POST /v1/sign-in/{agent}` can start the official CLI login for `claude`, `agy`, and `codex`. Those three entries include `subscription_signed_in`, true when the CLI's own auth file in the persistent volume exists and is non-empty. That check uses file metadata only; token bytes are never read.
+- `mcp_bridge` is true: the daemon can mount a host Unix socket into a sandbox. `github_egress` is true: the host Unix socket can proxy read-only GitHub API calls. `search_egress` is true: the host Unix socket can proxy Tavily, Exa, and Brave Search. `google_egress` is true: the host Unix socket can proxy Gmail and Google Calendar. `subscription_login` is true: `POST /v1/sign-in/{agent}` can start the official CLI login for `claude`, `agy`, and `codex`. Those three entries include `subscription_signed_in`, true when the CLI's own auth file in the persistent volume exists and is non-empty. That check uses file metadata only; token bytes are never read.
 - `POST /v1/sessions` and `POST /v1/runs` accept `"auth": "subscription"` for `agy`, `claude`, and `codex`. That run needs no API key, gets no API-key placeholder, mounts the per-agent auth volume, and may reach only the vendor OAuth and model hosts on top of the loaded policy (`default: deny` still holds). Omitting `auth` keeps the API-key path.
 - `exeat daemon --policy` may be repeated, and `--policy-dir DIR` loads every `*.yaml` / `*.yml` file in `DIR` in sorted order. The files are merged: identical agents, secrets, hosts, commands, and clients are kept once; a conflicting definition is an error. `exeat daemon --policy-dir ~/.exeat/policies` makes `claude`, `agy`, and `codex` available together.
 - Those same routes accept optional `"mcp_bridge_socket"` (an existing Unix socket outside the state directory) and `"mcp_bridge_name"` (letters, digits, `_`, `-`; default `mcp_bridge`). The socket is mounted at `/run/exeat/mcp-bridge.sock` and `EXEAT_MCP_BRIDGE_SOCK` is set. Extra `mounts` still apply.
@@ -536,7 +657,7 @@ Which coding agents this Mac has, and adding or removing them one at a time. Hos
 }
 ```
 
-- `agents` are exeat's own: Grok Build (the default), Claude Code, Codex, and Antigravity. `installed` is whether the image is on this Mac (left out with no container backend). `signed_in` is whether a usable key or sign-in is on this Mac: a stored credential the API rejected, or a Grok session whose refresh already failed, is not signed in. `detail` explains that when it applies. Only names are read.
+- `agents` are exeat's own: Claude Code (the default, `default: true`), Grok Build, Codex, and Antigravity. `installed` is whether the image is on this Mac (left out with no container backend, or when the engine is too busy to say). `outdated: true` means that image was built from an older recipe than this exeat ships, so parts of it (such as the MCP relay) may be missing; `POST /v1/addons/{name}/update` rebuilds it. exeat never rebuilds one by itself. It is left out otherwise. `signed_in` is whether a usable key or sign-in is on this Mac: a stored credential the API rejected, or a Grok session whose refresh already failed, is not signed in. `detail` explains that when it applies. Only names are read.
 - `addons` are recipes: the ones exeat ships (`checked: true`) and any installed one. `signed_in` lists the recipe's providers with a usable key on this Mac. `active` is true when the daemon's loaded policy is the add-on's.
 - `build` appears while an image builds (`building`), after (`ready`), or when it failed (`failed`, with the last lines of the build's output in `error`).
 
@@ -786,7 +907,7 @@ Today's egress use and the daily token limit for each client in the policy, on t
 
 ## `POST /v1/usage/raise`
 
-`{"client":"planloopd","tokens":1000000}` adds tokens to the limit for the current UTC day only. Two raises on one day add up. Same range, answer and errors as `PUT /v1/usage/limit`.
+`{"client":"planloopd","tokens":1000000}` adds tokens to the limit for the current local day only. Two raises on one day add up. Same range, answer and errors as `PUT /v1/usage/limit`.
 
 ## `GET /v1/decisions?limit=50`
 

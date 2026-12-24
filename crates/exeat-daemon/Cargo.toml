@@ -68,3 +68,15 @@ required-features = ["test-harness"]
 [[test]]
 name = "github_egress"
 required-features = ["test-harness"]
+
+[[test]]
+name = "google_egress"
+required-features = ["test-harness"]
+
+[[test]]
+name = "mcp_sign_in"
+required-features = ["test-harness"]
+
+[[test]]
+name = "mcp_egress"
+required-features = ["test-harness"]

@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+### Sign in to a remote MCP server on its own page
+
+- `GET /v1/connections/mcp` also lists `services` a person can pick, and `POST /v1/connections/mcp/{name}/sign-in` and `…/sign-in/finish` sign in to one on the service's own page, or to a server added by address. exeat finds the service's sign-in, registers for it, keeps the PKCE verifier and the tokens, renews them, and asks the service to end the sign-in when the server is removed. The app that shows the page only passes on the address the browser came back to. A call to a server that wants a sign-in is a `403 needs_sign_in`. (kip#178)
+
+### Docker on a Mac is a choice
+
+- A Mac uses Apple container, or the daemon says what is missing and stops. It no longer falls back to Docker by itself. `--backend docker` and `EXEAT_BACKEND=docker` still choose Docker, and Linux still uses it (shipyard-media/kip#135).
+- `exeat engine` prints JSON that says whether Apple container can run a sandbox on this Mac and the first thing in the way: `unsupported`, `not_installed`, `not_running`, `unprotected` or `ready`. It needs no daemon.
+- With `--backend apple` the daemon runs no Docker command.
+- `sudo exeat setup-firewall` also installs a small launchd job that turns the firewall on again at every start of the Mac, so it asks for a password once and not after each restart. `sudo exeat remove-firewall` removes it.
+
+### System packages install on a Mac
+
+- Installing a system package such as `gcc` works in a toolbox shared from macOS. A package whose links lead through `..` stopped the unpacking there, because GNU tar first writes such a link as a file without permissions, which macOS's shared folders refuse to open (#54, apple/container#1209).
+- A C++ compiler installed this way finds the C headers (`C_INCLUDE_PATH` and a wrapper replace `CPATH`), and packages that name their command or library with `update-alternatives` get those names: `convert` for ImageMagick, `libblas.so.3` for ffmpeg. Commands in `/usr/games` and `/usr/sbin` and Perl modules are found too.
+
+### Remote MCP servers
+
+- A person can add remote MCP servers (the Streamable HTTP transport) on the host API: `GET /v1/connections/mcp`, `PUT /v1/connections/mcp/{name}` with `{"url": "https://…", "token": "…"}`, and `DELETE /v1/connections/mcp/{name}`. They are kept in `mcp-remotes.json` (mode 0600). The token is write-only and redacted everywhere exeat redacts secrets.
+- A local client reaches a server through the host Unix socket at `/v1/egress/mcp/{name}` with `POST`, `GET` or `DELETE`, sending `Authorization: Bearer exeat-egress-mcp-placeholder`. The policy `clients` table must list the caller and permit `mcp`. The daemon dials only the stored `https://` address (public addresses only), adds the real token, passes only the MCP headers both ways, and streams JSON or Server-Sent Events back with secrets redacted. `GET /v1/health` lists `mcp_egress` in `capabilities`. (#51)
+- An IPv4-mapped IPv6 address (`::ffff:10.0.0.1`) is judged by its IPv4 address, and NAT64 prefixes are never public, wherever exeat dials public addresses only. A chunked answer whose size line never ends, or isn't hex, now stops instead of being buffered.
+
+### Claude Code is the default coding agent
+
+- `GET /v1/addons` marks Claude Code as `default: true` (it was Grok Build), matching planloop's default when nobody picks an agent. exeat's own agents are listed Claude Code first, then Grok Build (the first fallback), Codex and Antigravity (planloop#127).
+
+### Outdated agent images
+
+- `GET /v1/addons` marks one of exeat's own agents `outdated: true` when its image was built from an older recipe than the one this exeat ships. Such an image still answers, but lacks what the recipe gained since: without `exeat-mcp-relay`, the MCP bridge fails inside the sandbox with `ENOENT ... posix_spawn 'stdio'` (#67). `POST /v1/addons/{name}/update` rebuilds it, and `exeat addon list` says so. Builds carry a `dev.exeat.recipe` label. An image built before this release has no label, so it is reported as outdated until it is rebuilt.
+- `installed` is left out, instead of `false`, when the engine doesn't answer within 3 seconds, as while it builds an image. An app no longer sees an agent disappear during its own update. `GET /v1/addons` and `GET /v1/setup` check their images at the same time instead of one after the other (planloop#139).
+
+### Gmail and Google Calendar
+
+- A Google connection keeps one Google account's tokens on this Mac (`<state>/connections/google.json`, 0600). Sign-in is Google's OAuth for native apps with PKCE: `POST /v1/connections/google/sign-in` returns a link, the app opens it, and `POST /v1/connections/google/sign-in/finish` takes the address Google returned to. The daemon trades the code; the app never holds a token. Scopes: `gmail.modify` and `calendar.events`. Until the Google OAuth client is registered (`docs/GOOGLE_OAUTH.md`) it reports `not_set_up` and sends nothing.
+- The host Unix socket serves `/v1/egress/google/gmail/...` and `/v1/egress/google/calendar/...` with `Authorization: Bearer exeat-egress-google-placeholder`. The client rule must permit `google`. A fixed allowlist passes reads, drafts, send, labels, trash and event changes, and refuses permanent delete, filters, forwarding, delegates, sharing and watch channels. `GET /v1/health` lists `google_egress`; `GET /v1/setup` reports `"google_egress": true`.
+
 ### Read-only GitHub egress
 
 - The host Unix socket serves `GET /v1/egress/github/<rest-path>` and `POST /v1/egress/github/graphql`. A local client sends `Authorization: Bearer exeat-egress-github-placeholder`. The policy `clients` table must list the caller and permit `github`. The daemon injects the GitHub App user token, or `GITHUB_TOKEN` when that connection is not signed in, and dials `api.github.com` only. Writes, GraphQL mutations, duplicate GraphQL JSON keys, and malformed GraphQL are refused before the request leaves the daemon. Query strings are forwarded on REST reads, and `Link` plus rate-limit headers come back. GitHub JSON does not move token or dollar caps. `GET /v1/health` lists `github_egress` in `capabilities`. `GET /v1/setup` reports `"github_egress": true`.
@@ -12,6 +48,9 @@
 
 ### In-app subscription sign-in and multi-agent policies
 
+- Subscription sign-in for `claude`, `codex` and `agy` works with Apple container, which has no `attach`: the login sandbox waits, and the unmodified CLI signs in through `container exec --interactive` (#63). Docker is unchanged.
+- `needs_code` is set as soon as the CLI asks, also when its prompt has no newline, and again when it asks for the full code (#64). A sign-in that can't start or doesn't finish leaves one line in the daemon's log with the reason, and its status says it couldn't start.
+- A failed `container` command is reported by its name and its own error, without the sandbox's environment.
 - `POST /v1/sign-in/{agent}` starts the official `claude`, `agy`, or `codex` subscription login inside the sandbox. `GET` reports `subscription_signed_in` and, while a login is running, `account` with the vendor URL and optional user code. A pasted code is sent with `{"method":"<agent>-subscription","code":"…"}`. `DELETE` cancels the login and, unless `?cancel_only=true`, clears that agent's isolated auth directory. Token bytes are never read or returned.
 - `GET /v1/addons` reports `subscription_signed_in` on `claude`, `agy`, and `codex`. `GET /v1/health` lists `subscription_login` in `capabilities`. `GET /v1/setup` reports `"subscription_login": true`.
 - `codex` accepts `"auth": "subscription"` and `exeat login codex --subscription`. The unmodified CLI signs in with device-auth. Auth files stay in `~/.exeat/agent-auth/codex`. Subscription egress allows `auth.openai.com`, `chatgpt.com`, and `api.openai.com` with no key injection.

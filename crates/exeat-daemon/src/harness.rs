@@ -234,6 +234,10 @@ pub fn assemble(
         &state,
         Arc::new(crate::github::Tls),
     ));
+    let google = Arc::new(crate::google::GoogleConnection::new(
+        &state,
+        Arc::new(crate::google::GoogleTls),
+    ));
     for secret in &policy.secrets {
         if secret.kind == "github-app" {
             secrets.attach(&secret.id, github.clone());
@@ -245,9 +249,14 @@ pub fn assemble(
         secrets.needles(),
     )?);
     audit.add_needles(github.needles());
+    audit.add_needles(google.needles());
     {
         let audit = Arc::clone(&audit);
         github.set_token_listener(Box::new(move |token| audit.add_needle(token)));
+    }
+    {
+        let audit = Arc::clone(&audit);
+        google.set_token_listener(Box::new(move |token| audit.add_needle(token)));
     }
     let ca = CertificateAuthority::generate()?;
     ca.write_files(&state)?;
@@ -285,11 +294,15 @@ pub fn assemble(
     }
     let egress = Mutex::new(crate::egress::Runtime::open(&state));
     let creds = crate::credhealth::CredentialHealth::load(&state);
+    let mcp_remotes = crate::mcp_remote::McpRemotes::load(&state);
+    secrets.attach(crate::mcp_remote::SECRET_ID, mcp_remotes.redaction_source());
+    audit.add_needles(mcp_remotes.needles());
     let shared = Arc::new(Shared {
         policy,
         session,
         secrets,
         github,
+        google,
         broker: Broker::new(),
         audit,
         ca,
@@ -313,6 +326,7 @@ pub fn assemble(
         daemon_ports: Mutex::new(BTreeSet::new()),
         host_api_port: Mutex::new(None),
         warnings: Mutex::new(Vec::new()),
+        policies_left_out: Mutex::new(Vec::new()),
         dedup: crate::auditlog::Dedup::new(Duration::from_secs(30)),
         stop_signals: Mutex::new(BTreeMap::new()),
         exec_activity: Mutex::new(BTreeMap::new()),
@@ -326,6 +340,7 @@ pub fn assemble(
         egress,
         creds,
         subscription_login: Mutex::new(crate::subscription_login::LoginHub::new()),
+        mcp_remotes,
     });
     for line in cost_warnings {
         shared.warn(line);

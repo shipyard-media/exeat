@@ -130,8 +130,14 @@ fn handle_stream<S: Read + Write>(
     // It does not answer 403, which would admit the route exists.
     if is_egress_target(&request.target) {
         if egress {
-            if crate::github_egress::is_target(&request.target) {
+            if let Some(refusal) = crate::people::refuse_owner_egress(&request) {
+                write_response(&mut stream, &refusal).ok();
+            } else if crate::github_egress::is_target(&request.target) {
                 crate::github_egress::handle(&mut stream, &request, &ctx);
+            } else if crate::google_egress::is_target(&request.target) {
+                crate::google_egress::handle(&mut stream, &request, &ctx);
+            } else if crate::mcp_remote::is_target(&request.target) {
+                crate::mcp_remote::handle(&mut stream, &request, &ctx);
             } else {
                 crate::egress::handle(&mut stream, &request, &ctx);
             }
@@ -146,11 +152,18 @@ fn handle_stream<S: Read + Write>(
             return Ok(());
         }
     }
+    if surface == Surface::Host {
+        if let Some(refusal) = crate::people::refuse_member(&ctx, &request) {
+            write_response(&mut stream, &refusal).ok();
+            return Ok(());
+        }
+    }
     if request.method == "GET"
         && request.target.split('?').next() == Some("/v1/events")
         && surface == Surface::Host
     {
-        return write_events(&mut stream, &ctx);
+        let person = crate::people::of_request(&request);
+        return write_events(&mut stream, &ctx, person.as_deref());
     }
     let response = route(&request, &ctx, surface, backend.as_ref());
     write_response(&mut stream, &response).ok();
@@ -171,9 +184,7 @@ fn route(
     let path = request.target.split('?').next().unwrap_or("/");
     match (request.method.as_str(), path, surface) {
         ("GET", "/v1/health", _) => health(ctx),
-        ("GET", "/v1/approvals", Surface::Host) => {
-            json_response(200, &json!({"approvals": ctx.broker.pending()}).to_string())
-        }
+        ("GET", "/v1/approvals", Surface::Host) => list_approvals(ctx, request),
         ("POST", path, Surface::Host)
             if path.starts_with("/v1/approvals/") && path.ends_with("/approve") =>
         {
@@ -186,6 +197,23 @@ fn route(
         }
         ("GET", "/v1/audit", Surface::Host) => audit_body(ctx),
         ("GET", "/v1/sites", Surface::Host) => crate::sites::list_response(ctx),
+        ("DELETE", path, Surface::Host)
+            if (path.starts_with("/v1/sites/") || path.starts_with("/v1/installs/"))
+                && crate::people::of_request(request).is_some() =>
+        {
+            crate::people::owner_only("change the allowed sites and installs")
+        }
+        ("PUT", "/v1/usage/limit", Surface::Host) | ("POST", "/v1/usage/raise", Surface::Host)
+            if crate::people::of_request(request).is_some() =>
+        {
+            crate::people::owner_only("change the family's daily limit")
+        }
+        (_, path, Surface::Host)
+            if path.starts_with("/v1/connections")
+                && crate::people::of_request(request).is_some() =>
+        {
+            crate::people::owner_only("use or change the GitHub connection")
+        }
         ("DELETE", path, Surface::Host) if path.starts_with("/v1/sites/") => {
             crate::sites::remove_response(ctx, path)
         }
@@ -194,7 +222,9 @@ fn route(
             crate::installs::remove_response(ctx, path)
         }
         ("GET", "/v1/decisions", Surface::Host) => recent_decisions(ctx, request),
-        ("GET", "/v1/sessions", Surface::Host) => list_sessions(ctx),
+        ("GET", "/v1/sessions", Surface::Host) => {
+            list_sessions(ctx, crate::people::of_request(request))
+        }
         ("POST", "/v1/sessions", Surface::Host) => start_session(ctx, request, backend),
         ("POST", "/v1/runs", Surface::Host) => start_run(ctx, request, backend),
         ("POST", path, Surface::Host)
@@ -213,7 +243,9 @@ fn route(
             install_session(ctx, request, path, backend)
         }
         ("GET", "/v1/stats", Surface::Host) => crate::stats::stats_response(ctx, request),
-        ("GET", "/v1/usage", Surface::Host) => crate::usage::usage_response(ctx),
+        ("GET", "/v1/usage", Surface::Host) => {
+            crate::usage::usage_response(ctx, crate::people::of_request(request))
+        }
         ("PUT", "/v1/usage/limit", Surface::Host) => crate::usage::set_limit_response(ctx, request),
         ("POST", "/v1/usage/raise", Surface::Host) => crate::usage::raise_response(ctx, request),
         ("GET", "/v1/setup", Surface::Host) => crate::setup::setup_response(ctx, backend),
@@ -232,6 +264,12 @@ fn route(
                 crate::addons::name_in_path(path, "").unwrap_or_default(),
                 backend,
             )
+        }
+        (_, path, Surface::Host)
+            if crate::signin::parse_path(path).is_some()
+                && crate::people::of_request(request).is_some() =>
+        {
+            crate::people::own_sign_in_needed()
         }
         ("GET", path, Surface::Host)
             if matches!(crate::signin::parse_path(path), Some((_, None))) =>
@@ -274,8 +312,13 @@ fn route(
         ("GET", path, Surface::Host) if path.starts_with("/v1/sessions/") => {
             session_status(ctx, path)
         }
+        (method, path, Surface::Host) if crate::mcp_remote::is_connections_path(path) => {
+            crate::mcp_remote::connections_route(ctx, method, path, &request.body)
+        }
         (method, path, Surface::Host) if path.starts_with("/v1/connections") => {
-            crate::github::connections_route(ctx, method, path, &request.body)
+            crate::google::connections_route(ctx, method, path, &request.body).unwrap_or_else(
+                || crate::github::connections_route(ctx, method, path, &request.body),
+            )
         }
         ("POST", "/v1/sandbox/approvals", Surface::Sandbox) => sandbox_submit(ctx, request),
         ("GET", path, Surface::Sandbox)
@@ -361,7 +404,7 @@ fn health(ctx: &Shared) -> crate::httpx::HttpResponse {
             "net_mode": ctx.net_mode.lock().expect("mode").clone(),
             "backend": ctx.backend_name.lock().expect("backend").clone(),
             "warnings": ctx.warnings.lock().expect("warnings").clone(),
-            "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login"],
+            "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress"],
             "egress": {
                 "providers": crate::egress::configured_providers(ctx),
             },
@@ -376,6 +419,39 @@ struct DecisionBody {
     always: bool,
 }
 
+/// Whose an approval is: its sandbox's person, or the owner's (None) when it
+/// came from no sandbox or one started before people.
+fn approval_person(ctx: &Shared, approval: &exeat_core::Approval) -> Option<String> {
+    approval
+        .sandbox_id
+        .as_deref()
+        .and_then(|sandbox| ctx.sandbox_person(sandbox))
+}
+
+/// `GET /v1/approvals`: only the asking person's own, each naming its person
+/// (`person`, absent for the owner's), so one family member never sees what
+/// another's agent asked.
+fn list_approvals(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpResponse {
+    let me = crate::people::of_request(request);
+    let list: Vec<serde_json::Value> = ctx
+        .broker
+        .pending()
+        .into_iter()
+        .filter_map(|approval| {
+            let person = approval_person(ctx, &approval);
+            if person != me {
+                return None;
+            }
+            let mut value = serde_json::to_value(&approval).ok()?;
+            if let Some(p) = person {
+                value["person"] = json!(p);
+            }
+            Some(value)
+        })
+        .collect();
+    json_response(200, &json!({ "approvals": list }).to_string())
+}
+
 fn decide(
     ctx: &Shared,
     request: &HttpRequest,
@@ -387,7 +463,19 @@ fn decide(
         .trim_end_matches("/approve")
         .trim_end_matches("/deny")
         .trim_matches('/');
-    let always = if request.body.is_empty() {
+    let me = crate::people::of_request(request);
+    // Someone else's approval is answered only by them; to anyone else it
+    // isn't there.
+    if ctx
+        .broker
+        .get(id)
+        .is_some_and(|approval| approval_person(ctx, &approval) != me)
+    {
+        return json_response(404, &json!({"error": "approval not found"}).to_string());
+    }
+    // "Always Allow" changes the household's lists, which stay the owner's:
+    // a family member's "always" answers this once.
+    let always = if me.is_some() || request.body.is_empty() {
         false
     } else {
         serde_json::from_slice::<DecisionBody>(&request.body)
@@ -457,12 +545,14 @@ fn session_json(record: &SandboxRecord, secrets: &[String]) -> serde_json::Value
     value
 }
 
-fn list_sessions(ctx: &Shared) -> crate::httpx::HttpResponse {
+/// `person`: a family member sees only their own sandboxes.
+fn list_sessions(ctx: &Shared, person: Option<String>) -> crate::httpx::HttpResponse {
     let records: Vec<SandboxRecord> = ctx
         .sandboxes
         .lock()
         .expect("sandboxes")
         .values()
+        .filter(|record| person.is_none() || record.person == person)
         .cloned()
         .collect();
     let secrets = ctx.secrets.needles();
@@ -579,6 +669,10 @@ fn sandbox_wait(ctx: &Shared, path: &str) -> crate::httpx::HttpResponse {
 
 #[derive(Deserialize, Default)]
 struct SessionBody {
+    /// The family member the sandbox works for, from `X-Exeat-Person`, never
+    /// from the body.
+    #[serde(skip)]
+    person: Option<String>,
     #[serde(default)]
     agent: String,
     #[serde(default)]
@@ -890,6 +984,7 @@ fn start_run(
         tz: body.tz,
         mcp_bridge_socket: body.mcp_bridge_socket,
         mcp_bridge_name: body.mcp_bridge_name,
+        person: crate::people::of_request(request),
         ..SessionBody::default()
     };
     match launch(ctx, session, backend) {
@@ -1555,6 +1650,7 @@ fn start_session(
         std::mem::take(&mut body.prompt),
         std::mem::take(&mut body.task),
     );
+    body.person = crate::people::of_request(request);
     match launch(ctx, body, backend) {
         Ok(record) => json_response(
             200,
@@ -1888,6 +1984,9 @@ fn launch(
                 "auth \"subscription\" is only for agy, claude, and codex".into(),
             ));
         }
+        if body.person.is_some() && (subscription || body.login) {
+            return Err((403, crate::people::OWN_SIGN_IN_NEEDED.into()));
+        }
         if body.login && !subscription {
             return Err((
                 400,
@@ -1911,9 +2010,15 @@ fn launch(
         if subscription {
             run_auth = Some(crate::subscription::AUTH_SUBSCRIPTION.into());
         } else {
-            run_auth =
-                exeat_core::select_auth(agent, |id| crate::credhealth::usable(ctx, id), forced)
-                    .map_err(|err| (400, err))?;
+            run_auth = exeat_core::select_auth(
+                agent,
+                |id| {
+                    crate::credhealth::usable(ctx, id)
+                        && (body.person.is_none() || crate::people::may_use_credential(ctx, id))
+                },
+                forced,
+            )
+            .map_err(|err| (400, err))?;
             selected_auth.extend(run_auth.clone());
         }
         let command = if body.login {
@@ -1937,9 +2042,14 @@ fn launch(
             ));
         }
         for agent in ctx.policy.agents.values() {
-            if let Ok(Some(id)) =
-                exeat_core::select_auth(agent, |id| crate::credhealth::usable(ctx, id), None)
-            {
+            if let Ok(Some(id)) = exeat_core::select_auth(
+                agent,
+                |id| {
+                    crate::credhealth::usable(ctx, id)
+                        && (body.person.is_none() || crate::people::may_use_credential(ctx, id))
+                },
+                None,
+            ) {
                 selected_auth.insert(id);
             }
         }
@@ -1975,6 +2085,11 @@ fn launch(
     let Some(backend) = backend else {
         return Err((503, "no container backend".into()));
     };
+    // The sign-in itself is started in the waiting sandbox afterwards.
+    let login_by_exec = body.login && backend.login_by_exec();
+    if login_by_exec {
+        command = vec!["sleep".into(), LOGIN_HOLD_SECS.to_string()];
+    }
     // An installed add-on names a hosted model its own way
     // (`opencode run … --model openrouter/qwen/qwen3-coder`).
     let addon = if local.is_none() && !body.agent.is_empty() {
@@ -2050,6 +2165,12 @@ fn launch(
         // The mount keeps the host owner on Docker; git as 65534 would refuse
         // it as dubious ownership. Trust /work only.
         exeat_core::add_git_safe_directory(&mut guest, PROJECT_TARGET);
+    }
+    if body.person.is_some() {
+        // GitHub is connected for the Mac's owner; a family member's sandbox
+        // gets none of it (the proxy refuses the token for them too).
+        guest.remove("GH_TOKEN");
+        guest.remove("GITHUB_TOKEN");
     }
     if guest.contains_key("GH_TOKEN") {
         // GitHub is connected: git and gh use the placeholder, and the proxy
@@ -2145,8 +2266,7 @@ fn launch(
         ));
     }
     // Every apple sandbox start re-checks that the bridge still matches the
-    // loaded pf anchor and that pf is enforcing it. A Docker fallback is not
-    // possible mid-daemon, so the start is refused.
+    // loaded pf anchor and that pf is enforcing it. If not, the start is refused.
     if backend.name() == "container" && cfg!(target_os = "macos") {
         let check = crate::pf::live_bridge_check();
         if !check.ok() {
@@ -2348,7 +2468,7 @@ fn launch(
         mounts,
         command,
         forbidden_substrings: ctx.secrets.needles(),
-        interactive: body.login,
+        interactive: body.login && !login_by_exec,
     };
     let egress = match &local {
         Some((_, _, endpoint)) => crate::state::RunEgress::Local {
@@ -2403,6 +2523,7 @@ fn launch(
         }
     };
     let record = SandboxRecord {
+        person: body.person.clone(),
         id: id.clone(),
         container_id: container_id.clone(),
         status: "running".into(),
@@ -2701,7 +2822,12 @@ fn session_status(ctx: &Shared, path: &str) -> crate::httpx::HttpResponse {
     }
 }
 
-fn write_events<S: Write>(stream: &mut S, ctx: &Shared) -> std::io::Result<()> {
+/// `person`: a family member's space hears only its own sandboxes' events.
+fn write_events<S: Write>(
+    stream: &mut S,
+    ctx: &Shared,
+    person: Option<&str>,
+) -> std::io::Result<()> {
     stream.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
     )?;
@@ -2712,6 +2838,9 @@ fn write_events<S: Write>(stream: &mut S, ctx: &Shared) -> std::io::Result<()> {
             Ok(line) => {
                 if line.is_empty() {
                     // `Events::watching` checks for readers with an empty line.
+                    continue;
+                }
+                if person.is_some_and(|p| !crate::people::event_is_theirs(ctx, p, &line)) {
                     continue;
                 }
                 stream.write_all(b"data: ")?;
@@ -2734,6 +2863,9 @@ fn write_events<S: Write>(stream: &mut S, ctx: &Shared) -> std::io::Result<()> {
 /// read-only to a non-root guest ("can't create /run/exeat/exit: Permission
 /// denied" even at mode 0666), but a directory mount is writable.
 pub const GUEST_STATUS_DIR: &str = "/run/exeat-out";
+/// How long a login sandbox waits for a sign-in that runs through `exec`:
+/// longer than the sign-in may take, so it also ends if the daemon is gone.
+const LOGIN_HOLD_SECS: u32 = 20 * 60;
 pub const GUEST_STATUS_PATH: &str = "/run/exeat-out/exit";
 
 /// How long the guest waits for the host to register its address. The host
@@ -3151,7 +3283,154 @@ mod tests {
             credential: None,
             auth: None,
             ollama: false,
+            person: None,
         }
+    }
+
+    fn ask_from(ctx: &Shared, id: &str, sandbox: &str) {
+        ctx.broker.submit(exeat_core::Approval {
+            id: id.into(),
+            session_id: ctx.session.id.clone(),
+            sandbox_id: Some(sandbox.into()),
+            label: "command".into(),
+            detail: String::new(),
+            created: chrono::Utc::now().to_rfc3339(),
+            state: exeat_core::ApprovalState::Pending,
+            host: None,
+            expires: None,
+            push: None,
+            pull_request: None,
+            site: None,
+            install: None,
+        });
+    }
+
+    fn as_person(method: &str, target: &str, person: Option<&str>) -> HttpRequest {
+        HttpRequest {
+            method: method.into(),
+            target: target.into(),
+            headers: person
+                .map(|p| vec![("X-Exeat-Person".to_string(), p.to_string())])
+                .unwrap_or_default(),
+            body: Vec::new(),
+        }
+    }
+
+    fn body_of(r: &crate::httpx::HttpResponse) -> serde_json::Value {
+        serde_json::from_slice(&r.body).unwrap_or(serde_json::Value::Null)
+    }
+
+    #[test]
+    fn each_person_sees_and_answers_only_their_own_approvals() {
+        let (ctx, dir) = bare_ctx("people");
+        let mut sam = running("sbx_sam", &dir.join("s.log"));
+        sam.person = Some("p_sam1".into());
+        ctx.sandboxes.lock().unwrap().insert("sbx_sam".into(), sam);
+        ctx.sandboxes
+            .lock()
+            .unwrap()
+            .insert("sbx_todd".into(), running("sbx_todd", &dir.join("t.log")));
+        ask_from(&ctx, "ap_sam", "sbx_sam");
+        ask_from(&ctx, "ap_todd", "sbx_todd");
+
+        let ids = |person: Option<&str>| -> Vec<String> {
+            let r = route(
+                &as_person("GET", "/v1/approvals", person),
+                &ctx,
+                Surface::Host,
+                None,
+            );
+            body_of(&r)["approvals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(ids(None), vec!["ap_todd"]);
+        assert_eq!(ids(Some("p_sam1")), vec!["ap_sam"]);
+        assert!(ids(Some("p_other")).is_empty());
+        let r = route(
+            &as_person("GET", "/v1/approvals", Some("p_sam1")),
+            &ctx,
+            Surface::Host,
+            None,
+        );
+        assert_eq!(body_of(&r)["approvals"][0]["person"], "p_sam1");
+
+        // Answering someone else's is as if it weren't there.
+        let r = route(
+            &as_person("POST", "/v1/approvals/ap_todd/approve", Some("p_sam1")),
+            &ctx,
+            Surface::Host,
+            None,
+        );
+        assert_eq!(r.status, 404);
+        let r = route(
+            &as_person("POST", "/v1/approvals/ap_sam/approve", None),
+            &ctx,
+            Surface::Host,
+            None,
+        );
+        assert_eq!(r.status, 404);
+        let r = route(
+            &as_person("POST", "/v1/approvals/ap_sam/approve", Some("p_sam1")),
+            &ctx,
+            Surface::Host,
+            None,
+        );
+        assert_eq!(r.status, 200);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_the_owner_controls_stays_with_the_owner() {
+        let (ctx, dir) = bare_ctx("owner-only");
+        for (method, target) in [
+            ("PUT", "/v1/usage/limit"),
+            ("POST", "/v1/usage/raise"),
+            ("DELETE", "/v1/sites/example.com"),
+            ("DELETE", "/v1/installs/npm"),
+            ("GET", "/v1/connections/github"),
+            ("POST", "/v1/connections/github/sign-in"),
+        ] {
+            let r = route(
+                &as_person(method, target, Some("p_sam1")),
+                &ctx,
+                Surface::Host,
+                None,
+            );
+            assert_eq!(r.status, 403, "{method} {target}");
+            assert_eq!(body_of(&r)["code"], "owner_only");
+        }
+        // Coding agent sign-ins are the owner's own accounts.
+        for (method, target) in [
+            ("GET", "/v1/sign-in/claude"),
+            ("POST", "/v1/sign-in/claude"),
+            ("DELETE", "/v1/sign-in/grok/grok-account"),
+        ] {
+            let r = route(
+                &as_person(method, target, Some("p_sam1")),
+                &ctx,
+                Surface::Host,
+                None,
+            );
+            assert_eq!(r.status, 403, "{method} {target}");
+            assert_eq!(body_of(&r)["code"], "own_sign_in_needed");
+            assert!(body_of(&r)["error"]
+                .as_str()
+                .unwrap()
+                .contains("can't be shared"));
+        }
+        let r = route(
+            &as_person("GET", "/v1/usage", Some("p_sam1")),
+            &ctx,
+            Surface::Host,
+            None,
+        );
+        assert_eq!(r.status, 200);
+        assert_eq!(body_of(&r)["person"], "p_sam1");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3499,6 +3778,7 @@ mod tests {
                 credential: None,
                 auth: None,
                 ollama: false,
+                person: None,
             },
         );
         let started = std::time::Instant::now();
@@ -3618,6 +3898,7 @@ mod tests {
                 credential: None,
                 auth: None,
                 ollama: false,
+                person: None,
             },
         );
         let events = session_channel(&ctx, "sbx_s");

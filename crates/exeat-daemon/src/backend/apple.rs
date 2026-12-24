@@ -104,8 +104,8 @@ impl AppleBackend {
             Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
         } else {
             Err(anyhow!(
-                "container {} failed: {}",
-                args.iter().skip(1).cloned().collect::<Vec<_>>().join(" "),
+                "{} failed: {}",
+                command_name(args),
                 String::from_utf8_lossy(&output.stderr).trim()
             ))
         }
@@ -286,6 +286,18 @@ impl Backend for AppleBackend {
         Ok(())
     }
 
+    /// Apple container has no `attach`, and the daemon has no terminal for
+    /// `run --interactive --tty`, so the sign-in runs through `exec`.
+    fn login_by_exec(&self) -> bool {
+        true
+    }
+
+    fn login_client(&self, container_id: &str, login: &[String]) -> Result<Command> {
+        let mut cmd = self.base_command()?;
+        cmd.args(login_exec_args(container_id, login, false));
+        Ok(cmd)
+    }
+
     fn exec(&self, container_id: &str, request: &super::ExecRequest) -> Result<super::ExecOutput> {
         self.base_command()?; // refuses early where Apple container cannot run
         super::run_exec(
@@ -299,6 +311,39 @@ impl Backend for AppleBackend {
             request,
         )
     }
+}
+
+/// `args` up to the first option, for an error message. The options of
+/// `container run` hold the sandbox's whole environment, which says nothing
+/// about what went wrong and can be mistaken for it.
+fn command_name(args: &[String]) -> String {
+    let words: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .take_while(|arg| !arg.starts_with('-'))
+        .collect();
+    words.join(" ")
+}
+
+/// Arguments for `container` that run the sign-in command `login` in a login
+/// sandbox that is already up. `tty` only when the caller has a terminal.
+/// The command starts once the sandbox's own wrapper is past its setup (it
+/// has written [`crate::api::GUEST_STATUS_PATH`]), so the CA bundle and the
+/// agent's settings are in place.
+pub fn login_exec_args(container_id: &str, login: &[String], tty: bool) -> Vec<String> {
+    let mut args: Vec<String> = vec!["exec".into(), "--interactive".into()];
+    if tty {
+        args.push("--tty".into());
+    }
+    args.extend([
+        container_id.to_string(),
+        "sh".into(),
+        "-c".into(),
+        "n=0; while [ ! -s \"$0\" ]; do n=$((n+1)); [ \"$n\" -ge 200 ] && echo 'exeat: the sandbox was not ready for the sign-in' >&2 && exit 75; sleep 0.1; done; exec \"$@\"".into(),
+        crate::api::GUEST_STATUS_PATH.into(),
+    ]);
+    args.extend(login.iter().cloned());
+    args
 }
 
 /// `container inspect` on a deleted container fails with
@@ -893,9 +938,10 @@ pub fn prepare(
     let listener = wait_for_channel(&format!("{}:{port}", info.gateway))?;
     // The bridge exists now. It must be the interface the loaded anchor
     // blocks IPv6 on, with pf enforcing it, or this backend is refused for
-    // the run. The caller falls back to Docker unless apple was forced.
+    // this start.
     let check = crate::pf::live_bridge_check();
     if !check.ok() {
+        super::select::note_refusal(&ctx.state_dir, &check.message());
         return Err(anyhow!("apple container refused: {}", check.message()));
     }
     eprintln!("{NAME}: {}", check.message());

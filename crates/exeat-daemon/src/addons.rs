@@ -17,6 +17,7 @@
 
 use crate::backend::Backend;
 use crate::httpx::{json_response, HttpRequest, HttpResponse};
+use crate::setup::ImageCheck;
 use crate::state::Shared;
 use exeat_core::recipe::{self, Recipe};
 use serde::Serialize;
@@ -331,9 +332,14 @@ pub struct AgentStatus {
     pub title: String,
     pub description: String,
     pub image: String,
-    /// Its image is on this Mac, so it is added.
+    /// Its image is on this Mac, so it is added. Left out when the engine
+    /// didn't say in time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub installed: Option<bool>,
+    /// The image was built from an older recipe than this exeat ships, so
+    /// parts of it may be missing. Updating the agent rebuilds it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outdated: bool,
     /// This daemon's loaded policy defines the agent, so it can run now.
     pub active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -349,25 +355,45 @@ pub struct AgentStatus {
     /// or when nothing is stored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// Grok Build, the agent a run uses when nobody picked one.
+    /// Claude Code, the agent a run uses when nobody picked one.
     pub default: bool,
 }
 
+/// The coding agent a run uses when nobody picked one (planloop's `DEFAULT_EXEAT_AGENT`).
+pub const DEFAULT_AGENT: &str = "claude";
+
 pub fn agent_statuses(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> Vec<AgentStatus> {
-    crate::toolimages::AGENTS
+    let agents = crate::toolimages::AGENTS;
+    let images: Vec<String> = agents.iter().map(|a| a.image.to_string()).collect();
+    let checks = match backend {
+        Some(b) => crate::setup::check_images(b.as_ref(), &images),
+        None => agents.iter().map(|_| ImageCheck::Unknown).collect(),
+    };
+    agents
         .iter()
-        .map(|agent| AgentStatus {
+        .zip(checks)
+        .map(|(agent, check)| AgentStatus {
             name: agent.name.to_string(),
             title: agent.title.to_string(),
             description: agent.description.to_string(),
             image: agent.image.to_string(),
-            installed: backend.map(|b| crate::setup::image_present_pub(b.as_ref(), agent.image)),
+            installed: match check {
+                ImageCheck::Present(_) => Some(true),
+                ImageCheck::Absent => Some(false),
+                ImageCheck::Unknown => None,
+            },
+            outdated: match (backend, &check) {
+                (Some(b), ImageCheck::Present(text)) => {
+                    agent.outdated(&ctx.state_dir, b.name(), text)
+                }
+                _ => false,
+            },
             active: ctx.policy.agent(agent.name).is_some(),
             build: crate::toolimages::build_status(agent.name),
             signed_in: crate::signin::signed_in(ctx, agent.name),
             subscription_signed_in: crate::signin::subscription_signed_in(ctx, agent.name),
             detail: agent_detail(ctx, agent.name),
-            default: agent.name == "grok",
+            default: agent.name == DEFAULT_AGENT,
         })
         .collect()
 }
@@ -446,7 +472,7 @@ pub fn add_response(
             let Some(backend) = backend else {
                 return json_response(503, &json!({"error": "no container backend"}).to_string());
             };
-            crate::toolimages::start_build(engine_program(backend.name()), agent, false);
+            crate::toolimages::start_build(&ctx.state_dir, backend.name(), agent, false);
             return json_response(
                 202,
                 &json!({"agent": agent.name, "building": true}).to_string(),
@@ -518,7 +544,7 @@ pub fn update_response(
         let Some(backend) = backend else {
             return json_response(503, &json!({"error": "no container backend"}).to_string());
         };
-        crate::toolimages::start_build(engine_program(backend.name()), agent, true);
+        crate::toolimages::start_build(&ctx.state_dir, backend.name(), agent, true);
         return json_response(202, &json!({"building": true}).to_string());
     }
     let Some(item) = installed(&ctx.state_dir, name) else {
@@ -557,7 +583,7 @@ pub fn remove_response(
             return json_response(503, &json!({"error": "no container backend"}).to_string());
         };
         // Its key or sign-in stays, so adding it again needs no new sign-in.
-        return match crate::toolimages::remove_image(&engine_program(backend.name()), agent) {
+        return match crate::toolimages::remove_image(&ctx.state_dir, backend.name(), agent) {
             Ok(()) => json_response(200, &json!({"removed": agent.name}).to_string()),
             Err(err) => json_response(400, &json!({"error": err}).to_string()),
         };

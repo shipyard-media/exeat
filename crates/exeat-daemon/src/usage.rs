@@ -11,7 +11,7 @@
 use crate::httpx::{json_response, HttpRequest, HttpResponse};
 use crate::state::Shared;
 use exeat_core::egress::{
-    micros_to_usd, next_utc_midnight, ClientUsage, LimitsFile, UsageFile, MAX_DAILY_TOKENS,
+    micros_to_usd, next_local_midnight, ClientUsage, LimitsFile, UsageFile, MAX_DAILY_TOKENS,
     MIN_DAILY_TOKENS,
 };
 use exeat_core::policy::{client_rule, policy_client_name, PLANLOOPD_CLIENT};
@@ -23,9 +23,17 @@ fn error(status: u16, message: &str) -> HttpResponse {
 }
 
 /// `GET /v1/usage`.
-pub fn usage_response(ctx: &Shared) -> HttpResponse {
+/// The key a family member's own share of a client's use is kept under, beside
+/// the client's total: `planloopd@p_…`. The limit counts the total, so the
+/// whole family shares one daily limit.
+pub fn person_key(client: &str, person: &str) -> String {
+    format!("{client}@{person}")
+}
+
+/// `person` is who asks (`X-Exeat-Person`), None for the owner.
+pub fn usage_response(ctx: &Shared, person: Option<String>) -> HttpResponse {
     let now = chrono::Utc::now();
-    let day = UsageFile::utc_day(now);
+    let day = UsageFile::local_day(now);
     let runtime = ctx.egress.lock().expect("egress");
     let mut clients = serde_json::Map::new();
     for (name, rule) in &ctx.policy.clients {
@@ -37,10 +45,33 @@ pub fn usage_response(ctx: &Shared) -> HttpResponse {
         let limit = runtime.limits.token_limit(rule, name, &day);
         clients.insert(name.to_string(), client_json(&used, &limit));
     }
-    let resets = next_utc_midnight(now).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    // Each family member's share of today's use, by client. The owner's is
+    // the total less everyone else's.
+    let mut people = serde_json::Map::new();
+    if let Some(today) = runtime.usage.days.get(&day) {
+        for (key, used) in today {
+            let Some((client, person)) = key.split_once('@') else {
+                continue;
+            };
+            if !crate::people::valid(person) {
+                continue;
+            }
+            let entry = people
+                .entry(person.to_string())
+                .or_insert_with(|| json!({}));
+            entry[client] = json!({
+                "input_tokens": used.input_tokens,
+                "output_tokens": used.output_tokens,
+                "tokens": used.input_tokens + used.output_tokens,
+            });
+        }
+    }
+    let resets = next_local_midnight(now).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     json_response(
         200,
         &json!({
+            "person": person,
+            "people": people,
             "day": day,
             "resets_at": resets,
             "min_tokens": MIN_DAILY_TOKENS,
@@ -143,7 +174,7 @@ fn change(
     ctx: &Shared,
     edit: impl FnOnce(&mut LimitsFile, &str) -> Result<(), String>,
 ) -> HttpResponse {
-    let day = UsageFile::utc_day(chrono::Utc::now());
+    let day = UsageFile::local_day(chrono::Utc::now());
     {
         let mut runtime = ctx.egress.lock().expect("egress");
         let mut next = runtime.limits.clone();
@@ -155,5 +186,5 @@ fn change(
         }
         runtime.limits = next;
     }
-    usage_response(ctx)
+    usage_response(ctx, None)
 }

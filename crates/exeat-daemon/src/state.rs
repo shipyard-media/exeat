@@ -62,6 +62,10 @@ pub struct SandboxRecord {
     /// whose `.git` is a worktree pointer or a `.git` the guard lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The family member whose work this is (`X-Exeat-Person` on the request
+    /// that started it). None is the Mac's owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
     /// The kind of credential this run's agent got (`api-key`,
     /// `grok-subscription`, `codex-access-token`). Never the value.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -180,6 +184,8 @@ pub struct Shared {
     pub secrets: SecretStore,
     /// The GitHub connection on this Mac, signed in or not.
     pub github: Arc<crate::github::GithubConnection>,
+    /// The Google connection (Gmail and Calendar) on this Mac, signed in or not.
+    pub google: Arc<crate::google::GoogleConnection>,
     pub broker: Broker,
     pub audit: Arc<AuditLog>,
     pub ca: CertificateAuthority,
@@ -216,6 +222,9 @@ pub struct Shared {
     /// Degraded protections the human should know about. Shown by
     /// `/v1/health` and printed once on stderr.
     pub warnings: Mutex<Vec<String>>,
+    /// Policies given at startup that were left out because they conflict (#59): the file
+    /// name and why. Their agents are not available, and setup says why.
+    pub policies_left_out: Mutex<Vec<(String, String)>>,
     /// Collapses repeated DNS lookups and firewall drops.
     pub dedup: crate::auditlog::Dedup,
     /// One sender per running sandbox. `stop_session` sends `Stopped` after
@@ -240,9 +249,21 @@ pub struct Shared {
     pub creds: crate::credhealth::CredentialHealth,
     /// In-flight consumer-subscription logins started from `/v1/sign-in`.
     pub subscription_login: Mutex<crate::subscription_login::LoginHub>,
+    /// Remote MCP servers the person added, with their tokens.
+    pub mcp_remotes: crate::mcp_remote::McpRemotes,
 }
 
 impl Shared {
+    /// Whose work a sandbox is: a family member's id, or None for the Mac's
+    /// owner (and for a sandbox it doesn't know).
+    pub fn sandbox_person(&self, sandbox: &str) -> Option<String> {
+        self.sandboxes
+            .lock()
+            .expect("sandboxes")
+            .get(sandbox)
+            .and_then(|record| record.person.clone())
+    }
+
     pub fn allows_host(&self, host: &str) -> bool {
         self.session_allows
             .lock()
