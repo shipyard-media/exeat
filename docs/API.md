@@ -22,21 +22,36 @@ the 0600 socket, not a secret. With it:
 - Deny by default: a family member reaches only the shared reads (`GET` of `/v1/health`,
   `/v1/setup`, `/v1/addons`, `/v1/sites`, `/v1/installs`, `/v1/usage`, `/v1/ollama`,
   `/v1/local-server`, `/v1/mlx`, `/v1/approvals`, `/v1/sessions`, `/v1/events`), answering
-  approvals, starting sessions and runs, and their own sandboxes' `/v1/sessions/{id}`,
+  approvals, starting sessions and runs, their own `/v1/sign-in/…`, and their own sandboxes' `/v1/sessions/{id}`,
   `…/log` (read or remove), `…/stop`, `…/exec` and `…/install` (anyone else's answers 404). Every other
   route, including any added later, answers 403 `owner_only`: for example the daily limit,
-  removing allowed sites and installs, add-ons, `/v1/keys`, all of `/v1/connections…` (GitHub, Google,
+  removing allowed sites and installs, add-ons other than a plan's own tool (below), `/v1/keys`, all of `/v1/connections…` (GitHub, Google,
   connectors), the audit, decisions and stats, and the local model servers. `GET /v1/sessions`
   and `GET /v1/events` show a family member only their own sandboxes.
 - Egress for a family member is model and search providers only, on API keys: the owner's
   GitHub, Google and connectors (`/v1/egress/github/…`, `/v1/egress/google/…`,
   `/v1/egress/mcp/…`) and any other egress route answer 403 `owner_only`. A family member's sandbox never
   gets the GitHub token: the guest gets no `GH_TOKEN`, and the proxy refuses to inject it.
-- Coding agents run for a family member only on API keys, never on an account sign-in
-  (`auth: subscription`, a `login`, or a policy secret whose `kind` isn't `api-key`):
-  providers' consumer terms don't let one person's account be used by someone else. Such a
-  run, and every `/v1/sign-in/…` route, answers 403 `own_sign_in_needed` with a sentence an
-  app can show.
+- Each person signs in to their own plans at `/v1/sign-in/{agent}` (health capability
+  `person_sign_in`). A family member is offered the account sign-ins alone (Claude, ChatGPT,
+  Google and xAI accounts; an API key or a pasted token answers 400), and sees, finishes,
+  cancels and removes only their own: two people can sign in to the same agent at once. The
+  owner's stay in `agent-auth/<agent>` and `grok/`; a family member's are laid out the same way
+  under `people/<id>/` in the state directory (mode 0700).
+- A coding agent started for a family member who is signed in to it runs on that sign-in, also
+  when the request names no `auth`, so the family's key isn't spent. `auth: subscription` (also
+  for `grok`, for them) without a sign-in of their own answers 403: neither anyone else's sign-in
+  nor a key is used in its place. With no sign-in and no `auth`, the family's API keys work as
+  before. The proxy sends a sandbox's Grok requests with its own person's account, or refuses them.
+- `GET /v1/setup` and `GET /v1/addons` answer a family member with `person` (their id) and their
+  own `subscription_signed_in` for each agent, `grok` included, and leave out the owner's
+  accounts. An exeat without `person` in the answer is reporting the owner's.
+- A family member may add the tool a plan of theirs signs in with: `POST /v1/addons` with exactly
+  `{"name": "claude"}`, `codex` or `agy`. One that is already here is left alone (200). Every
+  other add-on, recipe, update and removal stays the owner's (403 `owner_only`).
+- `DELETE /v1/people/{id}` (the owner) stops that person's sandboxes and sign-ins under way and
+  removes their sign-ins from this Mac: `{"person": "p_…", "removed": true}`.
+- A run can't mount a folder that holds sign-ins.
 
 ## `GET /v1/health`
 
@@ -49,12 +64,12 @@ the 0600 socket, not a secret. With it:
   "audit": "/Users/me/.exeat/audit.jsonl",
   "policy": "/Users/me/.exeat/claude.yaml",
   "socket": "/Users/me/.exeat/exeat.sock",
-  "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress"],
-  "egress": { "providers": ["anthropic", "openai"] }
+  "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress", "person_sign_in", "access"],
+  "egress": { "providers": ["anthropic", "openai"], "clients": { "planloopd": ["openai"] } }
 }
 ```
 
-`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`, `mcp_bridge`, `github_egress`, `search_egress`, `subscription_login`, and `google_egress`. `egress.providers` lists the providers that have a credential egress can send (`anthropic`, `brave`, `exa`, `gemini`, `groq`, `openai`, `openrouter`, `tavily`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
+`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`, `mcp_bridge`, `github_egress`, `search_egress`, `subscription_login`, and `google_egress`. `egress.providers` lists the providers that have a credential egress can send (`anthropic`, `brave`, `exa`, `gemini`, `groq`, `openai`, `openrouter`, `tavily`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. `egress.clients` lists the providers each client may use, by the policy and `/v1/access`, whether or not they have a credential. Existing fields are unchanged.
 
 ## Frontier egress (`/v1/egress`)
 
@@ -724,7 +739,7 @@ When a subscription login is running or just finished, top-level `account` is:
 {"status":"pending","url":"https://…","user_code":null,"needs_code":false,"error":null}
 ```
 
-`status` is `pending`, `needs_code`, `signed_in`, `failed`, or `cancelled`. `account` is `null` when no login is active. Only an https URL on the vendor's sign-in hosts and an optional user code are passed on. CLI token output is never returned.
+`status` is `pending`, `needs_code`, `signed_in`, `failed`, or `cancelled`. `account` is `null` when no login is active. While one is, `expires_in` is the seconds left to finish it (a login lasts 15 minutes). Only an https URL on the vendor's sign-in hosts and an optional user code are passed on. CLI token output is never returned.
 
 ### `POST /v1/sign-in/{agent}`
 
@@ -848,7 +863,7 @@ A second decision for the same id is `409`.
 
 ### Unlisted sites
 
-With `unlisted_sites: ask` in the policy (the shipped agent policies set it), a host the policy does not list is asked about instead of refused, on ports 443 and 80 only. The approval carries `site`, the name a person knows (`linkedin.com` for `www.linkedin.com`), and the label `open <site>`:
+With `unlisted_sites: ask` in the policy (the shipped agent policies set it, and a file that doesn't say means it), a host the policy does not list is asked about instead of refused, on ports 443 and 80 only. The approval carries `site`, the name a person knows (`linkedin.com` for `www.linkedin.com`), and the label `open <site>`:
 
 ```json
 { "id": "ap_9c1d", "sandbox": "sbx_7f3a", "label": "open linkedin.com", "site": "linkedin.com", "host": "www.linkedin.com", "state": "pending" }
@@ -858,7 +873,32 @@ With `unlisted_sites: ask` in the policy (the shipped agent policies set it), a 
 - Requests to the same site from the same run while the ask is up wait on that one ask.
 - Nobody is asked, and the site is refused at once, when no client is reading `/v1/events` (a headless run with no app or agent loop to show the ask), or when the request cannot be tied to one sandbox.
 - Still refused with no ask: IP literals, other ports, hosts with a `deny` rule, private and loopback answers, every run on a local model, and hosts on a site the policy already lists a host on (`code.grok.com` when `cli-chat-proxy.grok.com` is listed). An allowed site never opens such a host either.
-- A refused site gets `403` with a plain-words body an agent can pass on as is, and an `x-site-refusal` header that says why, also on a refused `CONNECT`: `denied` (the person chose Don't Allow, now or earlier in the run: `<site> was not opened because the person chose not to allow it.`), `unanswered` (nobody answered in time) or `not-asked` (nobody could be asked).
+- A refused site gets `403` with a plain-words body an agent can pass on as is, and an `x-site-refusal` header that says why, also on a refused `CONNECT`: `denied` (the person chose Don't Allow, now or earlier in the run: `<site> was not opened because the person chose not to allow it.`), `unanswered` (nobody answered in time), `not-asked` (nobody could be asked) or `blocked` (the policy or this Mac's settings refuse the site, and no question is coming). The last two are also the audit event's `code` on `/v1/events`: `site_not_asked` and `site_blocked`.
+
+## `/v1/access`
+
+Host surfaces only, and never for a family member (`403 owner_only`). What the person chose in an app, over the policy. It is kept in `access.json` in the state directory (mode 0600), applies from the next request on, and never changes the policy file.
+
+- `GET /v1/access`:
+
+```json
+{
+  "new_sites": { "now": "ask", "chosen": null, "policy": null },
+  "clients": {
+    "planloopd": {
+      "providers": ["openai", "tavily"],
+      "models": ["gpt-*"],
+      "added": { "providers": ["tavily"], "models": [] },
+      "blocked": ["exa"]
+    }
+  }
+}
+```
+
+  `now` is what holds: `ask`, `open` or `block`. `chosen` is the person's choice and `policy` what the policy says; either can be null. `providers` and `models` include what was `added`. `blocked` lists services the client lacks and can't be given, because the policy has a `deny` rule for their host.
+- `PUT /v1/access/new-sites` `{"choice": "ask"}`, `{"choice": "open"}` or `{"choice": null}` (go by the policy again). `open` covers ordinary websites on ports 443 and 80. Hosts with a `deny` rule, hosts on a site the policy lists, IP literals, private and loopback answers and local-model runs stay refused.
+- `POST /v1/access/clients/{client}` `{"providers": ["tavily"], "models": ["claude-*"]}` allows a client the policy already has these too. The answer is `GET /v1/access` with `refused`, the services a `deny` rule keeps out.
+- `DELETE /v1/access/clients/{client}` takes back everything added to it.
 
 ## `GET /v1/sites`
 

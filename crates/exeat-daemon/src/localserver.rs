@@ -244,7 +244,7 @@ pub fn local_only_policy(policy: &Policy, port: u16) -> Policy {
         .retain(|host| host.host == "127.0.0.1" && is_local_upstream(host.upstream.as_deref()));
     // A local run reaches nothing else: no asks for unlisted sites, and the
     // sites the person allowed for hosted runs do not apply.
-    policy.unlisted_sites = exeat_core::Action::Deny;
+    policy.unlisted_sites = Some(exeat_core::Action::Deny);
     policy.allowed_sites.clear();
     policy
 }
@@ -286,9 +286,12 @@ pub fn effective_policy(ctx: &Shared, source: Option<&str>) -> Policy {
     with_install_sites(ctx, &id, policy)
 }
 
-/// The person's allowed sites, for a hosted run.
+/// The person's allowed sites and their choice for new ones, for a hosted run.
 fn with_sites(ctx: &Shared, mut policy: Policy) -> Policy {
     policy.allowed_sites = ctx.sites.allowed();
+    if let Some(choice) = ctx.access.new_sites() {
+        policy.unlisted_sites = Some(choice.action());
+    }
     policy
 }
 
@@ -302,7 +305,8 @@ fn with_install_sites(ctx: &Shared, id: &str, mut policy: Policy) -> Policy {
 }
 
 fn deny_all() -> Policy {
-    exeat_core::load_policy_str("version: 1\ndefault: deny\n").expect("deny-all policy")
+    exeat_core::load_policy_str("version: 1\ndefault: deny\nunlisted_sites: deny\n")
+        .expect("deny-all policy")
 }
 
 /// The loaded policy with every local-model route removed.
@@ -1158,7 +1162,7 @@ hosts:
             "version: 1\ndefault: deny\nunlisted_sites: deny\nhosts:\n  - host: 127.0.0.1\n    action: allow\n    upstream: ollama\n  - host: github.com\n    action: allow\n",
         )
         .unwrap();
-        assert_eq!(policy.unlisted_sites, exeat_core::Action::Deny);
+        assert_eq!(policy.unlisted_sites, Some(exeat_core::Action::Deny));
         let secrets = crate::secrets::SecretStore::load(&policy, None).unwrap();
         let ctx = crate::harness::assemble(
             policy,
