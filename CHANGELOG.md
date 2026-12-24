@@ -6,6 +6,10 @@
 
 - `GET /v1/keys`, `PUT /v1/keys/{id}` and `DELETE /v1/keys/{id}` list, save and remove the API key of a model service (Anthropic, OpenAI, OpenRouter, xAI, Groq, Gemini) with no coding agent named or installed. They are the keys `/v1/sign-in/{agent}` saves, so one saved either way shows in both. OpenRouter and Groq could be saved only after adding OpenCode. (kip#195)
 
+### Google AI Pro
+
+- The Google sign-in is described for Google AI Pro as well as Ultra. Google's plans page gives both a quota for its command-line agent, and nothing here ever limited it to Ultra. (shipyard-media/kip#202)
+
 ### Search keys need no policy change
 
 - `/v1/keys` also holds the keys of the web-search services: Tavily, Exa and Brave Search. Each row says what it is `used_for`: `model` or `search`. (shipyard-media/kip#201)

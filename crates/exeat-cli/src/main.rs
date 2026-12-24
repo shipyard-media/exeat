@@ -117,7 +117,7 @@ fn print_usage() {
   {NAME} mcp [--project ~/code/app] [--profile tools]   (agent tools over MCP on stdio, run in a sandbox)
   {NAME} run --auth anthropic claude -p 'task'    (use the Anthropic API key)
   {NAME} run --auth subscription claude -p 'task' (Claude Pro/Max inside the sandbox)
-  {NAME} run --auth subscription agy -p 'task'    (Google AI Ultra inside the sandbox)
+  {NAME} run --auth subscription agy -p 'task'    (Google AI Pro or Ultra inside the sandbox)
   {NAME} run --auth subscription codex exec 'task' (ChatGPT subscription inside the sandbox)
   {NAME} run --image <image> [--mount src:dst:ro] -- <command...>
   {NAME} login claude [--api-key] [--stdin]     (an Anthropic API key)
@@ -131,7 +131,7 @@ fn print_usage() {
   {NAME} login grok --subscription [--device-auth]   (your Grok subscription sign-in)
   {NAME} logout grok
   {NAME} login agy [--stdin]                     (a Gemini API key for the Antigravity CLI)
-  {NAME} login agy --subscription                (Google AI Ultra, inside the sandbox)
+  {NAME} login agy --subscription                (Google AI Pro or Ultra, inside the sandbox)
   {NAME} --version
   {NAME} inbox
   {NAME} setup-firewall [--iface bridge100] [--print | --print-conf]

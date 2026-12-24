@@ -292,7 +292,7 @@ fn subscription_method(agent: &str) -> Method {
         ),
         "agy" => (
             "Google account subscription",
-            "Sign in with a Google AI Ultra account. Google's own sign-in page opens in your browser.",
+            "Sign in with a Google AI Pro or Ultra account. Google's own sign-in page opens in your browser.",
         ),
         "codex" => (
             "ChatGPT subscription",
