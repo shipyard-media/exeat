@@ -60,6 +60,7 @@ pub trait LoginDriver: Send + Sync {
         &self,
         ctx: &Arc<Shared>,
         backend: Option<&Arc<dyn Backend>>,
+        person: Option<&str>,
         agent: &str,
     ) -> Result<Box<dyn LoginSession>, String>;
 }
@@ -73,9 +74,17 @@ struct Job {
     started: Instant,
 }
 
-/// Per-daemon login jobs, one per agent.
+/// Whose sign-in (None: the owner's) and to which agent.
+type Key = (Option<String>, String);
+
+fn key(person: Option<&str>, agent: &str) -> Key {
+    (person.map(str::to_string), agent.to_string())
+}
+
+/// Per-daemon login jobs, one per person and agent, so two people can sign in
+/// to the same agent at once and neither sees the other's page or code.
 pub struct LoginHub {
-    jobs: BTreeMap<String, Job>,
+    jobs: BTreeMap<Key, Job>,
     driver: Option<Arc<dyn LoginDriver>>,
     next_generation: u64,
     reaper_started: bool,
@@ -120,12 +129,12 @@ fn clear_secrets_from_view(view: &mut AccountView) {
 }
 
 /// Current account view, or `None` when idle.
-pub fn account_view(ctx: &Shared, agent: &str) -> Option<AccountView> {
+pub fn account_view(ctx: &Shared, person: Option<&str>, agent: &str) -> Option<AccountView> {
     ctx.subscription_login
         .lock()
         .expect("subscription login")
         .jobs
-        .get(agent)
+        .get(&key(person, agent))
         .map(|job| job.view.clone())
 }
 
@@ -149,22 +158,22 @@ fn ensure_reaper(ctx: &Arc<Shared>) {
 
 /// Cancel in-flight logins older than `ttl`. Used by the background reaper.
 pub fn reap_expired(ctx: &Shared, ttl: Duration) {
-    let stale: Vec<String> = {
+    let stale: Vec<Key> = {
         let hub = ctx.subscription_login.lock().expect("subscription login");
         hub.jobs
             .iter()
             .filter(|(_, job)| active(&job.view.status) && job.started.elapsed() >= ttl)
-            .map(|(agent, _)| agent.clone())
+            .map(|(key, _)| key.clone())
             .collect()
     };
-    for agent in stale {
-        let _ = cancel(ctx, &agent, false);
+    for key in stale {
+        let _ = cancel(ctx, key.0.as_deref(), &key.1, false);
         if let Some(job) = ctx
             .subscription_login
             .lock()
             .expect("subscription login")
             .jobs
-            .get_mut(&agent)
+            .get_mut(&key)
         {
             if job.view.status == "cancelled" {
                 job.view.status = "failed".into();
@@ -177,10 +186,12 @@ pub fn reap_expired(ctx: &Shared, ttl: Duration) {
 
 /// Refresh a running job from CLI output. Signed-in is set only after a
 /// clean CLI exit and a metadata-only auth-file check.
-pub fn refresh(ctx: &Shared, agent: &str) {
+pub fn refresh(ctx: &Shared, person: Option<&str>, agent: &str) {
+    let key = key(person, agent);
+    let own_state = crate::people::state_dir(&ctx.state_dir, person);
     let snapshot = {
         let hub = ctx.subscription_login.lock().expect("subscription login");
-        hub.jobs.get(agent).and_then(|job| {
+        hub.jobs.get(&key).and_then(|job| {
             if !active(&job.view.status) {
                 return None;
             }
@@ -202,7 +213,7 @@ pub fn refresh(ctx: &Shared, agent: &str) {
     let mut finished = None;
     {
         let mut hub = ctx.subscription_login.lock().expect("subscription login");
-        let Some(job) = hub.jobs.get_mut(agent) else {
+        let Some(job) = hub.jobs.get_mut(&key) else {
             return;
         };
         if job.generation != generation || !active(&job.view.status) {
@@ -216,7 +227,7 @@ pub fn refresh(ctx: &Shared, agent: &str) {
         }
         if let Some(done) = done {
             match done {
-                Ok(()) if crate::subscription::subscription_signed_in(&ctx.state_dir, agent) => {
+                Ok(()) if crate::subscription::subscription_signed_in(&own_state, agent) => {
                     job.view.status = "signed_in".into();
                     job.view.error = None;
                 }
@@ -241,13 +252,15 @@ pub fn refresh(ctx: &Shared, agent: &str) {
 pub fn start(
     ctx: &Arc<Shared>,
     backend: Option<&Arc<dyn Backend>>,
+    person: Option<&str>,
     agent: &str,
 ) -> Result<AccountView, (u16, String)> {
     ensure_reaper(ctx);
-    refresh(ctx, agent);
+    let key = key(person, agent);
+    refresh(ctx, person, agent);
     let generation = {
         let mut hub = ctx.subscription_login.lock().expect("subscription login");
-        if let Some(job) = hub.jobs.get(agent) {
+        if let Some(job) = hub.jobs.get(&key) {
             if active(&job.view.status) {
                 return Ok(job.view.clone());
             }
@@ -258,7 +271,7 @@ pub fn start(
         let generation = hub.next_generation;
         hub.next_generation = hub.next_generation.saturating_add(1);
         hub.jobs.insert(
-            agent.to_string(),
+            key.clone(),
             Job {
                 generation,
                 view: AccountView {
@@ -274,9 +287,11 @@ pub fn start(
         );
         generation
     };
-    if let Err(err) = crate::subscription::prepare_auth_home(&ctx.state_dir, agent) {
+    if let Err(err) = crate::people::prepare_state_dir(&ctx.state_dir, person)
+        .and_then(|own| crate::subscription::prepare_auth_home(&own, agent))
+    {
         log_failure(ctx, agent, "couldn't start", &format!("{err:#}"));
-        let _ = cancel(ctx, agent, false);
+        let _ = cancel(ctx, person, agent, false);
         return Err((500, "the sign-in couldn't be set up on this Mac".into()));
     }
     let driver = {
@@ -284,9 +299,11 @@ pub fn start(
         hub.driver.clone()
     };
     let spawned = if let Some(driver) = driver {
-        driver.start(ctx, backend, agent).map_err(|err| (500, err))
+        driver
+            .start(ctx, backend, person, agent)
+            .map_err(|err| (500, err))
     } else {
-        ContainerSession::start(ctx, backend, agent)
+        ContainerSession::start(ctx, backend, person, agent)
             .map(|session| Box::new(session) as Box<dyn LoginSession>)
     };
     let session = match spawned {
@@ -296,10 +313,10 @@ pub fn start(
             let mut hub = ctx.subscription_login.lock().expect("subscription login");
             if hub
                 .jobs
-                .get(agent)
+                .get(&key)
                 .is_some_and(|job| job.generation == generation)
             {
-                if let Some(job) = hub.jobs.get_mut(agent) {
+                if let Some(job) = hub.jobs.get_mut(&key) {
                     job.view.status = "failed".into();
                     job.view.error = Some("the sign-in couldn't start".into());
                     clear_secrets_from_view(&mut job.view);
@@ -311,7 +328,7 @@ pub fn start(
     let handle = Arc::new(Mutex::new(session));
     let keep = {
         let mut hub = ctx.subscription_login.lock().expect("subscription login");
-        match hub.jobs.get_mut(agent) {
+        match hub.jobs.get_mut(&key) {
             Some(job) if job.generation == generation && active(&job.view.status) => {
                 job.session = Some(handle.clone());
                 true
@@ -321,7 +338,7 @@ pub fn start(
     };
     if !keep {
         handle.lock().expect("login session").cancel();
-        return Ok(account_view(ctx, agent).unwrap_or(AccountView {
+        return Ok(account_view(ctx, person, agent).unwrap_or(AccountView {
             status: "cancelled".into(),
             url: None,
             user_code: None,
@@ -331,8 +348,8 @@ pub fn start(
     }
     let deadline = Instant::now() + start_wait();
     loop {
-        refresh(ctx, agent);
-        let view = account_view(ctx, agent).unwrap_or(AccountView {
+        refresh(ctx, person, agent);
+        let view = account_view(ctx, person, agent).unwrap_or(AccountView {
             status: "failed".into(),
             url: None,
             user_code: None,
@@ -354,12 +371,17 @@ pub fn start(
 }
 
 /// Write a pasted authorization code to the running login.
-pub fn submit_code(ctx: &Shared, agent: &str, raw: &str) -> Result<AccountView, (u16, String)> {
+pub fn submit_code(
+    ctx: &Shared,
+    person: Option<&str>,
+    agent: &str,
+    raw: &str,
+) -> Result<AccountView, (u16, String)> {
     let code = check_code(raw).map_err(|err| (400, err))?;
-    refresh(ctx, agent);
+    refresh(ctx, person, agent);
     let session = {
         let mut hub = ctx.subscription_login.lock().expect("subscription login");
-        let Some(job) = hub.jobs.get_mut(agent) else {
+        let Some(job) = hub.jobs.get_mut(&key(person, agent)) else {
             return Err((409, "no subscription login is waiting for a code".into()));
         };
         if !active(&job.view.status) {
@@ -381,8 +403,8 @@ pub fn submit_code(ctx: &Shared, agent: &str, raw: &str) -> Result<AccountView, 
         .map_err(|_| (500, "the code couldn't be sent to the sign-in".into()))?;
     let deadline = Instant::now() + start_wait();
     loop {
-        refresh(ctx, agent);
-        let view = account_view(ctx, agent).unwrap();
+        refresh(ctx, person, agent);
+        let view = account_view(ctx, person, agent).unwrap();
         if terminal(&view.status) || Instant::now() >= deadline {
             return Ok(view);
         }
@@ -391,7 +413,14 @@ pub fn submit_code(ctx: &Shared, agent: &str, raw: &str) -> Result<AccountView, 
 }
 
 /// Cancel an in-flight login. When `sign_out` is true, also clear auth files.
-pub fn cancel(ctx: &Shared, agent: &str, sign_out: bool) -> Result<AccountView, (u16, String)> {
+/// Only ever `person`'s own.
+pub fn cancel(
+    ctx: &Shared,
+    person: Option<&str>,
+    agent: &str,
+    sign_out: bool,
+) -> Result<AccountView, (u16, String)> {
+    let key = key(person, agent);
     let cancelled = AccountView {
         status: "cancelled".into(),
         url: None,
@@ -403,7 +432,7 @@ pub fn cancel(ctx: &Shared, agent: &str, sign_out: bool) -> Result<AccountView, 
         let mut hub = ctx.subscription_login.lock().expect("subscription login");
         hub.next_generation = hub.next_generation.saturating_add(1);
         let generation = hub.next_generation;
-        if let Some(job) = hub.jobs.get_mut(agent) {
+        if let Some(job) = hub.jobs.get_mut(&key) {
             job.generation = generation;
             job.view = cancelled.clone();
             job.session.take()
@@ -415,12 +444,13 @@ pub fn cancel(ctx: &Shared, agent: &str, sign_out: bool) -> Result<AccountView, 
         session.lock().expect("login session").cancel();
     }
     if sign_out {
-        crate::subscription::clear_auth_home(&ctx.state_dir, agent)
+        crate::people::prepare_state_dir(&ctx.state_dir, person)
+            .and_then(|own| crate::subscription::clear_auth_home(&own, agent))
             .map_err(|_| (500, "the sign-in couldn't be removed".into()))?;
         let mut hub = ctx.subscription_login.lock().expect("subscription login");
         let generation = hub.next_generation;
         hub.jobs.insert(
-            agent.to_string(),
+            key,
             Job {
                 generation,
                 view: cancelled.clone(),
@@ -662,12 +692,13 @@ impl ContainerSession {
     fn start(
         ctx: &Arc<Shared>,
         backend: Option<&Arc<dyn Backend>>,
+        person: Option<&str>,
         agent: &str,
     ) -> Result<Self, (u16, String)> {
         let Some(backend) = backend else {
             return Err((503, "no container backend".into()));
         };
-        let record = crate::api::start_login_sandbox(ctx, backend, agent)?;
+        let record = crate::api::start_login_sandbox(ctx, backend, person, agent)?;
         let client = crate::subscription::login_command(agent)
             .and_then(|login| backend.login_client(&record.container_id, &login));
         let mut command = match client {
@@ -875,12 +906,14 @@ impl LoginDriver for ScriptedLogin {
         &self,
         ctx: &Arc<Shared>,
         _backend: Option<&Arc<dyn Backend>>,
+        person: Option<&str>,
         agent: &str,
     ) -> Result<Box<dyn LoginSession>, String> {
         if self.start_delay_ms > 0 {
             thread::sleep(Duration::from_millis(self.start_delay_ms));
         }
-        let home = crate::subscription::prepare_auth_home(&ctx.state_dir, agent)
+        let home = crate::people::prepare_state_dir(&ctx.state_dir, person)
+            .and_then(|own| crate::subscription::prepare_auth_home(&own, agent))
             .map_err(|_| "auth home".to_string())?;
         if let Some(live) = &self.live {
             live.fetch_add(1, Ordering::SeqCst);

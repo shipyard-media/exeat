@@ -22,7 +22,7 @@ the 0600 socket, not a secret. With it:
 - Deny by default: a family member reaches only the shared reads (`GET` of `/v1/health`,
   `/v1/setup`, `/v1/addons`, `/v1/sites`, `/v1/installs`, `/v1/usage`, `/v1/ollama`,
   `/v1/local-server`, `/v1/mlx`, `/v1/approvals`, `/v1/sessions`, `/v1/events`), answering
-  approvals, starting sessions and runs, and their own sandboxes' `/v1/sessions/{id}`,
+  approvals, starting sessions and runs, their own `/v1/sign-in/…`, and their own sandboxes' `/v1/sessions/{id}`,
   `…/log`, `…/stop`, `…/exec` and `…/install` (anyone else's answers 404). Every other
   route, including any added later, answers 403 `owner_only`: for example the daily limit,
   removing allowed sites and installs, add-ons, `/v1/keys`, all of `/v1/connections…` (GitHub, Google,
@@ -32,11 +32,23 @@ the 0600 socket, not a secret. With it:
   GitHub, Google and connectors (`/v1/egress/github/…`, `/v1/egress/google/…`,
   `/v1/egress/mcp/…`) and any other egress route answer 403 `owner_only`. A family member's sandbox never
   gets the GitHub token: the guest gets no `GH_TOKEN`, and the proxy refuses to inject it.
-- Coding agents run for a family member only on API keys, never on an account sign-in
-  (`auth: subscription`, a `login`, or a policy secret whose `kind` isn't `api-key`):
-  providers' consumer terms don't let one person's account be used by someone else. Such a
-  run, and every `/v1/sign-in/…` route, answers 403 `own_sign_in_needed` with a sentence an
-  app can show.
+- Each person signs in to their own plans at `/v1/sign-in/{agent}` (health capability
+  `person_sign_in`). A family member is offered the account sign-ins alone (Claude, ChatGPT,
+  Google and xAI accounts; an API key or a pasted token answers 400), and sees, finishes,
+  cancels and removes only their own: two people can sign in to the same agent at once. The
+  owner's stay in `agent-auth/<agent>` and `grok/`; a family member's are laid out the same way
+  under `people/<id>/` in the state directory (mode 0700).
+- A coding agent started for a family member who is signed in to it runs on that sign-in, also
+  when the request names no `auth`, so the family's key isn't spent. `auth: subscription` (also
+  for `grok`, for them) without a sign-in of their own answers 403: neither anyone else's sign-in
+  nor a key is used in its place. With no sign-in and no `auth`, the family's API keys work as
+  before. The proxy sends a sandbox's Grok requests with its own person's account, or refuses them.
+- `GET /v1/setup` and `GET /v1/addons` answer a family member with `person` (their id) and their
+  own `subscription_signed_in` for each agent, `grok` included, and leave out the owner's
+  accounts. An exeat without `person` in the answer is reporting the owner's.
+- `DELETE /v1/people/{id}` (the owner) stops that person's sandboxes and sign-ins under way and
+  removes their sign-ins from this Mac: `{"person": "p_…", "removed": true}`.
+- A run can't mount a folder that holds sign-ins.
 
 ## `GET /v1/health`
 
@@ -49,7 +61,7 @@ the 0600 socket, not a secret. With it:
   "audit": "/Users/me/.exeat/audit.jsonl",
   "policy": "/Users/me/.exeat/claude.yaml",
   "socket": "/Users/me/.exeat/exeat.sock",
-  "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress"],
+  "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress", "person_sign_in"],
   "egress": { "providers": ["anthropic", "openai"] }
 }
 ```

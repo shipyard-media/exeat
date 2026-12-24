@@ -25,6 +25,11 @@
 //!
 //! `/v1/keys` saves the same API keys by service, with no agent named or
 //! installed, for chat.
+//!
+//! A family member (`X-Exeat-Person`) is offered the account sign-ins alone,
+//! and each is theirs: kept in their own folder (`crate::people`), seen,
+//! cancelled and removed by nobody else, and never the owner's. Keys stay the
+//! owner's.
 
 use crate::httpx::{json_response, HttpRequest, HttpResponse};
 use crate::state::Shared;
@@ -436,11 +441,42 @@ fn grok_account_saved(state_dir: &Path) -> bool {
 }
 
 fn grok_secret_id(ctx: &Shared) -> Option<&str> {
-    ctx.policy
-        .secrets
-        .iter()
-        .find(|secret| secret.credential_kind() == "grok-subscription")
-        .map(|secret| secret.id.as_str())
+    crate::people::grok_secret(ctx)
+}
+
+/// The ways `person` can sign `agent` in: their own accounts only for a family
+/// member, since keys are the owner's.
+fn methods_for(ctx: &Shared, person: Option<&str>, agent: &str) -> Option<(String, Vec<Method>)> {
+    let (name, mut list) = methods(&ctx.state_dir, agent)?;
+    if person.is_some() {
+        list.retain(|m| matches!(m.kind, "account" | "subscription"));
+        if list.is_empty() {
+            return None;
+        }
+    }
+    Some((name, list))
+}
+
+/// [`methods_for`] with each method's state.
+fn methods_of(ctx: &Shared, person: Option<&str>, agent: &str) -> Option<(String, Vec<Method>)> {
+    let Some(me) = person else {
+        return methods_with_status(ctx, agent);
+    };
+    let (name, mut list) = methods_for(ctx, person, agent)?;
+    for method in &mut list {
+        method.signed_in = crate::people::plan_signed_in(ctx, me, &name);
+    }
+    Some((name, list))
+}
+
+/// Whether `agent` can be signed in to with an account on this Mac at all.
+/// Grok Build's sign-in runs on the Mac itself, so it has to be installed.
+pub fn can_sign_in(ctx: &Shared, agent: &str) -> bool {
+    ctx.policy.agent(agent).is_some()
+        && match agent {
+            "grok" => crate::people::grok_secret(ctx).is_some() && find_grok().is_some(),
+            _ => crate::subscription::supports_subscription(agent),
+        }
 }
 
 /// `methods` with `signed_in` filled in. A stored credential that the API
@@ -510,6 +546,13 @@ pub fn signed_in(ctx: &Shared, agent: &str) -> bool {
         .is_some_and(|(_, list)| list.iter().any(|m| m.kind != "subscription" && m.signed_in))
 }
 
+/// Whether one of the family's shared keys signs `agent` in: all a family
+/// member learns of the owner's sign-ins.
+pub fn key_signed_in(ctx: &Shared, agent: &str) -> bool {
+    methods_with_status(ctx, agent)
+        .is_some_and(|(_, list)| list.iter().any(|m| m.kind == "key" && m.signed_in))
+}
+
 /// Metadata-only subscription status. `None` when the agent has no
 /// consumer-subscription path.
 pub fn subscription_signed_in(ctx: &Shared, agent: &str) -> Option<bool> {
@@ -539,6 +582,14 @@ struct Job {
 fn jobs() -> &'static Mutex<BTreeMap<String, Job>> {
     static JOBS: OnceLock<Mutex<BTreeMap<String, Job>>> = OnceLock::new();
     JOBS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// The job of `person`'s account sign-in, apart from everyone else's.
+fn job_key(person: Option<&str>, agent: &str) -> String {
+    match person {
+        Some(id) => format!("{id}/{agent}"),
+        None => agent.to_string(),
+    }
 }
 
 fn account_status(agent: &str) -> Option<AccountState> {
@@ -704,19 +755,22 @@ pub fn find_grok() -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// Start an account sign-in for Grok Build with `program`.
-fn start_grok_account(ctx: &Arc<Shared>, program: &Path) -> AccountState {
+/// Start an account sign-in for Grok Build with `program`, in `person`'s own
+/// Grok home.
+fn start_grok_account(ctx: &Arc<Shared>, person: Option<&str>, program: &Path) -> AccountState {
     use std::os::unix::fs::PermissionsExt;
+    let job = job_key(person, "grok");
     {
         let jobs = jobs().lock().expect("sign-in jobs");
-        if let Some(job) = jobs.get("grok") {
+        if let Some(job) = jobs.get(&job) {
             if matches!(job.status.state.as_str(), "starting" | "waiting") {
                 return job.status.clone();
             }
         }
     }
-    let home = crate::grok_session::grok_home(&ctx.state_dir);
-    if fs::create_dir_all(&home).is_err()
+    let home = crate::grok_session::grok_home(&crate::people::state_dir(&ctx.state_dir, person));
+    if crate::people::prepare_state_dir(&ctx.state_dir, person).is_err()
+        || fs::create_dir_all(&home).is_err()
         || fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).is_err()
     {
         return AccountState {
@@ -758,7 +812,7 @@ fn start_grok_account(ctx: &Arc<Shared>, program: &Path) -> AccountState {
         ..Default::default()
     };
     jobs().lock().expect("sign-in jobs").insert(
-        "grok".into(),
+        job.clone(),
         Job {
             status: status.clone(),
             child: Some(child.clone()),
@@ -773,14 +827,16 @@ fn start_grok_account(ctx: &Arc<Shared>, program: &Path) -> AccountState {
     .flatten()
     {
         let budget = budget.clone();
-        std::thread::spawn(move || watch_output(pipe, budget));
+        let job = job.clone();
+        std::thread::spawn(move || watch_output(&job, pipe, budget));
     }
     let ctx = ctx.clone();
-    std::thread::spawn(move || finish_grok_account(ctx, child));
+    let person = person.map(str::to_string);
+    std::thread::spawn(move || finish_grok_account(ctx, person.as_deref(), child));
     status
 }
 
-fn watch_output(pipe: Box<dyn Read + Send>, budget: Arc<Mutex<usize>>) {
+fn watch_output(job: &str, pipe: Box<dyn Read + Send>, budget: Arc<Mutex<usize>>) {
     let mut reader = BufReader::new(pipe);
     let mut buf = Vec::new();
     loop {
@@ -801,7 +857,7 @@ fn watch_output(pipe: Box<dyn Read + Send>, budget: Arc<Mutex<usize>>) {
         if url.is_none() && code.is_none() {
             continue;
         }
-        set_status("grok", |status| {
+        set_status(job, |status| {
             if status.url.is_none() {
                 status.url = url;
             }
@@ -815,7 +871,8 @@ fn watch_output(pipe: Box<dyn Read + Send>, budget: Arc<Mutex<usize>>) {
     }
 }
 
-fn finish_grok_account(ctx: Arc<Shared>, child: Arc<Mutex<Child>>) {
+fn finish_grok_account(ctx: Arc<Shared>, person: Option<&str>, child: Arc<Mutex<Child>>) {
+    let job = job_key(person, "grok");
     let started = Instant::now();
     let exit = loop {
         let polled = child.lock().expect("child").try_wait();
@@ -830,10 +887,20 @@ fn finish_grok_account(ctx: Arc<Shared>, child: Arc<Mutex<Child>>) {
             Err(_) => break None,
         }
     };
-    if account_status("grok").is_some_and(|s| s.state == "cancelled") {
+    if account_status(&job).is_some_and(|s| s.state == "cancelled") {
         return;
     }
     let result = match exit {
+        Some(status) if status.success() && person.is_some() => {
+            let own = crate::people::state_dir(&ctx.state_dir, person);
+            check_grok_sign_in(&own).map(|()| {
+                let me = person.unwrap_or_default();
+                ctx.secrets.forget_person(me);
+                if let Some(session) = ctx.secrets.person_grok(me) {
+                    ctx.audit.add_needles(session.needles());
+                }
+            })
+        }
         Some(status) if status.success() => check_grok_sign_in(&ctx.state_dir).and_then(|()| {
             reload(&ctx).map_err(|_| "the sign-in was saved but couldn't be loaded".to_string())?;
             if let Some(id) = grok_secret_id(&ctx) {
@@ -844,7 +911,7 @@ fn finish_grok_account(ctx: Arc<Shared>, child: Arc<Mutex<Child>>) {
         Some(_) => Err("xAI didn't finish the sign-in. Try again.".into()),
         None => Err("the sign-in took too long. Try again.".into()),
     };
-    set_status("grok", |status| {
+    set_status(&job, |status| {
         match result {
             Ok(()) => {
                 status.state = "signed-in".into();
@@ -858,7 +925,7 @@ fn finish_grok_account(ctx: Arc<Shared>, child: Arc<Mutex<Child>>) {
         status.url = None;
         status.code = None;
     });
-    if let Some(job) = jobs().lock().expect("sign-in jobs").get_mut("grok") {
+    if let Some(job) = jobs().lock().expect("sign-in jobs").get_mut(&job) {
         job.child = None;
     }
 }
@@ -884,19 +951,27 @@ fn cancel_account(agent: &str) {
     }
 }
 
+/// Stop every sign-in a family member has under way.
+pub(crate) fn cancel_all(ctx: &Shared, person: &str) {
+    for agent in ["claude", "codex", "agy"] {
+        let _ = crate::subscription_login::cancel(ctx, Some(person), agent, false);
+    }
+    cancel_account(&job_key(Some(person), "grok"));
+}
+
 fn error(status: u16, message: &str) -> HttpResponse {
     json_response(status, &json!({"error": message}).to_string())
 }
 
-fn status_body(ctx: &Shared, agent: &str) -> Option<serde_json::Value> {
-    crate::subscription_login::refresh(ctx, agent);
-    let (name, list) = methods_with_status(ctx, agent)?;
+fn status_body(ctx: &Shared, person: Option<&str>, agent: &str) -> Option<serde_json::Value> {
+    crate::subscription_login::refresh(ctx, person, agent);
+    let (name, list) = methods_of(ctx, person, agent)?;
     let grok_account = list
         .iter()
         .any(|m| m.kind == "account")
-        .then(|| account_status(&name))
+        .then(|| account_status(&job_key(person, &name)))
         .flatten();
-    let subscription_account = crate::subscription_login::account_view(ctx, &name);
+    let subscription_account = crate::subscription_login::account_view(ctx, person, &name);
     let account = if grok_account.is_some() {
         serde_json::to_value(grok_account).unwrap_or(serde_json::Value::Null)
     } else {
@@ -908,7 +983,11 @@ fn status_body(ctx: &Shared, agent: &str) -> Option<serde_json::Value> {
         "methods": list,
         "account": account,
     });
-    if let Some(signed) = subscription_signed_in(ctx, &name) {
+    if let Some(me) = person {
+        body["person"] = json!(me);
+        body["signed_in"] = json!(false);
+        body["subscription_signed_in"] = json!(crate::people::plan_signed_in(ctx, me, &name));
+    } else if let Some(signed) = subscription_signed_in(ctx, &name) {
         body["subscription_signed_in"] = json!(signed);
     }
     Some(body)
@@ -931,8 +1010,8 @@ pub fn parse_path(path: &str) -> Option<(&str, Option<&str>)> {
 }
 
 /// `GET /v1/sign-in/{agent}`.
-pub fn status_response(ctx: &Shared, agent: &str) -> HttpResponse {
-    match status_body(ctx, agent) {
+pub fn status_response(ctx: &Shared, person: Option<&str>, agent: &str) -> HttpResponse {
+    match status_body(ctx, person, agent) {
         Some(body) => json_response(200, &body.to_string()),
         None => error(404, "there's no coding agent with that name"),
     }
@@ -966,7 +1045,9 @@ fn sign_in_with(
     backend: Option<&Arc<dyn crate::backend::Backend>>,
     grok: impl Fn() -> Option<PathBuf>,
 ) -> HttpResponse {
-    let Some((name, list)) = methods(&ctx.state_dir, agent) else {
+    let person = crate::people::of_request(request);
+    let person = person.as_deref();
+    let Some((name, list)) = methods_for(ctx, person, agent) else {
         return error(404, "there's no coding agent with that name");
     };
     let body: SignInBody = match serde_json::from_slice(&request.body) {
@@ -984,12 +1065,12 @@ fn sign_in_with(
             return error(400, "that agent has no subscription sign-in");
         }
         let result = if let Some(code) = body.code.as_deref() {
-            crate::subscription_login::submit_code(ctx, &name, code)
+            crate::subscription_login::submit_code(ctx, person, &name, code)
         } else {
-            crate::subscription_login::start(ctx, backend, &name)
+            crate::subscription_login::start(ctx, backend, person, &name)
         };
         return match result {
-            Ok(_) => match status_body(ctx, &name) {
+            Ok(_) => match status_body(ctx, person, &name) {
                 Some(body) => json_response(200, &body.to_string()),
                 None => error(404, "there's no coding agent with that name"),
             },
@@ -1003,10 +1084,14 @@ fn sign_in_with(
         let Some(program) = grok() else {
             return error(
                 409,
-                "Grok Build isn't installed on this Mac, so it can't sign in with your xAI account here. Use an xAI API key instead.",
+                if person.is_some() {
+                    "Grok Build isn't installed on this Mac, so it can't sign in with your xAI account here."
+                } else {
+                    "Grok Build isn't installed on this Mac, so it can't sign in with your xAI account here. Use an xAI API key instead."
+                },
             );
         };
-        let status = start_grok_account(ctx, &program);
+        let status = start_grok_account(ctx, person, &program);
         let code = if status.state == "failed" { 500 } else { 202 };
         return json_response(code, &json!({"agent": name, "account": status}).to_string());
     }
@@ -1020,7 +1105,7 @@ fn sign_in_with(
             "agent": name,
             "saved": method.id,
             "warning": warning,
-            "status": status_body(ctx, &name),
+            "status": status_body(ctx, person, &name),
         })
         .to_string(),
     )
@@ -1238,7 +1323,9 @@ pub fn sign_out_response(
     agent: &str,
     method_id: &str,
 ) -> HttpResponse {
-    let Some((name, list)) = methods(&ctx.state_dir, agent) else {
+    let person = crate::people::of_request(request);
+    let person = person.as_deref();
+    let Some((name, list)) = methods_for(ctx, person, agent) else {
         return error(404, "there's no coding agent with that name");
     };
     let Some(method) = list.into_iter().find(|m| m.id == method_id) else {
@@ -1248,8 +1335,8 @@ pub fn sign_out_response(
         let cancel_only = crate::api::query_value(&request.target, "cancel_only")
             .is_some_and(|value| value == "true" || value == "1")
             || request.target.contains("cancel_only=true");
-        return match crate::subscription_login::cancel(ctx, &name, !cancel_only) {
-            Ok(_) => match status_body(ctx, &name) {
+        return match crate::subscription_login::cancel(ctx, person, &name, !cancel_only) {
+            Ok(_) => match status_body(ctx, person, &name) {
                 Some(body) => json_response(200, &body.to_string()),
                 None => error(404, "there's no coding agent with that name"),
             },
@@ -1258,19 +1345,22 @@ pub fn sign_out_response(
     }
     let removed = if method.kind == "account" {
         let _guard = file_lock().lock().expect("secrets file");
-        cancel_account(&name);
-        let removed = match fs::remove_file(crate::grok_session::auth_path(&ctx.state_dir)) {
+        cancel_account(&job_key(person, &name));
+        let own = crate::people::state_dir(&ctx.state_dir, person);
+        let removed = match fs::remove_file(crate::grok_session::auth_path(&own)) {
             Ok(()) => true,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(_) => return error(500, "the sign-in couldn't be removed"),
         };
-        if reload(ctx).is_err() {
+        if let Some(me) = person {
+            ctx.secrets.forget_person(me);
+        } else if reload(ctx).is_err() {
             return error(
                 500,
                 "the sign-in was removed from disk, but the daemon could not reload its secrets; restart the daemon",
             );
         }
-        if let Some(id) = grok_secret_id(ctx) {
+        if let Some(id) = grok_secret_id(ctx).filter(|_| person.is_none()) {
             ctx.creds.clear(id);
         }
         removed
@@ -1293,7 +1383,7 @@ pub fn sign_out_response(
             "agent": name,
             "removed": removed,
             "note": note,
-            "status": status_body(ctx, &name),
+            "status": status_body(ctx, person, &name),
         })
         .to_string(),
     )
@@ -1779,7 +1869,7 @@ END
             fs::metadata(&auth).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let body = String::from_utf8(status_response(&ctx, "grok").body).unwrap();
+        let body = String::from_utf8(status_response(&ctx, None, "grok").body).unwrap();
         assert!(!body.contains("sk-should-not-pass"));
         assert!(body.contains("\"signed_in\":true"), "{body}");
         let response = sign_out_response(&ctx, &post(json!({})), "grok", "grok-account");

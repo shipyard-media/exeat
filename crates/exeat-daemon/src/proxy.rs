@@ -465,6 +465,7 @@ fn finish(
                     body,
                     upstream.clone(),
                     None,
+                    None,
                     id,
                     Some(label.clone()),
                 )
@@ -550,12 +551,19 @@ fn finish(
         return response_bytes(&text_response(403, "Forbidden", reason)).into();
     }
     let injected = injections.first().map(|plan| plan.secret_id.clone());
+    // A family member's sandbox is sent the family's keys and their own
+    // accounts, never the owner's account.
+    let person = crate::source::current().and_then(|sandbox| ctx.sandbox_person(&sandbox));
+    let person = person.as_deref();
     let headers = if injections.is_empty() {
         headers
     } else {
         match rewrite_headers(&headers, injections, &|id| {
-            let value = ctx.secrets.get(id);
-            if value.is_none() && ctx.secrets.has(id) && ctx.secrets.refresh_permanently_failed(id)
+            let value = crate::people::secret_value(ctx, person, id);
+            if value.is_none()
+                && person.is_none()
+                && ctx.secrets.has(id)
+                && ctx.secrets.refresh_permanently_failed(id)
             {
                 ctx.creds.mark_refresh_failed(ctx, id);
             }
@@ -583,6 +591,11 @@ fn finish(
             }
         }
     };
+    // How the owner's sign-in is doing isn't told by an answer to someone
+    // else's.
+    let checked = injected
+        .clone()
+        .filter(|id| person.is_none() || !crate::people::is_account(ctx, id));
     forward_and_audit(
         ctx,
         host,
@@ -595,6 +608,7 @@ fn finish(
         body,
         upstream.clone(),
         injected,
+        checked,
         approval_id,
         label,
     )
@@ -612,6 +626,7 @@ fn forward_and_audit(
     body: &[u8],
     upstream: Option<String>,
     injected: Option<String>,
+    checked: Option<String>,
     approval_id: Option<String>,
     label: Option<String>,
 ) -> Reply {
@@ -628,7 +643,7 @@ fn forward_and_audit(
         upstream.as_deref(),
     ) {
         Ok(reply) => {
-            if let Some(id) = &injected {
+            if let Some(id) = &checked {
                 if let Some(status) = crate::credhealth::reply_status(&reply) {
                     // A whole reply has its body, which tells a refused key on a 400.
                     let body = match &reply {

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Everyone's own plans
+
+- Each person on a shared Mac signs in to their own Claude, ChatGPT, Google or xAI account (`/v1/sign-in/{agent}` with `X-Exeat-Person`). Sign-ins are kept, used and removed per person, the owner's stay where they are, and nobody's work ever runs on somebody else's account. `DELETE /v1/people/{id}` removes a person's sign-ins when they leave (shipyard-media/kip#137).
+
 ### API keys by service
 
 - `GET /v1/keys`, `PUT /v1/keys/{id}` and `DELETE /v1/keys/{id}` list, save and remove the API key of a model service (Anthropic, OpenAI, OpenRouter, xAI, Groq, Gemini) with no coding agent named or installed. They are the keys `/v1/sign-in/{agent}` saves, so one saved either way shows in both. OpenRouter and Groq could be saved only after adding OpenCode. (kip#195)
