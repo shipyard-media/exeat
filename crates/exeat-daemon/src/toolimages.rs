@@ -300,10 +300,36 @@ pub fn start_build(state_dir: &Path, engine: &str, agent: &'static AgentImage, f
 /// Remove the image. Its policy stays, so adding it again is one build.
 pub fn remove_image(state_dir: &Path, engine: &str, agent: &AgentImage) -> Result<(), String> {
     let program = crate::addons::engine_program(engine);
-    let output = Command::new(&program)
+    // A minute at most (kip#210): the container tool can take a long time to delete an image,
+    // or never answer, and the app waits for this reply.
+    let mut child = Command::new(&program)
         .args(["image", "rm", agent.image])
         .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .output()
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("run {}: {e}", program.display()))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(100))
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{} didn't finish removing {} within a minute; try again",
+                    program.display(),
+                    agent.image
+                ));
+            }
+            Err(e) => return Err(format!("wait for {}: {e}", program.display())),
+        }
+    }
+    let output = child
+        .wait_with_output()
         .map_err(|e| format!("run {}: {e}", program.display()))?;
     builds().lock().expect("builds").remove(agent.name);
     if output.status.success() {
