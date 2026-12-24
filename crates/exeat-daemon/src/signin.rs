@@ -22,6 +22,9 @@
 //! Consumer OAuth tokens stay in the CLI's own files. exeat never extracts,
 //! stores, or proxies them.
 //! - Add-ons: an API key for each provider their recipe lists.
+//!
+//! `/v1/keys` saves the same API keys by service, with no agent named or
+//! installed, for chat.
 
 use crate::httpx::{json_response, HttpRequest, HttpResponse};
 use crate::state::Shared;
@@ -1007,64 +1010,10 @@ fn sign_in_with(
         let code = if status.state == "failed" { 500 } else { 202 };
         return json_response(code, &json!({"agent": name, "account": status}).to_string());
     }
-    let Some(raw) = body.value.map(Zeroizing::new) else {
-        return error(400, "paste the key or token");
+    let warning = match save_value(ctx, &method, body.value) {
+        Ok(warning) => warning,
+        Err(response) => return *response,
     };
-    if raw.len() > MAX_SECRET_LEN {
-        return error(400, "that's too long to be a key");
-    }
-    let (value, warning) = match check_secret(&raw, method.prefix, "the ones its site creates") {
-        Ok((value, warning)) => (Zeroizing::new(value), warning),
-        Err(err) => return error(400, &format!("That didn't work: {err}.")),
-    };
-    if method.strict && !value.starts_with(method.prefix) {
-        return error(
-            400,
-            &format!(
-                "That isn't a {}: they start with {}.",
-                method.title, method.prefix
-            ),
-        );
-    }
-    if method.env == "ANTHROPIC_API_KEY" && exeat_core::is_claude_consumer_oauth_token(&value) {
-        return error(
-            400,
-            "That is a Claude subscription OAuth token (sk-ant-oat…). Paste an Anthropic API key (sk-ant-api…) instead.",
-        );
-    }
-    let Some(file) = ctx.secrets.file_for_saving() else {
-        return error(500, "this daemon has no secrets file to save to");
-    };
-    let _guard = file_lock().lock().expect("secrets file");
-    // Held across save, reload and any restore, so an `exeat login` or
-    // `logout` running meanwhile can't slip a change in between.
-    let Ok(lock) = lock_secrets(&file) else {
-        return error(500, "the key couldn't be saved on this Mac");
-    };
-    let Ok(before) = read_secrets(&file) else {
-        return error(500, "the secrets file on this Mac couldn't be read");
-    };
-    if save_secret_locked(&lock, &file, method.env, &value).is_err() {
-        return error(500, "the key couldn't be saved on this Mac");
-    }
-    if reload(ctx).is_err() {
-        let restored: Result<()> = match &before {
-            Some(text) => write_private(&file, text),
-            None => fs::remove_file(&file).map_err(Into::into),
-        };
-        if restored.is_err() || reload(ctx).is_err() {
-            return error(
-                500,
-                "the key was refused, and the secrets file couldn't be put back; check it and restart the daemon",
-            );
-        }
-        return error(
-            400,
-            "That doesn't look like a real key, so it wasn't saved.",
-        );
-    }
-    crate::credhealth::clear_env(ctx, method.env);
-    drop(value);
     json_response(
         200,
         &json!({
@@ -1076,6 +1025,176 @@ fn sign_in_with(
         .to_string(),
     )
 }
+
+/// Checks a pasted key or token, saves it to the private secrets file and
+/// loads it. The answer is a warning about its look, if any; the error is the
+/// refusal to send. Neither repeats the value.
+fn save_value(
+    ctx: &Shared,
+    method: &Method,
+    value: Option<String>,
+) -> std::result::Result<Option<String>, Box<HttpResponse>> {
+    let refuse = |status: u16, message: &str| Err(Box::new(error(status, message)));
+    let Some(raw) = value.map(Zeroizing::new) else {
+        return refuse(400, "paste the key or token");
+    };
+    if raw.len() > MAX_SECRET_LEN {
+        return refuse(400, "that's too long to be a key");
+    }
+    let (value, warning) = match check_secret(&raw, method.prefix, "the ones its site creates") {
+        Ok((value, warning)) => (Zeroizing::new(value), warning),
+        Err(err) => return refuse(400, &format!("That didn't work: {err}.")),
+    };
+    if method.strict && !value.starts_with(method.prefix) {
+        return refuse(
+            400,
+            &format!(
+                "That isn't a {}: they start with {}.",
+                method.title, method.prefix
+            ),
+        );
+    }
+    if method.env == "ANTHROPIC_API_KEY" && exeat_core::is_claude_consumer_oauth_token(&value) {
+        return refuse(
+            400,
+            "That is a Claude subscription OAuth token (sk-ant-oat…). Paste an Anthropic API key (sk-ant-api…) instead.",
+        );
+    }
+    let Some(file) = ctx.secrets.file_for_saving() else {
+        return refuse(500, "this daemon has no secrets file to save to");
+    };
+    let _guard = file_lock().lock().expect("secrets file");
+    // Held across save, reload and any restore, so an `exeat login` or
+    // `logout` running meanwhile can't slip a change in between.
+    let Ok(lock) = lock_secrets(&file) else {
+        return refuse(500, "the key couldn't be saved on this Mac");
+    };
+    let Ok(before) = read_secrets(&file) else {
+        return refuse(500, "the secrets file on this Mac couldn't be read");
+    };
+    if save_secret_locked(&lock, &file, method.env, &value).is_err() {
+        return refuse(500, "the key couldn't be saved on this Mac");
+    }
+    if reload(ctx).is_err() {
+        let restored: Result<()> = match &before {
+            Some(text) => write_private(&file, text),
+            None => fs::remove_file(&file).map_err(Into::into),
+        };
+        if restored.is_err() || reload(ctx).is_err() {
+            return refuse(
+                500,
+                "the key was refused, and the secrets file couldn't be put back; check it and restart the daemon",
+            );
+        }
+        return refuse(
+            400,
+            "That doesn't look like a real key, so it wasn't saved.",
+        );
+    }
+    crate::credhealth::clear_env(ctx, method.env);
+    Ok(warning)
+}
+
+/// Forgets a saved key or token and loads the secrets again. True when there
+/// was one.
+fn forget_value(ctx: &Shared, method: &Method) -> std::result::Result<bool, Box<HttpResponse>> {
+    let refuse = |message: &str| Err(Box::new(error(500, message)));
+    let _guard = file_lock().lock().expect("secrets file");
+    let Some(file) = ctx.secrets.file_for_saving() else {
+        return refuse("this daemon has no secrets file");
+    };
+    let removed =
+        lock_secrets(&file).and_then(|lock| remove_secret_locked(&lock, &file, method.env));
+    let Ok(removed) = removed else {
+        return refuse("the key couldn't be removed");
+    };
+    if reload(ctx).is_err() {
+        return refuse(
+            "the key was removed from disk, but the daemon could not reload its secrets; restart the daemon",
+        );
+    }
+    crate::credhealth::clear_env(ctx, method.env);
+    Ok(removed)
+}
+
+/// The service in `/v1/keys/{provider}`.
+pub fn parse_key_path(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/v1/keys/")?;
+    exeat_core::recipe::provider(id).map(|p| p.id)
+}
+
+/// Every model service that takes an API key, with whether one is saved. No
+/// coding agent has to be installed: chat uses these keys too.
+fn keys_with_status(ctx: &Shared) -> Vec<serde_json::Value> {
+    exeat_core::recipe::PROVIDERS
+        .iter()
+        .filter_map(|p| Some((p, key_method(p.id)?)))
+        .map(|(p, mut method)| {
+            let saved = env_saved_in(ctx, method.env);
+            method.signed_in = saved && crate::credhealth::env_usable(ctx, method.env);
+            let mut row = json!({
+                "id": p.id,
+                "title": p.title,
+                "help": method.help,
+                "prefix": method.prefix,
+                "saved": saved,
+                "usable": method.signed_in,
+            });
+            if saved && !method.signed_in {
+                row["detail"] = json!(method_detail(ctx, &method));
+            }
+            row
+        })
+        .collect()
+}
+
+/// `GET /v1/keys`.
+pub fn keys_response(ctx: &Shared) -> HttpResponse {
+    json_response(200, &json!({"keys": keys_with_status(ctx)}).to_string())
+}
+
+#[derive(Deserialize)]
+struct KeyBody {
+    #[serde(default)]
+    value: Option<String>,
+}
+
+/// `PUT /v1/keys/{provider}` with `{"value": "…"}`: saves a service's key
+/// under the name every agent and chat already reads it by.
+pub fn save_key_response(ctx: &Shared, request: &HttpRequest, provider: &str) -> HttpResponse {
+    let Some(method) = key_method(provider) else {
+        return error(404, "there's no model service with that name");
+    };
+    let body: KeyBody = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(_) => return error(400, "send the key as value"),
+    };
+    match save_value(ctx, &method, body.value) {
+        Ok(warning) => json_response(
+            200,
+            &json!({"saved": method.id, "warning": warning, "keys": keys_with_status(ctx)})
+                .to_string(),
+        ),
+        Err(response) => *response,
+    }
+}
+
+/// `DELETE /v1/keys/{provider}`.
+pub fn remove_key_response(ctx: &Shared, provider: &str) -> HttpResponse {
+    let Some(method) = key_method(provider) else {
+        return error(404, "there's no model service with that name");
+    };
+    match forget_value(ctx, &method) {
+        Ok(removed) => json_response(
+            200,
+            &json!({"removed": removed, "note": KEY_REMOVED, "keys": keys_with_status(ctx)})
+                .to_string(),
+        ),
+        Err(response) => *response,
+    }
+}
+
+const KEY_REMOVED: &str = "Removed. The key keeps working until you delete it where you made it.";
 
 /// `DELETE /v1/sign-in/{agent}/{method}`: removes a saved key or token, or
 /// the account sign-in, and stops one that is waiting.
@@ -1103,44 +1222,36 @@ pub fn sign_out_response(
             Err((status, message)) => error(status, &message),
         };
     }
-    let _guard = file_lock().lock().expect("secrets file");
     let removed = if method.kind == "account" {
+        let _guard = file_lock().lock().expect("secrets file");
         cancel_account(&name);
-        match fs::remove_file(crate::grok_session::auth_path(&ctx.state_dir)) {
+        let removed = match fs::remove_file(crate::grok_session::auth_path(&ctx.state_dir)) {
             Ok(()) => true,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(_) => return error(500, "the sign-in couldn't be removed"),
-        }
-    } else {
-        let Some(file) = ctx.secrets.file_for_saving() else {
-            return error(500, "this daemon has no secrets file");
         };
-        let removed =
-            lock_secrets(&file).and_then(|lock| remove_secret_locked(&lock, &file, method.env));
-        match removed {
-            Ok(found) => found,
-            Err(_) => return error(500, "the key couldn't be removed"),
+        if reload(ctx).is_err() {
+            return error(
+                500,
+                "the sign-in was removed from disk, but the daemon could not reload its secrets; restart the daemon",
+            );
         }
-    };
-    if reload(ctx).is_err() {
-        return error(
-            500,
-            "the sign-in was removed from disk, but the daemon could not reload its secrets; restart the daemon",
-        );
-    }
-    if method.kind == "account" {
         if let Some(id) = grok_secret_id(ctx) {
             ctx.creds.clear(id);
         }
+        removed
     } else {
-        crate::credhealth::clear_env(ctx, method.env);
-    }
+        match forget_value(ctx, &method) {
+            Ok(removed) => removed,
+            Err(response) => return *response,
+        }
+    };
     let note = match method.kind {
         "account" => "Signed out. Grok on this Mac outside exeat keeps its own sign-in.",
         "token" => {
             "Removed. The token keeps working until it expires or you revoke it where you made it."
         }
-        _ => "Removed. The key keeps working until you delete it where you made it.",
+        _ => KEY_REMOVED,
     };
     json_response(
         200,
@@ -1221,6 +1332,74 @@ mod tests {
         assert_eq!(response.status, 200);
         assert!(!ctx.secrets.has("xai"));
         assert!(!fs::read_to_string(&file).unwrap().contains(key));
+    }
+
+    #[test]
+    fn a_key_is_saved_by_service_with_no_agent_installed() {
+        let (ctx, dir) = ctx("keys");
+        let row = |body: &[u8], id: &str| -> serde_json::Value {
+            let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let rows = body["keys"].as_array().unwrap().clone();
+            rows.into_iter().find(|r| r["id"] == id).unwrap()
+        };
+        assert!(methods(&dir, "opencode").is_none(), "nothing is added");
+        let before = keys_response(&ctx);
+        for id in ["openrouter", "anthropic", "openai", "xai", "groq", "gemini"] {
+            assert_eq!(row(&before.body, id)["saved"], false, "{id}");
+        }
+
+        let key = "xai-test-key-AbC123456789";
+        let response = save_key_response(&ctx, &post(json!({"value": format!(" {key}\n")})), "xai");
+        let text = String::from_utf8(response.body.clone()).unwrap();
+        assert_eq!(response.status, 200, "{text}");
+        assert!(!text.contains(key), "{text}");
+        assert_eq!(row(&response.body, "xai")["saved"], true);
+        assert_eq!(ctx.secrets.get("xai").as_deref(), Some(key));
+        // The same key, seen from the agent that uses the service.
+        assert!(signed_in(&ctx, "grok"));
+
+        let other = "sk-or-v1-test-AbC123456789";
+        let response = save_key_response(&ctx, &post(json!({"value": other})), "openrouter");
+        assert_eq!(response.status, 200);
+        assert!(fs::read_to_string(dir.join("secrets.env"))
+            .unwrap()
+            .contains(&format!("OPENROUTER_API_KEY={other}")));
+
+        let response = remove_key_response(&ctx, "xai");
+        assert_eq!(response.status, 200);
+        assert_eq!(row(&response.body, "xai")["saved"], false);
+        assert_eq!(row(&response.body, "openrouter")["saved"], true);
+        assert!(!ctx.secrets.has("xai"));
+    }
+
+    #[test]
+    fn a_key_saved_through_an_agent_shows_by_service_and_bad_ones_are_refused() {
+        let (ctx, _dir) = ctx("keys-bad");
+        let saved = sign_in_with(
+            &ctx,
+            &post(json!({"method": "xai", "value": "xai-test-key-AbC123456789"})),
+            "grok",
+            None,
+            || None,
+        );
+        assert_eq!(saved.status, 200);
+        assert!(keys_with_status(&ctx)
+            .iter()
+            .any(|r| r["id"] == "xai" && r["saved"] == true));
+        for (provider, value, status) in [
+            ("openrouter", json!("two words"), 400),
+            ("openrouter", json!(""), 400),
+            ("openrouter", serde_json::Value::Null, 400),
+            ("anthropic", json!("sk-ant-oat01-not-an-api-key"), 400),
+            ("nobody", json!("abc"), 404),
+        ] {
+            let response = save_key_response(&ctx, &post(json!({"value": value})), provider);
+            assert_eq!(response.status, status, "{provider}");
+        }
+        assert_eq!(remove_key_response(&ctx, "nobody").status, 404);
+        assert_eq!(parse_key_path("/v1/keys/openrouter"), Some("openrouter"));
+        assert_eq!(parse_key_path("/v1/keys/github"), None);
+        assert_eq!(parse_key_path("/v1/keys"), None);
     }
 
     #[test]

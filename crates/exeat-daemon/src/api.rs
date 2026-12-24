@@ -289,6 +289,26 @@ fn route(
             let (agent, method) = crate::signin::parse_path(path).unwrap_or_default();
             crate::signin::sign_out_response(ctx, request, agent, method.unwrap_or_default())
         }
+        (_, path, Surface::Host)
+            if (path == "/v1/keys" || path.starts_with("/v1/keys/"))
+                && crate::people::of_request(request).is_some() =>
+        {
+            crate::people::owner_only("see or change the saved keys")
+        }
+        ("GET", "/v1/keys", Surface::Host) => crate::signin::keys_response(ctx),
+        ("PUT", path, Surface::Host) if crate::signin::parse_key_path(path).is_some() => {
+            crate::signin::save_key_response(
+                ctx,
+                request,
+                crate::signin::parse_key_path(path).unwrap_or_default(),
+            )
+        }
+        ("DELETE", path, Surface::Host) if crate::signin::parse_key_path(path).is_some() => {
+            crate::signin::remove_key_response(
+                ctx,
+                crate::signin::parse_key_path(path).unwrap_or_default(),
+            )
+        }
         ("GET", "/v1/ollama", Surface::Host) => json_response(
             200,
             &serde_json::to_string(&crate::ollama::status(&ctx.policy))
@@ -3384,6 +3404,35 @@ mod tests {
     }
 
     #[test]
+    fn keys_are_served_to_the_owner_on_the_host_only() {
+        let (ctx, dir) = bare_ctx("keys-route");
+        let r = route(
+            &as_person("GET", "/v1/keys", None),
+            &ctx,
+            Surface::Host,
+            None,
+        );
+        assert_eq!(r.status, 200);
+        assert_eq!(body_of(&r)["keys"].as_array().unwrap().len(), 6);
+        for (method, target, status) in [
+            ("PUT", "/v1/keys/openrouter", 400),
+            ("PUT", "/v1/keys/nobody", 404),
+            ("DELETE", "/v1/keys/nobody", 404),
+        ] {
+            let r = route(&as_person(method, target, None), &ctx, Surface::Host, None);
+            assert_eq!(r.status, status, "{method} {target}: {}", body_of(&r));
+        }
+        let r = route(
+            &as_person("GET", "/v1/keys", None),
+            &ctx,
+            Surface::Sandbox,
+            None,
+        );
+        assert_ne!(r.status, 200, "a sandbox has no route to keys");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn what_the_owner_controls_stays_with_the_owner() {
         let (ctx, dir) = bare_ctx("owner-only");
         for (method, target) in [
@@ -3391,6 +3440,9 @@ mod tests {
             ("POST", "/v1/usage/raise"),
             ("DELETE", "/v1/sites/example.com"),
             ("DELETE", "/v1/installs/npm"),
+            ("GET", "/v1/keys"),
+            ("PUT", "/v1/keys/openrouter"),
+            ("DELETE", "/v1/keys/openrouter"),
             ("GET", "/v1/connections/github"),
             ("POST", "/v1/connections/github/sign-in"),
         ] {
