@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### A policy that says nothing about new sites asks
+
+- A policy without `unlisted_sites` now means `ask`, not `deny`. Files written before the setting existed refused every new site with nobody asked. `deny` still holds where a file says it, and also when only one of several files loaded together does. A file that doesn't say no longer conflicts with one that does. (#81)
+- `GET /v1/access`, `PUT /v1/access/new-sites` and `/v1/access/clients/{client}` keep what a person chose in an app beside the policy, in `access.json`: ask about new sites or open any ordinary website, and more services and models for an egress client. The policy file is never rewritten, and a service whose host it denies can't be added. (#81)
+- A site the settings block carries `x-site-refusal: blocked`, and its audit event the code `site_blocked` (`site_not_asked` when there was nobody to ask). `web_fetch` tells the model that no question is coming, and tells a site that didn't answer apart from one that was refused. (#81)
+- The key of every model and search service is read once the policy has a client, also when the file doesn't bind it. Whether a client may use the service is still checked on every call. `GET /v1/health` lists what each client may use under `egress.clients`. (#81)
+
 ### Everyone's own plans
 
 - Each person on a shared Mac signs in to their own Claude, ChatGPT, Google or xAI account (`/v1/sign-in/{agent}` with `X-Exeat-Person`). Sign-ins are kept, used and removed per person, the owner's stay where they are, and nobody's work ever runs on somebody else's account. `DELETE /v1/people/{id}` removes a person's sign-ins when they leave (shipyard-media/kip#137).

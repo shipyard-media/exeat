@@ -204,6 +204,9 @@ pub struct Shared {
     /// Sites the person allowed for hosts the policy does not list, kept in
     /// `allowed-sites.json`, and their answers for the run that asked.
     pub sites: crate::sites::Sites,
+    /// `access.json`: the person's choice for new sites, and what they let
+    /// a client use beside the policy.
+    pub access: crate::access::Access,
     /// Kinds of install the person chose "Always Allow" for.
     pub installs: crate::installs::Installs,
     pub net_mode: Mutex<String>,

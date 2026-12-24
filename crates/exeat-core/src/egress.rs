@@ -76,39 +76,61 @@ pub fn search_service(id: &str) -> Option<&'static SearchService> {
     SEARCH_SERVICES.iter().find(|s| s.id == id)
 }
 
-/// Binds the key of each search service a client may use to that service's host, when the
-/// policy lets a client search but says nothing of the key. Without a binding the daemon never
-/// reads the key, and a policy written before search existed has none. Every binding is
-/// optional and opens no host to a sandbox: only egress dials these.
+/// The model services' keys, as the shipped policies bind them: id, line in the secrets file,
+/// header and prefix. The host is [`upstream_host`]'s.
+const MODEL_KEYS: &[(&str, &str, &str, &str)] = &[
+    ("anthropic", "ANTHROPIC_API_KEY", "x-api-key", ""),
+    ("openai", "OPENAI_API_KEY", "authorization", "Bearer "),
+    ("xai", "XAI_API_KEY", "authorization", "Bearer "),
+    ("groq", "GROQ_API_KEY", "authorization", "Bearer "),
+    (
+        "openrouter",
+        "OPENROUTER_API_KEY",
+        "authorization",
+        "Bearer ",
+    ),
+    ("gemini", "GEMINI_API_KEY", "x-goog-api-key", ""),
+];
+
+/// Binds the key of each model and search service to that service's host, when the policy has
+/// clients but says nothing of the key. Without a binding the daemon never reads the key, and a
+/// policy written before a service existed has none. Whether a client may use the service is a
+/// separate check, on every call: a person can allow it later without a restart (#81). Every
+/// binding is optional and opens no host to a sandbox: only egress dials these.
 ///
 /// A policy that binds the host, the variable or the id itself is left as it is.
-pub fn bind_search_keys(policy: &mut Policy) {
-    for service in SEARCH_SERVICES {
-        let used = policy
-            .clients
-            .values()
-            .any(|c| c.providers.iter().any(|p| p == service.id));
+pub fn bind_service_keys(policy: &mut Policy) {
+    if policy.clients.is_empty() {
+        return;
+    }
+    let models = MODEL_KEYS.iter().filter_map(|(id, env, header, prefix)| {
+        Some((*id, *env, *header, *prefix, upstream_host(id)?))
+    });
+    let search = SEARCH_SERVICES
+        .iter()
+        .map(|s| (s.id, s.env, s.header, s.prefix, s.host));
+    for (id, env, header, prefix, host) in models.chain(search) {
         let bound = policy.secrets.iter().any(|s| {
-            s.id == service.id
-                || s.env == service.env
-                || s.also_env.iter().any(|e| e == service.env)
+            s.id == id
+                || s.env == env
+                || s.also_env.iter().any(|e| e == env)
                 || s.hosts
                     .iter()
-                    .any(|pattern| crate::policy::host_matches(pattern, service.host))
+                    .any(|pattern| crate::policy::host_matches(pattern, host))
         });
-        if !used || bound {
+        if bound {
             continue;
         }
         policy.secrets.push(crate::policy::SecretRule {
-            id: service.id.into(),
-            env: service.env.into(),
+            id: id.into(),
+            env: env.into(),
             also_env: Vec::new(),
-            header: service.header.into(),
-            prefix: service.prefix.into(),
+            header: header.into(),
+            prefix: prefix.into(),
             also_prefixes: Vec::new(),
             basic_user: String::new(),
             placeholder: String::new(),
-            hosts: vec![service.host.into()],
+            hosts: vec![host.into()],
             kind: String::new(),
             optional: true,
         });
@@ -1752,15 +1774,21 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\
     }
 
     #[test]
-    fn a_policy_that_lets_a_client_search_gets_the_keys_bound() {
-        // Kip's policy names the providers and no key for them.
+    fn a_policy_with_clients_gets_the_service_keys_bound() {
+        // An older policy names some providers, or none, and no key for them.
         let mut policy = load_policy_str(
             "version: 1\nclients:\n  planloopd:\n    providers: [openai, tavily, exa]\n    models: [\"gpt-*\"]\n",
         )
         .unwrap();
-        bind_search_keys(&mut policy);
+        bind_service_keys(&mut policy);
         let ids: Vec<&str> = policy.secrets.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, ["tavily", "exa"], "brave isn't allowed, so isn't read");
+        let every: Vec<&str> = MODEL_KEYS
+            .iter()
+            .map(|k| k.0)
+            .chain(SEARCH_SERVICES.iter().map(|s| s.id))
+            .collect();
+        assert_eq!(ids, every);
+        assert_eq!(every.len(), KNOWN_PROVIDERS.len());
         for secret in &policy.secrets {
             assert!(secret.optional);
             assert_eq!(
@@ -1768,12 +1796,14 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\
                 [upstream_host(&secret.id).unwrap()],
                 "bound to the host egress dials"
             );
-            // The header egress takes the placeholder in is the one the key goes out in.
-            assert_eq!(placeholder_header(&secret.id).unwrap().0, secret.header);
+            // The header egress takes a search placeholder in is the one the key goes out in.
+            if is_search_provider(&secret.id) {
+                assert_eq!(placeholder_header(&secret.id).unwrap().0, secret.header);
+            }
         }
         assert!(policy.hosts.is_empty(), "no sandbox may reach them");
         let before = policy.clone();
-        bind_search_keys(&mut policy);
+        bind_service_keys(&mut policy);
         assert_eq!(policy, before);
         policy.normalize_and_validate().unwrap();
     }
@@ -1784,12 +1814,12 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\
             "version: 1\nsecrets:\n  - id: my-search\n    env: MY_TAVILY\n    header: authorization\n    prefix: \"Bearer \"\n    hosts: [api.tavily.com]\n    optional: true\nclients:\n  planloopd:\n    providers: [tavily]\n",
         )
         .unwrap();
-        let before = policy.clone();
-        bind_search_keys(&mut policy);
-        assert_eq!(policy, before);
+        bind_service_keys(&mut policy);
+        assert!(policy.secret("tavily").is_none());
+        assert_eq!(policy.secret("my-search").unwrap().env, "MY_TAVILY");
 
         let mut none = load_policy_str("version: 1\n").unwrap();
-        bind_search_keys(&mut none);
+        bind_service_keys(&mut none);
         assert!(none.secrets.is_empty());
     }
 

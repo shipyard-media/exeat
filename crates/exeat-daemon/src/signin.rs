@@ -1413,7 +1413,7 @@ mod tests {
     fn ctx_with(tag: &str, policy: &str) -> (Arc<Shared>, PathBuf) {
         let dir = temp_dir(tag);
         let mut policy = exeat_core::load_policy_str(policy).unwrap();
-        exeat_core::egress::bind_search_keys(&mut policy);
+        exeat_core::egress::bind_service_keys(&mut policy);
         let file = dir.join("secrets.env");
         let secrets =
             crate::secrets::SecretStore::load_with_state(&policy, None, Some(&dir)).unwrap();

@@ -1085,6 +1085,127 @@ fn an_unlisted_site_is_refused_at_once_when_nobody_is_there_to_ask() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
+fn put(harness: &exeat_daemon::harness::Harness, path: &str, body: &str) -> String {
+    http(
+        harness.api,
+        &format!(
+            "PUT {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
+/// #81: a policy from before the setting existed says nothing about new sites.
+#[test]
+fn a_policy_silent_on_new_sites_asks_about_them() {
+    let harness = start("version: 1\ndefault: deny\n", "").unwrap();
+    let _watching = watch_events(&harness);
+    let proxy = harness.proxy;
+    let asked = thread::spawn(move || {
+        http(
+            proxy,
+            "CONNECT www.linkedin.com:443 HTTP/1.1\r\nHost: www.linkedin.com:443\r\n\r\n",
+        )
+    });
+    let id = wait_approval(&harness);
+    let deny = http(
+        harness.api,
+        &format!("POST /v1/approvals/{id}/deny HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{{}}"),
+    );
+    assert!(deny.starts_with("HTTP/1.1 200"), "{deny}");
+    assert!(asked.join().unwrap().contains("x-site-refusal: denied"));
+}
+
+/// #81: the reason reaches the sandbox and the event stream, on a tunnel and on plain http.
+#[test]
+fn a_site_the_settings_block_says_so_and_nobody_is_asked() {
+    let harness = start(
+        "version: 1\ndefault: deny\nunlisted_sites: deny\nhosts:\n  - host: blocked.example.net\n    action: deny\n",
+        "",
+    )
+    .unwrap();
+    let mut events = watch_events(&harness);
+    for target in ["www.linkedin.com:443", "blocked.example.net:443"] {
+        let refused = connect(&harness, target);
+        assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+        assert!(refused.contains("x-site-refusal: blocked"), "{refused}");
+    }
+    let plain = http(
+        harness.proxy,
+        "GET http://www.linkedin.com/ HTTP/1.1\r\nHost: www.linkedin.com\r\n\r\n",
+    );
+    assert!(plain.contains("x-site-refusal: blocked"), "{plain}");
+    assert!(read_event_with(
+        &mut events,
+        &["\"code\":\"site_blocked\"", "www.linkedin.com"]
+    )
+    .is_some());
+}
+
+/// #81: the person's choice over the policy, at once, kept, and never past a deny rule or to a
+/// private address.
+#[test]
+fn any_site_opens_without_asking_and_blocked_ones_stay_blocked() {
+    let policy = "version: 1\ndefault: deny\nunlisted_sites: deny\nhosts:\n  - host: blocked.example.net\n    action: deny\n";
+    let harness = start(policy, "").unwrap();
+    let get = |path: &str| {
+        http(
+            harness.api,
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        )
+    };
+    let before = get("/v1/access");
+    assert!(
+        before.contains(r#""new_sites":{"chosen":null,"now":"block","policy":"block"}"#),
+        "{before}"
+    );
+    for bad in [r#"{"choice":"allow"}"#, r#"{"choice":"block"}"#, "{"] {
+        assert!(put(&harness, "/v1/access/new-sites", bad).starts_with("HTTP/1.1 400"));
+    }
+    let open = put(&harness, "/v1/access/new-sites", r#"{"choice":"open"}"#);
+    assert!(
+        open.contains(r#""new_sites":{"chosen":"open","now":"open","policy":"block"}"#),
+        "{open}"
+    );
+    let opened = connect(&harness, "exeat-test.invalid:443");
+    assert!(opened.starts_with("HTTP/1.1 200"), "{opened}");
+    for target in [
+        "blocked.example.net:443",
+        "10.0.0.1:443",
+        "exeat-test.invalid:8443",
+        "localhost:443",
+    ] {
+        let refused = connect(&harness, target);
+        assert!(
+            refused.contains("x-site-refusal: blocked"),
+            "{target}: {refused}"
+        );
+    }
+    // A name that answers with this Mac's own address is not a website.
+    let local = http(
+        harness.proxy,
+        "GET http://localtest.me/ HTTP/1.1\r\nHost: localtest.me\r\n\r\n",
+    );
+    assert!(!local.starts_with("HTTP/1.1 200"), "{local}");
+
+    let saved = std::fs::read_to_string(harness.state.join("access.json")).unwrap();
+    assert!(saved.contains(r#""new_sites":"open""#), "{saved}");
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(harness.state.join("access.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(
+        exeat_daemon::access::Access::load(&harness.state).new_sites(),
+        Some(exeat_daemon::access::NewSites::Open)
+    );
+
+    let ask = put(&harness, "/v1/access/new-sites", r#"{"choice":null}"#);
+    assert!(ask.contains(r#""chosen":null,"now":"block""#), "{ask}");
+    assert!(connect(&harness, "exeat-test.invalid:443").starts_with("HTTP/1.1 403"));
+}
+
 #[test]
 fn an_unlisted_site_asks_once_per_run_and_always_allow_is_kept() {
     let harness = start(SITES_POLICY, "").unwrap();

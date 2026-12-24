@@ -197,6 +197,21 @@ fn route(
         }
         ("GET", "/v1/audit", Surface::Host) => audit_body(ctx),
         ("GET", "/v1/sites", Surface::Host) => crate::sites::list_response(ctx),
+        (_, path, Surface::Host)
+            if path.starts_with("/v1/access") && crate::people::of_request(request).is_some() =>
+        {
+            crate::people::owner_only("change what the policy leaves to the person")
+        }
+        ("GET", "/v1/access", Surface::Host) => crate::access::get_response(ctx),
+        ("PUT", "/v1/access/new-sites", Surface::Host) => {
+            crate::access::set_new_sites_response(ctx, request)
+        }
+        ("POST", path, Surface::Host) if path.starts_with("/v1/access/clients/") => {
+            crate::access::add_response(ctx, request, path)
+        }
+        ("DELETE", path, Surface::Host) if path.starts_with("/v1/access/clients/") => {
+            crate::access::clear_response(ctx, path)
+        }
         ("DELETE", path, Surface::Host)
             if (path.starts_with("/v1/sites/") || path.starts_with("/v1/installs/"))
                 && crate::people::of_request(request).is_some() =>
@@ -431,9 +446,10 @@ fn health(ctx: &Shared) -> crate::httpx::HttpResponse {
             "net_mode": ctx.net_mode.lock().expect("mode").clone(),
             "backend": ctx.backend_name.lock().expect("backend").clone(),
             "warnings": ctx.warnings.lock().expect("warnings").clone(),
-            "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress", "person_sign_in"],
+            "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress", "person_sign_in", "access"],
             "egress": {
                 "providers": crate::egress::configured_providers(ctx),
+                "clients": crate::access::client_providers(ctx),
             },
         })
         .to_string(),
@@ -3521,6 +3537,10 @@ mod tests {
             ("PUT", "/v1/usage/limit"),
             ("POST", "/v1/usage/raise"),
             ("DELETE", "/v1/sites/example.com"),
+            ("GET", "/v1/access"),
+            ("PUT", "/v1/access/new-sites"),
+            ("POST", "/v1/access/clients/planloopd"),
+            ("DELETE", "/v1/access/clients/planloopd"),
             ("DELETE", "/v1/installs/npm"),
             ("GET", "/v1/keys"),
             ("PUT", "/v1/keys/openrouter"),

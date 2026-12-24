@@ -224,8 +224,8 @@ fn handle_connect<S: ProxyConn>(
     );
     let opened = match &decision {
         Decision::Deny { reason } => {
-            record(ctx, "deny", &host, "", "CONNECT", reason, None, None, None);
-            write_response(&mut stream, &text_response(403, "Forbidden", reason))?;
+            record_refused(ctx, &host, "", "CONNECT", reason, "site_blocked", None);
+            write_response(&mut stream, &blocked(reason))?;
             return Ok(());
         }
         Decision::Ask {
@@ -441,6 +441,10 @@ fn finish(
         return response_bytes(&text_response(403, "Forbidden", reason)).into();
     }
     let (injections, upstream, label, approval_id) = match &decision {
+        Decision::Deny { reason } if whole_site_denied(ctx, source, host, port) => {
+            record_refused(ctx, host, path, method, reason, "site_blocked", None);
+            return response_bytes(&blocked(reason)).into();
+        }
         Decision::Deny { reason } => {
             record(ctx, "deny", host, path, method, reason, None, None, None);
             return response_bytes(&text_response(403, "Forbidden", reason)).into();
@@ -800,15 +804,13 @@ fn ask_site(
     method: &str,
 ) -> std::result::Result<Option<String>, crate::httpx::HttpResponse> {
     let refuse = |why: &str| {
-        record(
+        record_refused(
             ctx,
-            "deny",
             host,
             path,
             method,
             why,
-            None,
-            None,
+            "site_not_asked",
             Some(label.to_string()),
         );
         Err(site_refusal(site, Refusal::NotAsked))
@@ -941,6 +943,37 @@ fn ask_site(
             Err(site_refusal(site, Refusal::Unanswered))
         }
     }
+}
+
+/// Whether the policy opens nothing on `host` at all, so the refusal is about
+/// the site and not about one request to it.
+fn whole_site_denied(ctx: &Shared, source: Option<IpAddr>, host: &str, port: u16) -> bool {
+    let headers = Vec::new();
+    matches!(
+        decide_network(
+            &policy_for(ctx, source),
+            &ctx.session,
+            &NetworkRequest {
+                destination_host: host,
+                destination_port: port,
+                method: "CONNECT",
+                path: "",
+                host_header: None,
+                headers: &headers,
+            },
+        ),
+        Decision::Deny { .. }
+    )
+}
+
+/// The refusal of a site the settings don't open: nobody was asked, and
+/// asking again won't help. `x-site-refusal: blocked` says so.
+fn blocked(reason: &str) -> crate::httpx::HttpResponse {
+    let mut response = text_response(403, "Forbidden", reason);
+    response
+        .headers
+        .push((crate::httpx::SITE_REFUSAL_HEADER.into(), "blocked".into()));
+    response
 }
 
 /// Why an unlisted site was not opened.
@@ -1289,7 +1322,60 @@ fn record(
     approval_id: Option<String>,
     command: Option<String>,
 ) {
+    record_with(
+        ctx,
+        decision,
+        host,
+        path,
+        method,
+        reason,
+        injected,
+        approval_id,
+        command,
+        None,
+    );
+}
+
+/// A site refused with nobody asked. `code` (`site_blocked` or
+/// `site_not_asked`) lets the agent loop tell the model why on
+/// `/v1/events`, also for a command whose own output doesn't.
+fn record_refused(
+    ctx: &Shared,
+    host: &str,
+    path: &str,
+    method: &str,
+    reason: &str,
+    code: &str,
+    command: Option<String>,
+) {
+    record_with(
+        ctx,
+        "deny",
+        host,
+        path,
+        method,
+        reason,
+        None,
+        None,
+        command,
+        Some(code),
+    );
+}
+
+fn record_with(
+    ctx: &Shared,
+    decision: &str,
+    host: &str,
+    path: &str,
+    method: &str,
+    reason: &str,
+    injected: Option<String>,
+    approval_id: Option<String>,
+    command: Option<String>,
+    code: Option<&str>,
+) {
     let mut event = AuditEvent::new(&ctx.session.id, decision, reason, "proxy");
+    event.code = code.map(str::to_string);
     event.host = Some(host.to_string());
     if !path.is_empty() {
         event.path = Some(path.to_string());

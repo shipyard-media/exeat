@@ -64,12 +64,12 @@ the 0600 socket, not a secret. With it:
   "audit": "/Users/me/.exeat/audit.jsonl",
   "policy": "/Users/me/.exeat/claude.yaml",
   "socket": "/Users/me/.exeat/exeat.sock",
-  "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress", "person_sign_in"],
-  "egress": { "providers": ["anthropic", "openai"] }
+  "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress", "person_sign_in", "access"],
+  "egress": { "providers": ["anthropic", "openai"], "clients": { "planloopd": ["openai"] } }
 }
 ```
 
-`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`, `mcp_bridge`, `github_egress`, `search_egress`, `subscription_login`, and `google_egress`. `egress.providers` lists the providers that have a credential egress can send (`anthropic`, `brave`, `exa`, `gemini`, `groq`, `openai`, `openrouter`, `tavily`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. Existing fields are unchanged.
+`proxy` is omitted until a container network exists. `capabilities` lists `egress.v1`, `mcp_bridge`, `github_egress`, `search_egress`, `subscription_login`, and `google_egress`. `egress.providers` lists the providers that have a credential egress can send (`anthropic`, `brave`, `exa`, `gemini`, `groq`, `openai`, `openrouter`, `tavily`, `xai`), and is empty when none do. Anthropic is listed only when `ANTHROPIC_API_KEY` is set. A Claude subscription token alone does not count. `egress.clients` lists the providers each client may use, by the policy and `/v1/access`, whether or not they have a credential. Existing fields are unchanged.
 
 ## Frontier egress (`/v1/egress`)
 
@@ -859,7 +859,7 @@ A second decision for the same id is `409`.
 
 ### Unlisted sites
 
-With `unlisted_sites: ask` in the policy (the shipped agent policies set it), a host the policy does not list is asked about instead of refused, on ports 443 and 80 only. The approval carries `site`, the name a person knows (`linkedin.com` for `www.linkedin.com`), and the label `open <site>`:
+With `unlisted_sites: ask` in the policy (the shipped agent policies set it, and a file that doesn't say means it), a host the policy does not list is asked about instead of refused, on ports 443 and 80 only. The approval carries `site`, the name a person knows (`linkedin.com` for `www.linkedin.com`), and the label `open <site>`:
 
 ```json
 { "id": "ap_9c1d", "sandbox": "sbx_7f3a", "label": "open linkedin.com", "site": "linkedin.com", "host": "www.linkedin.com", "state": "pending" }
@@ -869,7 +869,32 @@ With `unlisted_sites: ask` in the policy (the shipped agent policies set it), a 
 - Requests to the same site from the same run while the ask is up wait on that one ask.
 - Nobody is asked, and the site is refused at once, when no client is reading `/v1/events` (a headless run with no app or agent loop to show the ask), or when the request cannot be tied to one sandbox.
 - Still refused with no ask: IP literals, other ports, hosts with a `deny` rule, private and loopback answers, every run on a local model, and hosts on a site the policy already lists a host on (`code.grok.com` when `cli-chat-proxy.grok.com` is listed). An allowed site never opens such a host either.
-- A refused site gets `403` with a plain-words body an agent can pass on as is, and an `x-site-refusal` header that says why, also on a refused `CONNECT`: `denied` (the person chose Don't Allow, now or earlier in the run: `<site> was not opened because the person chose not to allow it.`), `unanswered` (nobody answered in time) or `not-asked` (nobody could be asked).
+- A refused site gets `403` with a plain-words body an agent can pass on as is, and an `x-site-refusal` header that says why, also on a refused `CONNECT`: `denied` (the person chose Don't Allow, now or earlier in the run: `<site> was not opened because the person chose not to allow it.`), `unanswered` (nobody answered in time), `not-asked` (nobody could be asked) or `blocked` (the policy or this Mac's settings refuse the site, and no question is coming). The last two are also the audit event's `code` on `/v1/events`: `site_not_asked` and `site_blocked`.
+
+## `/v1/access`
+
+Host surfaces only, and never for a family member (`403 owner_only`). What the person chose in an app, over the policy. It is kept in `access.json` in the state directory (mode 0600), applies from the next request on, and never changes the policy file.
+
+- `GET /v1/access`:
+
+```json
+{
+  "new_sites": { "now": "ask", "chosen": null, "policy": null },
+  "clients": {
+    "planloopd": {
+      "providers": ["openai", "tavily"],
+      "models": ["gpt-*"],
+      "added": { "providers": ["tavily"], "models": [] },
+      "blocked": ["exa"]
+    }
+  }
+}
+```
+
+  `now` is what holds: `ask`, `open` or `block`. `chosen` is the person's choice and `policy` what the policy says; either can be null. `providers` and `models` include what was `added`. `blocked` lists services the client lacks and can't be given, because the policy has a `deny` rule for their host.
+- `PUT /v1/access/new-sites` `{"choice": "ask"}`, `{"choice": "open"}` or `{"choice": null}` (go by the policy again). `open` covers ordinary websites on ports 443 and 80. Hosts with a `deny` rule, hosts on a site the policy lists, IP literals, private and loopback answers and local-model runs stay refused.
+- `POST /v1/access/clients/{client}` `{"providers": ["tavily"], "models": ["claude-*"]}` allows a client the policy already has these too. The answer is `GET /v1/access` with `refused`, the services a `deny` rule keeps out.
+- `DELETE /v1/access/clients/{client}` takes back everything added to it.
 
 ## `GET /v1/sites`
 

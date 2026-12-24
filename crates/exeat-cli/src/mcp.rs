@@ -650,7 +650,11 @@ impl<S: Sandbox> Tools<S> {
             {
                 return Err(fail(not_opened(url, refusal.as_deref())));
             }
-            return Err(fail(format!("could not fetch {url}: {}", why.trim())));
+            return Err(fail(format!(
+                "could not fetch {url}: {}\n{}",
+                why.trim(),
+                site_failed(url)
+            )));
         }
         let text = if content_type.contains("html") {
             html_to_text(body)
@@ -821,8 +825,42 @@ fn refusal_of(dump: &str, fetched: &Fetched) -> Option<String> {
 /// What `web_fetch` says when the site was not opened. It gives the model
 /// the plain words to pass on, and nothing about how the refusal happened.
 /// `refusal` is the proxy's reason: `denied` when the person chose Don't
-/// Allow, `unanswered` when nobody answered in time.
+/// Allow, `unanswered` when nobody answered in time, `blocked` when this
+/// Mac's settings keep the site closed and `not-asked` when there was nobody
+/// to ask. The model is told when no question is coming, so it never
+/// promises one.
 fn not_opened(url: &str, refusal: Option<&str>) -> String {
+    let site = site_in(url);
+    match refusal {
+        Some("denied") => format!(
+            "{site} was not opened: the person chose not to allow it. Say so plainly, for example \"You chose not to let me open {site}, so I skipped it.\", and carry on without it, or ask them to paste what they need from it."
+        ),
+        Some("unanswered") => format!(
+            "{site} was not opened: nobody answered the question about opening it in time. Say so plainly, for example \"I didn't hear back about opening {site}, so I skipped it.\", and carry on without it."
+        ),
+        Some("blocked") => format!(
+            "{site} was not opened: this Mac's settings block it. Nobody was asked and no question about it is coming, so don't say one is, and don't try it again. Say so plainly, for example \"This Mac's settings block {site}, so I couldn't open it.\", and carry on without it, or ask them to paste what they need from it."
+        ),
+        Some("not-asked") => format!(
+            "{site} was not opened: it needs the person's OK, and nobody could be asked just now. No question about it is waiting for them, so don't say one is. Say so plainly, for example \"I need your OK to open {site}, so I skipped it for now.\", and carry on without it."
+        ),
+        _ => format!(
+            "{site} could not be opened. Tell them in plain words that you couldn't open {site}, without technical details, and ask them to paste what they need from it if that helps. No question about it is waiting for them, so don't say one is."
+        ),
+    }
+}
+
+/// What to say when the site itself didn't answer, so it isn't taken for a
+/// refusal.
+fn site_failed(url: &str) -> String {
+    let site = site_in(url);
+    format!(
+        "{site} itself didn't answer: it may be down, or the address may be wrong. It isn't blocked and nobody has to allow anything. Say so plainly, for example \"{site} isn't responding right now.\""
+    )
+}
+
+/// The site a person knows `url` by.
+fn site_in(url: &str) -> String {
     let host = url
         .split("://")
         .nth(1)
@@ -834,18 +872,7 @@ fn not_opened(url: &str, refusal: Option<&str>) -> String {
         .next()
         .unwrap_or("");
     let host = host.split(':').next().unwrap_or(host);
-    let site = exeat_core::site::site_of(host).unwrap_or_else(|| host.to_string());
-    match refusal {
-        Some("denied") => format!(
-            "{site} was not opened: the person chose not to allow it. Say so plainly, for example \"You chose not to let me open {site}, so I skipped it.\", and carry on without it, or ask them to paste what they need from it."
-        ),
-        Some("unanswered") => format!(
-            "{site} was not opened: nobody answered the question about opening it in time. Say so plainly, for example \"I didn't hear back about opening {site}, so I skipped it.\", and carry on without it."
-        ),
-        _ => format!(
-            "{site} could not be opened. Tell them in plain words that you couldn't open {site}, without technical details, and ask them to paste what they need from it if that helps."
-        ),
-    }
+    exeat_core::site::site_of(host).unwrap_or_else(|| host.to_string())
 }
 
 /// Runs before the screenshot: exit 3 when there is no browser, else
@@ -1877,7 +1904,27 @@ mod tests {
         );
         let unanswered = not_opened(url, Some("unanswered"));
         assert!(unanswered.contains("nobody answered"), "{unanswered}");
-        for text in [&plain, &denied, &unanswered] {
+        // No question is coming: the model is told, so it never promises one.
+        let blocked = not_opened(url, Some("blocked"));
+        assert!(
+            blocked.contains("This Mac's settings block linkedin.com")
+                && blocked.contains("no question about it is coming"),
+            "{blocked}"
+        );
+        let not_asked = not_opened(url, Some("not-asked"));
+        assert!(
+            not_asked.contains("nobody could be asked")
+                && not_asked.contains("No question about it is waiting"),
+            "{not_asked}"
+        );
+        for text in [
+            &plain,
+            &denied,
+            &unanswered,
+            &blocked,
+            &not_asked,
+            &site_failed(url),
+        ] {
             for word in ["exeat", "sandbox", "proxy", "policy", "403", "list"] {
                 assert!(!text.contains(word), "{word} in {text}");
             }
@@ -1924,12 +1971,16 @@ mod tests {
             r.text
         );
 
-        // Any other failure keeps curl's own words, without the dumped headers.
+        // Any other failure is the site's own: curl's words, without the dumped headers, and
+        // that nothing has to be allowed.
         let mut sb = canned(6, "", "curl: (6) Could not resolve host: nope.test\n");
         let r = Tools::new(&mut sb, None).call("web_fetch", &json!({"url": "https://nope.test/"}));
         assert_eq!(
             r.text,
-            "could not fetch https://nope.test/: curl: (6) Could not resolve host: nope.test"
+            format!(
+                "could not fetch https://nope.test/: curl: (6) Could not resolve host: nope.test\n{}",
+                site_failed("https://nope.test/")
+            )
         );
     }
 

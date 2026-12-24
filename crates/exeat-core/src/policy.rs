@@ -414,12 +414,15 @@ pub struct Policy {
     #[serde(default = "default_approval_timeout")]
     pub approval_timeout_secs: u64,
     /// What happens to a host the policy does not list when `default` is
-    /// `deny`: `deny` (the default) refuses it, `ask` asks the person
-    /// whether the sandbox may open that site, on ports 80 and 443 only.
+    /// `deny`: `ask` asks the person whether the sandbox may open that site,
+    /// on ports 80 and 443 only, and `deny` refuses it. A file that doesn't
+    /// say means `ask` (see [`Policy::new_sites`]): files written before the
+    /// setting existed say nothing, and asking opens nothing by itself.
     /// IP literals, explicit deny rules and every other refusal are not
-    /// affected. `allow` is not accepted.
-    #[serde(default = "action_deny")]
-    pub unlisted_sites: Action,
+    /// affected. A file can't say `allow`: only the person's choice in an
+    /// app can open any site, and the daemon sets that here for hosted runs.
+    #[serde(default)]
+    pub unlisted_sites: Option<Action>,
     /// Sites the person chose "Always Allow" for. Never read from the
     /// policy file: the daemon fills it from its own state for hosted runs.
     #[serde(skip)]
@@ -437,6 +440,11 @@ fn one() -> u32 {
 }
 
 impl Policy {
+    /// How a host the policy doesn't list is treated: what it says, or `ask`.
+    pub fn new_sites(&self) -> Action {
+        self.unlisted_sites.unwrap_or(Action::Ask)
+    }
+
     pub fn secret(&self, id: &str) -> Option<&SecretRule> {
         self.secrets.iter().find(|s| s.id == id)
     }
@@ -456,7 +464,7 @@ impl Policy {
                 self.version
             )));
         }
-        if self.unlisted_sites == Action::Allow {
+        if self.unlisted_sites == Some(Action::Allow) {
             return Err(Error::new(
                 "unlisted_sites may be deny or ask; list a host to allow it",
             ));

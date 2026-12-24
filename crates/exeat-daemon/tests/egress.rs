@@ -1940,3 +1940,65 @@ fn at_local_midnight(resets_at: &str) -> bool {
         .with_timezone(&chrono::Local);
     t > chrono::Local::now() && t.hour() == 0 && t.minute() == 0
 }
+
+/// #81: a policy whose client lacks a service gets it from the host API, at once, with the file
+/// left alone. A service the policy denies stays out.
+#[test]
+fn a_service_and_its_models_are_allowed_beside_the_policy() {
+    const OLDER: &str = "version: 1\ndefault: deny\nhosts:\n  - host: api.exa.ai\n    action: deny\nclients:\n  skipperd:\n    providers: [openai]\n    models: [\"gpt-*\"]\nsecrets:\n  - id: tavily\n    env: TAVILY_API_KEY\n    header: authorization\n    prefix: \"Bearer \"\n    hosts: [api.tavily.com]\n    optional: true\n";
+    let harness = start(OLDER, &format!("TAVILY_API_KEY={TAVILY_KEY}\n")).expect("harness");
+    let mock = spawn_mock(json_ok("{}"));
+    arm(&harness, &mock);
+    let search = || {
+        unix(
+            &harness.socket,
+            &post(
+                "/v1/egress/tavily/search",
+                Some("planloopd"),
+                &format!("Authorization: Bearer {TAVILY_PLACEHOLDER}"),
+                r#"{"query":"tide"}"#,
+            ),
+        )
+    };
+    assert_eq!(error_code(&search()), "provider_not_allowed");
+
+    let add = |client: &str, body: &str| {
+        unix(
+            &harness.socket,
+            &format!(
+                "POST /v1/access/clients/{client} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+    assert_eq!(status_of(&add("nobody", "{}")), 404);
+    assert_eq!(
+        status_of(&add("planloopd", r#"{"providers":["azure"]}"#)),
+        400
+    );
+    assert_eq!(status_of(&add("planloopd", r#"{"models":["a b"]}"#)), 400);
+    let added = add(
+        "planloopd",
+        r#"{"providers":["tavily","exa","openai"],"models":["gpt-*","claude-*"]}"#,
+    );
+    assert_eq!(status_of(&added), 200, "{added}");
+    let v: serde_json::Value = serde_json::from_str(body_of(&added)).unwrap();
+    assert_eq!(v["refused"], serde_json::json!(["exa"]));
+    let client = &v["clients"]["planloopd"];
+    assert_eq!(client["providers"], serde_json::json!(["openai", "tavily"]));
+    assert_eq!(client["models"], serde_json::json!(["gpt-*", "claude-*"]));
+    assert_eq!(client["blocked"], serde_json::json!(["exa"]));
+    assert_eq!(
+        client["added"],
+        serde_json::json!({"providers": ["tavily"], "models": ["claude-*"]}),
+        "only what the policy lacks is kept"
+    );
+    assert_eq!(status_of(&search()), 200);
+
+    let cleared = unix(
+        &harness.socket,
+        "DELETE /v1/access/clients/planloopd HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert_eq!(status_of(&cleared), 200);
+    assert_eq!(error_code(&search()), "provider_not_allowed");
+}
