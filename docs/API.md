@@ -23,7 +23,7 @@ the 0600 socket, not a secret. With it:
   `/v1/setup`, `/v1/addons`, `/v1/sites`, `/v1/installs`, `/v1/usage`, `/v1/ollama`,
   `/v1/local-server`, `/v1/mlx`, `/v1/approvals`, `/v1/sessions`, `/v1/events`), answering
   approvals, starting sessions and runs, and their own sandboxes' `/v1/sessions/{id}`,
-  `…/log`, `…/stop`, `…/exec` and `…/install` (anyone else's answers 404). Every other
+  `…/log` (read or remove), `…/stop`, `…/exec` and `…/install` (anyone else's answers 404). Every other
   route, including any added later, answers 403 `owner_only`: for example the daily limit,
   removing allowed sites and installs, add-ons, `/v1/keys`, all of `/v1/connections…` (GitHub, Google,
   connectors), the audit, decisions and stats, and the local model servers. `GET /v1/sessions`
@@ -479,6 +479,10 @@ Errors carry `command` too. An agent the loaded policy does not define is `404`,
 Host surface only. The sandbox's log file as `text/plain; charset=utf-8`. This is the sandbox's own output: treat it as untrusted text. Known real keys the daemon holds are replaced with `[redacted]`. ANSI sequences are left in the body.
 
 With no query, the whole file is returned. A file larger than 4 MiB (4194304 bytes) is `413` with a one-line note telling the caller to pass `tail_bytes`. `?tail_bytes=N` returns the last N bytes, capped at 4 MiB. When the response is not the whole file, the header `x-exeat-truncated: true` is set. A session that exists but has not written a log yet is `200` with an empty body. An unknown id is `404`.
+
+## `DELETE /v1/sessions/{id}/log`
+
+Host surface only. Removes the log of a finished sandbox, for an app that has read what it needs: the log of a chat holds what the chat's tools read. The session itself stays in the list. `200` also when the log is already gone, `404` for an unknown id, `409` while the sandbox runs. The audit log is not touched.
 
 ## `POST /v1/sessions/{id}/stop`
 

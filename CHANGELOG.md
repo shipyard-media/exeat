@@ -14,6 +14,9 @@
 
 - `/v1/keys` also holds the keys of the web-search services: Tavily, Exa and Brave Search. Each row says what it is `used_for`: `model` or `search`. (shipyard-media/kip#201)
 - A policy that lets a client use a search service no longer has to bind its key as well. The daemon adds the binding, so a key saved on a Mac set up before search existed is read and used. A policy with a binding of its own is left as it is.
+### A finished run's log can be removed
+
+- `DELETE /v1/sessions/{id}/log` removes what a finished sandbox printed, so a chat's output, which holds the mail, notes or messages its tools read, need not stay on the Mac once the app has the answer. A running sandbox answers `409`. (#77)
 
 ### Sign in to a remote MCP server on its own page
 
