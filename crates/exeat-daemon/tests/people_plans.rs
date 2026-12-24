@@ -281,6 +281,42 @@ fn the_owners_sign_in_stays_where_it_was_and_out_of_everyones_reach() {
     assert!(!keys.contains("EXEAT_GROK_SESSION_TOKEN"), "{keys}");
 }
 
+/// Most Macs have one person, and nothing about them changes: the sign-in made
+/// before there were people is used from where it is, and nobody is named.
+#[test]
+fn a_mac_with_one_person_works_as_it_did() {
+    let (h, backend) = harness();
+    let home = sign_in(&h.state, OWNER, "claude", ".claude/.credentials.json");
+    for path in ["/v1/setup", "/v1/addons", "/v1/sign-in/claude"] {
+        let (s, v) = ask(&h, OWNER, "GET", path, "");
+        assert_eq!(s, 200);
+        assert!(v.get("person").is_none(), "{path} {v}");
+    }
+    let (_, v) = ask(&h, OWNER, "GET", "/v1/sign-in/claude", "");
+    let kinds: Vec<_> = v["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["kind"].clone())
+        .collect();
+    assert_eq!(kinds, [json!("subscription"), json!("key")]);
+
+    // A run with no `auth` still goes on the key, and one that asks for the plan on the plan.
+    let (s, v) = ask(&h, OWNER, "POST", "/v1/sessions", r#"{"agent":"claude"}"#);
+    assert_eq!((s, &v["auth"]), (200, &json!("anthropic")), "{v}");
+    let body = r#"{"agent":"claude","auth":"subscription"}"#;
+    let (s, v) = ask(&h, OWNER, "POST", "/v1/sessions", body);
+    assert_eq!((s, &v["auth"]), (200, &json!("subscription")), "{v}");
+    let specs = backend.specs.lock().unwrap();
+    assert!(specs
+        .last()
+        .unwrap()
+        .mounts
+        .iter()
+        .any(|m| m.source == home));
+    assert!(!h.state.join("people").exists());
+}
+
 #[test]
 fn a_member_signs_in_with_accounts_and_never_touches_a_key() {
     let (h, _) = harness();
