@@ -25,7 +25,7 @@ the 0600 socket, not a secret. With it:
   approvals, starting sessions and runs, and their own sandboxes' `/v1/sessions/{id}`,
   `…/log`, `…/stop`, `…/exec` and `…/install` (anyone else's answers 404). Every other
   route, including any added later, answers 403 `owner_only`: for example the daily limit,
-  removing allowed sites and installs, add-ons, all of `/v1/connections…` (GitHub, Google,
+  removing allowed sites and installs, add-ons, `/v1/keys`, all of `/v1/connections…` (GitHub, Google,
   connectors), the audit, decisions and stats, and the local model servers. `GET /v1/sessions`
   and `GET /v1/events` show a family member only their own sandboxes.
 - Egress for a family member is model and search providers only, on API keys: the owner's
@@ -104,7 +104,7 @@ A leftover Claude consumer OAuth token is not sent. `exeat login claude` stores 
 | `tavily` | `Authorization: Bearer exeat-egress-tavily-placeholder` |
 | `xai` | `Authorization: Bearer exeat-egress-xai-placeholder` |
 
-The real Groq key is `GROQ_API_KEY` in `~/.exeat/secrets.env` (mode `0600`), one `KEY=value` line, the same file as `OPENAI_API_KEY`. The real OpenRouter key is `OPENROUTER_API_KEY` in that same file, and the Gemini key is `GEMINI_API_KEY` (`exeat login agy` stores it). Search keys are `TAVILY_API_KEY`, `EXA_API_KEY`, and `BRAVE_SEARCH_API_KEY`. The daemon policy also needs a secret that binds each variable to its host (`api.groq.com`, `openrouter.ai`, `generativelanguage.googleapis.com`, `api.tavily.com`, `api.exa.ai`, `api.search.brave.com`). Egress sends the key in the header that secret names. Google documents `Authorization: Bearer` for its OpenAI-compatible API, so bind the Gemini key that way for egress; `policies/agy.yaml` binds it as `x-goog-api-key` for agy in the sandbox. Without it the call is `403 no_upstream_key`. `exeat init` writes commented `GROQ_API_KEY=`, `OPENROUTER_API_KEY=`, `TAVILY_API_KEY=`, `EXA_API_KEY=`, and `BRAVE_SEARCH_API_KEY=` lines; it does not fill the values, and `exeat login grok` is the xAI key, not any of these.
+The real Groq key is `GROQ_API_KEY` in `~/.exeat/secrets.env` (mode `0600`), one `KEY=value` line, the same file as `OPENAI_API_KEY`. The real OpenRouter key is `OPENROUTER_API_KEY` in that same file, and the Gemini key is `GEMINI_API_KEY` (`exeat login agy` stores it). Search keys are `TAVILY_API_KEY`, `EXA_API_KEY`, and `BRAVE_SEARCH_API_KEY`. The daemon policy also needs a secret that binds each variable to its host (`api.groq.com`, `openrouter.ai`, `generativelanguage.googleapis.com`, `api.tavily.com`, `api.exa.ai`, `api.search.brave.com`). Egress sends the key in the header that secret names. Google documents `Authorization: Bearer` for its OpenAI-compatible API, so bind the Gemini key that way for egress; `policies/agy.yaml` binds it as `x-goog-api-key` for agy in the sandbox. Without it the call is `403 no_upstream_key`. The daemon adds the binding for a search service itself when a client may use it and the policy binds neither its host nor its variable. `exeat init` writes commented `GROQ_API_KEY=`, `OPENROUTER_API_KEY=`, `TAVILY_API_KEY=`, `EXA_API_KEY=`, and `BRAVE_SEARCH_API_KEY=` lines; it does not fill the values, and `exeat login grok` is the xAI key, not any of these.
 
 ```yaml
 secrets:
@@ -744,6 +744,17 @@ waiting). The key itself still works until it is revoked where it was made;
 `note` says so.
 
 `DELETE /v1/sign-in/{agent}/{agent}-subscription` cancels an in-flight subscription login and clears `~/.exeat/agent-auth/{agent}`. `?cancel_only=true` only cancels the login and leaves existing auth files. The response is the updated sign-in JSON.
+
+## API keys by service (`/v1/keys`)
+
+Host API only, and the owner's: a family member gets 403 `owner_only`. These are the same
+keys the agents' sign-ins save, under the same names in the secrets file, so no agent has to
+be named or installed. Chat through `/v1/egress/{provider}/…` and every agent that uses the
+service read the one key. No response contains a key.
+
+- `GET /v1/keys`: `{"keys":[{"id":"openrouter","title":"OpenRouter","help":"Create one at openrouter.ai.","prefix":"sk-or-","used_for":"model","saved":true,"usable":true}]}`, one row for each of `anthropic`, `openai`, `openrouter`, `xai`, `groq` and `gemini` (`used_for` `model`), then `tavily`, `exa` and `brave` (`used_for` `search`). `usable` is false when a saved key was rejected; `detail` then says so.
+- `PUT /v1/keys/{id}` with `{"value":"…"}`: checks and saves it, loaded at once: `{"saved","warning","keys"}`. The refusals are the sign-in's (400, nothing saved). 404 for any other service. The service itself isn't asked whether the key works.
+- `DELETE /v1/keys/{id}`: `{"removed","note","keys"}`. Every agent that used the key loses it.
 
 ## `GET /v1/approvals`
 

@@ -117,6 +117,7 @@ pub fn member_route(method: &str, path: &str) -> MemberRoute {
         "/v1/sessions",
         "/v1/events",
     ];
+    // Keys are the owner's (`/v1/keys` falls through to OwnerOnly).
     if crate::signin::parse_path(path).is_some() {
         return MemberRoute::SignIn;
     }

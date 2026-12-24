@@ -47,7 +47,8 @@ pub struct ServeConfig {
 pub fn serve(config: ServeConfig) -> Result<()> {
     // The first --policy is the main one and must load. A further one that conflicts is left
     // out, so one add-on agent's policy never stops everything else (#59).
-    let (policy, left_out) = load_policy_files_leaving_out_conflicts(&config.policy_paths)?;
+    let (mut policy, left_out) = load_policy_files_leaving_out_conflicts(&config.policy_paths)?;
+    exeat_core::egress::bind_search_keys(&mut policy);
     let secrets = SecretStore::load_with_state(
         &policy,
         config.secrets_path.as_deref(),
