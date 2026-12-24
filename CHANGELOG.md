@@ -84,6 +84,7 @@
 - Files a page loads from other sites are left out unless the site is the page's own, always allowed, or named in `also_load`, so they don't each raise a question.
 - The browser never types passwords or card details and won't press buttons that place an order, pay or sign in.
 - `browser_handoff` (not offered to models) gives an agent loop the current page and that site's cookies, to hand a cart to the person.
+- `shop_search` and `shop_cart` search a store's own catalog and fill a cart through the store's own cart service, for stores that offer one (most that run on Shopify). Only catalog and cart tools are called, never checkout, and nothing about the person is sent. Requests go through the sandbox, so the store must be allowed like any site. The model names a cart `cart-1`; the store's own cart id and link never reach it. `shop_cart_details` (not offered to models) gives an agent loop the cart as the store has it, with the checkout link only if it is on the store's own site (a `*.myshopify.com` link only when that address sends visitors to the store's site, and then moved onto it). Requests name the agent profile Shopify asks for; `EXEAT_UCP_PROFILE` points to another copy.
 
 ### Installing software with the person's OK
 

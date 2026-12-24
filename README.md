@@ -215,6 +215,7 @@ swift run ExeatApp
 | `web_fetch` | Fetch a URL as text |
 | `web_screenshot` | Save a PNG of a web page in the project folder (headless Chromium in the tools image; `.screenshots/` by default, kept out of git) |
 | `browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_select`, `browser_scroll`, `browser_back`, `browser_screenshot` | Use a site the way a person does, in one browser that stays open between calls (a search, a size, a cart). Each answer is the page as text with a ref like `[e12]` for each link, button and box |
+| `shop_search`, `shop_cart` | Search a store's own catalog and fill a cart through its own cart service, for stores that offer one (most that run on Shopify; the Universal Commerce Protocol over MCP). Never checks out. A store without one says to use the browser instead |
 
 ```sh
 container build -f images/Dockerfile.tools -t exeat-tools:local .   # `docker build` on Linux

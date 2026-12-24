@@ -1,6 +1,7 @@
 mod doctor;
 mod login;
 mod mcp;
+mod shopify;
 
 /// `println!` panics when stdout is a closed pipe (`exeat approvals | head`).
 /// These exit 0 quietly instead.
