@@ -398,6 +398,8 @@ mod tests {
         for package in [
             "python3-pip",
             "python3-venv",
+            "python3-pytest",
+            "python-is-python3",
             "jq",
             "ripgrep",
             "sqlite3",
