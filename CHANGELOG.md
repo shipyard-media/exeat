@@ -107,6 +107,13 @@
 - `/v1/setup`, `/v1/addons`, and `/v1/sign-in/{agent}` no longer treat a stored key or sign-in as healthy just because the file exists. When the proxy or frontier egress sees HTTP 401 on a request that carried an injected credential, that credential is marked rejected. A later 2xx, or saving or removing the credential, clears the mark. Status reads stay local: they do not call the provider.
 - A Grok access token that is expired but still has a refresh token stays signed in until a refresh fails. An expired token whose refresh already failed, or that cannot be refreshed, is reported as needing a new sign-in. If a subscription credential is unusable and an API key is still valid, setup and add-on status use the key.
 - The health file (`credential-health.json`) stores secret ids, a plain-language reason, a timestamp, and a keyed fingerprint of the credential that was marked. It never stores a key or token. Replacing one credential clears only that credential's mark. A transient Grok refresh error does not lock the sign-in out; only a permanent xAI rejection does.
+### A browser the agent can click through
+
+- `exeat mcp` has `browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_select`, `browser_scroll`, `browser_back` and `browser_screenshot`: one headless Chromium that stays open in the tools sandbox between calls, for using a site the way a person does. Answers are the page as text with refs to click and type in.
+- Files a page loads from other sites are left out unless the site is the page's own, always allowed, or named in `also_load`, so they don't each raise a question.
+- The browser never types passwords or card details and won't press buttons that place an order, pay or sign in.
+- `browser_handoff` (not offered to models) gives an agent loop the current page and that site's cookies, to hand a cart to the person.
+- `shop_search` and `shop_cart` search a store's own catalog and fill a cart through the store's own cart service, for stores that offer one (most that run on Shopify). Only catalog and cart tools are called, never checkout, and nothing about the person is sent. Requests go through the sandbox, so the store must be allowed like any site. The model names a cart `cart-1`; the store's own cart id and link never reach it. `shop_cart_details` (not offered to models) gives an agent loop the cart as the store has it, with the checkout link only if it is on the store's own site (a `*.myshopify.com` link only when that address sends visitors to the store's site, and then moved onto it). Requests name the agent profile Shopify asks for; `EXEAT_UCP_PROFILE` points to another copy.
 
 ### Installing software with the person's OK
 
