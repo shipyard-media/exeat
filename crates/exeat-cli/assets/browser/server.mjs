@@ -6,8 +6,14 @@
 // What it guards, and what it does not:
 // - Files a page loads from another site go through only when that site is the
 //   page's own, one the person chose "Always Allow" for, or one the agent named
-//   in `also_load` (which the person is then asked about). Everything else is
-//   left out quietly, so ads and trackers don't each raise a question.
+//   in `also_load` and the person allowed. Everything else is left out quietly,
+//   so ads and trackers don't each raise a question.
+// - The person is asked about one thing only: the page the agent is opening.
+//   Everything Chromium sends goes through a small gate here, which tells
+//   exeat's proxy not to ask (`x-site-ask: no`). That covers what never comes
+//   up as a request of the page: connections opened ahead of time, and calls
+//   Chromium makes by itself. The page's own site is asked about first, before
+//   Chromium connects, so its short timeouts never end a question.
 // - It types no password and no card details, and it won't press a button
 //   that places an order or pays. These are safety nets for the agent's normal
 //   path, not a wall: the real protection is that the sandbox holds no
@@ -17,10 +23,11 @@
 
 import http from "node:http";
 import { spawn } from "node:child_process";
-import { existsSync, writeFileSync, mkdirSync } from "node:fs";
+import net from "node:net";
+import { appendFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-export const VERSION = "kip-browser-1";
+export const VERSION = "kip-browser-2";
 const PORT = Number(process.env.EXEAT_BROWSER_PORT || 9224);
 const CDP_PORT = Number(process.env.EXEAT_BROWSER_CDP_PORT || 9223);
 const HOME = process.env.HOME || "/tmp/exeat-browser";
@@ -114,6 +121,112 @@ class Cdp {
   on(handler) { this.handlers.push(handler); }
 }
 
+// ---- The gate: Chromium's one way out ----------------------------------------
+
+/// Reads a proxy's answer up to the end of its headers.
+function answerHead(sock) {
+  return new Promise((resolve, reject) => {
+    let buf = Buffer.alloc(0);
+    const done = (fn, v) => {
+      sock.off("data", onData); sock.off("error", onError); sock.off("close", onClose);
+      fn(v);
+    };
+    const onError = (err) => done(reject, err);
+    const onClose = () => done(reject, new Error("the proxy closed the connection"));
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const end = buf.indexOf("\r\n\r\n");
+      if (end < 0) { if (buf.length > 65536) done(reject, new Error("the proxy's answer is too long")); return; }
+      sock.pause();
+      const head = buf.subarray(0, end).toString("latin1");
+      done(resolve, {
+        status: Number(head.split(" ")[1]) || 0,
+        refusal: /^x-site-refusal:[ \t]*([a-z-]+)/im.exec(head)?.[1] || null,
+        raw: buf.subarray(0, end + 4),
+        rest: buf.subarray(end + 4),
+      });
+    };
+    sock.on("data", onData); sock.on("error", onError); sock.on("close", onClose);
+  });
+}
+
+export class Gate {
+  constructor(upstream, onLeftOut = () => {}) {
+    this.upstream = new URL(/:\/\//.test(upstream) ? upstream : `http://${upstream}`);
+    this.onLeftOut = onLeftOut;
+    this.ready = new Map(); // "host:port" -> a connection the person's answer opened
+  }
+
+  async connect(target, quiet) {
+    const u = this.upstream;
+    const sock = net.connect(Number(u.port) || 80, u.hostname.replace(/^\[|\]$/g, ""));
+    sock.on("error", () => {});
+    const auth = u.username
+      ? `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`).toString("base64")}\r\n`
+      : "";
+    sock.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n${auth}${quiet ? "x-site-ask: no\r\n" : ""}\r\n`);
+    try {
+      return { sock, ...(await answerHead(sock)) };
+    } catch (err) {
+      sock.destroy();
+      throw err;
+    }
+  }
+
+  /// Asks for the page's own site, waiting as long as the person has. Null
+  /// when it may open (or when Chromium should find out what is wrong itself);
+  /// else why not, as the proxy says it. The open connection is kept for
+  /// Chromium's first request, so the answer is used and not asked for twice.
+  async permit(target) {
+    let c;
+    try { c = await this.connect(target, false); } catch { return null; }
+    if (c.status !== 200) { c.sock.destroy(); return c.refusal; }
+    this.ready.get(target)?.sock.destroy();
+    this.ready.set(target, c);
+    setTimeout(() => {
+      if (this.ready.get(target) === c) { this.ready.delete(target); c.sock.destroy(); }
+    }, 15_000).unref();
+    return null;
+  }
+
+  listen() {
+    const server = http.createServer((req, res) => {
+      const u = this.upstream;
+      const headers = { ...req.headers, "x-site-ask": "no" };
+      const out = http.request({ host: u.hostname, port: Number(u.port) || 80, method: req.method, path: req.url, headers }, (up) => {
+        if (up.headers["x-site-refusal"] === "left-out") this.onLeftOut(hostOf(req.url));
+        res.writeHead(up.statusCode, up.headers);
+        up.pipe(res);
+      });
+      out.on("error", () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+      req.pipe(out);
+    });
+    server.on("connect", async (req, client, early) => {
+      client.on("error", () => {});
+      const target = req.url;
+      let c = this.ready.get(target);
+      this.ready.delete(target);
+      if (!c || c.sock.destroyed) {
+        try { c = await this.connect(target, true); } catch { client.end("HTTP/1.1 502 Bad Gateway\r\n\r\n"); return; }
+      }
+      if (c.refusal === "left-out") this.onLeftOut(target.replace(/:\d+$/, ""));
+      client.write(c.raw);
+      if (c.rest.length) client.write(c.rest);
+      if (early.length) c.sock.write(early);
+      client.on("close", () => c.sock.destroy());
+      c.sock.on("close", () => client.destroy());
+      c.sock.pipe(client);
+      client.pipe(c.sock);
+    });
+    return new Promise((resolve) => server.listen(0, "127.0.0.1", () => { this.server = server; resolve(server.address().port); }));
+  }
+}
+
+/// Addresses Chromium calls for itself. Never worth telling the agent about.
+export function browsersOwn(host) {
+  return /^((accounts|clients\d*|android\.clients|mtalk|update|tools|dl)\.google\.com|(update|optimizationguide-pa|content-autofill|safebrowsing|safebrowsingohttpgateway|chromewebstore|passwordsleakcheck-pa|chromesyncpasswords-pa)\.googleapis\.com|(.+\.)?gvt[12]\.com)$/i.test(host);
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function withTimeout(promise, ms, what) {
@@ -136,6 +249,12 @@ const state = {
   lastError: null, // the main document's network error
   navigations: 0,
   loads: 0,
+  gate: null,
+  permitted: new Set(), // "host:port" the page may open, already asked about
+  busy: false, // a command is running
+  asking: 0, // pages waiting for the person's answer
+  opening: false, // a page was let through and hasn't shown yet
+  refused: null, // { host, kind } when the page the agent wanted wasn't opened
 };
 
 function browserPath() {
@@ -161,7 +280,14 @@ async function launch() {
     "--renderer-process-limit=2", `--user-data-dir=${HOME}/shop-profile`, "--window-size=1280,900",
     "--disk-cache-size=8000000", `--remote-debugging-port=${CDP_PORT}`, "--remote-debugging-address=127.0.0.1",
   ];
-  if (proxy) args.push(`--proxy-server=${proxy}`);
+  if (proxy) {
+    if (!state.gate) {
+      const gate = new Gate(proxy);
+      state.gatePort = await gate.listen();
+      state.gate = gate;
+    }
+    args.push(`--proxy-server=http://127.0.0.1:${state.gatePort}`);
+  }
   if (process.env.EXEAT_BROWSER_NO_SHM) args.push("--disable-dev-shm-usage");
   // Tests only: extra flags such as --host-resolver-rules.
   if (process.env.EXEAT_BROWSER_TEST_ARGS) args.push(...JSON.parse(process.env.EXEAT_BROWSER_TEST_ARGS));
@@ -260,12 +386,14 @@ function onEvent(msg) {
   if (method === "Page.frameNavigated" && !params.frame.parentId) {
     state.mainFrame = params.frame.id;
     state.navigations++;
+    state.opening = false;
   } else if (method === "Page.loadEventFired") {
     state.loads++;
   } else if (method === "Network.responseReceived" && params.type === "Document" && params.frameId === state.mainFrame) {
     state.lastStatus = params.response.status;
   } else if (method === "Network.loadingFailed" && params.type === "Document" && params.frameId === state.mainFrame) {
     state.lastError = params.errorText;
+    state.opening = false;
   }
 }
 
@@ -281,7 +409,30 @@ export function shouldLoad({ url, resourceType, frameId, mainFrame, pageSites, a
   return pageSites.has(site) || allowed.has(site) || alsoLoad.has(site);
 }
 
-function decide(sessionId, p) {
+/// Asks about the page the agent is opening, once per address. True when it may
+/// open. The request is held here meanwhile, so nothing times out under the
+/// person.
+async function mayOpen(url) {
+  let u;
+  try { u = new URL(url); } catch { return true; }
+  if (!state.gate || !/^https?:$/.test(u.protocol)) return true;
+  const target = `${u.hostname}:${u.port || (u.protocol === "https:" ? 443 : 80)}`;
+  if (state.permitted.has(target)) return true;
+  // A page that goes somewhere new by itself, with no step of the agent's
+  // running, stays where it is: nobody is waiting for that answer.
+  if (!state.busy) return false;
+  state.asking++;
+  try {
+    const kind = await state.gate.permit(target);
+    if (kind) { state.refused = { host: u.hostname, kind }; return false; }
+    state.permitted.add(target);
+    return true;
+  } finally {
+    state.asking--;
+  }
+}
+
+async function decide(sessionId, p) {
   const cdp = state.cdp;
   const ok = shouldLoad({
     url: p.request.url,
@@ -294,6 +445,12 @@ function decide(sessionId, p) {
   });
   if (ok) {
     if (p.resourceType === "Document" && p.frameId === state.mainFrame) {
+      if (!(await mayOpen(p.request.url))) {
+        // Aborted leaves the browser on the page it was on, with its cart.
+        cdp.send("Fetch.failRequest", { requestId: p.requestId, errorReason: "Aborted" }, sessionId).catch(() => {});
+        return;
+      }
+      state.opening = true;
       const site = siteOf(hostOf(p.request.url));
       if (site) state.pageSites.add(site);
     }
@@ -315,20 +472,44 @@ async function evaluate(expression) {
   return r.result?.value;
 }
 
-/// Waits for what a click or a key started: a new page, or the same page
-/// changing. A new site may wait on the person's answer, so a navigation gets
-/// a long time.
-async function settle(beforeNav, beforeLoad) {
-  const start = Date.now();
-  while (Date.now() - start < 1200) {
-    if (state.navigations !== beforeNav) break;
+/// Waits until `done()`, for at most `ms`. Time the person spends answering a
+/// question about a site doesn't count, so no step ends under one.
+export async function waitUntil(done, ms, st = state) {
+  let left = ms;
+  while (left > 0 || st.asking) {
+    if (st.refused || (!st.asking && done())) return;
+    const was = Date.now();
     await sleep(100);
+    if (!st.asking) left -= Date.now() - was;
   }
-  if (state.navigations !== beforeNav) {
-    const until = Date.now() + 600_000;
-    while (Date.now() < until && state.loads === beforeLoad) await sleep(150);
+}
+
+/// Waits for the page that is on its way, if one is, and for its files.
+async function shown(beforeLoad) {
+  // Twice more at most: a page may send the browser straight on to another.
+  for (let i = 0; i < 3; i++) {
+    await waitUntil(() => !state.opening && state.loads !== beforeLoad, 45_000);
+    state.opening = false;
+    await sleep(800);
+    if (state.refused || !(state.asking || state.opening)) return;
+    beforeLoad = state.loads;
   }
-  await sleep(700);
+}
+
+/// Waits for what a click or a key started: a new page, or the same page
+/// changing.
+async function settle(beforeNav, beforeLoad) {
+  const moved = () => state.navigations !== beforeNav || state.opening;
+  await waitUntil(moved, 1200);
+  if (state.refused) return;
+  if (moved()) await shown(beforeLoad);
+  else await sleep(700);
+}
+
+/// The answer when the page the agent wanted wasn't opened, or null.
+function notOpened() {
+  const no = state.refused;
+  return no && { ok: false, error: `${no.host} was not opened`, blocked: true, refusal: no.kind, host: no.host };
 }
 
 // ---- Reading a page ---------------------------------------------------------
@@ -418,7 +599,7 @@ async function snapshot() {
   if (state.leftOut.size) {
     const sites = [...state.leftOut.keys()].sort().slice(0, 12).join(", ");
     out.push("");
-    out.push(`Left out files from other sites: ${sites}. If the page looks broken or empty, open it again with also_load naming the ones it needs; the person is asked about each.`);
+    out.push(`Left out files from other sites: ${sites}. Leave it at that if the page works without them. If it looks broken or empty, open it again with also_load naming the ones it needs; the person gets one question that lists them.`);
   }
   return out.join("\n");
 }
@@ -472,11 +653,11 @@ const commands = {
     const site = siteOf(hostOf(url));
     if (site) state.pageSites.add(site);
     const beforeLoad = state.loads;
-    const r = await withTimeout(page("Page.navigate", { url }), 600_000, "opening the page");
+    const r = await withTimeout(page("Page.navigate", { url }), 1_800_000, "opening the page");
+    if (state.refused) return notOpened();
     if (r.errorText) return { ok: false, error: r.errorText, blocked: /TUNNEL|PROXY|BLOCKED|REFUSED/i.test(r.errorText) };
-    const until = Date.now() + 45_000;
-    while (Date.now() < until && state.loads === beforeLoad) await sleep(150);
-    await sleep(800);
+    await shown(beforeLoad);
+    if (state.refused) return notOpened();
     return { ok: true, text: await snapshot() };
   },
 
@@ -506,6 +687,7 @@ const commands = {
       await evaluate(`document.querySelector('[data-kip-ref="${body.ref}"]')?.click()`);
     }
     await settle(beforeNav, beforeLoad);
+    if (state.refused) return notOpened();
     return { ok: true, text: await snapshot() };
   },
 
@@ -536,6 +718,7 @@ const commands = {
       }
     }
     await settle(beforeNav, beforeLoad);
+    if (state.refused) return notOpened();
     return { ok: true, text: await snapshot() };
   },
 
@@ -560,6 +743,7 @@ const commands = {
     if (picked == null) return { ok: false, error: `${ref} has no choice like ${wanted}.` };
     const beforeNav = state.navigations;
     await settle(beforeNav, state.loads);
+    if (state.refused) return notOpened();
     return { ok: true, text: `Picked "${picked}".\n\n` + (await snapshot()) };
   },
 
@@ -577,6 +761,7 @@ const commands = {
     const beforeLoad = state.loads;
     await evaluate("history.back()");
     await settle(beforeNav, beforeLoad);
+    if (state.refused) return notOpened();
     return { ok: true, text: await snapshot() };
   },
 
@@ -629,11 +814,14 @@ function serve() {
           if (!cmd) out = { ok: false, error: `no browser command named ${parsed.cmd}` };
           else {
             remember(parsed);
+            state.refused = null;
+            state.busy = true;
             out = await cmd(parsed);
           }
         } catch (err) {
           out = { ok: false, error: String(err?.message || err) };
         }
+        state.busy = false;
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(out));
       });
@@ -642,4 +830,20 @@ function serve() {
   server.listen(PORT, "127.0.0.1");
 }
 
+/// `node server.mjs gate <port file> <left-out file>`: only the gate, for a
+/// screenshot. Its page was already asked about, so nothing here asks.
+async function gateOnly(portFile, leftOutFile) {
+  const seen = new Set();
+  const gate = new Gate(process.env.HTTPS_PROXY || process.env.https_proxy, (host) => {
+    const site = siteOf(host);
+    if (!site || browsersOwn(host) || seen.has(site)) return;
+    seen.add(site);
+    appendFileSync(leftOutFile, `${site}\n`);
+  });
+  const port = await gate.listen();
+  writeFileSync(`${portFile}.next`, `${port}\n`);
+  renameSync(`${portFile}.next`, portFile);
+}
+
 if (process.argv[2] === "serve") serve();
+if (process.argv[2] === "gate") gateOnly(process.argv[3], process.argv[4]);

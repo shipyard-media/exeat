@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### One question for the page, none for its pieces
+
+- Only the page the agent is opening raises a question. Everything else Chromium reaches for (files from other sites, connections it opens ahead of time, its own calls to Google) carries `x-site-ask: no`, and a site that would need the person's OK is refused quietly, with `x-site-refusal: left-out` and the audit code `site_left_out`. This holds for the browser tools and for `web_screenshot`, which now names the sites it left out. (#83)
+- When a page needs files from other sites, `also_load` asks about all of them on one card, and waits for the answer before the page loads (`POST /v1/sessions/{id}/sites`, and an approval with `sites` and `page`). (#83)
+- A click, a key press or a redirect to a new site waits for the person's answer. It used to return after about two seconds with the question still up, and Chromium's own time limits could end one too. A refused page leaves the browser where it was. (#83)
+
 ### A policy that says nothing about new sites asks
 
 - A policy without `unlisted_sites` now means `ask`, not `deny`. Files written before the setting existed refused every new site with nobody asked. `deny` still holds where a file says it, and also when only one of several files loaded together does. A file that doesn't say no longer conflicts with one that does. (#81)
@@ -110,7 +116,7 @@
 ### A browser the agent can click through
 
 - `exeat mcp` has `browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_select`, `browser_scroll`, `browser_back` and `browser_screenshot`: one headless Chromium that stays open in the tools sandbox between calls, for using a site the way a person does. Answers are the page as text with refs to click and type in.
-- Files a page loads from other sites are left out unless the site is the page's own, always allowed, or named in `also_load`, so they don't each raise a question.
+- Files a page loads from other sites are left out unless the site is the page's own, always allowed, or named in `also_load` and allowed, so they don't raise a question each.
 - The browser never types passwords or card details and won't press buttons that place an order, pay or sign in.
 - `browser_handoff` (not offered to models) gives an agent loop the current page and that site's cookies, to hand a cart to the person.
 - `shop_search` and `shop_cart` search a store's own catalog and fill a cart through the store's own cart service, for stores that offer one (most that run on Shopify). Only catalog and cart tools are called, never checkout, and nothing about the person is sent. Requests go through the sandbox, so the store must be allowed like any site. The model names a cart `cart-1`; the store's own cart id and link never reach it. `shop_cart_details` (not offered to models) gives an agent loop the cart as the store has it, with the checkout link only if it is on the store's own site (a `*.myshopify.com` link only when that address sends visitors to the store's site, and then moved onto it). Requests name the agent profile Shopify asks for; `EXEAT_UCP_PROFILE` points to another copy.

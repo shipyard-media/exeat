@@ -1536,3 +1536,42 @@ fn review_edge_cases_fail_closed_or_keep_head_length() {
         "{headers}"
     );
 }
+
+/// #83: what the browser reaches for by itself is refused quietly, and never past an answer the
+/// person gave.
+#[test]
+fn a_request_that_says_not_to_ask_raises_no_card() {
+    let harness = start(SITES_POLICY, "").unwrap();
+    let mut events = watch_events(&harness);
+    let quiet = |target: &str| {
+        http(
+            harness.proxy,
+            &format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nX-Site-Ask: no\r\n\r\n"),
+        )
+    };
+    let refused = quiet("fonts.example.org:443");
+    assert!(refused.contains("x-site-refusal: left-out"), "{refused}");
+    let plain = http(
+        harness.proxy,
+        "GET http://fonts.example.org/ HTTP/1.1\r\nHost: fonts.example.org\r\nx-site-ask: no\r\n\r\n",
+    );
+    assert!(plain.contains("x-site-refusal: left-out"), "{plain}");
+    assert!(harness.ctx.broker.pending().is_empty());
+    assert!(read_event_with(&mut events, &["site_left_out", "fonts.example.org"]).is_some());
+    // The next connection without the marker asks as ever, and a quiet one meanwhile doesn't wait.
+    let proxy = harness.proxy;
+    let asked = thread::spawn(move || {
+        http(
+            proxy,
+            "CONNECT fonts.example.org:443 HTTP/1.1\r\nHost: fonts.example.org:443\r\n\r\n",
+        )
+    });
+    let id = wait_approval(&harness);
+    assert!(quiet("fonts.example.org:443").contains("left-out"));
+    http(
+        harness.api,
+        &format!("POST /v1/approvals/{id}/deny HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{{}}"),
+    );
+    assert!(asked.join().unwrap().contains("denied"));
+    assert!(quiet("fonts.example.org:443").contains("x-site-refusal: denied"));
+}
