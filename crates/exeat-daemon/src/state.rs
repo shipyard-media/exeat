@@ -220,6 +220,9 @@ pub struct Shared {
     pub run_egress: Mutex<BTreeMap<String, RunEgress>>,
     /// The family member each running sandbox works for. See `bind_person`.
     pub run_person: Mutex<BTreeMap<String, String>>,
+    /// Sandboxes exeat started to ask a tool something (`plan_models`). They
+    /// never raise an approval and aren't listed as sessions.
+    pub questions: Mutex<BTreeSet<String>>,
     /// Source address to sandbox id. An address claimed by two runs is dropped.
     pub sandbox_ips: Mutex<BTreeMap<String, String>>,
     /// Ports this daemon is listening on. A local model server must not use one.
@@ -394,6 +397,10 @@ impl Shared {
     pub fn unbind_run(&self, id: &str) {
         self.run_egress.lock().expect("run egress").remove(id);
         self.run_person.lock().expect("run person").remove(id);
+        // One that never got a record has nothing left to hide.
+        if !self.sandboxes.lock().expect("sandboxes").contains_key(id) {
+            self.questions.lock().expect("questions").remove(id);
+        }
         self.forget_sandbox_ip(id);
     }
 

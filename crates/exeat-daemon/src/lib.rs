@@ -46,6 +46,7 @@ pub mod netmode;
 pub mod ollama;
 pub mod people;
 pub mod pf;
+pub mod plan_models;
 pub mod proxy;
 pub mod pushinfo;
 pub mod relay;
