@@ -950,7 +950,7 @@ Today's egress use and the daily token limit for each client in the policy, on t
   "models":{"claude-haiku-5-5":{"input_tokens":1100000,"output_tokens":140000}}}}}
 ```
 
-`limit` is today's limit (`null` when there is none). `daily_limit` is the limit for every day, `policy_limit` the policy's `daily_token_cap`, and `raised_today` what `POST /v1/usage/raise` added for today. `models` splits the tokens by the request's `model` (up to 64 a day); tokens from a call with no model count only in the totals. `reported_cost_usd` is present when an upstream reported a cost.
+`limit` is today's limit (`null` when there is none). `daily_limit` is the limit for every day, `policy_limit` the policy's `daily_token_cap`, and `raised_today` what `POST /v1/usage/raise` added for today. `models` splits the tokens by the request's `model` (up to 64 a day); tokens from a call with no model count only in the totals. In a model's line, `cached_input_tokens` and `cache_write_tokens` are the parts of `input_tokens` the provider read from its prompt cache and stored there, and `reported_cost_usd` is there when the upstream reported a cost. The limits count every token, cached or not. `reported_cost_usd` is present when an upstream reported a cost.
 
 ## `PUT /v1/usage/limit`
 

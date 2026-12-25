@@ -515,6 +515,13 @@ pub fn client_name(header: Option<&str>) -> String {
 pub struct TokenUse {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// The part of `input_tokens` the provider read from its prompt cache, and the part it
+    /// stored there. They cost a client less and more than plain input; the caps count both in
+    /// full.
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
     /// Upstream `usage.cost` in micro-dollars, when the response included it.
     /// `None` means the field was absent: the audit omits `cost_usd` and the
     /// dollar cap does not move. `Some(0)` is a reported zero. Amounts round
@@ -569,11 +576,25 @@ fn apply_usage(usage: &serde_json::Value, use_: &mut TokenUse) {
     };
     use_.usage_seen = true;
     if let Some(input) = json_u64(object.get("input_tokens")) {
-        let cache = json_u64(object.get("cache_creation_input_tokens")).unwrap_or(0)
-            + json_u64(object.get("cache_read_input_tokens")).unwrap_or(0);
-        use_.input_tokens = input.saturating_add(cache);
+        let written = json_u64(object.get("cache_creation_input_tokens")).unwrap_or(0);
+        let read = json_u64(object.get("cache_read_input_tokens")).unwrap_or(0);
+        use_.input_tokens = input.saturating_add(written).saturating_add(read);
+        use_.cache_write_tokens = written;
+        use_.cached_input_tokens = read;
     } else if let Some(input) = json_u64(object.get("prompt_tokens")) {
         use_.input_tokens = input;
+    }
+    // OpenAI's shape (chat completions, then Responses): already part of the input.
+    for details in ["prompt_tokens_details", "input_tokens_details"] {
+        let Some(details) = object.get(details) else {
+            continue;
+        };
+        if let Some(read) = json_u64(details.get("cached_tokens")) {
+            use_.cached_input_tokens = read;
+        }
+        if let Some(written) = json_u64(details.get("cache_write_tokens")) {
+            use_.cache_write_tokens = written;
+        }
     }
     if let Some(output) = json_u64(object.get("output_tokens")) {
         use_.output_tokens = output;
@@ -798,6 +819,13 @@ pub struct ModelUsage {
     pub input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    /// What the provider said it charged, when it did.
+    #[serde(default)]
+    pub cost_micros: i64,
 }
 
 /// At most this many models are kept per client per day; later ones count only in the totals.
@@ -822,6 +850,13 @@ impl ClientUsage {
         let line = self.models.entry(model.to_string()).or_default();
         line.input_tokens = line.input_tokens.saturating_add(usage.input_tokens);
         line.output_tokens = line.output_tokens.saturating_add(usage.output_tokens);
+        line.cached_input_tokens = line
+            .cached_input_tokens
+            .saturating_add(usage.cached_input_tokens);
+        line.cache_write_tokens = line
+            .cache_write_tokens
+            .saturating_add(usage.cache_write_tokens);
+        line.cost_micros = line.cost_micros.saturating_add(cost_micros);
     }
 
     pub fn tokens(&self) -> u64 {
@@ -1440,6 +1475,32 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\
         responses.finish();
         assert_eq!(responses.usage.input_tokens, 8);
         assert_eq!(responses.usage.output_tokens, 1);
+    }
+
+    #[test]
+    fn a_models_line_says_what_came_from_a_cache_and_what_it_cost() {
+        let claude = usage_from_json(
+            r#"{"usage":{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":500,"cache_creation_input_tokens":40}}"#,
+        );
+        assert_eq!(claude.input_tokens, 550);
+        let router = usage_from_json(
+            r#"{"usage":{"prompt_tokens":600,"completion_tokens":2,"cost":0.001,"prompt_tokens_details":{"cached_tokens":450,"cache_write_tokens":60}}}"#,
+        );
+        // Already part of the input, so not added to it.
+        assert_eq!(router.input_tokens, 600);
+        let mut day = ClientUsage::default();
+        for u in [claude, router] {
+            day.add_for_model(Some("m"), u, charged_cost_micros(u).unwrap_or(0));
+        }
+        let m = &day.models["m"];
+        assert_eq!((m.cached_input_tokens, m.cache_write_tokens), (950, 100));
+        assert_eq!(m.cost_micros, 1000);
+        // The caps count every token, cached or not.
+        assert_eq!(day.tokens(), 550 + 600 + 4);
+        // A file from before this still loads.
+        let old: ModelUsage =
+            serde_json::from_str(r#"{"input_tokens":1,"output_tokens":2}"#).unwrap();
+        assert_eq!((old.input_tokens, old.cached_input_tokens), (1, 0));
     }
 
     #[test]

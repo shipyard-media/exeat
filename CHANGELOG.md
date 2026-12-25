@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### What a cache saved
+
+- Each model's line in `GET /v1/usage` also has `cached_input_tokens`, `cache_write_tokens` and, when the provider reports it, `reported_cost_usd`. Limits count every token, as before. (#84)
+
 ### A policy that says nothing about new sites asks
 
 - A policy without `unlisted_sites` now means `ask`, not `deny`. Files written before the setting existed refused every new site with nobody asked. `deny` still holds where a file says it, and also when only one of several files loaded together does. A file that doesn't say no longer conflicts with one that does. (#81)
