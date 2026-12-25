@@ -257,6 +257,11 @@ fn route(
         {
             install_session(ctx, request, path, backend)
         }
+        ("POST", path, Surface::Host)
+            if path.starts_with("/v1/sessions/") && path.ends_with("/sites") =>
+        {
+            ask_sites(ctx, request, path)
+        }
         ("GET", "/v1/stats", Surface::Host) => crate::stats::stats_response(ctx, request),
         ("GET", "/v1/usage", Surface::Host) => {
             crate::usage::usage_response(ctx, crate::people::of_request(request))
@@ -533,14 +538,19 @@ fn decide(
     match ctx.broker.resolve(id, approve) {
         Ok(approval) => {
             let mut site_saved = None;
-            if let Some(site) = &approval.site {
-                // An ask about an unlisted site: the answer covers the rest
-                // of that run, and "always" adds the site to the list.
-                if let Some(sandbox) = &approval.sandbox_id {
-                    ctx.sites.remember(sandbox, site, approve);
-                }
-                if approve && always {
-                    site_saved = Some(ctx.sites.allow(site));
+            if approval.asked_sites().next().is_some() {
+                // An ask about unlisted sites: the answer covers the rest
+                // of that run, and "always" adds them to the list.
+                for site in approval.asked_sites() {
+                    if let Some(sandbox) = &approval.sandbox_id {
+                        ctx.sites.remember(sandbox, site, approve);
+                    }
+                    if approve && always {
+                        let saved = ctx.sites.allow(site);
+                        if !matches!(site_saved, Some(Err(_))) {
+                            site_saved = Some(saved);
+                        }
+                    }
                 }
             } else if let Some(install) = &approval.install {
                 // "Always Allow" on an install: that kind goes ahead
@@ -562,7 +572,7 @@ fn decide(
                 "human approved; site added to the allowed sites"
             } else if approve && always && approval.install.is_some() {
                 "human approved; this kind of install is always allowed"
-            } else if approve && always && approval.site.is_none() {
+            } else if approve && always && approval.asked_sites().next().is_none() {
                 "human approved; host allowed for this session"
             } else if approve {
                 "human approved"
@@ -687,6 +697,8 @@ fn sandbox_submit(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpResp
         push: None,
         pull_request: None,
         site: None,
+        sites: Vec::new(),
+        page: None,
         install: None,
     };
     ctx.broker.submit(approval.clone());
@@ -1572,6 +1584,8 @@ fn install_session(
             push: None,
             pull_request: None,
             site: None,
+            sites: Vec::new(),
+            page: None,
             install: Some(plan.details.clone()),
         };
         ctx.broker.submit(approval.clone());
@@ -1670,6 +1684,142 @@ fn install_session(
         }
         Err(err) => error(500, format!("{err:#}")),
     }
+}
+
+#[derive(Deserialize)]
+struct SitesBody {
+    sites: Vec<String>,
+    #[serde(default)]
+    page: Option<String>,
+}
+
+/// The most sites one ask may name: more than a person can weigh is no ask.
+const MAX_ASKED_SITES: usize = 12;
+
+/// `POST /v1/sessions/{id}/sites` `{"sites": ["shopcdn.com"], "page":
+/// "shop.com"}`: one ask for every site a page needs files from, instead of
+/// one each. Waits for the person, then says which are open to this sandbox
+/// and which aren't: `{"open", "denied", "unanswered", "blocked",
+/// "not_asked"}`, each a list. Only sites that really need an OK are asked
+/// about, and the answer lasts as long as one to an ordinary site ask.
+fn ask_sites(ctx: &Arc<Shared>, request: &HttpRequest, path: &str) -> crate::httpx::HttpResponse {
+    let error = |status: u16, message: String| {
+        json_response(status, &json!({ "error": message }).to_string())
+    };
+    let id = path
+        .trim_start_matches("/v1/sessions/")
+        .trim_end_matches("/sites")
+        .trim_matches('/');
+    let body: SitesBody = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(err) => return error(400, err.to_string()),
+    };
+    let mut sites: Vec<String> = Vec::new();
+    for raw in &body.sites {
+        let Some(site) = exeat_core::site::normalize_site(raw) else {
+            return error(400, format!("'{raw}' is not a site"));
+        };
+        if !sites.contains(&site) {
+            sites.push(site);
+        }
+    }
+    if sites.is_empty() || sites.len() > MAX_ASKED_SITES {
+        return error(400, format!("sites must name 1 to {MAX_ASKED_SITES} sites"));
+    }
+    let page = match body.page.as_deref() {
+        None => None,
+        Some(raw) => match exeat_core::site::normalize_site(raw) {
+            Some(site) => Some(site),
+            None => return error(400, format!("'{raw}' is not a site")),
+        },
+    };
+    let _running = ExecGuard::new(ctx, id);
+    match ctx.sandboxes.lock().expect("sandboxes").get(id) {
+        None => return error(404, "no such session".into()),
+        Some(record) if record.status != "running" || record.stop_requested => {
+            return error(409, format!("session {id} is not running"))
+        }
+        Some(_) => {}
+    }
+    let policy = crate::localserver::policy_of_sandbox(ctx, id);
+    let (mut open, mut denied, mut blocked, mut ask) = (vec![], vec![], vec![], vec![]);
+    let headers = Vec::new();
+    for site in sites {
+        let decision = exeat_core::decide_network(
+            &policy,
+            &ctx.session,
+            &exeat_core::NetworkRequest {
+                destination_host: &site,
+                destination_port: 443,
+                method: "CONNECT",
+                path: "",
+                host_header: None,
+                headers: &headers,
+            },
+        );
+        match (decision, ctx.sites.answer(id, &site)) {
+            (exeat_core::Decision::Allow { .. }, _) => open.push(site),
+            (exeat_core::Decision::Ask { site: Some(_), .. }, Some(true)) => open.push(site),
+            (exeat_core::Decision::Ask { site: Some(_), .. }, Some(false)) => denied.push(site),
+            (exeat_core::Decision::Ask { site: Some(_), .. }, None) => ask.push(site),
+            _ => blocked.push(site),
+        }
+    }
+    let (mut unanswered, mut not_asked) = (vec![], vec![]);
+    if !ask.is_empty() && !ctx.events.watching() {
+        not_asked = ask;
+    } else if !ask.is_empty() {
+        let names = ask.join(", ");
+        let label = match &page {
+            Some(page) => format!("load files from {names} for {page}"),
+            None => format!("load files from {names}"),
+        };
+        let approval = exeat_core::Approval {
+            id: format!(
+                "ap_{}",
+                exeat_core::policy::random_token(6).unwrap_or_else(|_| "x".repeat(12))
+            ),
+            session_id: ctx.session.id.clone(),
+            sandbox_id: Some(id.to_string()),
+            label,
+            detail: names,
+            created: chrono::Utc::now().to_rfc3339(),
+            state: exeat_core::ApprovalState::Pending,
+            host: None,
+            expires: Some((chrono::Utc::now() + ctx.approval_timeout).to_rfc3339()),
+            push: None,
+            pull_request: None,
+            site: None,
+            sites: ask.clone(),
+            page,
+            install: None,
+        };
+        ctx.broker.submit(approval.clone());
+        ctx.audit_approval(&approval, "ask", "a page needs files from other sites");
+        ctx.publish_approval(&approval);
+        match ctx.broker.wait(&approval.id, ctx.approval_timeout) {
+            Ok(exeat_core::ApprovalState::Approved) => open.extend(ask),
+            Ok(exeat_core::ApprovalState::Denied) => denied.extend(ask),
+            _ => {
+                if let Some(expired) = ctx.broker.get(&approval.id) {
+                    ctx.audit_approval(&expired, "deny", "approval expired");
+                    ctx.publish_approval(&expired);
+                }
+                unanswered = ask;
+            }
+        }
+    }
+    json_response(
+        200,
+        &json!({
+            "open": open,
+            "denied": denied,
+            "unanswered": unanswered,
+            "blocked": blocked,
+            "not_asked": not_asked,
+        })
+        .to_string(),
+    )
 }
 
 /// The command for the audit line: redacted, one line, at most 200
@@ -3495,6 +3645,8 @@ mod tests {
             push: None,
             pull_request: None,
             site: None,
+            sites: Vec::new(),
+            page: None,
             install: None,
         });
     }

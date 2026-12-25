@@ -89,6 +89,8 @@ pub enum WaitEvent {
 /// Tagged payload on `GET /v1/events`. The `type` field is `audit` or `approval`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+// Built, written out and dropped, never kept in bulk.
+#[allow(clippy::large_enum_variant)]
 pub enum WireEvent {
     Audit { event: AuditEvent },
     Approval { approval: exeat_core::Approval },

@@ -268,10 +268,15 @@ pub fn effective_policy(ctx: &Shared, source: Option<&str>) -> Policy {
     let Some(ip) = source.map(str::trim).filter(|ip| !ip.is_empty()) else {
         return deny_all();
     };
-    let Some(id) = ctx.sandbox_for_ip(ip) else {
-        return deny_all();
-    };
-    let policy = match ctx.egress_of(&id) {
+    match ctx.sandbox_for_ip(ip) {
+        Some(id) => policy_of_sandbox(ctx, &id),
+        None => deny_all(),
+    }
+}
+
+/// [`effective_policy`] for a sandbox known by its id.
+pub fn policy_of_sandbox(ctx: &Shared, id: &str) -> Policy {
+    let policy = match ctx.egress_of(id) {
         Some(crate::state::RunEgress::Local { port }) => local_only_policy(&ctx.policy, port),
         Some(crate::state::RunEgress::Hosted) => with_sites(ctx, hosted_policy(&ctx.policy)),
         Some(crate::state::RunEgress::Subscription { agent }) => {
@@ -283,10 +288,10 @@ pub fn effective_policy(ctx: &Shared, source: Option<&str>) -> Policy {
         Some(crate::state::RunEgress::Inherit) => with_sites(ctx, inherit_policy(ctx)),
         None => return deny_all(),
     };
-    if ctx.questions.lock().expect("questions").contains(&id) {
+    if ctx.questions.lock().expect("questions").contains(id) {
         return never_asking(policy);
     }
-    with_install_sites(ctx, &id, policy)
+    with_install_sites(ctx, id, policy)
 }
 
 /// `policy` for a run nobody started: what it would ask a person is refused.

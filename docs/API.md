@@ -23,7 +23,7 @@ the 0600 socket, not a secret. With it:
   `/v1/setup`, `/v1/addons`, `/v1/sites`, `/v1/installs`, `/v1/usage`, `/v1/ollama`,
   `/v1/local-server`, `/v1/mlx`, `/v1/approvals`, `/v1/sessions`, `/v1/events`), answering
   approvals, starting sessions and runs, their own `/v1/sign-in/…`, and their own sandboxes' `/v1/sessions/{id}`,
-  `…/log` (read or remove), `…/stop`, `…/exec` and `…/install` (anyone else's answers 404). Every other
+  `…/log` (read or remove), `…/stop`, `…/exec`, `…/install` and `…/sites` (anyone else's answers 404). Every other
   route, including any added later, answers 403 `owner_only`: for example the daily limit,
   removing allowed sites and installs, add-ons other than a plan's own tool (below), `/v1/keys`, all of `/v1/connections…` (GitHub, Google,
   connectors), the audit, decisions and stats, and the local model servers. `GET /v1/sessions`
@@ -535,6 +535,16 @@ The sandbox's root file system stays read-only and its user unprivileged. Every 
 
 Unless the person chose "Always Allow" for that kind, the daemon raises an approval with `install: {kind, what, packages, project?, why}`, a label such as `install Node packages vite, three` and the command in `detail`, and waits for it. Nobody reading `/v1/events` is `409`. Don't Allow is `403` with `"denied": true`; nobody answering in time is `408`. Approving with `"always": true` keeps the kind in `allowed-installs.json`. Once allowed, the install runs as `exec` does, for up to 600 seconds, with the download sites of its kind opened for that sandbox for that command only (`npmjs.org` and `yarnpkg.com`, `pypi.org` and `pythonhosted.org`, `crates.io`, `golang.org`, `debian.org`, `rust-lang.org` and `debian.org`), even under `unlisted_sites: deny`. Installs in one sandbox run one at a time, and the opened sites never change the run's Allow Once or Don't Allow answers. Any other site it reaches is asked about as an unlisted site. The answer is the `exec` one plus `allowed` (`person` or `always`) and `label`. Each install writes an audit line on the `install` channel.
 
+## `POST /v1/sessions/{id}/sites`
+
+One question for every site a page needs files from.
+
+```json
+{ "sites": ["shopcdn.com", "fonts.net"], "page": "shop.com" }
+```
+
+`sites` holds 1 to 12 names as a person knows them; `page` may be left out. Sites that are open or refused already aren't asked about. For the rest the daemon raises one approval with `sites`, `page` and no `site`, and waits for it. Approve and deny count for each of them as they do for a single site, `"always": true` included. The answer lists every site once: `{"open": [], "denied": [], "unanswered": [], "blocked": [], "not_asked": []}` (`not_asked`: nobody is reading `/v1/events`).
+
 ## `GET /v1/installs`
 
 ## `DELETE /v1/installs/{kind}`
@@ -875,6 +885,7 @@ With `unlisted_sites: ask` in the policy (the shipped agent policies set it, and
 - Nobody is asked, and the site is refused at once, when no client is reading `/v1/events` (a headless run with no app or agent loop to show the ask), or when the request cannot be tied to one sandbox.
 - Still refused with no ask: IP literals, other ports, hosts with a `deny` rule, private and loopback answers, every run on a local model, and hosts on a site the policy already lists a host on (`code.grok.com` when `cli-chat-proxy.grok.com` is listed). An allowed site never opens such a host either.
 - A refused site gets `403` with a plain-words body an agent can pass on as is, and an `x-site-refusal` header that says why, also on a refused `CONNECT`: `denied` (the person chose Don't Allow, now or earlier in the run: `<site> was not opened because the person chose not to allow it.`), `unanswered` (nobody answered in time), `not-asked` (nobody could be asked) or `blocked` (the policy or this Mac's settings refuse the site, and no question is coming). The last two are also the audit event's `code` on `/v1/events`: `site_not_asked` and `site_blocked`.
+- A request to the proxy with `x-site-ask: no` never raises a question. Where one would be needed it gets `x-site-refusal: left-out`, and the audit event has the code `site_left_out`. It doesn't wait on a question that is up. The browser in the tools sandbox sets it on everything but the page the agent opens. The header is taken off before anything is passed on.
 
 ## `/v1/access`
 

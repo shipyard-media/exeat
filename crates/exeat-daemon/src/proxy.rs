@@ -190,7 +190,9 @@ fn handle_client<S: ProxyConn>(
     crate::source::set(source.and_then(|ip| ctx.sandbox_for_ip(&ip.to_string())));
     let mut io = IoBuf::new(stream.duplicate()?);
     io.prepend(prelude);
-    let request = io.read_request()?;
+    let mut request = io.read_request()?;
+    // Set for every connection, so nothing is left over from another one.
+    crate::source::set_quiet(take_quiet(&mut request));
     stream.set_read_timeout(None).ok();
     if request.method.eq_ignore_ascii_case("CONNECT") {
         handle_connect(stream, &request, &ctx, source)
@@ -199,6 +201,21 @@ fn handle_client<S: ProxyConn>(
         let _ = stream.shutdown_both();
         Ok(())
     }
+}
+
+/// Whether the request says not to ask about its site, taking the marker off
+/// so no website sees it. The sandbox's browser sets it on everything but the
+/// page the agent is opening: files a page loads from other sites, and calls
+/// the browser makes by itself. It only ever makes the proxy open less.
+fn take_quiet(request: &mut HttpRequest) -> bool {
+    let quiet = request.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case(crate::httpx::SITE_ASK_HEADER)
+            && value.trim().eq_ignore_ascii_case("no")
+    });
+    request
+        .headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case(crate::httpx::SITE_ASK_HEADER));
+    quiet
 }
 
 fn handle_connect<S: ProxyConn>(
@@ -714,6 +731,10 @@ fn wait_approval(
     body: &[u8],
     gate: &crate::github_gate::Gate,
 ) -> std::result::Result<Option<String>, crate::httpx::HttpResponse> {
+    if crate::source::quiet() {
+        let site = exeat_core::site::site_of(host).unwrap_or_else(|| host.to_string());
+        return Err(left_out(ctx, &site, label, host, path, method));
+    }
     let id = rid("ap");
     let push = if path.ends_with("/git-receive-pack") {
         crate::pushinfo::for_request(ctx, host, path, body)
@@ -749,6 +770,8 @@ fn wait_approval(
         push,
         pull_request: gate.pull_request.clone(),
         site: None,
+        sites: Vec::new(),
+        page: None,
         install: None,
     };
     ctx.broker.submit(approval.clone());
@@ -849,11 +872,12 @@ fn ask_site(
         }
         None => {}
     }
-    if let Some(open) =
-        ctx.broker.pending().into_iter().find(|ap| {
-            ap.site.as_deref() == Some(site) && ap.sandbox_id.as_deref() == Some(&sandbox)
-        })
-    {
+    if crate::source::quiet() {
+        return Err(left_out(ctx, site, label, host, path, method));
+    }
+    if let Some(open) = ctx.broker.pending().into_iter().find(|ap| {
+        ap.asked_sites().any(|asked| asked == site) && ap.sandbox_id.as_deref() == Some(&sandbox)
+    }) {
         let answer = ctx.broker.wait(&open.id, ctx.approval_timeout);
         if let Ok(ApprovalState::Approved) = answer {
             return Ok(Some(open.id));
@@ -893,6 +917,8 @@ fn ask_site(
         push: None,
         pull_request: None,
         site: Some(site.to_string()),
+        sites: Vec::new(),
+        page: None,
         install: None,
     };
     ctx.broker.submit(approval.clone());
@@ -945,6 +971,28 @@ fn ask_site(
     }
 }
 
+/// A new site the browser reached for by itself: refused with no question,
+/// and with a line in the audit log that says so.
+fn left_out(
+    ctx: &Shared,
+    site: &str,
+    label: &str,
+    host: &str,
+    path: &str,
+    method: &str,
+) -> crate::httpx::HttpResponse {
+    record_refused(
+        ctx,
+        host,
+        path,
+        method,
+        &format!("{site} left out: not the page being opened, so nobody was asked"),
+        "site_left_out",
+        Some(label.to_string()),
+    );
+    site_refusal(site, Refusal::LeftOut)
+}
+
 /// Whether the policy opens nothing on `host` at all, so the refusal is about
 /// the site and not about one request to it.
 fn whole_site_denied(ctx: &Shared, source: Option<IpAddr>, host: &str, port: u16) -> bool {
@@ -985,6 +1033,8 @@ enum Refusal {
     Unanswered,
     /// Nobody could be asked.
     NotAsked,
+    /// Not the page being opened, so it wasn't worth a question.
+    LeftOut,
 }
 
 /// What the sandbox reads when a site was not opened. The agent passes this
@@ -1004,6 +1054,10 @@ fn site_refusal(site: &str, why: Refusal) -> crate::httpx::HttpResponse {
         Refusal::NotAsked => (
             "not-asked",
             format!("{site} was not opened: it is not one of the allowed sites, and nobody could be asked."),
+        ),
+        Refusal::LeftOut => (
+            "left-out",
+            format!("{site} was left out: it is not the page being opened."),
         ),
     };
     let mut response = text_response(403, "Forbidden", &body);
@@ -1336,8 +1390,8 @@ fn record(
     );
 }
 
-/// A site refused with nobody asked. `code` (`site_blocked` or
-/// `site_not_asked`) lets the agent loop tell the model why on
+/// A site refused with nobody asked. `code` (`site_blocked`,
+/// `site_not_asked` or `site_left_out`) lets the agent loop tell the model why on
 /// `/v1/events`, also for a command whose own output doesn't.
 fn record_refused(
     ctx: &Shared,
