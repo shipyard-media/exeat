@@ -197,6 +197,21 @@ fn route(
         }
         ("GET", "/v1/audit", Surface::Host) => audit_body(ctx),
         ("GET", "/v1/sites", Surface::Host) => crate::sites::list_response(ctx),
+        (_, path, Surface::Host)
+            if path.starts_with("/v1/access") && crate::people::of_request(request).is_some() =>
+        {
+            crate::people::owner_only("change what the policy leaves to the person")
+        }
+        ("GET", "/v1/access", Surface::Host) => crate::access::get_response(ctx),
+        ("PUT", "/v1/access/new-sites", Surface::Host) => {
+            crate::access::set_new_sites_response(ctx, request)
+        }
+        ("POST", path, Surface::Host) if path.starts_with("/v1/access/clients/") => {
+            crate::access::add_response(ctx, request, path)
+        }
+        ("DELETE", path, Surface::Host) if path.starts_with("/v1/access/clients/") => {
+            crate::access::clear_response(ctx, path)
+        }
         ("DELETE", path, Surface::Host)
             if (path.starts_with("/v1/sites/") || path.starts_with("/v1/installs/"))
                 && crate::people::of_request(request).is_some() =>
@@ -242,14 +257,23 @@ fn route(
         {
             install_session(ctx, request, path, backend)
         }
+        ("POST", path, Surface::Host)
+            if path.starts_with("/v1/sessions/") && path.ends_with("/sites") =>
+        {
+            ask_sites(ctx, request, path)
+        }
         ("GET", "/v1/stats", Surface::Host) => crate::stats::stats_response(ctx, request),
         ("GET", "/v1/usage", Surface::Host) => {
             crate::usage::usage_response(ctx, crate::people::of_request(request))
         }
         ("PUT", "/v1/usage/limit", Surface::Host) => crate::usage::set_limit_response(ctx, request),
         ("POST", "/v1/usage/raise", Surface::Host) => crate::usage::raise_response(ctx, request),
-        ("GET", "/v1/setup", Surface::Host) => crate::setup::setup_response(ctx, backend),
-        ("GET", "/v1/addons", Surface::Host) => crate::addons::list_response(ctx, backend),
+        ("GET", "/v1/setup", Surface::Host) => {
+            crate::setup::setup_response(ctx, backend, crate::people::of_request(request))
+        }
+        ("GET", "/v1/addons", Surface::Host) => {
+            crate::addons::list_response(ctx, backend, crate::people::of_request(request))
+        }
         ("POST", "/v1/addons", Surface::Host) => crate::addons::add_response(ctx, request, backend),
         ("POST", path, Surface::Host) if crate::addons::name_in_path(path, "/update").is_some() => {
             crate::addons::update_response(
@@ -265,17 +289,12 @@ fn route(
                 backend,
             )
         }
-        (_, path, Surface::Host)
-            if crate::signin::parse_path(path).is_some()
-                && crate::people::of_request(request).is_some() =>
-        {
-            crate::people::own_sign_in_needed()
-        }
         ("GET", path, Surface::Host)
             if matches!(crate::signin::parse_path(path), Some((_, None))) =>
         {
             let (agent, _) = crate::signin::parse_path(path).unwrap_or_default();
-            crate::signin::status_response(ctx, agent)
+            let person = crate::people::of_request(request);
+            crate::signin::status_response(ctx, person.as_deref(), agent)
         }
         ("POST", path, Surface::Host)
             if matches!(crate::signin::parse_path(path), Some((_, None))) =>
@@ -288,6 +307,34 @@ fn route(
         {
             let (agent, method) = crate::signin::parse_path(path).unwrap_or_default();
             crate::signin::sign_out_response(ctx, request, agent, method.unwrap_or_default())
+        }
+        (_, path, Surface::Host)
+            if (path == "/v1/keys" || path.starts_with("/v1/keys/"))
+                && crate::people::of_request(request).is_some() =>
+        {
+            crate::people::owner_only("see or change the saved keys")
+        }
+        // Owner only: `people::refuse_member` answers anyone else.
+        ("DELETE", path, Surface::Host) if crate::people::parse_path(path).is_some() => {
+            crate::people::forget_response(
+                ctx,
+                crate::people::parse_path(path).unwrap_or_default(),
+                backend,
+            )
+        }
+        ("GET", "/v1/keys", Surface::Host) => crate::signin::keys_response(ctx),
+        ("PUT", path, Surface::Host) if crate::signin::parse_key_path(path).is_some() => {
+            crate::signin::save_key_response(
+                ctx,
+                request,
+                crate::signin::parse_key_path(path).unwrap_or_default(),
+            )
+        }
+        ("DELETE", path, Surface::Host) if crate::signin::parse_key_path(path).is_some() => {
+            crate::signin::remove_key_response(
+                ctx,
+                crate::signin::parse_key_path(path).unwrap_or_default(),
+            )
         }
         ("GET", "/v1/ollama", Surface::Host) => json_response(
             200,
@@ -404,9 +451,10 @@ fn health(ctx: &Shared) -> crate::httpx::HttpResponse {
             "net_mode": ctx.net_mode.lock().expect("mode").clone(),
             "backend": ctx.backend_name.lock().expect("backend").clone(),
             "warnings": ctx.warnings.lock().expect("warnings").clone(),
-            "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress"],
+            "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress", "person_sign_in", "access"],
             "egress": {
                 "providers": crate::egress::configured_providers(ctx),
+                "clients": crate::access::client_providers(ctx),
             },
         })
         .to_string(),
@@ -485,14 +533,19 @@ fn decide(
     match ctx.broker.resolve(id, approve) {
         Ok(approval) => {
             let mut site_saved = None;
-            if let Some(site) = &approval.site {
-                // An ask about an unlisted site: the answer covers the rest
-                // of that run, and "always" adds the site to the list.
-                if let Some(sandbox) = &approval.sandbox_id {
-                    ctx.sites.remember(sandbox, site, approve);
-                }
-                if approve && always {
-                    site_saved = Some(ctx.sites.allow(site));
+            if approval.asked_sites().next().is_some() {
+                // An ask about unlisted sites: the answer covers the rest
+                // of that run, and "always" adds them to the list.
+                for site in approval.asked_sites() {
+                    if let Some(sandbox) = &approval.sandbox_id {
+                        ctx.sites.remember(sandbox, site, approve);
+                    }
+                    if approve && always {
+                        let saved = ctx.sites.allow(site);
+                        if !matches!(site_saved, Some(Err(_))) {
+                            site_saved = Some(saved);
+                        }
+                    }
                 }
             } else if let Some(install) = &approval.install {
                 // "Always Allow" on an install: that kind goes ahead
@@ -514,7 +567,7 @@ fn decide(
                 "human approved; site added to the allowed sites"
             } else if approve && always && approval.install.is_some() {
                 "human approved; this kind of install is always allowed"
-            } else if approve && always && approval.site.is_none() {
+            } else if approve && always && approval.asked_sites().next().is_none() {
                 "human approved; host allowed for this session"
             } else if approve {
                 "human approved"
@@ -637,6 +690,8 @@ fn sandbox_submit(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpResp
         push: None,
         pull_request: None,
         site: None,
+        sites: Vec::new(),
+        page: None,
         install: None,
     };
     ctx.broker.submit(approval.clone());
@@ -1518,6 +1573,8 @@ fn install_session(
             push: None,
             pull_request: None,
             site: None,
+            sites: Vec::new(),
+            page: None,
             install: Some(plan.details.clone()),
         };
         ctx.broker.submit(approval.clone());
@@ -1618,6 +1675,142 @@ fn install_session(
     }
 }
 
+#[derive(Deserialize)]
+struct SitesBody {
+    sites: Vec<String>,
+    #[serde(default)]
+    page: Option<String>,
+}
+
+/// The most sites one ask may name: more than a person can weigh is no ask.
+const MAX_ASKED_SITES: usize = 12;
+
+/// `POST /v1/sessions/{id}/sites` `{"sites": ["shopcdn.com"], "page":
+/// "shop.com"}`: one ask for every site a page needs files from, instead of
+/// one each. Waits for the person, then says which are open to this sandbox
+/// and which aren't: `{"open", "denied", "unanswered", "blocked",
+/// "not_asked"}`, each a list. Only sites that really need an OK are asked
+/// about, and the answer lasts as long as one to an ordinary site ask.
+fn ask_sites(ctx: &Arc<Shared>, request: &HttpRequest, path: &str) -> crate::httpx::HttpResponse {
+    let error = |status: u16, message: String| {
+        json_response(status, &json!({ "error": message }).to_string())
+    };
+    let id = path
+        .trim_start_matches("/v1/sessions/")
+        .trim_end_matches("/sites")
+        .trim_matches('/');
+    let body: SitesBody = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(err) => return error(400, err.to_string()),
+    };
+    let mut sites: Vec<String> = Vec::new();
+    for raw in &body.sites {
+        let Some(site) = exeat_core::site::normalize_site(raw) else {
+            return error(400, format!("'{raw}' is not a site"));
+        };
+        if !sites.contains(&site) {
+            sites.push(site);
+        }
+    }
+    if sites.is_empty() || sites.len() > MAX_ASKED_SITES {
+        return error(400, format!("sites must name 1 to {MAX_ASKED_SITES} sites"));
+    }
+    let page = match body.page.as_deref() {
+        None => None,
+        Some(raw) => match exeat_core::site::normalize_site(raw) {
+            Some(site) => Some(site),
+            None => return error(400, format!("'{raw}' is not a site")),
+        },
+    };
+    let _running = ExecGuard::new(ctx, id);
+    match ctx.sandboxes.lock().expect("sandboxes").get(id) {
+        None => return error(404, "no such session".into()),
+        Some(record) if record.status != "running" || record.stop_requested => {
+            return error(409, format!("session {id} is not running"))
+        }
+        Some(_) => {}
+    }
+    let policy = crate::localserver::policy_of_sandbox(ctx, id);
+    let (mut open, mut denied, mut blocked, mut ask) = (vec![], vec![], vec![], vec![]);
+    let headers = Vec::new();
+    for site in sites {
+        let decision = exeat_core::decide_network(
+            &policy,
+            &ctx.session,
+            &exeat_core::NetworkRequest {
+                destination_host: &site,
+                destination_port: 443,
+                method: "CONNECT",
+                path: "",
+                host_header: None,
+                headers: &headers,
+            },
+        );
+        match (decision, ctx.sites.answer(id, &site)) {
+            (exeat_core::Decision::Allow { .. }, _) => open.push(site),
+            (exeat_core::Decision::Ask { site: Some(_), .. }, Some(true)) => open.push(site),
+            (exeat_core::Decision::Ask { site: Some(_), .. }, Some(false)) => denied.push(site),
+            (exeat_core::Decision::Ask { site: Some(_), .. }, None) => ask.push(site),
+            _ => blocked.push(site),
+        }
+    }
+    let (mut unanswered, mut not_asked) = (vec![], vec![]);
+    if !ask.is_empty() && !ctx.events.watching() {
+        not_asked = ask;
+    } else if !ask.is_empty() {
+        let names = ask.join(", ");
+        let label = match &page {
+            Some(page) => format!("load files from {names} for {page}"),
+            None => format!("load files from {names}"),
+        };
+        let approval = exeat_core::Approval {
+            id: format!(
+                "ap_{}",
+                exeat_core::policy::random_token(6).unwrap_or_else(|_| "x".repeat(12))
+            ),
+            session_id: ctx.session.id.clone(),
+            sandbox_id: Some(id.to_string()),
+            label,
+            detail: names,
+            created: chrono::Utc::now().to_rfc3339(),
+            state: exeat_core::ApprovalState::Pending,
+            host: None,
+            expires: Some((chrono::Utc::now() + ctx.approval_timeout).to_rfc3339()),
+            push: None,
+            pull_request: None,
+            site: None,
+            sites: ask.clone(),
+            page,
+            install: None,
+        };
+        ctx.broker.submit(approval.clone());
+        ctx.audit_approval(&approval, "ask", "a page needs files from other sites");
+        ctx.publish_approval(&approval);
+        match ctx.broker.wait(&approval.id, ctx.approval_timeout) {
+            Ok(exeat_core::ApprovalState::Approved) => open.extend(ask),
+            Ok(exeat_core::ApprovalState::Denied) => denied.extend(ask),
+            _ => {
+                if let Some(expired) = ctx.broker.get(&approval.id) {
+                    ctx.audit_approval(&expired, "deny", "approval expired");
+                    ctx.publish_approval(&expired);
+                }
+                unanswered = ask;
+            }
+        }
+    }
+    json_response(
+        200,
+        &json!({
+            "open": open,
+            "denied": denied,
+            "unanswered": unanswered,
+            "blocked": blocked,
+            "not_asked": not_asked,
+        })
+        .to_string(),
+    )
+}
+
 /// The command for the audit line: redacted, one line, at most 200
 /// characters.
 fn exec_summary(argv: &[String], needles: &[String]) -> String {
@@ -1651,6 +1844,10 @@ fn start_session(
         std::mem::take(&mut body.task),
     );
     body.person = crate::people::of_request(request);
+    if body.person.is_some() && body.login {
+        // Theirs start at `/v1/sign-in/{agent}`, which keeps them apart.
+        return crate::people::owner_only("start a sign-in this way");
+    }
     match launch(ctx, body, backend) {
         Ok(record) => json_response(
             200,
@@ -1701,7 +1898,7 @@ fn unknown_agent(ctx: &Shared, agent: &str) -> String {
 
 /// A hosted run whose agent lists secrets or `auth` alternatives, and the
 /// host has none of them. Local runs never call this.
-fn hosted_credential_error(ctx: &Shared, agent_name: &str) -> Option<String> {
+fn hosted_credential_error(ctx: &Shared, person: Option<&str>, agent_name: &str) -> Option<String> {
     let agent = ctx.policy.agent(agent_name)?;
     let ids = if agent.auth.is_empty() {
         &agent.secrets
@@ -1711,7 +1908,7 @@ fn hosted_credential_error(ctx: &Shared, agent_name: &str) -> Option<String> {
     if ids.is_empty() {
         return None;
     }
-    if ids.iter().any(|id| crate::credhealth::usable(ctx, id)) {
+    if ids.iter().any(|id| crate::people::usable(ctx, person, id)) {
         return None;
     }
     let names: Vec<&str> = ids
@@ -1733,13 +1930,45 @@ fn hosted_credential_error(ctx: &Shared, agent_name: &str) -> Option<String> {
     ))
 }
 
+/// A family member's run of a coding agent goes on their own plan when they are
+/// signed in to one, so it never spends the family's key without being told
+/// to. Asked for a plan they aren't signed in to, it is refused: nobody else's
+/// sign-in, nor a key, is used in its place.
+fn choose_own_plan(ctx: &Shared, body: &mut SessionBody) -> Result<(), (u16, String)> {
+    let Some(me) = body.person.as_deref() else {
+        return Ok(());
+    };
+    let wants = crate::subscription::wants_subscription(&body.auth);
+    let hosted = body.ollama_model.trim().is_empty() && body.local_server.trim().is_empty();
+    if body.login || !crate::people::has_plan(&body.agent) || !(wants || body.auth.is_empty()) {
+        return Ok(());
+    }
+    if !crate::people::plan_signed_in(ctx, me, &body.agent) {
+        return if wants {
+            Err((403, crate::people::OWN_SIGN_IN_NEEDED.into()))
+        } else {
+            Ok(())
+        };
+    }
+    if wants || hosted {
+        body.auth = match body.agent.as_str() {
+            "grok" => crate::people::grok_secret(ctx)
+                .ok_or((403, crate::people::OWN_SIGN_IN_NEEDED.to_string()))?
+                .to_string(),
+            _ => crate::subscription::AUTH_SUBSCRIPTION.into(),
+        };
+    }
+    Ok(())
+}
+
 /// Start one sandbox. Shared by `POST /v1/sessions` (`exeat run`) and
 /// `POST /v1/runs` (the Mac app).
 fn launch(
     ctx: &Arc<Shared>,
-    body: SessionBody,
+    mut body: SessionBody,
     backend: Option<&Arc<dyn Backend>>,
 ) -> Result<SandboxRecord, (u16, String)> {
+    choose_own_plan(ctx, &mut body)?;
     if body.login && body.agent.trim().is_empty() {
         return Err((400, "login needs an agent (agy, claude, or codex)".into()));
     }
@@ -1984,9 +2213,6 @@ fn launch(
                 "auth \"subscription\" is only for agy, claude, and codex".into(),
             ));
         }
-        if body.person.is_some() && (subscription || body.login) {
-            return Err((403, crate::people::OWN_SIGN_IN_NEEDED.into()));
-        }
         if body.login && !subscription {
             return Err((
                 400,
@@ -1994,12 +2220,12 @@ fn launch(
             ));
         }
         if !subscription {
-            if let Some(err) = hosted_credential_error(ctx, &body.agent) {
+            if let Some(err) = hosted_credential_error(ctx, body.person.as_deref(), &body.agent) {
                 return Err((400, err));
             }
         }
         let forced = (!body.auth.is_empty() && !subscription).then_some(body.auth.as_str());
-        if let Some(id) = forced {
+        if let Some(id) = forced.filter(|_| body.person.is_none()) {
             if ctx.secrets.has(id) && !crate::credhealth::usable(ctx, id) {
                 let reason = crate::credhealth::unusable_reason(ctx, id).unwrap_or_else(|| {
                     format!("the credential '{id}' needs to be signed in again")
@@ -2012,10 +2238,7 @@ fn launch(
         } else {
             run_auth = exeat_core::select_auth(
                 agent,
-                |id| {
-                    crate::credhealth::usable(ctx, id)
-                        && (body.person.is_none() || crate::people::may_use_credential(ctx, id))
-                },
+                |id| crate::people::usable(ctx, body.person.as_deref(), id),
                 forced,
             )
             .map_err(|err| (400, err))?;
@@ -2044,10 +2267,7 @@ fn launch(
         for agent in ctx.policy.agents.values() {
             if let Ok(Some(id)) = exeat_core::select_auth(
                 agent,
-                |id| {
-                    crate::credhealth::usable(ctx, id)
-                        && (body.person.is_none() || crate::people::may_use_credential(ctx, id))
-                },
+                |id| crate::people::usable(ctx, body.person.as_deref(), id),
                 None,
             ) {
                 selected_auth.insert(id);
@@ -2140,7 +2360,10 @@ fn launch(
             local.is_some()
                 || exec_only
                 || crate::subscription::wants_subscription(&body.auth)
-                || !ctx.secrets.has(&secret.id)
+                || match body.person.as_deref() {
+                    None => !ctx.secrets.has(&secret.id),
+                    person => !crate::people::usable(ctx, person, &secret.id),
+                }
         })
         .map(|secret| secret.id.clone())
         .collect();
@@ -2310,6 +2533,13 @@ fn launch(
     }
     let command = wrap_command(&command, GUEST_STATUS_PATH);
     for mount in body.mounts {
+        if crate::people::holds_sign_ins(&ctx.state_dir, std::path::Path::new(&mount.source)) {
+            let _ = std::fs::remove_dir_all(&run_dir.dir);
+            return Err((
+                400,
+                "that folder holds sign-ins and can't be mounted".into(),
+            ));
+        }
         mounts.push(Mount {
             source: PathBuf::from(mount.source),
             target: mount.target,
@@ -2317,7 +2547,8 @@ fn launch(
         });
     }
     if subscription {
-        match crate::subscription::auth_mount(&ctx.state_dir, &body.agent) {
+        let own = crate::people::prepare_state_dir(&ctx.state_dir, body.person.as_deref());
+        match own.and_then(|own| crate::subscription::auth_mount(&own, &body.agent)) {
             Ok(mount) => {
                 mounts.push(mount);
             }
@@ -2485,6 +2716,7 @@ fn launch(
     // policy. The address itself is published before the wrapped command
     // starts the agent. Until then an unknown source is deny-all, and the
     // agent is still waiting on the ready file.
+    ctx.bind_person(&id, body.person.as_deref());
     ctx.bind_run(&id, egress);
     let container_id = match backend.run(&spec) {
         Ok(id) => id,
@@ -2628,10 +2860,39 @@ fn launch(
     Ok(record)
 }
 
-/// Start a headless subscription login sandbox for `agent`.
+/// Stop every running sandbox that works for a family member.
+pub(crate) fn stop_sandboxes_of(
+    ctx: &Shared,
+    person: &str,
+    backend: Option<&Arc<dyn Backend>>,
+) -> Result<(), String> {
+    let running: Vec<String> = ctx
+        .sandboxes
+        .lock()
+        .expect("sandboxes")
+        .values()
+        .filter(|s| s.person.as_deref() == Some(person) && s.status == "running")
+        .map(|s| s.id.clone())
+        .collect();
+    for id in running {
+        let Some(backend) = backend else {
+            return Err("no container backend".into());
+        };
+        let claimed = claim_stop(&mut ctx.sandboxes.lock().expect("sandboxes"), &id, None);
+        // One that is already stopping needs nothing more.
+        if let Ok(container) = claimed {
+            finish_stop(ctx, &id, &container, backend)?;
+        }
+    }
+    Ok(())
+}
+
+/// Start a headless subscription login sandbox for `agent`, whose sign-in is
+/// `person`'s own.
 pub(crate) fn start_login_sandbox(
     ctx: &Arc<Shared>,
     backend: &Arc<dyn Backend>,
+    person: Option<&str>,
     agent: &str,
 ) -> Result<SandboxRecord, (u16, String)> {
     launch(
@@ -2640,6 +2901,7 @@ pub(crate) fn start_login_sandbox(
             agent: agent.to_string(),
             auth: crate::subscription::AUTH_SUBSCRIPTION.into(),
             login: true,
+            person: person.map(str::to_string),
             ..SessionBody::default()
         },
         Some(backend),
@@ -3301,6 +3563,8 @@ mod tests {
             push: None,
             pull_request: None,
             site: None,
+            sites: Vec::new(),
+            page: None,
             install: None,
         });
     }
@@ -3384,13 +3648,55 @@ mod tests {
     }
 
     #[test]
+    fn keys_are_served_to_the_owner_on_the_host_only() {
+        let (ctx, dir) = bare_ctx("keys-route");
+        let r = route(
+            &as_person("GET", "/v1/keys", None),
+            &ctx,
+            Surface::Host,
+            None,
+        );
+        assert_eq!(r.status, 200);
+        let listed = body_of(&r);
+        let of = |kind: &str| {
+            let rows = listed["keys"].as_array().unwrap();
+            rows.iter().filter(|r| r["used_for"] == kind).count()
+        };
+        assert_eq!((of("model"), of("search")), (6, 3));
+        for (method, target, status) in [
+            ("PUT", "/v1/keys/openrouter", 400),
+            ("PUT", "/v1/keys/tavily", 400),
+            ("PUT", "/v1/keys/nobody", 404),
+            ("DELETE", "/v1/keys/nobody", 404),
+        ] {
+            let r = route(&as_person(method, target, None), &ctx, Surface::Host, None);
+            assert_eq!(r.status, status, "{method} {target}: {}", body_of(&r));
+        }
+        let r = route(
+            &as_person("GET", "/v1/keys", None),
+            &ctx,
+            Surface::Sandbox,
+            None,
+        );
+        assert_ne!(r.status, 200, "a sandbox has no route to keys");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn what_the_owner_controls_stays_with_the_owner() {
         let (ctx, dir) = bare_ctx("owner-only");
         for (method, target) in [
             ("PUT", "/v1/usage/limit"),
             ("POST", "/v1/usage/raise"),
             ("DELETE", "/v1/sites/example.com"),
+            ("GET", "/v1/access"),
+            ("PUT", "/v1/access/new-sites"),
+            ("POST", "/v1/access/clients/planloopd"),
+            ("DELETE", "/v1/access/clients/planloopd"),
             ("DELETE", "/v1/installs/npm"),
+            ("GET", "/v1/keys"),
+            ("PUT", "/v1/keys/openrouter"),
+            ("DELETE", "/v1/keys/openrouter"),
             ("GET", "/v1/connections/github"),
             ("POST", "/v1/connections/github/sign-in"),
         ] {
@@ -3403,25 +3709,12 @@ mod tests {
             assert_eq!(r.status, 403, "{method} {target}");
             assert_eq!(body_of(&r)["code"], "owner_only");
         }
-        // Coding agent sign-ins are the owner's own accounts.
-        for (method, target) in [
-            ("GET", "/v1/sign-in/claude"),
-            ("POST", "/v1/sign-in/claude"),
-            ("DELETE", "/v1/sign-in/grok/grok-account"),
-        ] {
-            let r = route(
-                &as_person(method, target, Some("p_sam1")),
-                &ctx,
-                Surface::Host,
-                None,
-            );
-            assert_eq!(r.status, 403, "{method} {target}");
-            assert_eq!(body_of(&r)["code"], "own_sign_in_needed");
-            assert!(body_of(&r)["error"]
-                .as_str()
-                .unwrap()
-                .contains("can't be shared"));
-        }
+        // Someone leaving is the owner's to say.
+        let forget = as_person("DELETE", "/v1/people/p_sam1", Some("p_alex1"));
+        assert_eq!(
+            crate::people::refuse_member(&ctx, &forget).map(|r| r.status),
+            Some(403)
+        );
         let r = route(
             &as_person("GET", "/v1/usage", Some("p_sam1")),
             &ctx,

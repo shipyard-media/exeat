@@ -563,16 +563,28 @@ fn fallback_decision(policy: &Policy, host: &str, port: u16) -> Decision {
                 };
             }
         }
-        if policy.unlisted_sites == Action::Ask && (port == 80 || port == 443) {
-            if let Some(site) = crate::site::site_of(host) {
-                return Decision::Ask {
-                    label: format!("open {site}"),
-                    reason: format!("{host} is not listed; asking before opening {site}"),
-                    mitm: false,
-                    upstream: None,
-                    site: Some(site),
-                    injections: Vec::new(),
-                };
+        if port == 80 || port == 443 {
+            match (policy.new_sites(), crate::site::site_of(host)) {
+                (Action::Ask, Some(site)) => {
+                    return Decision::Ask {
+                        label: format!("open {site}"),
+                        reason: format!("{host} is not listed; asking before opening {site}"),
+                        mitm: false,
+                        upstream: None,
+                        site: Some(site),
+                        injections: Vec::new(),
+                    };
+                }
+                (Action::Allow, Some(site)) => {
+                    return Decision::Allow {
+                        mitm: false,
+                        injections: Vec::new(),
+                        upstream: None,
+                        reason: format!("{site} is open: the person allows any site"),
+                        label: None,
+                    };
+                }
+                _ => {}
             }
         }
     }
@@ -1402,7 +1414,8 @@ hosts:
 
     #[test]
     fn denies_unknown_host_and_ip_literals() {
-        let (policy, session) = policy();
+        let (mut policy, session) = policy();
+        policy.unlisted_sites = Some(Action::Deny);
         let empty = Vec::new();
         let denied = decide_network(
             &policy,
@@ -1623,10 +1636,16 @@ hosts:
 
     #[test]
     fn unlisted_sites_ask_only_where_the_policy_says_and_only_for_web_ports() {
-        let deny = load_policy_str("version: 1\ndefault: deny\n").unwrap();
+        let deny = load_policy_str("version: 1\ndefault: deny\nunlisted_sites: deny\n").unwrap();
         assert!(matches!(
             connect(&deny, "www.linkedin.com", 443),
             Decision::Deny { .. }
+        ));
+        // A file from before the setting existed asks too.
+        let silent = load_policy_str("version: 1\ndefault: deny\n").unwrap();
+        assert!(matches!(
+            connect(&silent, "www.linkedin.com", 443),
+            Decision::Ask { .. }
         ));
 
         let yaml = "version: 1\ndefault: deny\nunlisted_sites: ask\nhosts:\n  - host: evil.example.com\n    action: deny\n  - host: github.com\n    action: allow\n";
@@ -1695,6 +1714,39 @@ hosts:
             connect(&ask, "notlinkedin.com", 443),
             Decision::Ask { .. }
         ));
+    }
+
+    /// The person's choice to open any site covers ordinary websites only.
+    #[test]
+    fn any_site_opens_ordinary_websites_and_nothing_else() {
+        let mut open = load_policy_str(
+            "version: 1\ndefault: deny\nhosts:\n  - host: evil.example.com\n    action: deny\n  - host: github.com\n    action: allow\n",
+        )
+        .unwrap();
+        open.unlisted_sites = Some(Action::Allow);
+        for port in [443, 80] {
+            assert!(matches!(
+                connect(&open, "www.linkedin.com", port),
+                Decision::Allow { mitm: false, .. }
+            ));
+        }
+        for (host, port) in [
+            ("evil.example.com", 443),
+            ("other.example.com", 443),
+            ("api.github.com", 443),
+            ("www.linkedin.com", 22),
+            ("www.linkedin.com", 8080),
+            ("10.0.0.1", 443),
+            ("1.2.3.4", 443),
+            ("::1", 443),
+            ("localhost", 80),
+            ("printer", 80),
+        ] {
+            assert!(
+                matches!(connect(&open, host, port), Decision::Deny { .. }),
+                "{host}:{port}"
+            );
+        }
     }
 
     #[test]

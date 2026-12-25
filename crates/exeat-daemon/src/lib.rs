@@ -13,6 +13,7 @@
     clippy::type_complexity
 )]
 
+pub mod access;
 pub mod addons;
 pub mod api;
 pub mod auditlog;

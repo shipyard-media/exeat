@@ -22,6 +22,14 @@
 //! Consumer OAuth tokens stay in the CLI's own files. exeat never extracts,
 //! stores, or proxies them.
 //! - Add-ons: an API key for each provider their recipe lists.
+//!
+//! `/v1/keys` saves the same API keys by service, with no agent named or
+//! installed, for chat.
+//!
+//! A family member (`X-Exeat-Person`) is offered the account sign-ins alone,
+//! and each is theirs: kept in their own folder (`crate::people`), seen,
+//! cancelled and removed by nobody else, and never the owner's. Keys stay the
+//! owner's.
 
 use crate::httpx::{json_response, HttpRequest, HttpResponse};
 use crate::state::Shared;
@@ -289,7 +297,7 @@ fn subscription_method(agent: &str) -> Method {
         ),
         "agy" => (
             "Google account subscription",
-            "Sign in with a Google AI Ultra account. Google's own sign-in page opens in your browser.",
+            "Sign in with a Google AI Pro or Ultra account. Google's own sign-in page opens in your browser.",
         ),
         "codex" => (
             "ChatGPT subscription",
@@ -433,11 +441,42 @@ fn grok_account_saved(state_dir: &Path) -> bool {
 }
 
 fn grok_secret_id(ctx: &Shared) -> Option<&str> {
-    ctx.policy
-        .secrets
-        .iter()
-        .find(|secret| secret.credential_kind() == "grok-subscription")
-        .map(|secret| secret.id.as_str())
+    crate::people::grok_secret(ctx)
+}
+
+/// The ways `person` can sign `agent` in: their own accounts only for a family
+/// member, since keys are the owner's.
+fn methods_for(ctx: &Shared, person: Option<&str>, agent: &str) -> Option<(String, Vec<Method>)> {
+    let (name, mut list) = methods(&ctx.state_dir, agent)?;
+    if person.is_some() {
+        list.retain(|m| matches!(m.kind, "account" | "subscription"));
+        if list.is_empty() {
+            return None;
+        }
+    }
+    Some((name, list))
+}
+
+/// [`methods_for`] with each method's state.
+fn methods_of(ctx: &Shared, person: Option<&str>, agent: &str) -> Option<(String, Vec<Method>)> {
+    let Some(me) = person else {
+        return methods_with_status(ctx, agent);
+    };
+    let (name, mut list) = methods_for(ctx, person, agent)?;
+    for method in &mut list {
+        method.signed_in = crate::people::plan_signed_in(ctx, me, &name);
+    }
+    Some((name, list))
+}
+
+/// Whether `agent` can be signed in to with an account on this Mac at all.
+/// Grok Build's sign-in runs on the Mac itself, so it has to be installed.
+pub fn can_sign_in(ctx: &Shared, agent: &str) -> bool {
+    ctx.policy.agent(agent).is_some()
+        && match agent {
+            "grok" => crate::people::grok_secret(ctx).is_some() && find_grok().is_some(),
+            _ => crate::subscription::supports_subscription(agent),
+        }
 }
 
 /// `methods` with `signed_in` filled in. A stored credential that the API
@@ -507,6 +546,13 @@ pub fn signed_in(ctx: &Shared, agent: &str) -> bool {
         .is_some_and(|(_, list)| list.iter().any(|m| m.kind != "subscription" && m.signed_in))
 }
 
+/// Whether one of the family's shared keys signs `agent` in: all a family
+/// member learns of the owner's sign-ins.
+pub fn key_signed_in(ctx: &Shared, agent: &str) -> bool {
+    methods_with_status(ctx, agent)
+        .is_some_and(|(_, list)| list.iter().any(|m| m.kind == "key" && m.signed_in))
+}
+
 /// Metadata-only subscription status. `None` when the agent has no
 /// consumer-subscription path.
 pub fn subscription_signed_in(ctx: &Shared, agent: &str) -> Option<bool> {
@@ -536,6 +582,14 @@ struct Job {
 fn jobs() -> &'static Mutex<BTreeMap<String, Job>> {
     static JOBS: OnceLock<Mutex<BTreeMap<String, Job>>> = OnceLock::new();
     JOBS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// The job of `person`'s account sign-in, apart from everyone else's.
+fn job_key(person: Option<&str>, agent: &str) -> String {
+    match person {
+        Some(id) => format!("{id}/{agent}"),
+        None => agent.to_string(),
+    }
 }
 
 fn account_status(agent: &str) -> Option<AccountState> {
@@ -701,19 +755,22 @@ pub fn find_grok() -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// Start an account sign-in for Grok Build with `program`.
-fn start_grok_account(ctx: &Arc<Shared>, program: &Path) -> AccountState {
+/// Start an account sign-in for Grok Build with `program`, in `person`'s own
+/// Grok home.
+fn start_grok_account(ctx: &Arc<Shared>, person: Option<&str>, program: &Path) -> AccountState {
     use std::os::unix::fs::PermissionsExt;
+    let job = job_key(person, "grok");
     {
         let jobs = jobs().lock().expect("sign-in jobs");
-        if let Some(job) = jobs.get("grok") {
+        if let Some(job) = jobs.get(&job) {
             if matches!(job.status.state.as_str(), "starting" | "waiting") {
                 return job.status.clone();
             }
         }
     }
-    let home = crate::grok_session::grok_home(&ctx.state_dir);
-    if fs::create_dir_all(&home).is_err()
+    let home = crate::grok_session::grok_home(&crate::people::state_dir(&ctx.state_dir, person));
+    if crate::people::prepare_state_dir(&ctx.state_dir, person).is_err()
+        || fs::create_dir_all(&home).is_err()
         || fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).is_err()
     {
         return AccountState {
@@ -755,7 +812,7 @@ fn start_grok_account(ctx: &Arc<Shared>, program: &Path) -> AccountState {
         ..Default::default()
     };
     jobs().lock().expect("sign-in jobs").insert(
-        "grok".into(),
+        job.clone(),
         Job {
             status: status.clone(),
             child: Some(child.clone()),
@@ -770,14 +827,16 @@ fn start_grok_account(ctx: &Arc<Shared>, program: &Path) -> AccountState {
     .flatten()
     {
         let budget = budget.clone();
-        std::thread::spawn(move || watch_output(pipe, budget));
+        let job = job.clone();
+        std::thread::spawn(move || watch_output(&job, pipe, budget));
     }
     let ctx = ctx.clone();
-    std::thread::spawn(move || finish_grok_account(ctx, child));
+    let person = person.map(str::to_string);
+    std::thread::spawn(move || finish_grok_account(ctx, person.as_deref(), child));
     status
 }
 
-fn watch_output(pipe: Box<dyn Read + Send>, budget: Arc<Mutex<usize>>) {
+fn watch_output(job: &str, pipe: Box<dyn Read + Send>, budget: Arc<Mutex<usize>>) {
     let mut reader = BufReader::new(pipe);
     let mut buf = Vec::new();
     loop {
@@ -798,7 +857,7 @@ fn watch_output(pipe: Box<dyn Read + Send>, budget: Arc<Mutex<usize>>) {
         if url.is_none() && code.is_none() {
             continue;
         }
-        set_status("grok", |status| {
+        set_status(job, |status| {
             if status.url.is_none() {
                 status.url = url;
             }
@@ -812,7 +871,8 @@ fn watch_output(pipe: Box<dyn Read + Send>, budget: Arc<Mutex<usize>>) {
     }
 }
 
-fn finish_grok_account(ctx: Arc<Shared>, child: Arc<Mutex<Child>>) {
+fn finish_grok_account(ctx: Arc<Shared>, person: Option<&str>, child: Arc<Mutex<Child>>) {
+    let job = job_key(person, "grok");
     let started = Instant::now();
     let exit = loop {
         let polled = child.lock().expect("child").try_wait();
@@ -827,10 +887,20 @@ fn finish_grok_account(ctx: Arc<Shared>, child: Arc<Mutex<Child>>) {
             Err(_) => break None,
         }
     };
-    if account_status("grok").is_some_and(|s| s.state == "cancelled") {
+    if account_status(&job).is_some_and(|s| s.state == "cancelled") {
         return;
     }
     let result = match exit {
+        Some(status) if status.success() && person.is_some() => {
+            let own = crate::people::state_dir(&ctx.state_dir, person);
+            check_grok_sign_in(&own).map(|()| {
+                let me = person.unwrap_or_default();
+                ctx.secrets.forget_person(me);
+                if let Some(session) = ctx.secrets.person_grok(me) {
+                    ctx.audit.add_needles(session.needles());
+                }
+            })
+        }
         Some(status) if status.success() => check_grok_sign_in(&ctx.state_dir).and_then(|()| {
             reload(&ctx).map_err(|_| "the sign-in was saved but couldn't be loaded".to_string())?;
             if let Some(id) = grok_secret_id(&ctx) {
@@ -841,7 +911,7 @@ fn finish_grok_account(ctx: Arc<Shared>, child: Arc<Mutex<Child>>) {
         Some(_) => Err("xAI didn't finish the sign-in. Try again.".into()),
         None => Err("the sign-in took too long. Try again.".into()),
     };
-    set_status("grok", |status| {
+    set_status(&job, |status| {
         match result {
             Ok(()) => {
                 status.state = "signed-in".into();
@@ -855,7 +925,7 @@ fn finish_grok_account(ctx: Arc<Shared>, child: Arc<Mutex<Child>>) {
         status.url = None;
         status.code = None;
     });
-    if let Some(job) = jobs().lock().expect("sign-in jobs").get_mut("grok") {
+    if let Some(job) = jobs().lock().expect("sign-in jobs").get_mut(&job) {
         job.child = None;
     }
 }
@@ -881,19 +951,27 @@ fn cancel_account(agent: &str) {
     }
 }
 
+/// Stop every sign-in a family member has under way.
+pub(crate) fn cancel_all(ctx: &Shared, person: &str) {
+    for agent in ["claude", "codex", "agy"] {
+        let _ = crate::subscription_login::cancel(ctx, Some(person), agent, false);
+    }
+    cancel_account(&job_key(Some(person), "grok"));
+}
+
 fn error(status: u16, message: &str) -> HttpResponse {
     json_response(status, &json!({"error": message}).to_string())
 }
 
-fn status_body(ctx: &Shared, agent: &str) -> Option<serde_json::Value> {
-    crate::subscription_login::refresh(ctx, agent);
-    let (name, list) = methods_with_status(ctx, agent)?;
+fn status_body(ctx: &Shared, person: Option<&str>, agent: &str) -> Option<serde_json::Value> {
+    crate::subscription_login::refresh(ctx, person, agent);
+    let (name, list) = methods_of(ctx, person, agent)?;
     let grok_account = list
         .iter()
         .any(|m| m.kind == "account")
-        .then(|| account_status(&name))
+        .then(|| account_status(&job_key(person, &name)))
         .flatten();
-    let subscription_account = crate::subscription_login::account_view(ctx, &name);
+    let subscription_account = crate::subscription_login::account_view(ctx, person, &name);
     let account = if grok_account.is_some() {
         serde_json::to_value(grok_account).unwrap_or(serde_json::Value::Null)
     } else {
@@ -905,7 +983,11 @@ fn status_body(ctx: &Shared, agent: &str) -> Option<serde_json::Value> {
         "methods": list,
         "account": account,
     });
-    if let Some(signed) = subscription_signed_in(ctx, &name) {
+    if let Some(me) = person {
+        body["person"] = json!(me);
+        body["signed_in"] = json!(false);
+        body["subscription_signed_in"] = json!(crate::people::plan_signed_in(ctx, me, &name));
+    } else if let Some(signed) = subscription_signed_in(ctx, &name) {
         body["subscription_signed_in"] = json!(signed);
     }
     Some(body)
@@ -928,8 +1010,8 @@ pub fn parse_path(path: &str) -> Option<(&str, Option<&str>)> {
 }
 
 /// `GET /v1/sign-in/{agent}`.
-pub fn status_response(ctx: &Shared, agent: &str) -> HttpResponse {
-    match status_body(ctx, agent) {
+pub fn status_response(ctx: &Shared, person: Option<&str>, agent: &str) -> HttpResponse {
+    match status_body(ctx, person, agent) {
         Some(body) => json_response(200, &body.to_string()),
         None => error(404, "there's no coding agent with that name"),
     }
@@ -963,7 +1045,9 @@ fn sign_in_with(
     backend: Option<&Arc<dyn crate::backend::Backend>>,
     grok: impl Fn() -> Option<PathBuf>,
 ) -> HttpResponse {
-    let Some((name, list)) = methods(&ctx.state_dir, agent) else {
+    let person = crate::people::of_request(request);
+    let person = person.as_deref();
+    let Some((name, list)) = methods_for(ctx, person, agent) else {
         return error(404, "there's no coding agent with that name");
     };
     let body: SignInBody = match serde_json::from_slice(&request.body) {
@@ -981,12 +1065,12 @@ fn sign_in_with(
             return error(400, "that agent has no subscription sign-in");
         }
         let result = if let Some(code) = body.code.as_deref() {
-            crate::subscription_login::submit_code(ctx, &name, code)
+            crate::subscription_login::submit_code(ctx, person, &name, code)
         } else {
-            crate::subscription_login::start(ctx, backend, &name)
+            crate::subscription_login::start(ctx, backend, person, &name)
         };
         return match result {
-            Ok(_) => match status_body(ctx, &name) {
+            Ok(_) => match status_body(ctx, person, &name) {
                 Some(body) => json_response(200, &body.to_string()),
                 None => error(404, "there's no coding agent with that name"),
             },
@@ -1000,25 +1084,54 @@ fn sign_in_with(
         let Some(program) = grok() else {
             return error(
                 409,
-                "Grok Build isn't installed on this Mac, so it can't sign in with your xAI account here. Use an xAI API key instead.",
+                if person.is_some() {
+                    "Grok Build isn't installed on this Mac, so it can't sign in with your xAI account here."
+                } else {
+                    "Grok Build isn't installed on this Mac, so it can't sign in with your xAI account here. Use an xAI API key instead."
+                },
             );
         };
-        let status = start_grok_account(ctx, &program);
+        let status = start_grok_account(ctx, person, &program);
         let code = if status.state == "failed" { 500 } else { 202 };
         return json_response(code, &json!({"agent": name, "account": status}).to_string());
     }
-    let Some(raw) = body.value.map(Zeroizing::new) else {
-        return error(400, "paste the key or token");
+    let warning = match save_value(ctx, &method, body.value) {
+        Ok(warning) => warning,
+        Err(response) => return *response,
+    };
+    json_response(
+        200,
+        &json!({
+            "agent": name,
+            "saved": method.id,
+            "warning": warning,
+            "status": status_body(ctx, person, &name),
+        })
+        .to_string(),
+    )
+}
+
+/// Checks a pasted key or token, saves it to the private secrets file and
+/// loads it. The answer is a warning about its look, if any; the error is the
+/// refusal to send. Neither repeats the value.
+fn save_value(
+    ctx: &Shared,
+    method: &Method,
+    value: Option<String>,
+) -> std::result::Result<Option<String>, Box<HttpResponse>> {
+    let refuse = |status: u16, message: &str| Err(Box::new(error(status, message)));
+    let Some(raw) = value.map(Zeroizing::new) else {
+        return refuse(400, "paste the key or token");
     };
     if raw.len() > MAX_SECRET_LEN {
-        return error(400, "that's too long to be a key");
+        return refuse(400, "that's too long to be a key");
     }
     let (value, warning) = match check_secret(&raw, method.prefix, "the ones its site creates") {
         Ok((value, warning)) => (Zeroizing::new(value), warning),
-        Err(err) => return error(400, &format!("That didn't work: {err}.")),
+        Err(err) => return refuse(400, &format!("That didn't work: {err}.")),
     };
     if method.strict && !value.starts_with(method.prefix) {
-        return error(
+        return refuse(
             400,
             &format!(
                 "That isn't a {}: they start with {}.",
@@ -1027,25 +1140,25 @@ fn sign_in_with(
         );
     }
     if method.env == "ANTHROPIC_API_KEY" && exeat_core::is_claude_consumer_oauth_token(&value) {
-        return error(
+        return refuse(
             400,
             "That is a Claude subscription OAuth token (sk-ant-oat…). Paste an Anthropic API key (sk-ant-api…) instead.",
         );
     }
     let Some(file) = ctx.secrets.file_for_saving() else {
-        return error(500, "this daemon has no secrets file to save to");
+        return refuse(500, "this daemon has no secrets file to save to");
     };
     let _guard = file_lock().lock().expect("secrets file");
     // Held across save, reload and any restore, so an `exeat login` or
     // `logout` running meanwhile can't slip a change in between.
     let Ok(lock) = lock_secrets(&file) else {
-        return error(500, "the key couldn't be saved on this Mac");
+        return refuse(500, "the key couldn't be saved on this Mac");
     };
     let Ok(before) = read_secrets(&file) else {
-        return error(500, "the secrets file on this Mac couldn't be read");
+        return refuse(500, "the secrets file on this Mac couldn't be read");
     };
     if save_secret_locked(&lock, &file, method.env, &value).is_err() {
-        return error(500, "the key couldn't be saved on this Mac");
+        return refuse(500, "the key couldn't be saved on this Mac");
     }
     if reload(ctx).is_err() {
         let restored: Result<()> = match &before {
@@ -1053,29 +1166,154 @@ fn sign_in_with(
             None => fs::remove_file(&file).map_err(Into::into),
         };
         if restored.is_err() || reload(ctx).is_err() {
-            return error(
+            return refuse(
                 500,
                 "the key was refused, and the secrets file couldn't be put back; check it and restart the daemon",
             );
         }
-        return error(
+        return refuse(
             400,
             "That doesn't look like a real key, so it wasn't saved.",
         );
     }
     crate::credhealth::clear_env(ctx, method.env);
-    drop(value);
-    json_response(
-        200,
-        &json!({
-            "agent": name,
-            "saved": method.id,
-            "warning": warning,
-            "status": status_body(ctx, &name),
-        })
-        .to_string(),
-    )
+    Ok(warning)
 }
+
+/// Forgets a saved key or token and loads the secrets again. True when there
+/// was one.
+fn forget_value(ctx: &Shared, method: &Method) -> std::result::Result<bool, Box<HttpResponse>> {
+    let refuse = |message: &str| Err(Box::new(error(500, message)));
+    let _guard = file_lock().lock().expect("secrets file");
+    let Some(file) = ctx.secrets.file_for_saving() else {
+        return refuse("this daemon has no secrets file");
+    };
+    let removed =
+        lock_secrets(&file).and_then(|lock| remove_secret_locked(&lock, &file, method.env));
+    let Ok(removed) = removed else {
+        return refuse("the key couldn't be removed");
+    };
+    if reload(ctx).is_err() {
+        return refuse(
+            "the key was removed from disk, but the daemon could not reload its secrets; restart the daemon",
+        );
+    }
+    crate::credhealth::clear_env(ctx, method.env);
+    Ok(removed)
+}
+
+/// The API key method of a web-search service. No agent signs in with one, so they are apart
+/// from [`key_method`]'s.
+fn search_key_method(id: &str) -> Option<Method> {
+    let service = exeat_core::egress::search_service(id)?;
+    let (help, prefix) = match service.id {
+        "tavily" => ("Create one at app.tavily.com.", "tvly-"),
+        "exa" => ("Create one at dashboard.exa.ai.", ""),
+        "brave" => ("Create one at api-dashboard.search.brave.com.", ""),
+        _ => ("", ""),
+    };
+    Some(Method {
+        id: service.id.to_string(),
+        kind: "key",
+        title: format!("{} API key", service.title),
+        help: help.to_string(),
+        prefix,
+        env: service.env,
+        strict: false,
+        signed_in: false,
+        detail: None,
+    })
+}
+
+/// The key method of a service in `/v1/keys`: one for models or one for web search.
+fn service_key_method(id: &str) -> Option<Method> {
+    key_method(id).or_else(|| search_key_method(id))
+}
+
+/// The service in `/v1/keys/{provider}`.
+pub fn parse_key_path(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/v1/keys/")?;
+    service_key_method(id).map(|_| id)
+}
+
+/// Every service that takes an API key, for models and then for web search, with whether one is
+/// saved. No coding agent has to be installed: chat uses these keys too.
+fn keys_with_status(ctx: &Shared) -> Vec<serde_json::Value> {
+    let models = exeat_core::recipe::PROVIDERS
+        .iter()
+        .filter_map(|p| Some(("model", p.id, p.title, key_method(p.id)?)));
+    let search = exeat_core::egress::SEARCH_SERVICES
+        .iter()
+        .filter_map(|s| Some(("search", s.id, s.title, search_key_method(s.id)?)));
+    models
+        .chain(search)
+        .map(|(used_for, id, title, mut method)| {
+            let saved = env_saved_in(ctx, method.env);
+            method.signed_in = saved && crate::credhealth::env_usable(ctx, method.env);
+            let mut row = json!({
+                "id": id,
+                "title": title,
+                "used_for": used_for,
+                "help": method.help,
+                "prefix": method.prefix,
+                "saved": saved,
+                "usable": method.signed_in,
+            });
+            if saved && !method.signed_in {
+                row["detail"] = json!(method_detail(ctx, &method));
+            }
+            row
+        })
+        .collect()
+}
+
+/// `GET /v1/keys`.
+pub fn keys_response(ctx: &Shared) -> HttpResponse {
+    json_response(200, &json!({"keys": keys_with_status(ctx)}).to_string())
+}
+
+#[derive(Deserialize)]
+struct KeyBody {
+    #[serde(default)]
+    value: Option<String>,
+}
+
+/// `PUT /v1/keys/{provider}` with `{"value": "…"}`: saves a service's key
+/// under the name every agent and chat already reads it by.
+pub fn save_key_response(ctx: &Shared, request: &HttpRequest, provider: &str) -> HttpResponse {
+    let Some(method) = service_key_method(provider) else {
+        return error(404, "there's no service with that name");
+    };
+    let body: KeyBody = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(_) => return error(400, "send the key as value"),
+    };
+    match save_value(ctx, &method, body.value) {
+        Ok(warning) => json_response(
+            200,
+            &json!({"saved": method.id, "warning": warning, "keys": keys_with_status(ctx)})
+                .to_string(),
+        ),
+        Err(response) => *response,
+    }
+}
+
+/// `DELETE /v1/keys/{provider}`.
+pub fn remove_key_response(ctx: &Shared, provider: &str) -> HttpResponse {
+    let Some(method) = service_key_method(provider) else {
+        return error(404, "there's no service with that name");
+    };
+    match forget_value(ctx, &method) {
+        Ok(removed) => json_response(
+            200,
+            &json!({"removed": removed, "note": KEY_REMOVED, "keys": keys_with_status(ctx)})
+                .to_string(),
+        ),
+        Err(response) => *response,
+    }
+}
+
+const KEY_REMOVED: &str = "Removed. The key keeps working until you delete it where you made it.";
 
 /// `DELETE /v1/sign-in/{agent}/{method}`: removes a saved key or token, or
 /// the account sign-in, and stops one that is waiting.
@@ -1085,7 +1323,9 @@ pub fn sign_out_response(
     agent: &str,
     method_id: &str,
 ) -> HttpResponse {
-    let Some((name, list)) = methods(&ctx.state_dir, agent) else {
+    let person = crate::people::of_request(request);
+    let person = person.as_deref();
+    let Some((name, list)) = methods_for(ctx, person, agent) else {
         return error(404, "there's no coding agent with that name");
     };
     let Some(method) = list.into_iter().find(|m| m.id == method_id) else {
@@ -1095,52 +1335,47 @@ pub fn sign_out_response(
         let cancel_only = crate::api::query_value(&request.target, "cancel_only")
             .is_some_and(|value| value == "true" || value == "1")
             || request.target.contains("cancel_only=true");
-        return match crate::subscription_login::cancel(ctx, &name, !cancel_only) {
-            Ok(_) => match status_body(ctx, &name) {
+        return match crate::subscription_login::cancel(ctx, person, &name, !cancel_only) {
+            Ok(_) => match status_body(ctx, person, &name) {
                 Some(body) => json_response(200, &body.to_string()),
                 None => error(404, "there's no coding agent with that name"),
             },
             Err((status, message)) => error(status, &message),
         };
     }
-    let _guard = file_lock().lock().expect("secrets file");
     let removed = if method.kind == "account" {
-        cancel_account(&name);
-        match fs::remove_file(crate::grok_session::auth_path(&ctx.state_dir)) {
+        let _guard = file_lock().lock().expect("secrets file");
+        cancel_account(&job_key(person, &name));
+        let own = crate::people::state_dir(&ctx.state_dir, person);
+        let removed = match fs::remove_file(crate::grok_session::auth_path(&own)) {
             Ok(()) => true,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(_) => return error(500, "the sign-in couldn't be removed"),
-        }
-    } else {
-        let Some(file) = ctx.secrets.file_for_saving() else {
-            return error(500, "this daemon has no secrets file");
         };
-        let removed =
-            lock_secrets(&file).and_then(|lock| remove_secret_locked(&lock, &file, method.env));
-        match removed {
-            Ok(found) => found,
-            Err(_) => return error(500, "the key couldn't be removed"),
+        if let Some(me) = person {
+            ctx.secrets.forget_person(me);
+        } else if reload(ctx).is_err() {
+            return error(
+                500,
+                "the sign-in was removed from disk, but the daemon could not reload its secrets; restart the daemon",
+            );
         }
-    };
-    if reload(ctx).is_err() {
-        return error(
-            500,
-            "the sign-in was removed from disk, but the daemon could not reload its secrets; restart the daemon",
-        );
-    }
-    if method.kind == "account" {
-        if let Some(id) = grok_secret_id(ctx) {
+        if let Some(id) = grok_secret_id(ctx).filter(|_| person.is_none()) {
             ctx.creds.clear(id);
         }
+        removed
     } else {
-        crate::credhealth::clear_env(ctx, method.env);
-    }
+        match forget_value(ctx, &method) {
+            Ok(removed) => removed,
+            Err(response) => return *response,
+        }
+    };
     let note = match method.kind {
         "account" => "Signed out. Grok on this Mac outside exeat keeps its own sign-in.",
         "token" => {
             "Removed. The token keeps working until it expires or you revoke it where you made it."
         }
-        _ => "Removed. The key keeps working until you delete it where you made it.",
+        _ => KEY_REMOVED,
     };
     json_response(
         200,
@@ -1148,7 +1383,7 @@ pub fn sign_out_response(
             "agent": name,
             "removed": removed,
             "note": note,
-            "status": status_body(ctx, &name),
+            "status": status_body(ctx, person, &name),
         })
         .to_string(),
     )
@@ -1172,8 +1407,13 @@ mod tests {
     const POLICY: &str = "version: 1\ndefault: deny\nsecrets:\n  - id: xai\n    env: XAI_API_KEY\n    header: authorization\n    prefix: \"Bearer \"\n    hosts: [api.x.ai]\n    optional: true\n";
 
     fn ctx(tag: &str) -> (Arc<Shared>, PathBuf) {
+        ctx_with(tag, POLICY)
+    }
+
+    fn ctx_with(tag: &str, policy: &str) -> (Arc<Shared>, PathBuf) {
         let dir = temp_dir(tag);
-        let policy = exeat_core::load_policy_str(POLICY).unwrap();
+        let mut policy = exeat_core::load_policy_str(policy).unwrap();
+        exeat_core::egress::bind_service_keys(&mut policy);
         let file = dir.join("secrets.env");
         let secrets =
             crate::secrets::SecretStore::load_with_state(&policy, None, Some(&dir)).unwrap();
@@ -1221,6 +1461,110 @@ mod tests {
         assert_eq!(response.status, 200);
         assert!(!ctx.secrets.has("xai"));
         assert!(!fs::read_to_string(&file).unwrap().contains(key));
+    }
+
+    #[test]
+    fn a_key_is_saved_by_service_with_no_agent_installed() {
+        let (ctx, dir) = ctx("keys");
+        let row = |body: &[u8], id: &str| -> serde_json::Value {
+            let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let rows = body["keys"].as_array().unwrap().clone();
+            rows.into_iter().find(|r| r["id"] == id).unwrap()
+        };
+        assert!(methods(&dir, "opencode").is_none(), "nothing is added");
+        let before = keys_response(&ctx);
+        for id in ["openrouter", "anthropic", "openai", "xai", "groq", "gemini"] {
+            assert_eq!(row(&before.body, id)["saved"], false, "{id}");
+        }
+
+        let key = "xai-test-key-AbC123456789";
+        let response = save_key_response(&ctx, &post(json!({"value": format!(" {key}\n")})), "xai");
+        let text = String::from_utf8(response.body.clone()).unwrap();
+        assert_eq!(response.status, 200, "{text}");
+        assert!(!text.contains(key), "{text}");
+        assert_eq!(row(&response.body, "xai")["saved"], true);
+        assert_eq!(ctx.secrets.get("xai").as_deref(), Some(key));
+        // The same key, seen from the agent that uses the service.
+        assert!(signed_in(&ctx, "grok"));
+
+        let other = "sk-or-v1-test-AbC123456789";
+        let response = save_key_response(&ctx, &post(json!({"value": other})), "openrouter");
+        assert_eq!(response.status, 200);
+        assert!(fs::read_to_string(dir.join("secrets.env"))
+            .unwrap()
+            .contains(&format!("OPENROUTER_API_KEY={other}")));
+
+        let response = remove_key_response(&ctx, "xai");
+        assert_eq!(response.status, 200);
+        assert_eq!(row(&response.body, "xai")["saved"], false);
+        assert_eq!(row(&response.body, "openrouter")["saved"], true);
+        assert!(!ctx.secrets.has("xai"));
+    }
+
+    #[test]
+    fn a_search_key_is_saved_and_ready_to_send_with_no_binding_in_the_policy() {
+        let (ctx, _dir) = ctx_with(
+            "keys-search",
+            &format!("{POLICY}clients:\n  planloopd:\n    providers: [tavily, exa, brave]\n"),
+        );
+        let row = |id: &str| {
+            keys_with_status(&ctx)
+                .into_iter()
+                .find(|r| r["id"] == id)
+                .unwrap()
+        };
+        for id in ["tavily", "exa", "brave"] {
+            assert_eq!(row(id)["used_for"], "search", "{id}");
+            assert_eq!(row(id)["saved"], false, "{id}");
+        }
+        assert_eq!(row("openrouter")["used_for"], "model");
+
+        let key = "tvly-test-key-AbC123456789";
+        let response = save_key_response(&ctx, &post(json!({"value": key})), "tavily");
+        let text = String::from_utf8(response.body.clone()).unwrap();
+        assert_eq!(response.status, 200, "{text}");
+        assert!(!text.contains(key), "{text}");
+        assert_eq!(row("tavily")["saved"], true);
+        assert_eq!(row("tavily")["usable"], true);
+        // Loaded at once, and the one egress sends to the service.
+        assert_eq!(ctx.secrets.get("tavily").as_deref(), Some(key));
+        assert_eq!(crate::egress::configured_providers(&ctx), ["tavily"]);
+
+        crate::credhealth::observe_status(&ctx, "tavily", 401);
+        assert_eq!(row("tavily")["usable"], false);
+        assert_eq!(remove_key_response(&ctx, "tavily").status, 200);
+        assert_eq!(row("tavily")["saved"], false);
+        assert_eq!(parse_key_path("/v1/keys/brave"), Some("brave"));
+    }
+
+    #[test]
+    fn a_key_saved_through_an_agent_shows_by_service_and_bad_ones_are_refused() {
+        let (ctx, _dir) = ctx("keys-bad");
+        let saved = sign_in_with(
+            &ctx,
+            &post(json!({"method": "xai", "value": "xai-test-key-AbC123456789"})),
+            "grok",
+            None,
+            || None,
+        );
+        assert_eq!(saved.status, 200);
+        assert!(keys_with_status(&ctx)
+            .iter()
+            .any(|r| r["id"] == "xai" && r["saved"] == true));
+        for (provider, value, status) in [
+            ("openrouter", json!("two words"), 400),
+            ("openrouter", json!(""), 400),
+            ("openrouter", serde_json::Value::Null, 400),
+            ("anthropic", json!("sk-ant-oat01-not-an-api-key"), 400),
+            ("nobody", json!("abc"), 404),
+        ] {
+            let response = save_key_response(&ctx, &post(json!({"value": value})), provider);
+            assert_eq!(response.status, status, "{provider}");
+        }
+        assert_eq!(remove_key_response(&ctx, "nobody").status, 404);
+        assert_eq!(parse_key_path("/v1/keys/openrouter"), Some("openrouter"));
+        assert_eq!(parse_key_path("/v1/keys/github"), None);
+        assert_eq!(parse_key_path("/v1/keys"), None);
     }
 
     #[test]
@@ -1525,7 +1869,7 @@ END
             fs::metadata(&auth).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let body = String::from_utf8(status_response(&ctx, "grok").body).unwrap();
+        let body = String::from_utf8(status_response(&ctx, None, "grok").body).unwrap();
         assert!(!body.contains("sk-should-not-pass"));
         assert!(body.contains("\"signed_in\":true"), "{body}");
         let response = sign_out_response(&ctx, &post(json!({})), "grok", "grok-account");

@@ -736,12 +736,37 @@ pub fn report(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> SetupReport {
     }
 }
 
-pub fn setup_response(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> HttpResponse {
-    let report = report(ctx, backend);
-    json_response(
-        200,
-        &serde_json::to_string(&report).unwrap_or_else(|_| "{}".into()),
-    )
+/// `GET /v1/setup`. A family member gets it from their own side: `person` says
+/// whose it is, each agent's sign-in is their own, and nothing tells of the
+/// owner's accounts.
+pub fn setup_response(
+    ctx: &Shared,
+    backend: Option<&Arc<dyn Backend>>,
+    person: Option<String>,
+) -> HttpResponse {
+    let mut report = report(ctx, backend);
+    if let Some(me) = &person {
+        report.keys.retain(|key| {
+            !key.secret
+                .as_deref()
+                .is_some_and(|id| crate::people::is_account(ctx, id))
+        });
+        let usable = |id: &str| crate::people::usable(ctx, person.as_deref(), id);
+        for agent in &mut report.agents {
+            if let Some(profile) = ctx.policy.agent(&agent.name) {
+                let (auth, detail) = agent_auth(&ctx.policy, &agent.name, profile, &usable);
+                agent.auth = Some(auth);
+                agent.auth_detail = Some(detail);
+            }
+            agent.subscription_signed_in = crate::people::has_plan(&agent.name)
+                .then(|| crate::people::plan_signed_in(ctx, me, &agent.name));
+        }
+    }
+    let mut body = serde_json::to_value(&report).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(me) = person {
+        body["person"] = serde_json::json!(me);
+    }
+    json_response(200, &body.to_string())
 }
 
 #[cfg(test)]
