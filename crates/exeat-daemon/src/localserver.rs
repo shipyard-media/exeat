@@ -283,7 +283,21 @@ pub fn effective_policy(ctx: &Shared, source: Option<&str>) -> Policy {
         Some(crate::state::RunEgress::Inherit) => with_sites(ctx, inherit_policy(ctx)),
         None => return deny_all(),
     };
+    if ctx.questions.lock().expect("questions").contains(&id) {
+        return never_asking(policy);
+    }
     with_install_sites(ctx, &id, policy)
+}
+
+/// `policy` for a run nobody started: what it would ask a person is refused.
+fn never_asking(mut policy: Policy) -> Policy {
+    policy.unlisted_sites = Some(exeat_core::Action::Deny);
+    for host in &mut policy.hosts {
+        if host.action == exeat_core::Action::Ask {
+            host.action = exeat_core::Action::Deny;
+        }
+    }
+    policy
 }
 
 /// The person's allowed sites and their choice for new ones, for a hosted run.

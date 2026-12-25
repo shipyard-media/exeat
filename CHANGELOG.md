@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Each plan's tool says which models it offers
+
+- `GET /v1/addons` has `models` on Claude Code, Codex, Grok Build and Antigravity: what the person's plan offers, asked of the tool itself in the background. A new model shows up with no update to exeat or to the app that shows it. (#82)
+- Claude Code's image needs 2.1.354 or newer, the first that runs Claude Opus 5.6 and Sonnet 5.6. An older image counts as outdated. (#82)
+
 ### A policy that says nothing about new sites asks
 
 - A policy without `unlisted_sites` now means `ask`, not `deny`. Files written before the setting existed refused every new site with nobody asked. `deny` still holds where a file says it, and also when only one of several files loaded together does. A file that doesn't say no longer conflicts with one that does. (#81)

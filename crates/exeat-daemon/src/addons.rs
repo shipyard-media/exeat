@@ -360,6 +360,13 @@ pub struct AgentStatus {
     pub detail: Option<String>,
     /// Claude Code, the agent a run uses when nobody picked one.
     pub default: bool,
+    /// The models the person's plan offers with it, as the tool itself last
+    /// said (`plan_models`). Left out until it has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<crate::plan_models::PlanModel>>,
+    /// What the engine printed about its image.
+    #[serde(skip)]
+    pub inspected: Option<String>,
 }
 
 /// The coding agent a run uses when nobody picked one (planloop's `DEFAULT_EXEAT_AGENT`).
@@ -380,7 +387,7 @@ pub fn agent_statuses(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> Vec<A
             title: agent.title.to_string(),
             description: agent.description.to_string(),
             image: agent.image.to_string(),
-            installed: match check {
+            installed: match &check {
                 ImageCheck::Present(_) => Some(true),
                 ImageCheck::Absent => Some(false),
                 ImageCheck::Unknown => None,
@@ -398,6 +405,11 @@ pub fn agent_statuses(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> Vec<A
             can_sign_in: crate::signin::can_sign_in(ctx, agent.name),
             detail: agent_detail(ctx, agent.name),
             default: agent.name == DEFAULT_AGENT,
+            models: None,
+            inspected: match check {
+                ImageCheck::Present(text) => Some(text),
+                _ => None,
+            },
         })
         .collect()
 }
@@ -441,7 +453,7 @@ fn agent_detail(ctx: &Shared, agent: &str) -> Option<String> {
 /// A family member gets it from their own side: `person` says whose it is, and
 /// an agent's account sign-in is theirs, never the owner's.
 pub fn list_response(
-    ctx: &Shared,
+    ctx: &Arc<Shared>,
     backend: Option<&Arc<dyn Backend>>,
     person: Option<String>,
 ) -> HttpResponse {
@@ -452,6 +464,14 @@ pub fn list_response(
             agent.subscription_signed_in = crate::people::has_plan(&agent.name)
                 .then(|| crate::people::plan_signed_in(ctx, me, &agent.name));
             agent.detail = None;
+        }
+    }
+    if let Some(backend) = backend {
+        for agent in agents.iter_mut().filter(|agent| agent.active) {
+            if let Some(image) = &agent.inspected {
+                agent.models =
+                    crate::plan_models::of(ctx, backend, person.as_deref(), &agent.name, image);
+            }
         }
     }
     let mut body = json!({

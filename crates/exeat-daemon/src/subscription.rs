@@ -222,6 +222,7 @@ pub fn clear_auth_home(state_dir: &Path, agent: &str) -> Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err).with_context(|| format!("stat {}", home.display())),
     }
+    crate::plan_models::forget(state_dir, agent);
     remove_tree_nofollow(&home)?;
     prepare_auth_home(state_dir, agent)?;
     Ok(())

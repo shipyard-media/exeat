@@ -1347,6 +1347,7 @@ pub fn sign_out_response(
         let _guard = file_lock().lock().expect("secrets file");
         cancel_account(&job_key(person, &name));
         let own = crate::people::state_dir(&ctx.state_dir, person);
+        crate::plan_models::forget(&own, &name);
         let removed = match fs::remove_file(crate::grok_session::auth_path(&own)) {
             Ok(()) => true,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
