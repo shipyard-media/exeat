@@ -595,12 +595,14 @@ fn session_json(record: &SandboxRecord, secrets: &[String]) -> serde_json::Value
 
 /// `person`: a family member sees only their own sandboxes.
 fn list_sessions(ctx: &Shared, person: Option<String>) -> crate::httpx::HttpResponse {
+    let questions = ctx.questions.lock().expect("questions").clone();
     let records: Vec<SandboxRecord> = ctx
         .sandboxes
         .lock()
         .expect("sandboxes")
         .values()
         .filter(|record| person.is_none() || record.person == person)
+        .filter(|record| !questions.contains(&record.id))
         .cloned()
         .collect();
     let secrets = ctx.secrets.needles();
@@ -773,6 +775,10 @@ struct SessionBody {
     /// coding turn (`agy login --no-browser`, `claude auth login --claudeai`).
     #[serde(default)]
     login: bool,
+    /// Ask the tool which models it has (`plan_models`) instead of starting
+    /// a coding turn. Only exeat itself does.
+    #[serde(skip)]
+    question: bool,
 }
 
 /// Where the project folder appears inside the sandbox. It is also the
@@ -2101,6 +2107,9 @@ fn launch(
         }
         let command = if body.login {
             crate::subscription::login_command(&body.agent).map_err(|err| (400, err.to_string()))?
+        } else if body.question {
+            crate::plan_models::question(&body.agent)
+                .ok_or_else(|| (400, format!("'{}' can't be asked", body.agent)))?
         } else {
             let mut command = agent.command.clone();
             command.extend(body.command);
@@ -2572,6 +2581,9 @@ fn launch(
     // starts the agent. Until then an unknown source is deny-all, and the
     // agent is still waiting on the ready file.
     ctx.bind_person(&id, body.person.as_deref());
+    if body.question {
+        ctx.questions.lock().expect("questions").insert(id.clone());
+    }
     ctx.bind_run(&id, egress);
     let container_id = match backend.run(&spec) {
         Ok(id) => id,
@@ -2652,11 +2664,18 @@ fn launch(
         .lock()
         .expect("sandboxes")
         .insert(id.clone(), record.clone());
-    *ctx.active_sandbox.lock().expect("sandbox") = Some(id.clone());
+    if !body.question {
+        *ctx.active_sandbox.lock().expect("sandbox") = Some(id.clone());
+    }
     if let Some((_, _, endpoint)) = &local {
         crate::mlx::note_session(ctx, &id, endpoint.port);
     }
-    audit_session(ctx, &record, "start", start_reason(&record));
+    let reason = if body.question {
+        format!("asked {} which models it has", subject(&record))
+    } else {
+        start_reason(&record)
+    };
+    audit_session(ctx, &record, "start", reason);
     for warning in &warnings {
         audit_guard(
             ctx,
@@ -2777,6 +2796,34 @@ pub(crate) fn stop_login_sandbox(
         }
     };
     finish_stop(ctx, id, &container, backend).map(|_| ())
+}
+
+/// Start a sandbox that asks `agent`'s tool which models `person`'s plan has.
+/// `auth` is the sign-in it uses. [`forget_question`] ends its record.
+pub(crate) fn start_question(
+    ctx: &Arc<Shared>,
+    backend: &Arc<dyn Backend>,
+    person: Option<&str>,
+    agent: &str,
+    auth: &str,
+) -> Result<SandboxRecord, (u16, String)> {
+    launch(
+        ctx,
+        SessionBody {
+            agent: agent.to_string(),
+            auth: auth.to_string(),
+            question: true,
+            person: person.map(str::to_string),
+            ..SessionBody::default()
+        },
+        Some(backend),
+    )
+}
+
+/// Drop the record of a finished sandbox from [`start_question`].
+pub(crate) fn forget_question(ctx: &Shared, id: &str) {
+    ctx.sandboxes.lock().expect("sandboxes").remove(id);
+    ctx.questions.lock().expect("questions").remove(id);
 }
 
 /// What a sandbox runs, for audit lines: the agent, or the image.

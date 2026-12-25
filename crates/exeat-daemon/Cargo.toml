@@ -66,6 +66,10 @@ name = "subscription"
 required-features = ["test-harness"]
 
 [[test]]
+name = "plan_models"
+required-features = ["test-harness"]
+
+[[test]]
 name = "people_plans"
 required-features = ["test-harness"]
 
