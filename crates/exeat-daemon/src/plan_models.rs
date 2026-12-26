@@ -132,7 +132,7 @@ fn parse_claude(text: &str) -> Option<Vec<PlanModel>> {
     let default = rows
         .iter()
         .find(|row| row["value"] == "default")
-        .and_then(&resolved);
+        .and_then(resolved);
     Some(
         rows.iter()
             .filter(|row| row["value"] != "default" && row["disabled"] != true)
