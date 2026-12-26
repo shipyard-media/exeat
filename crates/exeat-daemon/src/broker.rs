@@ -45,6 +45,18 @@ impl Broker {
     }
 
     pub fn wait(&self, id: &str, timeout: Duration) -> Result<ApprovalState, String> {
+        self.wait_while(id, timeout, || true)
+    }
+
+    /// As [`Self::wait`], but no longer than `wanted` says there is someone
+    /// to wait for: asked every few seconds, and the ask expires with it.
+    pub fn wait_while(
+        &self,
+        id: &str,
+        timeout: Duration,
+        wanted: impl Fn() -> bool,
+    ) -> Result<ApprovalState, String> {
+        const LOOK: Duration = Duration::from_secs(3);
         let deadline = Instant::now() + timeout;
         let mut guard = self.inner.lock().expect("inbox");
         loop {
@@ -56,17 +68,17 @@ impl Broker {
                 return Ok(state);
             }
             let now = Instant::now();
-            if now >= deadline {
+            if now >= deadline || !wanted() {
                 let _ = guard.expire(id);
                 self.cv.notify_all();
                 return Err("approval timed out".into());
             }
             let (next, wait) = self
                 .cv
-                .wait_timeout(guard, deadline - now)
+                .wait_timeout(guard, (deadline - now).min(LOOK))
                 .map_err(|_| "approval wait interrupted".to_string())?;
             guard = next;
-            if wait.timed_out() {
+            if wait.timed_out() && Instant::now() >= deadline {
                 return match guard.get(id).map(|item| item.state) {
                     Some(ApprovalState::Pending) => {
                         let _ = guard.expire(id);

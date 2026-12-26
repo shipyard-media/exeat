@@ -288,9 +288,12 @@ pub fn policy_of_sandbox(ctx: &Shared, id: &str) -> Policy {
         Some(crate::state::RunEgress::Inherit) => with_sites(ctx, inherit_policy(ctx)),
         None => return deny_all(),
     };
-    if ctx.questions.lock().expect("questions").contains(id) {
-        return never_asking(policy);
-    }
+    let nobody_asked = ctx.questions.lock().expect("questions").contains(id);
+    let policy = if nobody_asked {
+        never_asking(policy)
+    } else {
+        policy
+    };
     with_install_sites(ctx, id, policy)
 }
 

@@ -36,6 +36,7 @@ pub mod grok_session;
 pub mod harness;
 pub mod httpx;
 pub mod installs;
+pub mod kept;
 pub mod localserver;
 pub mod logtail;
 pub mod mcp_oauth;

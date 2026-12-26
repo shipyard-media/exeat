@@ -161,7 +161,7 @@ pub fn tool_specs() -> Value {
         },
         {
             "name": "install",
-            "description": "Install software the task needs, after the person allows it: Node packages (npm), Python packages (pip), Rust crates (cargo), Go packages (go), Debian system packages (apt), or the Rust (rust) or Go (golang) toolchain. With no packages, npm, pip, cargo and go install the dependencies of the project folder in path (its package.json, requirements.txt or pyproject.toml, Cargo.toml or go.mod). Node.js 22 with npm, and Python 3, are already there. Use this for every install: in exec only the project folder is writable and package registries are not open, so npm install -g, pip install, apt-get, curl | sh and the like fail there. The person sees what and why, and can say no; installed software stays for later conversations.",
+            "description": "Install software the task needs, after the person allows it: Node packages (npm), Python packages (pip), Rust crates (cargo), Go packages (go), Debian system packages (apt), or the Rust (rust) or Go (golang) toolchain. With no packages, npm, pip, cargo and go install the dependencies of the project folder in path (its package.json, requirements.txt or pyproject.toml, Cargo.toml or go.mod). Node.js 22 with npm, and Python 3, are already there. Use this for every install: in exec only the project folder is writable and package registries are not open, so npm install -g, pip install, apt-get, curl | sh and the like fail there. The person sees what and why, and can say no; installed software stays for this project, and the person can choose to have it in every one.",
             "inputSchema": {"type": "object", "properties": {
                 "kind": {"type": "string", "enum": ["npm", "pip", "cargo", "go", "apt", "rust", "golang"], "description": "npm, pip, cargo, go: packages for those tools. apt: Debian system packages, such as ffmpeg or libssl-dev. rust: the Rust toolchain (rustc, cargo) with a C compiler to link with. golang: the Go toolchain."},
                 "packages": {"type": "array", "items": {"type": "string"}, "description": "Package names from the registry, with a version if needed (vite, three@0.170.0, requests==2.32.3, ripgrep, golang.org/x/tools/gopls@latest, ffmpeg). Leave empty to install a project's own dependencies. For rust or golang: nothing for the latest stable, or one version (1.83.0, nightly, 1.23.4)."},
@@ -704,6 +704,8 @@ impl<S: Sandbox> Tools<S> {
             "project": project,
             "global": opt_bool(args, "global"),
             "why": opt_str(args, "why").unwrap_or(""),
+            // From an app that can wait longer for its person, never from the model.
+            "wait_secs": args.get("wait_secs").and_then(Value::as_u64),
         });
         let reply = match self.sandbox.install(&body) {
             Ok(reply) => reply,
@@ -2267,7 +2269,9 @@ impl Sandbox for DaemonSandbox {
             &format!("/v1/sessions/{id}/install"),
             &body.to_string(),
             // Waiting on the person, then up to the longest command.
-            Duration::from_secs(600 + 30) + exeat_core::approval::EXEC_WAIT_CAP * 2,
+            Duration::from_secs(600 + 30)
+                + exeat_core::approval::EXEC_WAIT_CAP * 2
+                + Duration::from_secs(body["wait_secs"].as_u64().unwrap_or(0).min(24 * 3600)),
         );
         if let Err(err) = &reply {
             if format!("{err:#}").contains("not running") {
@@ -3561,7 +3565,7 @@ exit 0
         assert_eq!(installer.asked.len(), 1);
         assert_eq!(
             installer.asked[0],
-            json!({"kind": "npm", "packages": [], "project": "/work/Ultra-Water", "global": false, "why": "to build the page"})
+            json!({"kind": "npm", "packages": [], "project": "/work/Ultra-Water", "global": false, "why": "to build the page", "wait_secs": null})
         );
     }
 

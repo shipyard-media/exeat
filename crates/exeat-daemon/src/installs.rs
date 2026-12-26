@@ -6,6 +6,8 @@
 //! Each project folder has a toolbox of its own, kept from run to run; a
 //! sandbox without a project gets one that goes away with the run. So what
 //! one project installed, or planted, is never on another project's `PATH`.
+//! A new toolbox starts with the software the person keeps for every sandbox
+//! ([`crate::kept`]), which comes from none of them.
 //! Its environment points npm, pip, cargo, rustup and Go there, and system
 //! packages are unpacked under `/toolbox/root`.
 //!
@@ -238,6 +240,7 @@ pub fn prepare_toolbox(
     state_dir: &Path,
     project: Option<&Path>,
     run_dir: &Path,
+    kept: &crate::kept::Kept,
 ) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let dir = match project {
@@ -249,6 +252,13 @@ pub fn prepare_toolbox(
         }
         None => run_dir.join(RUN_TOOLBOX_DIR),
     };
+    if !dir.exists() {
+        // A new one starts with what the person keeps for every sandbox.
+        // Without it the toolbox works all the same, and asks.
+        if let Err(err) = kept.start_toolbox(&dir) {
+            eprintln!("{}: {err}", exeat_core::NAME);
+        }
+    }
     fs::create_dir_all(&dir)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o777))?;
     Ok(dir)
@@ -271,6 +281,10 @@ pub struct InstallRequest {
     /// Why, in the agent's words, for the card.
     #[serde(default)]
     pub why: String,
+    /// How long to wait for the person's answer, when that is longer than
+    /// the policy's `approval_timeout_secs`. At most a day.
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
 }
 
 /// A checked install: what the card shows and what runs.
@@ -502,6 +516,8 @@ pub fn plan(request: &InstallRequest) -> Result<Plan, String> {
             packages,
             project: for_project.then(|| shown_project.to_string()),
             why: squash(request.why.trim(), 300),
+            every: false,
+            times: None,
         },
         label,
         detail,
@@ -609,7 +625,8 @@ fn kind_json(kind: &Kind) -> serde_json::Value {
 }
 
 /// `GET /v1/installs`: `{"allowed": [{"kind": "npm", "what": "Node packages"}],
-/// "kinds": [...every kind...]}`.
+/// "kinds": [...every kind...], "kept": [...]}`; `kept` is
+/// [`crate::kept::Kept::view`].
 pub fn list_response(ctx: &Shared) -> HttpResponse {
     let allowed = ctx.installs.allowed();
     let allowed: Vec<_> = KINDS
@@ -620,28 +637,58 @@ pub fn list_response(ctx: &Shared) -> HttpResponse {
     let kinds: Vec<_> = KINDS.iter().map(kind_json).collect();
     crate::httpx::json_response(
         200,
-        &json!({"allowed": allowed, "kinds": kinds}).to_string(),
+        &json!({"allowed": allowed, "kinds": kinds, "kept": ctx.kept.view()}).to_string(),
     )
 }
 
 /// `DELETE /v1/installs/{kind}`: asks again before that kind of install.
-pub fn remove_response(ctx: &Shared, path: &str) -> HttpResponse {
+/// `DELETE /v1/installs/keep-…`: new sandboxes no longer start with that
+/// software. The ones there are keep their copy.
+pub fn remove_response(
+    ctx: &std::sync::Arc<Shared>,
+    path: &str,
+    backend: Option<&std::sync::Arc<dyn crate::backend::Backend>>,
+) -> HttpResponse {
     let name = path.trim_start_matches("/v1/installs/").trim_matches('/');
-    match ctx.installs.remove(name) {
+    let keeps = name.starts_with("keep-");
+    let removed = if keeps {
+        ctx.kept.remove(name)
+    } else {
+        ctx.installs.remove(name)
+    };
+    match removed {
         Ok(true) => {
             let mut event = exeat_core::AuditEvent::new(
                 &ctx.session.id,
                 "install",
-                format!("{name} installs ask again"),
+                if keeps {
+                    "new sandboxes no longer start with this software".to_string()
+                } else {
+                    format!("{name} installs ask again")
+                },
                 "approval",
             );
             event.command = Some(name.to_string());
             ctx.publish_audit(&event);
+            let runs_commands = ctx
+                .policy
+                .agents
+                .iter()
+                .find(|(_, agent)| agent.exec)
+                .map(|(name, _)| name.clone());
+            if let (true, Some(backend), Some(agent)) = (keeps, backend, runs_commands) {
+                crate::kept::catch_up(ctx, backend, &agent);
+            }
             list_response(ctx)
         }
         Ok(false) => crate::httpx::json_response(
             404,
-            &json!({"error": format!("{name} installs are not always allowed")}).to_string(),
+            &json!({"error": if keeps {
+                "that software isn't on the list".to_string()
+            } else {
+                format!("{name} installs are not always allowed")
+            }})
+            .to_string(),
         ),
         Err(err) => crate::httpx::json_response(500, &json!({"error": err}).to_string()),
     }
@@ -850,15 +897,16 @@ mod tests {
         for dir in [&state, &a, &b, &run, &other_run] {
             fs::create_dir_all(dir).unwrap();
         }
-        let in_a = prepare_toolbox(&state, Some(&a), &run).unwrap();
-        let in_b = prepare_toolbox(&state, Some(&b), &run).unwrap();
+        let kept = crate::kept::Kept::load(&state);
+        let in_a = prepare_toolbox(&state, Some(&a), &run, &kept).unwrap();
+        let in_b = prepare_toolbox(&state, Some(&b), &run, &kept).unwrap();
         assert_ne!(in_a, in_b, "two projects never share a toolbox");
         assert!(in_a.starts_with(state.join(TOOLBOXES_DIR)));
         assert!(in_b.starts_with(state.join(TOOLBOXES_DIR)));
         // The same project, by another spelling of its path, gets its own
         // toolbox back, with what was installed in it.
         fs::write(in_a.join("installed"), "x").unwrap();
-        let again = prepare_toolbox(&state, Some(&root.join("b/../a")), &other_run).unwrap();
+        let again = prepare_toolbox(&state, Some(&root.join("b/../a")), &other_run, &kept).unwrap();
         assert_eq!(again, in_a);
         assert!(again.join("installed").exists());
         assert!(!in_b.join("installed").exists());
@@ -867,8 +915,8 @@ mod tests {
         assert_eq!(name.len(), 32);
         assert!(name.chars().all(|c| c.is_ascii_hexdigit()));
         // No project: a toolbox of the run's own, in its run folder.
-        let lone = prepare_toolbox(&state, None, &run).unwrap();
-        let other_lone = prepare_toolbox(&state, None, &other_run).unwrap();
+        let lone = prepare_toolbox(&state, None, &run, &kept).unwrap();
+        let other_lone = prepare_toolbox(&state, None, &other_run, &kept).unwrap();
         assert_eq!(lone, run.join(RUN_TOOLBOX_DIR));
         assert_ne!(lone, other_lone);
         {

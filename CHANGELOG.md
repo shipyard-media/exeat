@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Software kept for every sandbox
+
+- An install approval has a third answer, `"every": true`: keep these packages for every sandbox from now on. They're installed once more, by name, in a sandbox of their own that holds no project and no agent, and each toolbox starts with a copy. What a project installed is still never on another project's `PATH`. `install.times` says how many projects have asked for the same thing. `GET /v1/installs` lists what's kept and `DELETE /v1/installs/keep-…` stops keeping it. (#85)
+- `wait_secs` on an install request says how long its question may wait. A sandbox that ends takes its unanswered install question with it.
+
 ### What a cache saved
 
 - Each model's line in `GET /v1/usage` also has `cached_input_tokens`, `cache_write_tokens` and, when the provider reports it, `reported_cost_usd`. Limits count every token, as before. (#84)
