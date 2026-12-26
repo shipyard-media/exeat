@@ -89,6 +89,8 @@ pub enum WaitEvent {
 /// Tagged payload on `GET /v1/events`. The `type` field is `audit` or `approval`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+// Built, written out and dropped, never kept in bulk.
+#[allow(clippy::large_enum_variant)]
 pub enum WireEvent {
     Audit { event: AuditEvent },
     Approval { approval: exeat_core::Approval },
@@ -204,6 +206,9 @@ pub struct Shared {
     /// Sites the person allowed for hosts the policy does not list, kept in
     /// `allowed-sites.json`, and their answers for the run that asked.
     pub sites: crate::sites::Sites,
+    /// `access.json`: the person's choice for new sites, and what they let
+    /// a client use beside the policy.
+    pub access: crate::access::Access,
     /// Kinds of install the person chose "Always Allow" for.
     pub installs: crate::installs::Installs,
     pub net_mode: Mutex<String>,
@@ -213,6 +218,11 @@ pub struct Shared {
     pub active_sandbox: Mutex<Option<String>>,
     /// Egress registered for a sandbox before its container is started.
     pub run_egress: Mutex<BTreeMap<String, RunEgress>>,
+    /// The family member each running sandbox works for. See `bind_person`.
+    pub run_person: Mutex<BTreeMap<String, String>>,
+    /// Sandboxes exeat started to ask a tool something (`plan_models`). They
+    /// never raise an approval and aren't listed as sessions.
+    pub questions: Mutex<BTreeSet<String>>,
     /// Source address to sandbox id. An address claimed by two runs is dropped.
     pub sandbox_ips: Mutex<BTreeMap<String, String>>,
     /// Ports this daemon is listening on. A local model server must not use one.
@@ -257,6 +267,9 @@ impl Shared {
     /// Whose work a sandbox is: a family member's id, or None for the Mac's
     /// owner (and for a sandbox it doesn't know).
     pub fn sandbox_person(&self, sandbox: &str) -> Option<String> {
+        if let Some(person) = self.run_person.lock().expect("run person").get(sandbox) {
+            return Some(person.clone());
+        }
         self.sandboxes
             .lock()
             .expect("sandboxes")
@@ -324,6 +337,17 @@ impl Shared {
         self.active_sandbox.lock().expect("sandbox").clone()
     }
 
+    /// Record whose run this is before its container exists, so its first
+    /// request is already theirs: the sandbox record comes a moment later.
+    pub fn bind_person(&self, id: &str, person: Option<&str>) {
+        if let Some(person) = person {
+            self.run_person
+                .lock()
+                .expect("run person")
+                .insert(id.to_string(), person.to_string());
+        }
+    }
+
     pub fn bind_run(&self, id: &str, egress: RunEgress) {
         self.run_egress
             .lock()
@@ -372,6 +396,11 @@ impl Shared {
 
     pub fn unbind_run(&self, id: &str) {
         self.run_egress.lock().expect("run egress").remove(id);
+        self.run_person.lock().expect("run person").remove(id);
+        // One that never got a record has nothing left to hide.
+        if !self.sandboxes.lock().expect("sandboxes").contains_key(id) {
+            self.questions.lock().expect("questions").remove(id);
+        }
         self.forget_sandbox_ip(id);
     }
 

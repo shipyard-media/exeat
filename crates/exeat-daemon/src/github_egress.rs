@@ -121,7 +121,8 @@ fn prepare(
             EgressCode::BadCredential.message(caller, "github"),
         )));
     }
-    let Some(rule) = exeat_core::policy::client_rule(&ctx.policy, caller) else {
+    let policy = ctx.access.over(&ctx.policy);
+    let Some(rule) = exeat_core::policy::client_rule(&policy, caller) else {
         return Err(Box::new(reject(
             EgressCode::ClientNotAllowed,
             caller,

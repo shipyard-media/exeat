@@ -2507,3 +2507,71 @@ agents:
     let _ = std::fs::remove_dir_all(&state);
     let _ = std::fs::remove_dir_all(&helper_state);
 }
+
+/// #83: a page that needs files from several sites is one question, which waits for the person
+/// and opens each site for that run.
+#[test]
+fn one_question_covers_every_site_a_page_needs() {
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, FakeBackend::new())
+            .expect("harness");
+    let project = temp_project("sites");
+    let api = harness.api;
+    let id = start_session(api, "tools", &project);
+    let path = format!("/v1/sessions/{id}/sites");
+    for bad in [
+        r#"{"sites":[]}"#,
+        r#"{"sites":["10.0.0.1"]}"#,
+        r#"{"sites":["https://a.com/x"]}"#,
+    ] {
+        assert!(post(api, &path, bad).starts_with("HTTP/1.1 400"), "{bad}");
+    }
+    let body = r#"{"sites":["shopcdn.com","fonts.net","shopcdn.com"],"page":"shop.com"}"#;
+    let nobody = json_body(&post(api, &path, body));
+    assert_eq!(
+        nobody["not_asked"],
+        serde_json::json!(["shopcdn.com", "fonts.net"])
+    );
+
+    let _watching = watch_events(api);
+    let answer = |approve: &str, body: &'static str| {
+        let path = path.clone();
+        let ask = thread::spawn(move || post(api, &path, body));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let approval = loop {
+            let list = json_body(&get(api, "/v1/approvals"));
+            if let Some(first) = list["approvals"].as_array().and_then(|a| a.first()) {
+                break first.clone();
+            }
+            assert!(Instant::now() < deadline, "no approval showed up");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(!ask.is_finished());
+        let ap = approval["id"].as_str().unwrap();
+        post(api, &format!("/v1/approvals/{ap}/{approve}"), "{}");
+        (approval, json_body(&ask.join().unwrap()))
+    };
+    let (approval, reply) = answer("approve", body);
+    assert_eq!(
+        approval["sites"],
+        serde_json::json!(["shopcdn.com", "fonts.net"])
+    );
+    assert_eq!(approval["page"], "shop.com");
+    assert!(approval.get("site").is_none());
+    assert_eq!(
+        reply["open"],
+        serde_json::json!(["shopcdn.com", "fonts.net"])
+    );
+    assert_eq!(harness.ctx.sites.answer(&id, "fonts.net"), Some(true));
+
+    // Only what is new is asked about.
+    let (approval, reply) = answer("deny", r#"{"sites":["shopcdn.com","ads.net"]}"#);
+    assert_eq!(approval["sites"], serde_json::json!(["ads.net"]));
+    assert_eq!(reply["open"], serde_json::json!(["shopcdn.com"]));
+    assert_eq!(reply["denied"], serde_json::json!(["ads.net"]));
+    let again = json_body(&post(api, &path, r#"{"sites":["ads.net","fonts.net"]}"#));
+    assert_eq!(again["denied"], serde_json::json!(["ads.net"]));
+    assert_eq!(again["open"], serde_json::json!(["fonts.net"]));
+    assert!(harness.ctx.sites.allowed().is_empty());
+    let _ = std::fs::remove_dir_all(&project);
+}

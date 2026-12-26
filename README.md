@@ -214,6 +214,8 @@ swift run ExeatApp
 | `exec` | Run a shell command |
 | `web_fetch` | Fetch a URL as text |
 | `web_screenshot` | Save a PNG of a web page in the project folder (headless Chromium in the tools image; `.screenshots/` by default, kept out of git) |
+| `browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_select`, `browser_scroll`, `browser_back`, `browser_screenshot` | Use a site the way a person does, in one browser that stays open between calls (a search, a size, a cart). Each answer is the page as text with a ref like `[e12]` for each link, button and box |
+| `shop_search`, `shop_cart` | Search a store's own catalog and fill a cart through its own cart service, for stores that offer one (most that run on Shopify; the Universal Commerce Protocol over MCP). Never checks out. A store without one says to use the browser instead |
 
 ```sh
 container build -f images/Dockerfile.tools -t exeat-tools:local .   # `docker build` on Linux
@@ -221,6 +223,8 @@ exeat mcp --project ~/code/app
 ```
 
 The sandbox starts on the first call and stops when the client disconnects. If the client is killed before it can stop it, the daemon stops a tools sandbox that has run no command for 30 minutes (`idle_stop_secs` in the profile; `0` turns this off). It uses the `tools` profile from the daemon's policy (`--profile` picks another one with `exec: true`). The project folder is `/work`, and paths outside it are refused. The policy, the proxy, approvals such as `git push`, and the audit log apply to these calls as they do to a sandboxed agent: `exec`, `web_fetch` and `web_screenshot` reach only the hosts the policy allows (a page's pictures and scripts from other hosts are left out), and each command is an `exec` line in `audit.jsonl`. The tools sandbox gets no credential placeholder. `read`, `glob`, `grep` and `web_fetch` say they only read (`readOnlyHint`). `write`, `edit` and `web_screenshot` say they change things. `exec` says neither, because a command can do either.
+
+The `browser_*` tools share one headless Chromium that a small Node.js server (`crates/exeat-cli/assets/browser/server.mjs`) keeps open in the sandbox, on `127.0.0.1` there, until the sandbox stops. The page loads as usual, so a new site is asked about as for any request. Files the page loads from other sites go through only when the site is the page's own, one the person chose "Always Allow" for, or one the agent names in `also_load` and the person allows, on one card for all of them; the rest are left out quietly, and so is anything Chromium calls by itself, so only the page being opened raises a question. The browser types no password and no card details, and won't press a button that places an order, pays or signs in. These are guards on the agent's normal path, not a wall: the real protection is that the sandbox holds no passwords or payment details. `browser_handoff` is not listed in `tools/list`: an agent loop calls it to get the page the browser is on and the cookies of that page's site (only that site), so a person can open the same cart in their own browser.
 
 The shipped policies have the `tools` profile. A policy that `exeat init` copied earlier does not, so add it from `policies/default.yaml`.
 

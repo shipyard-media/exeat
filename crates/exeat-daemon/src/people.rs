@@ -7,9 +7,19 @@
 //! secret: it keeps each person's sandboxes, approvals and usage apart, and
 //! keeps what only the owner may change (the GitHub connection, the family's
 //! daily limit, the allowed sites and installs) with the owner.
+//!
+//! Each person signs in to their own plans (kip#137). The owner's sign-ins stay
+//! where they always were, `<state>/agent-auth` and `<state>/grok`. A family
+//! member's are laid out the same way under a folder of their own,
+//! `<state>/people/<id>`, so every function that takes a state directory
+//! works on one person's sign-ins and can't reach another's.
 
 use crate::httpx::{json_response, HttpRequest, HttpResponse};
+use crate::state::Shared;
+use anyhow::{anyhow, Result};
 use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const HEADER: &str = "x-exeat-person";
 
@@ -42,16 +52,149 @@ pub fn owner_only(what: &str) -> HttpResponse {
     )
 }
 
-/// What a family member hears when a coding agent would run on the Mac
-/// owner's own account sign-in. Providers' consumer terms don't let one
-/// person's account be used by someone else.
-pub const OWN_SIGN_IN_NEEDED: &str = "This coding agent is signed in with the Mac owner's own account, which can't be shared with anyone else. You'll need your own sign-in for it, which Kip can't set up for you yet.";
+/// What a family member hears when a coding agent would need an account and
+/// they haven't signed in with one of their own. Nobody else's is used in its
+/// place: each provider's terms make an account one person's.
+pub const OWN_SIGN_IN_NEEDED: &str = "You aren't signed in to this with an account of your own. Sign in with yours first. Nobody else's account on this Mac can be used instead.";
 
-pub fn own_sign_in_needed() -> HttpResponse {
-    json_response(
-        403,
-        &json!({"error": OWN_SIGN_IN_NEEDED, "code": "own_sign_in_needed"}).to_string(),
-    )
+/// Folder under the state dir that holds each family member's own sign-ins.
+pub const PEOPLE_DIR: &str = "people";
+
+/// Where `person`'s own sign-ins are kept: the state directory itself for the
+/// owner, `<state>/people/<id>` for a family member.
+pub fn state_dir(state_dir: &Path, person: Option<&str>) -> PathBuf {
+    match person {
+        None => state_dir.to_path_buf(),
+        Some(id) if valid(id) => state_dir.join(PEOPLE_DIR).join(id),
+        // Never the owner's, and never outside the folder.
+        Some(_) => state_dir.join(PEOPLE_DIR).join("unknown"),
+    }
+}
+
+/// [`state_dir`], with a family member's folder made, private to this user.
+pub fn prepare_state_dir(state: &Path, person: Option<&str>) -> Result<PathBuf> {
+    if let Some(id) = person {
+        if !valid(id) {
+            return Err(anyhow!("not a person on this Mac"));
+        }
+        let people = state.join(PEOPLE_DIR);
+        crate::subscription::ensure_dir(&people, 0o700)?;
+        crate::subscription::ensure_dir(&people.join(id), 0o700)?;
+    }
+    Ok(state_dir(state, person))
+}
+
+/// Coding agents a person can sign in to with a plan of their own.
+pub fn has_plan(agent: &str) -> bool {
+    agent == "grok" || crate::subscription::supports_subscription(agent)
+}
+
+/// Whether a family member is signed in to `agent` with a plan of their own.
+pub fn plan_signed_in(ctx: &Shared, person: &str, agent: &str) -> bool {
+    if agent == "grok" {
+        return ctx.secrets.person_grok(person).is_some();
+    }
+    let own = state_dir(&ctx.state_dir, Some(person));
+    crate::subscription::subscription_signed_in(&own, agent)
+}
+
+/// The policy's secret for a Grok account.
+pub fn grok_secret(ctx: &Shared) -> Option<&str> {
+    ctx.policy
+        .secrets
+        .iter()
+        .find(|secret| secret.credential_kind() == "grok-subscription")
+        .map(|secret| secret.id.as_str())
+}
+
+/// Whether `id` is an account rather than a key the family shares.
+pub fn is_account(ctx: &Shared, id: &str) -> bool {
+    ctx.policy
+        .secret(id)
+        .is_some_and(|secret| secret.credential_kind() != "api-key")
+}
+
+fn is_grok_account(ctx: &Shared, id: &str) -> bool {
+    ctx.policy
+        .secret(id)
+        .is_some_and(|secret| secret.credential_kind() == "grok-subscription")
+}
+
+/// Whether `person`'s run may use credential `id` and it works: the family's
+/// API keys, and for an account sign-in only their own.
+pub fn usable(ctx: &Shared, person: Option<&str>, id: &str) -> bool {
+    match person {
+        None => crate::credhealth::usable(ctx, id),
+        Some(me) if is_grok_account(ctx, id) => plan_signed_in(ctx, me, "grok"),
+        Some(_) => may_use_credential(ctx, id) && crate::credhealth::usable(ctx, id),
+    }
+}
+
+/// The real value to send for `id` from a sandbox that works for `person`. An
+/// account sign-in is only ever their own; without one there is no value, and
+/// the request is refused.
+pub fn secret_value(ctx: &Shared, person: Option<&str>, id: &str) -> Option<String> {
+    let Some(me) = person else {
+        return ctx.secrets.get(id);
+    };
+    if is_grok_account(ctx, id) {
+        return match ctx.secrets.person_grok(me)?.token() {
+            Ok(token) => Some(token),
+            Err(err) => {
+                eprintln!("{}: {err:#}", exeat_core::NAME);
+                None
+            }
+        };
+    }
+    may_use_credential(ctx, id).then(|| ctx.secrets.get(id))?
+}
+
+/// Whether a folder a caller asks to mount holds sign-ins. Those are mounted
+/// by exeat itself, for the person they belong to.
+pub fn holds_sign_ins(state: &Path, source: &Path) -> bool {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let state = real(state);
+    let source = real(source);
+    [crate::subscription::AUTH_DIR, PEOPLE_DIR, "grok"]
+        .iter()
+        .map(|dir| state.join(dir))
+        .any(|dir| source.starts_with(&dir) || dir.starts_with(&source))
+}
+
+/// The person in `/v1/people/{id}`.
+pub fn parse_path(path: &str) -> Option<&str> {
+    path.strip_prefix("/v1/people/").filter(|id| valid(id))
+}
+
+/// `DELETE /v1/people/{id}`, for the owner: someone left the family, so their
+/// sign-ins are removed from this Mac. Their sandboxes are stopped first: one
+/// that still ran could write its sign-in back.
+pub fn forget_response(
+    ctx: &Arc<Shared>,
+    id: &str,
+    backend: Option<&Arc<dyn crate::backend::Backend>>,
+) -> HttpResponse {
+    crate::signin::cancel_all(ctx, id);
+    if let Err(err) = crate::api::stop_sandboxes_of(ctx, id, backend) {
+        return json_response(500, &json!({"error": err}).to_string());
+    }
+    ctx.secrets.forget_person(id);
+    let dir = state_dir(&ctx.state_dir, Some(id));
+    let removed = match std::fs::symlink_metadata(&dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+        Ok(_) => crate::subscription::remove_tree_nofollow(&dir).map(|()| true),
+    };
+    match removed {
+        Ok(removed) => json_response(200, &json!({"person": id, "removed": removed}).to_string()),
+        Err(err) => {
+            eprintln!("{}: remove a person's sign-ins: {err:#}", exeat_core::NAME);
+            json_response(
+                500,
+                &json!({"error": "their sign-ins couldn't be removed from this Mac"}).to_string(),
+            )
+        }
+    }
 }
 
 /// A family member's egress is model and search traffic only, on the
@@ -97,9 +240,22 @@ pub enum MemberRoute {
     /// One of their own sandboxes (`/v1/sessions/{id}…`): allowed only when
     /// the sandbox is theirs.
     Session(String),
-    /// A coding agent's account sign-in.
-    SignIn,
+    /// `POST /v1/addons`: allowed only for the tool a plan signs in with
+    /// ([`plan_tool`]).
+    PlanTool,
     OwnerOnly,
+}
+
+/// The tool a family member's request adds, when it is one of exeat's own
+/// that a plan of theirs signs in with: `{"name": "claude"}` and nothing else.
+/// The list is fixed, so a member can add no other software and no recipe.
+/// Grok Build isn't on it: it signs in with a copy on the Mac itself.
+fn plan_tool(body: &[u8]) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let fields = body.as_object()?;
+    let name = fields.get("name")?.as_str()?;
+    (fields.len() == 1 && crate::subscription::supports_subscription(name))
+        .then(|| name.to_string())
 }
 
 pub fn member_route(method: &str, path: &str) -> MemberRoute {
@@ -117,12 +273,15 @@ pub fn member_route(method: &str, path: &str) -> MemberRoute {
         "/v1/sessions",
         "/v1/events",
     ];
+    // Their own account sign-ins. `signin` offers a member no other kind, and
+    // keys are the owner's (`/v1/keys` falls through to OwnerOnly).
     if crate::signin::parse_path(path).is_some() {
-        return MemberRoute::SignIn;
+        return MemberRoute::Allowed;
     }
     match method {
         "GET" if READS.contains(&path) => return MemberRoute::Allowed,
         "POST" if path == "/v1/sessions" || path == "/v1/runs" => return MemberRoute::Allowed,
+        "POST" if path == "/v1/addons" => return MemberRoute::PlanTool,
         "POST"
             if path.starts_with("/v1/approvals/")
                 && (path.ends_with("/approve") || path.ends_with("/deny")) =>
@@ -135,7 +294,9 @@ pub fn member_route(method: &str, path: &str) -> MemberRoute {
         let (id, tail) = rest.split_once('/').unwrap_or((rest, ""));
         let ok = matches!(
             (method, tail),
-            ("GET", "" | "log") | ("POST", "stop" | "exec" | "install")
+            ("GET", "" | "log")
+                | ("DELETE", "log")
+                | ("POST", "stop" | "exec" | "install" | "sites")
         );
         if ok && !id.is_empty() {
             return MemberRoute::Session(id.to_string());
@@ -151,12 +312,13 @@ pub fn refuse_member(ctx: &crate::state::Shared, request: &HttpRequest) -> Optio
     let path = request.target.split('?').next().unwrap_or("/");
     match member_route(&request.method, path) {
         MemberRoute::Allowed => None,
+        MemberRoute::PlanTool if plan_tool(&request.body).is_some() => None,
+        MemberRoute::PlanTool => Some(owner_only("add that")),
         MemberRoute::Session(id) if ctx.sandbox_person(&id).as_deref() == Some(me.as_str()) => None,
         MemberRoute::Session(_) => Some(json_response(
             404,
             &json!({"error": "no such session"}).to_string(),
         )),
-        MemberRoute::SignIn => Some(own_sign_in_needed()),
         MemberRoute::OwnerOnly => Some(owner_only("do that")),
     }
 }
@@ -244,6 +406,7 @@ mod tests {
         assert_eq!(member_route("POST", "/v1/approvals/ap_1/approve"), Allowed);
         assert_eq!(member_route("POST", "/v1/runs"), Allowed);
         assert_eq!(member_route("GET", "/v1/usage"), Allowed);
+        assert_eq!(member_route("POST", "/v1/sign-in/claude"), Allowed);
         assert_eq!(
             member_route("POST", "/v1/sessions/sbx_1/stop"),
             Session("sbx_1".into())
@@ -256,13 +419,18 @@ mod tests {
             member_route("GET", "/v1/sessions/sbx_1"),
             Session("sbx_1".into())
         );
+        assert_eq!(
+            member_route("DELETE", "/v1/sessions/sbx_1/log"),
+            Session("sbx_1".into())
+        );
+        assert_eq!(member_route("DELETE", "/v1/sessions/sbx_1"), OwnerOnly);
         for (method, path) in [
             ("PUT", "/v1/usage/limit"),
             ("POST", "/v1/usage/raise"),
             ("DELETE", "/v1/sites/example.com"),
             ("DELETE", "/v1/installs/brew"),
-            ("POST", "/v1/addons"),
             ("DELETE", "/v1/addons/gh"),
+            ("POST", "/v1/addons/claude/update"),
             ("GET", "/v1/connections/github"),
             ("POST", "/v1/connections/mcp"),
             ("POST", "/v1/connections/mcp/notion/sign-in"),
@@ -273,10 +441,31 @@ mod tests {
             ("POST", "/v1/local-server"),
             ("POST", "/v1/mlx/start"),
             ("POST", "/v1/skills"),
+            ("DELETE", "/v1/people/p_alex1"),
             ("GET", "/v1/something-new"),
         ] {
             assert_eq!(member_route(method, path), OwnerOnly, "{method} {path}");
         }
+    }
+
+    #[test]
+    fn a_member_adds_only_the_tool_their_plan_signs_in_with() {
+        assert_eq!(member_route("POST", "/v1/addons"), MemberRoute::PlanTool);
+        for name in ["claude", "codex", "agy"] {
+            let body = json!({"name": name}).to_string();
+            assert_eq!(plan_tool(body.as_bytes()).as_deref(), Some(name));
+        }
+        for body in [
+            json!({"name": "grok"}),
+            json!({"name": "opencode"}),
+            json!({"name": "claude", "unchecked": true}),
+            json!({"recipe": "name: claude"}),
+            json!({"name": "claude", "recipe": "name: x"}),
+            json!([]),
+        ] {
+            assert_eq!(plan_tool(body.to_string().as_bytes()), None, "{body}");
+        }
+        assert_eq!(plan_tool(b"not json"), None);
     }
 
     #[test]

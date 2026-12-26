@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+### Each plan's tool says which models it offers
+
+- `GET /v1/addons` has `models` on Claude Code, Codex, Grok Build and Antigravity: what the person's plan offers, asked of the tool itself in the background. A new model shows up with no update to exeat or to the app that shows it. (#82)
+- Claude Code's image needs 2.1.354 or newer, the first that runs Claude Opus 5.6 and Sonnet 5.6. An older image counts as outdated. (#82)
+### One question for the page, none for its pieces
+
+- Only the page the agent is opening raises a question. Everything else Chromium reaches for (files from other sites, connections it opens ahead of time, its own calls to Google) carries `x-site-ask: no`, and a site that would need the person's OK is refused quietly, with `x-site-refusal: left-out` and the audit code `site_left_out`. This holds for the browser tools and for `web_screenshot`, which now names the sites it left out. (#83)
+- When a page needs files from other sites, `also_load` asks about all of them on one card, and waits for the answer before the page loads (`POST /v1/sessions/{id}/sites`, and an approval with `sites` and `page`). (#83)
+- A click, a key press or a redirect to a new site waits for the person's answer. It used to return after about two seconds with the question still up, and Chromium's own time limits could end one too. A refused page leaves the browser where it was. (#83)
+
+### A policy that says nothing about new sites asks
+
+- A policy without `unlisted_sites` now means `ask`, not `deny`. Files written before the setting existed refused every new site with nobody asked. `deny` still holds where a file says it, and also when only one of several files loaded together does. A file that doesn't say no longer conflicts with one that does. (#81)
+- `GET /v1/access`, `PUT /v1/access/new-sites` and `/v1/access/clients/{client}` keep what a person chose in an app beside the policy, in `access.json`: ask about new sites or open any ordinary website, and more services and models for an egress client. The policy file is never rewritten, and a service whose host it denies can't be added. (#81)
+- A site the settings block carries `x-site-refusal: blocked`, and its audit event the code `site_blocked` (`site_not_asked` when there was nobody to ask). `web_fetch` tells the model that no question is coming, and tells a site that didn't answer apart from one that was refused. (#81)
+- The key of every model and search service is read once the policy has a client, also when the file doesn't bind it. Whether a client may use the service is still checked on every call. `GET /v1/health` lists what each client may use under `egress.clients`. (#81)
+
+### Everyone's own plans
+
+- Each person on a shared Mac signs in to their own Claude, ChatGPT, Google or xAI account (`/v1/sign-in/{agent}` with `X-Exeat-Person`). Sign-ins are kept, used and removed per person, the owner's stay where they are, and nobody's work ever runs on somebody else's account. `DELETE /v1/people/{id}` removes a person's sign-ins when they leave (shipyard-media/kip#137).
+- A family member may add the tool their own plan signs in with (Claude Code, Codex or Antigravity), and nothing else. A sign-in under way says how long it has left (`expires_in`). (shipyard-media/kip#137)
+
+### API keys by service
+
+- `GET /v1/keys`, `PUT /v1/keys/{id}` and `DELETE /v1/keys/{id}` list, save and remove the API key of a model service (Anthropic, OpenAI, OpenRouter, xAI, Groq, Gemini) with no coding agent named or installed. They are the keys `/v1/sign-in/{agent}` saves, so one saved either way shows in both. OpenRouter and Groq could be saved only after adding OpenCode. (kip#195)
+
+### Google AI Pro
+
+- The Google sign-in is described for Google AI Pro as well as Ultra. Google's plans page gives both a quota for its command-line agent, and nothing here ever limited it to Ultra. (shipyard-media/kip#202)
+
+### Search keys need no policy change
+
+- `/v1/keys` also holds the keys of the web-search services: Tavily, Exa and Brave Search. Each row says what it is `used_for`: `model` or `search`. (shipyard-media/kip#201)
+- A policy that lets a client use a search service no longer has to bind its key as well. The daemon adds the binding, so a key saved on a Mac set up before search existed is read and used. A policy with a binding of its own is left as it is.
+### A finished run's log can be removed
+
+- `DELETE /v1/sessions/{id}/log` removes what a finished sandbox printed, so a chat's output, which holds the mail, notes or messages its tools read, need not stay on the Mac once the app has the answer. A running sandbox answers `409`. (#77)
+
 ### Sign in to a remote MCP server on its own page
 
 - `GET /v1/connections/mcp` also lists `services` a person can pick, and `POST /v1/connections/mcp/{name}/sign-in` and `…/sign-in/finish` sign in to one on the service's own page, or to a server added by address. exeat finds the service's sign-in, registers for it, keeps the PKCE verifier and the tokens, renews them, and asks the service to end the sign-in when the server is removed. The app that shows the page only passes on the address the browser came back to. A call to a server that wants a sign-in is a `403 needs_sign_in`. (kip#178)
@@ -82,6 +120,13 @@
 - `/v1/setup`, `/v1/addons`, and `/v1/sign-in/{agent}` no longer treat a stored key or sign-in as healthy just because the file exists. When the proxy or frontier egress sees HTTP 401 on a request that carried an injected credential, that credential is marked rejected. A later 2xx, or saving or removing the credential, clears the mark. Status reads stay local: they do not call the provider.
 - A Grok access token that is expired but still has a refresh token stays signed in until a refresh fails. An expired token whose refresh already failed, or that cannot be refreshed, is reported as needing a new sign-in. If a subscription credential is unusable and an API key is still valid, setup and add-on status use the key.
 - The health file (`credential-health.json`) stores secret ids, a plain-language reason, a timestamp, and a keyed fingerprint of the credential that was marked. It never stores a key or token. Replacing one credential clears only that credential's mark. A transient Grok refresh error does not lock the sign-in out; only a permanent xAI rejection does.
+### A browser the agent can click through
+
+- `exeat mcp` has `browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_select`, `browser_scroll`, `browser_back` and `browser_screenshot`: one headless Chromium that stays open in the tools sandbox between calls, for using a site the way a person does. Answers are the page as text with refs to click and type in.
+- Files a page loads from other sites are left out unless the site is the page's own, always allowed, or named in `also_load` and allowed, so they don't raise a question each.
+- The browser never types passwords or card details and won't press buttons that place an order, pay or sign in.
+- `browser_handoff` (not offered to models) gives an agent loop the current page and that site's cookies, to hand a cart to the person.
+- `shop_search` and `shop_cart` search a store's own catalog and fill a cart through the store's own cart service, for stores that offer one (most that run on Shopify). Only catalog and cart tools are called, never checkout, and nothing about the person is sent. Requests go through the sandbox, so the store must be allowed like any site. The model names a cart `cart-1`; the store's own cart id and link never reach it. `shop_cart_details` (not offered to models) gives an agent loop the cart as the store has it, with the checkout link only if it is on the store's own site (a `*.myshopify.com` link only when that address sends visitors to the store's site, and then moved onto it). Requests name the agent profile Shopify asks for; `EXEAT_UCP_PROFILE` points to another copy.
 
 ### Installing software with the person's OK
 

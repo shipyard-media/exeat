@@ -190,7 +190,9 @@ fn handle_client<S: ProxyConn>(
     crate::source::set(source.and_then(|ip| ctx.sandbox_for_ip(&ip.to_string())));
     let mut io = IoBuf::new(stream.duplicate()?);
     io.prepend(prelude);
-    let request = io.read_request()?;
+    let mut request = io.read_request()?;
+    // Set for every connection, so nothing is left over from another one.
+    crate::source::set_quiet(take_quiet(&mut request));
     stream.set_read_timeout(None).ok();
     if request.method.eq_ignore_ascii_case("CONNECT") {
         handle_connect(stream, &request, &ctx, source)
@@ -199,6 +201,21 @@ fn handle_client<S: ProxyConn>(
         let _ = stream.shutdown_both();
         Ok(())
     }
+}
+
+/// Whether the request says not to ask about its site, taking the marker off
+/// so no website sees it. The sandbox's browser sets it on everything but the
+/// page the agent is opening: files a page loads from other sites, and calls
+/// the browser makes by itself. It only ever makes the proxy open less.
+fn take_quiet(request: &mut HttpRequest) -> bool {
+    let quiet = request.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case(crate::httpx::SITE_ASK_HEADER)
+            && value.trim().eq_ignore_ascii_case("no")
+    });
+    request
+        .headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case(crate::httpx::SITE_ASK_HEADER));
+    quiet
 }
 
 fn handle_connect<S: ProxyConn>(
@@ -224,8 +241,8 @@ fn handle_connect<S: ProxyConn>(
     );
     let opened = match &decision {
         Decision::Deny { reason } => {
-            record(ctx, "deny", &host, "", "CONNECT", reason, None, None, None);
-            write_response(&mut stream, &text_response(403, "Forbidden", reason))?;
+            record_refused(ctx, &host, "", "CONNECT", reason, "site_blocked", None);
+            write_response(&mut stream, &blocked(reason))?;
             return Ok(());
         }
         Decision::Ask {
@@ -441,6 +458,10 @@ fn finish(
         return response_bytes(&text_response(403, "Forbidden", reason)).into();
     }
     let (injections, upstream, label, approval_id) = match &decision {
+        Decision::Deny { reason } if whole_site_denied(ctx, source, host, port) => {
+            record_refused(ctx, host, path, method, reason, "site_blocked", None);
+            return response_bytes(&blocked(reason)).into();
+        }
         Decision::Deny { reason } => {
             record(ctx, "deny", host, path, method, reason, None, None, None);
             return response_bytes(&text_response(403, "Forbidden", reason)).into();
@@ -464,6 +485,7 @@ fn finish(
                     headers,
                     body,
                     upstream.clone(),
+                    None,
                     None,
                     id,
                     Some(label.clone()),
@@ -550,12 +572,19 @@ fn finish(
         return response_bytes(&text_response(403, "Forbidden", reason)).into();
     }
     let injected = injections.first().map(|plan| plan.secret_id.clone());
+    // A family member's sandbox is sent the family's keys and their own
+    // accounts, never the owner's account.
+    let person = crate::source::current().and_then(|sandbox| ctx.sandbox_person(&sandbox));
+    let person = person.as_deref();
     let headers = if injections.is_empty() {
         headers
     } else {
         match rewrite_headers(&headers, injections, &|id| {
-            let value = ctx.secrets.get(id);
-            if value.is_none() && ctx.secrets.has(id) && ctx.secrets.refresh_permanently_failed(id)
+            let value = crate::people::secret_value(ctx, person, id);
+            if value.is_none()
+                && person.is_none()
+                && ctx.secrets.has(id)
+                && ctx.secrets.refresh_permanently_failed(id)
             {
                 ctx.creds.mark_refresh_failed(ctx, id);
             }
@@ -583,6 +612,11 @@ fn finish(
             }
         }
     };
+    // How the owner's sign-in is doing isn't told by an answer to someone
+    // else's.
+    let checked = injected
+        .clone()
+        .filter(|id| person.is_none() || !crate::people::is_account(ctx, id));
     forward_and_audit(
         ctx,
         host,
@@ -595,6 +629,7 @@ fn finish(
         body,
         upstream.clone(),
         injected,
+        checked,
         approval_id,
         label,
     )
@@ -612,6 +647,7 @@ fn forward_and_audit(
     body: &[u8],
     upstream: Option<String>,
     injected: Option<String>,
+    checked: Option<String>,
     approval_id: Option<String>,
     label: Option<String>,
 ) -> Reply {
@@ -628,7 +664,7 @@ fn forward_and_audit(
         upstream.as_deref(),
     ) {
         Ok(reply) => {
-            if let Some(id) = &injected {
+            if let Some(id) = &checked {
                 if let Some(status) = crate::credhealth::reply_status(&reply) {
                     // A whole reply has its body, which tells a refused key on a 400.
                     let body = match &reply {
@@ -695,6 +731,10 @@ fn wait_approval(
     body: &[u8],
     gate: &crate::github_gate::Gate,
 ) -> std::result::Result<Option<String>, crate::httpx::HttpResponse> {
+    if crate::source::quiet() {
+        let site = exeat_core::site::site_of(host).unwrap_or_else(|| host.to_string());
+        return Err(left_out(ctx, &site, label, host, path, method));
+    }
     let id = rid("ap");
     let push = if path.ends_with("/git-receive-pack") {
         crate::pushinfo::for_request(ctx, host, path, body)
@@ -730,6 +770,8 @@ fn wait_approval(
         push,
         pull_request: gate.pull_request.clone(),
         site: None,
+        sites: Vec::new(),
+        page: None,
         install: None,
     };
     ctx.broker.submit(approval.clone());
@@ -785,15 +827,13 @@ fn ask_site(
     method: &str,
 ) -> std::result::Result<Option<String>, crate::httpx::HttpResponse> {
     let refuse = |why: &str| {
-        record(
+        record_refused(
             ctx,
-            "deny",
             host,
             path,
             method,
             why,
-            None,
-            None,
+            "site_not_asked",
             Some(label.to_string()),
         );
         Err(site_refusal(site, Refusal::NotAsked))
@@ -832,11 +872,12 @@ fn ask_site(
         }
         None => {}
     }
-    if let Some(open) =
-        ctx.broker.pending().into_iter().find(|ap| {
-            ap.site.as_deref() == Some(site) && ap.sandbox_id.as_deref() == Some(&sandbox)
-        })
-    {
+    if crate::source::quiet() {
+        return Err(left_out(ctx, site, label, host, path, method));
+    }
+    if let Some(open) = ctx.broker.pending().into_iter().find(|ap| {
+        ap.asked_sites().any(|asked| asked == site) && ap.sandbox_id.as_deref() == Some(&sandbox)
+    }) {
         let answer = ctx.broker.wait(&open.id, ctx.approval_timeout);
         if let Ok(ApprovalState::Approved) = answer {
             return Ok(Some(open.id));
@@ -876,6 +917,8 @@ fn ask_site(
         push: None,
         pull_request: None,
         site: Some(site.to_string()),
+        sites: Vec::new(),
+        page: None,
         install: None,
     };
     ctx.broker.submit(approval.clone());
@@ -928,6 +971,59 @@ fn ask_site(
     }
 }
 
+/// A new site the browser reached for by itself: refused with no question,
+/// and with a line in the audit log that says so.
+fn left_out(
+    ctx: &Shared,
+    site: &str,
+    label: &str,
+    host: &str,
+    path: &str,
+    method: &str,
+) -> crate::httpx::HttpResponse {
+    record_refused(
+        ctx,
+        host,
+        path,
+        method,
+        &format!("{site} left out: not the page being opened, so nobody was asked"),
+        "site_left_out",
+        Some(label.to_string()),
+    );
+    site_refusal(site, Refusal::LeftOut)
+}
+
+/// Whether the policy opens nothing on `host` at all, so the refusal is about
+/// the site and not about one request to it.
+fn whole_site_denied(ctx: &Shared, source: Option<IpAddr>, host: &str, port: u16) -> bool {
+    let headers = Vec::new();
+    matches!(
+        decide_network(
+            &policy_for(ctx, source),
+            &ctx.session,
+            &NetworkRequest {
+                destination_host: host,
+                destination_port: port,
+                method: "CONNECT",
+                path: "",
+                host_header: None,
+                headers: &headers,
+            },
+        ),
+        Decision::Deny { .. }
+    )
+}
+
+/// The refusal of a site the settings don't open: nobody was asked, and
+/// asking again won't help. `x-site-refusal: blocked` says so.
+fn blocked(reason: &str) -> crate::httpx::HttpResponse {
+    let mut response = text_response(403, "Forbidden", reason);
+    response
+        .headers
+        .push((crate::httpx::SITE_REFUSAL_HEADER.into(), "blocked".into()));
+    response
+}
+
 /// Why an unlisted site was not opened.
 #[derive(Clone, Copy)]
 enum Refusal {
@@ -937,6 +1033,8 @@ enum Refusal {
     Unanswered,
     /// Nobody could be asked.
     NotAsked,
+    /// Not the page being opened, so it wasn't worth a question.
+    LeftOut,
 }
 
 /// What the sandbox reads when a site was not opened. The agent passes this
@@ -956,6 +1054,10 @@ fn site_refusal(site: &str, why: Refusal) -> crate::httpx::HttpResponse {
         Refusal::NotAsked => (
             "not-asked",
             format!("{site} was not opened: it is not one of the allowed sites, and nobody could be asked."),
+        ),
+        Refusal::LeftOut => (
+            "left-out",
+            format!("{site} was left out: it is not the page being opened."),
         ),
     };
     let mut response = text_response(403, "Forbidden", &body);
@@ -1274,7 +1376,60 @@ fn record(
     approval_id: Option<String>,
     command: Option<String>,
 ) {
+    record_with(
+        ctx,
+        decision,
+        host,
+        path,
+        method,
+        reason,
+        injected,
+        approval_id,
+        command,
+        None,
+    );
+}
+
+/// A site refused with nobody asked. `code` (`site_blocked`,
+/// `site_not_asked` or `site_left_out`) lets the agent loop tell the model why on
+/// `/v1/events`, also for a command whose own output doesn't.
+fn record_refused(
+    ctx: &Shared,
+    host: &str,
+    path: &str,
+    method: &str,
+    reason: &str,
+    code: &str,
+    command: Option<String>,
+) {
+    record_with(
+        ctx,
+        "deny",
+        host,
+        path,
+        method,
+        reason,
+        None,
+        None,
+        command,
+        Some(code),
+    );
+}
+
+fn record_with(
+    ctx: &Shared,
+    decision: &str,
+    host: &str,
+    path: &str,
+    method: &str,
+    reason: &str,
+    injected: Option<String>,
+    approval_id: Option<String>,
+    command: Option<String>,
+    code: Option<&str>,
+) {
     let mut event = AuditEvent::new(&ctx.session.id, decision, reason, "proxy");
+    event.code = code.map(str::to_string);
     event.host = Some(host.to_string());
     if !path.is_empty() {
         event.path = Some(path.to_string());

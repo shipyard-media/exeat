@@ -237,6 +237,9 @@ pub fn hop_by_hop(name: &str) -> bool {
     )
 }
 
+/// `x-site-ask: no` on a request to the proxy: if this site would need the
+/// person's OK, refuse it without asking. Taken off before anything goes on.
+pub const SITE_ASK_HEADER: &str = "x-site-ask";
 /// The header exeat's proxy puts on its own refusal of a site. Only the
 /// proxy may send it: it is taken off every upstream response, so a site
 /// can't pass its own 403 off as the person's refusal.

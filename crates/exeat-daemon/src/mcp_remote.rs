@@ -807,7 +807,8 @@ fn prepare(request: &HttpRequest, ctx: &Shared, caller: &str) -> Result<Ready, B
     if !credential_matches(&request.headers) {
         return Err(reject(EgressCode::BadCredential, caller, Some(&name)));
     }
-    let Some(rule) = exeat_core::policy::client_rule(&ctx.policy, caller) else {
+    let policy = ctx.access.over(&ctx.policy);
+    let Some(rule) = exeat_core::policy::client_rule(&policy, caller) else {
         return Err(reject(EgressCode::ClientNotAllowed, caller, Some(&name)));
     };
     if !rule.providers.iter().any(|p| p == PROVIDER) {

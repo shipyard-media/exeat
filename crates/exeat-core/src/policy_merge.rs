@@ -2,11 +2,13 @@
 //!
 //! Identical definitions are kept once. A name, host, secret, command, or
 //! client that two files define differently is an error. Scalar settings
-//! (`default`, `unlisted_sites`, `approval_timeout_secs`) must agree.
+//! (`default`, `approval_timeout_secs`) must agree. For `unlisted_sites`, a
+//! file that doesn't say follows the ones that do, and `deny` in any file
+//! holds for all of them.
 
 use crate::error::{Error, Result};
 use crate::policy::{
-    load_policy_str, AgentProfile, ClientRule, CommandRule, HostRule, Policy, SecretRule,
+    load_policy_str, Action, AgentProfile, ClientRule, CommandRule, HostRule, Policy, SecretRule,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -154,9 +156,10 @@ fn merge_into(into: &mut Policy, from: Policy) -> Result<()> {
     if into.fallback != from.fallback {
         return Err(conflict("default", &left, &right));
     }
-    if into.unlisted_sites != from.unlisted_sites {
-        return Err(conflict("unlisted_sites", &left, &right));
-    }
+    into.unlisted_sites = match (into.unlisted_sites, from.unlisted_sites) {
+        (Some(Action::Deny), _) | (_, Some(Action::Deny)) => Some(Action::Deny),
+        (said, other) => said.or(other),
+    };
     if into.approval_timeout_secs != from.approval_timeout_secs {
         return Err(conflict("approval_timeout_secs", &left, &right));
     }
@@ -503,6 +506,20 @@ hosts:
     }
 
     #[test]
+    fn a_file_silent_on_new_sites_asks_and_deny_in_any_file_holds() {
+        let silent = "version: 1\n";
+        let ask = "version: 1\nunlisted_sites: ask\n";
+        let deny = "version: 1\nunlisted_sites: deny\n";
+        let of = |files: &[&str]| merge_policy_strs(files).unwrap().new_sites();
+        assert_eq!(of(&[silent]), Action::Ask);
+        assert_eq!(of(&[silent, ask]), Action::Ask);
+        assert_eq!(of(&[silent, deny]), Action::Deny);
+        assert_eq!(of(&[deny, ask, silent]), Action::Deny);
+        assert_eq!(of(&[ask, deny]), Action::Deny);
+        assert_eq!(merge_policy_strs(&[silent]).unwrap().unlisted_sites, None);
+    }
+
+    #[test]
     fn shipped_agent_policies_merge() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let dir = root.join("policies");
@@ -522,6 +539,6 @@ hosts:
             assert!(merged.agent(name).is_some(), "missing {name}");
         }
         assert_eq!(merged.fallback, crate::policy::Action::Deny);
-        assert_eq!(merged.unlisted_sites, crate::policy::Action::Ask);
+        assert_eq!(merged.unlisted_sites, Some(crate::policy::Action::Ask));
     }
 }

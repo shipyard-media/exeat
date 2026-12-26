@@ -351,7 +351,8 @@ fn check(
             Some(shown),
         ));
     }
-    let Some(rule) = exeat_core::policy::client_rule(&ctx.policy, caller) else {
+    let policy = ctx.access.over(&ctx.policy);
+    let Some(rule) = exeat_core::policy::client_rule(&policy, caller) else {
         return Err((
             Rejection::egress(EgressCode::ClientNotAllowed, caller),
             Some(shown),

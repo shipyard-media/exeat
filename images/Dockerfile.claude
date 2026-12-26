@@ -6,7 +6,9 @@ RUN sh /tmp/base-packages.sh && rm /tmp/base-packages.sh
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates git curl gcc libc6-dev \
   && rm -rf /var/lib/apt/lists/*
-RUN npm install -g @anthropic-ai/claude-code
+# The newest Claude Code, and never one older than Opus 5.6 and Sonnet 5.6
+# need: https://code.claude.com/docs/en/model-config
+RUN npm install -g "@anthropic-ai/claude-code@>=2.1.354"
 COPY images/exeat-mcp-relay.c /tmp/exeat-mcp-relay.c
 RUN gcc -O2 -s -o /usr/local/bin/exeat-mcp-relay /tmp/exeat-mcp-relay.c \
   && rm /tmp/exeat-mcp-relay.c \
