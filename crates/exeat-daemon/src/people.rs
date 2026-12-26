@@ -294,7 +294,9 @@ pub fn member_route(method: &str, path: &str) -> MemberRoute {
         let (id, tail) = rest.split_once('/').unwrap_or((rest, ""));
         let ok = matches!(
             (method, tail),
-            ("GET", "" | "log") | ("DELETE", "log") | ("POST", "stop" | "exec" | "install" | "sites")
+            ("GET", "" | "log")
+                | ("DELETE", "log")
+                | ("POST", "stop" | "exec" | "install" | "sites")
         );
         if ok && !id.is_empty() {
             return MemberRoute::Session(id.to_string());
