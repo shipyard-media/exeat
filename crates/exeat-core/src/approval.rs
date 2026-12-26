@@ -91,6 +91,15 @@ pub struct InstallDetails {
     /// Why the agent wants it, in its own words.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub why: String,
+    /// It can be kept for every new sandbox: approving with `every` does
+    /// that. False for a project's own dependencies, and for anyone but the
+    /// owner.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub every: bool,
+    /// How many places needed this same software, with this one. Absent the
+    /// first time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub times: Option<u32>,
 }
 
 /// A pull request the agent asked to open, for the approval card. Text is

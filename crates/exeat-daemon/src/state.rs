@@ -211,6 +211,8 @@ pub struct Shared {
     pub access: crate::access::Access,
     /// Kinds of install the person chose "Always Allow" for.
     pub installs: crate::installs::Installs,
+    /// Software every new sandbox starts with (`kept-installs.json`).
+    pub kept: crate::kept::Kept,
     pub net_mode: Mutex<String>,
     pub backend_name: Mutex<String>,
     /// `sbx_…` of the sandbox started most recently and not yet exited.

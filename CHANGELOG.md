@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Software kept for every sandbox
+
+- An install approval has a third answer, `"every": true`: keep these packages for every sandbox from now on. They're installed once more, by name, in a sandbox of their own that holds no project and no agent, and each toolbox starts with a copy. What a project installed is still never on another project's `PATH`. `install.times` says how many projects have asked for the same thing. `GET /v1/installs` lists what's kept and `DELETE /v1/installs/keep-…` stops keeping it. (#85)
+- `wait_secs` on an install request says how long its question may wait. A sandbox that ends takes its unanswered install question with it.
+
+### What a cache saved
+
+- Each model's line in `GET /v1/usage` also has `cached_input_tokens`, `cache_write_tokens` and, when the provider reports it, `reported_cost_usd`. Limits count every token, as before. (#84)
+
 ### Each plan's tool says which models it offers
 
 - `GET /v1/addons` has `models` on Claude Code, Codex, Grok Build and Antigravity: what the person's plan offers, asked of the tool itself in the background. A new model shows up with no update to exeat or to the app that shows it. (#82)
@@ -43,6 +52,12 @@
 ### Sign in to a remote MCP server on its own page
 
 - `GET /v1/connections/mcp` also lists `services` a person can pick, and `POST /v1/connections/mcp/{name}/sign-in` and `…/sign-in/finish` sign in to one on the service's own page, or to a server added by address. exeat finds the service's sign-in, registers for it, keeps the PKCE verifier and the tokens, renews them, and asks the service to end the sign-in when the server is removed. The app that shows the page only passes on the address the browser came back to. A call to a server that wants a sign-in is a `403 needs_sign_in`. (kip#178)
+
+### Apple container starts on any Mac
+
+- The daemon carries the forwarder's two build files, where it used to read them from the source folder it was compiled in. On any other Mac that folder doesn't exist, so the daemon could not start with Apple container (#76).
+- The forwarder image is built once on a Mac, and again only when its files change. It was rebuilt at every start.
+- While it builds that image, which takes minutes on a slow connection and comes before the API opens, the daemon keeps its process id in `preparing` in the state directory. An app that starts exeat can wait for it instead of taking it for stuck.
 
 ### Docker on a Mac is a choice
 

@@ -234,7 +234,7 @@ fn route(
         }
         ("GET", "/v1/installs", Surface::Host) => crate::installs::list_response(ctx),
         ("DELETE", path, Surface::Host) if path.starts_with("/v1/installs/") => {
-            crate::installs::remove_response(ctx, path)
+            crate::installs::remove_response(ctx, path, backend)
         }
         ("GET", "/v1/decisions", Surface::Host) => recent_decisions(ctx, request),
         ("GET", "/v1/sessions", Surface::Host) => {
@@ -470,6 +470,9 @@ fn health(ctx: &Shared) -> crate::httpx::HttpResponse {
 struct DecisionBody {
     #[serde(default)]
     always: bool,
+    /// For an install: every new sandbox starts with this software.
+    #[serde(default)]
+    every: bool,
 }
 
 /// Whose an approval is: its sandbox's person, or the owner's (None) when it
@@ -528,13 +531,15 @@ fn decide(
     }
     // "Always Allow" changes the household's lists, which stay the owner's:
     // a family member's "always" answers this once.
-    let always = if me.is_some() || request.body.is_empty() {
-        false
+    let DecisionBody { always, every } = if me.is_some() || request.body.is_empty() {
+        DecisionBody::default()
     } else {
-        serde_json::from_slice::<DecisionBody>(&request.body)
-            .map(|body| body.always)
-            .unwrap_or(false)
+        serde_json::from_slice(&request.body).unwrap_or_default()
     };
+    // Before the answer goes out: the install looks for it right after.
+    if approve && every {
+        ctx.kept.promise(id);
+    }
     match ctx.broker.resolve(id, approve) {
         Ok(approval) => {
             let mut site_saved = None;
@@ -735,6 +740,9 @@ struct SessionBody {
     /// from the body.
     #[serde(skip)]
     person: Option<String>,
+    /// A toolbox folder in place of the project's own (`install_apart`).
+    #[serde(skip)]
+    toolbox: Option<PathBuf>,
     #[serde(default)]
     agent: String,
     #[serde(default)]
@@ -1546,17 +1554,42 @@ fn install_session(
             ),
         );
     }
-    let allowed_by = if ctx.installs.is_allowed(plan.kind.name) {
+    let keepable = crate::kept::Item::of(&plan, &body);
+    let kept = keepable.as_ref().is_some_and(|item| ctx.kept.has(item));
+    // Where it is needed: this project, or this run when it has none.
+    let place = record
+        .project
+        .as_deref()
+        .map(|p| crate::installs::project_toolbox_dir(&ctx.state_dir, std::path::Path::new(p)))
+        .and_then(|dir| Some(dir.file_name()?.to_str()?.to_string()))
+        .unwrap_or_else(|| record.id.clone());
+    let times = keepable
+        .as_ref()
+        .map_or(1, |item| ctx.kept.times(item, &place));
+    let mut keep = false;
+    let allowed_by = if kept || ctx.installs.is_allowed(plan.kind.name) {
         let mut event = exeat_core::AuditEvent::new(
             &ctx.session.id,
             "allow",
-            format!("{} (always allowed)", plan.label),
+            format!(
+                "{} ({})",
+                plan.label,
+                if kept {
+                    "kept for every sandbox"
+                } else {
+                    "always allowed"
+                }
+            ),
             "install",
         );
         event.sandbox = Some(record.id.clone());
         event.command = Some(plan.detail.clone());
         ctx.publish_audit(&event);
-        "always"
+        if kept {
+            "kept"
+        } else {
+            "always"
+        }
     } else {
         if !ctx.events.watching() {
             return error(
@@ -1571,6 +1604,11 @@ fn install_session(
             "ap_{}",
             exeat_core::policy::random_token(6).unwrap_or_else(|_| "x".repeat(12))
         );
+        let window = Duration::from_secs(body.wait_secs.unwrap_or(0).min(24 * 3600))
+            .max(ctx.approval_timeout);
+        let mut details = plan.details.clone();
+        details.every = keepable.is_some() && record.person.is_none();
+        details.times = (times > 1).then_some(times);
         let approval = exeat_core::Approval {
             id: approval_id.clone(),
             session_id: ctx.session.id.clone(),
@@ -1580,18 +1618,31 @@ fn install_session(
             created: chrono::Utc::now().to_rfc3339(),
             state: exeat_core::ApprovalState::Pending,
             host: None,
-            expires: Some((chrono::Utc::now() + ctx.approval_timeout).to_rfc3339()),
+            expires: Some((chrono::Utc::now() + window).to_rfc3339()),
             push: None,
             pull_request: None,
             site: None,
             sites: Vec::new(),
             page: None,
-            install: Some(plan.details.clone()),
+            install: Some(details),
         };
         ctx.broker.submit(approval.clone());
         ctx.audit_approval(&approval, "ask", "the agent asked to install software");
         ctx.publish_approval(&approval);
-        match ctx.broker.wait(&approval_id, ctx.approval_timeout) {
+        // The person may take hours; a sandbox that was stopped has nothing to install into.
+        let running = || {
+            ctx.sandboxes
+                .lock()
+                .expect("sandboxes")
+                .get(&record.id)
+                .is_some_and(|r| r.status == "running" && !r.stop_requested)
+        };
+        let answer = ctx.broker.wait_while(&approval_id, window, running);
+        keep = ctx.kept.take_promise(&approval_id);
+        if let (Some(item), true) = (&keepable, answer != Ok(exeat_core::ApprovalState::Denied)) {
+            ctx.kept.count(item, &place);
+        }
+        match answer {
             Ok(exeat_core::ApprovalState::Approved) => "person",
             Ok(exeat_core::ApprovalState::Denied) => {
                 return json_response(
@@ -1663,6 +1714,14 @@ fn install_session(
     event.sandbox = Some(record.id.clone());
     event.command = Some(plan.detail.clone());
     ctx.publish_audit(&event);
+    // Only what could be installed here is worth keeping for every sandbox.
+    let worked = matches!(&result, Ok(out) if out.code == Some(0) && !out.timed_out);
+    if let (Some(item), true, true) = (keepable, keep, worked) {
+        match ctx.kept.add(item) {
+            Ok(()) => crate::kept::catch_up(ctx, backend, record.agent.as_deref().unwrap_or("")),
+            Err(err) => ctx.warn(format!("could not keep the software: {err}")),
+        }
+    }
     match result {
         Ok(out) => {
             let text = |bytes: &[u8]| {
@@ -1676,6 +1735,7 @@ fn install_session(
                     "stderr": text(&out.stderr),
                     "timed_out": out.timed_out,
                     "truncated": out.truncated,
+                    "kept": keep && worked,
                     "allowed": allowed_by,
                     "label": plan.label,
                 })
@@ -1820,6 +1880,72 @@ fn ask_sites(ctx: &Arc<Shared>, request: &HttpRequest, path: &str) -> crate::htt
         })
         .to_string(),
     )
+}
+
+/// Runs installs in a sandbox of their own, with `toolbox` as its `/toolbox`:
+/// no project, no person's folder, no agent, and nobody asked about a site.
+/// Whether each worked, in order. See [`crate::kept`].
+pub(crate) fn install_apart(
+    ctx: &Arc<Shared>,
+    backend: &Arc<dyn Backend>,
+    agent: &str,
+    toolbox: &std::path::Path,
+    plans: &[Result<crate::installs::Plan, String>],
+) -> Result<Vec<bool>, String> {
+    let runs_commands = ctx.policy.agent(agent).is_some_and(|profile| profile.exec);
+    if !runs_commands {
+        return Err(format!("agent '{agent}' does not run commands"));
+    }
+    let record = launch(
+        ctx,
+        SessionBody {
+            agent: agent.to_string(),
+            toolbox: Some(toolbox.to_path_buf()),
+            ..SessionBody::default()
+        },
+        Some(backend),
+    )
+    .map_err(|(_, error)| error)?;
+    let running = ExecGuard::new(ctx, &record.id);
+    let mut done = Vec::new();
+    for plan in plans {
+        let Ok(plan) = plan else {
+            done.push(false);
+            continue;
+        };
+        let opened = ctx.sites.open_for_install(&record.id, plan.kind.sites);
+        let result = backend.exec(
+            &record.container_id,
+            &crate::backend::ExecRequest {
+                argv: plan.argv.clone(),
+                stdin: Vec::new(),
+                timeout: Duration::from_secs(MAX_EXEC_SECS),
+                max_output: MAX_EXEC_OUTPUT,
+                wait_allowance: Duration::ZERO,
+                waiting: None,
+            },
+        );
+        drop(opened);
+        let worked = matches!(&result, Ok(out) if out.code == Some(0) && !out.timed_out);
+        let mut event = exeat_core::AuditEvent::new(
+            &ctx.session.id,
+            if worked { "allow" } else { "error" },
+            format!(
+                "{} for every sandbox ({})",
+                plan.label,
+                if worked { "ready" } else { "failed" }
+            ),
+            "install",
+        );
+        event.sandbox = Some(record.id.clone());
+        event.command = Some(plan.detail.clone());
+        ctx.publish_audit(&event);
+        done.push(worked);
+    }
+    drop(running);
+    let stopped = stop_login_sandbox(ctx, backend, &record.id);
+    forget_question(ctx, &record.id);
+    stopped.map(|()| done)
 }
 
 /// The command for the audit line: redacted, one line, at most 200
@@ -2633,11 +2759,21 @@ fn launch(
     if exec_only {
         // The project's own toolbox, or with no project the run's own: what
         // one project installed is never on another's PATH.
-        let dir = match crate::installs::prepare_toolbox(
-            &ctx.state_dir,
-            project.as_deref(),
-            &run_dir.dir,
-        ) {
+        let own = match &body.toolbox {
+            Some(dir) => Ok(dir.clone()),
+            None => {
+                // Whatever is still missing from the software for every
+                // sandbox is made ready for the next one.
+                crate::kept::catch_up(ctx, backend, &body.agent);
+                crate::installs::prepare_toolbox(
+                    &ctx.state_dir,
+                    project.as_deref(),
+                    &run_dir.dir,
+                    &ctx.kept,
+                )
+            }
+        };
+        let dir = match own {
             Ok(dir) => dir,
             Err(err) => {
                 let _ = std::fs::remove_dir_all(&run_dir.dir);
@@ -2731,7 +2867,8 @@ fn launch(
     // starts the agent. Until then an unknown source is deny-all, and the
     // agent is still waiting on the ready file.
     ctx.bind_person(&id, body.person.as_deref());
-    if body.question {
+    let for_nobody = body.question || body.toolbox.is_some();
+    if for_nobody {
         ctx.questions.lock().expect("questions").insert(id.clone());
     }
     ctx.bind_run(&id, egress);
@@ -2814,7 +2951,7 @@ fn launch(
         .lock()
         .expect("sandboxes")
         .insert(id.clone(), record.clone());
-    if !body.question {
+    if !for_nobody {
         *ctx.active_sandbox.lock().expect("sandbox") = Some(id.clone());
     }
     if let Some((_, _, endpoint)) = &local {
@@ -2822,6 +2959,8 @@ fn launch(
     }
     let reason = if body.question {
         format!("asked {} which models it has", subject(&record))
+    } else if for_nobody {
+        "preparing the software for every sandbox".to_string()
     } else {
         start_reason(&record)
     };

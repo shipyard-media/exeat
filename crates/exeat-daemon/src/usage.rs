@@ -87,10 +87,16 @@ fn client_json(used: &ClientUsage, limit: &exeat_core::egress::TokenLimit) -> Va
         .models
         .iter()
         .map(|(model, m)| {
-            (
-                model.clone(),
-                json!({"input_tokens": m.input_tokens, "output_tokens": m.output_tokens}),
-            )
+            let mut line = json!({
+                "input_tokens": m.input_tokens,
+                "output_tokens": m.output_tokens,
+                "cached_input_tokens": m.cached_input_tokens,
+                "cache_write_tokens": m.cache_write_tokens,
+            });
+            if m.cost_micros > 0 {
+                line["reported_cost_usd"] = json!(micros_to_usd(m.cost_micros));
+            }
+            (model.clone(), line)
         })
         .collect();
     let mut v = json!({

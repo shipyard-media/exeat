@@ -319,6 +319,7 @@ pub fn assemble(
         sites: crate::sites::Sites::load(&state),
         access: crate::access::Access::load(&state),
         installs: crate::installs::Installs::load(&state),
+        kept: crate::kept::Kept::load(&state),
         net_mode: Mutex::new("host-bridge".into()),
         backend_name: Mutex::new("docker".into()),
         active_sandbox: Mutex::new(None),

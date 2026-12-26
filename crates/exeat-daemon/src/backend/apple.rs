@@ -911,7 +911,7 @@ pub fn prepare(
     let info = guard.backend.ensure_network(&network)?;
     let port = crate::pf::CHANNEL_PORT;
     let token = exeat_core::policy::random_token(32).context("channel token")?;
-    let image = build_forwarder(&guard.backend)?;
+    let image = ensure_forwarder(&guard.backend, &ctx.state_dir)?;
     let name = format!("{NAME}-fwd-{tag}");
     let upstream = format!("{}:{port}", info.gateway);
     // The host address on an --internal network (bridge100, 192.168.220.1)
@@ -1546,22 +1546,74 @@ fn build_demo_image() -> Result<String> {
     Ok(image)
 }
 
-fn build_forwarder(backend: &AppleBackend) -> Result<String> {
-    let image = format!("{}-forwarder:apple", exeat_core::NAME);
-    let dir = std::env::temp_dir().join(format!("{}-apple-forwarder", exeat_core::NAME));
-    std::fs::create_dir_all(&dir)?;
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../forwarder");
-    std::fs::copy(root.join("Dockerfile"), dir.join("Dockerfile"))?;
-    std::fs::copy(root.join("exeat-forward.c"), dir.join("exeat-forward.c"))?;
-    backend.checked(&[
+/// In the state directory while the daemon builds what it needs before it can
+/// answer. Holds the daemon's process id, so an app that supervises it can tell
+/// a first start from one that hangs, and a file left behind by a daemon that
+/// was killed from its own.
+pub const PREPARING: &str = "preparing";
+
+struct Preparing(PathBuf);
+
+impl Preparing {
+    fn begin(state_dir: &std::path::Path) -> Self {
+        let path = state_dir.join(PREPARING);
+        // Only a hint for whoever waits: the build goes on without it.
+        let _ = std::fs::write(&path, std::process::id().to_string());
+        Self(path)
+    }
+}
+
+impl Drop for Preparing {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The forwarder image. Its two source files are packaged with the daemon, so
+/// this works on a Mac that has no exeat source tree. The tag names their
+/// content: the image is built once, and again only when they change.
+///
+/// Building it downloads what it's built from, which takes minutes on a slow
+/// connection, and the API opens only afterwards. [`PREPARING`] says so meanwhile.
+fn ensure_forwarder(backend: &AppleBackend, state_dir: &std::path::Path) -> Result<String> {
+    use crate::containment::{DOCKERFILE, FORWARDER_SOURCE};
+    let image = crate::containment::image_ref();
+    let inspect = backend.output(&[
         "container".into(),
-        "build".into(),
-        "-t".into(),
+        "image".into(),
+        "inspect".into(),
         image.clone(),
-        "-f".into(),
-        dir.join("Dockerfile").display().to_string(),
-        dir.display().to_string(),
     ])?;
+    if inspect.status.success() {
+        return Ok(image);
+    }
+    eprintln!(
+        "{}: building the forwarder image, once on this Mac",
+        exeat_core::NAME
+    );
+    let _preparing = Preparing::begin(state_dir);
+    let dir = std::env::temp_dir().join(format!(
+        "{}-apple-forwarder-{}",
+        exeat_core::NAME,
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let built = std::fs::write(dir.join("Dockerfile"), DOCKERFILE)
+        .and_then(|()| std::fs::write(dir.join("exeat-forward.c"), FORWARDER_SOURCE))
+        .context("write the forwarder's build files")
+        .and_then(|()| {
+            backend.checked(&[
+                "container".into(),
+                "build".into(),
+                "-t".into(),
+                image.clone(),
+                "-f".into(),
+                dir.join("Dockerfile").display().to_string(),
+                dir.display().to_string(),
+            ])
+        });
+    let _ = std::fs::remove_dir_all(&dir);
+    built?;
     Ok(image)
 }
 
@@ -1708,6 +1760,48 @@ mod tests {
         assert_eq!(calls.len(), 2, "{text}");
         assert!(calls[0].contains("--kernel-arg ipv6.disable=1"));
         assert!(!calls[1].contains("--kernel-arg"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in for `container` that has an image only after building it,
+    /// and that keeps a copy of what it was given to build.
+    #[test]
+    fn the_forwarder_is_built_once_from_the_files_in_the_binary() {
+        let dir = std::env::temp_dir().join(format!("exeat-apple-fwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("got")).unwrap();
+        let bin = dir.join("container");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\ncd '{}' || exit 1\nprintf '%s\\n' \"$*\" >> argv.log\ncase \"$1\" in\nimage) test -e built;;\nbuild) for last; do :; done; cp \"$last\"/* got/ && cp preparing got/ && touch built;;\nesac\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let backend = AppleBackend::from_bin(&bin);
+        let image = retry_busy(|| ensure_forwarder(&backend, &dir)).unwrap();
+        assert_eq!(ensure_forwarder(&backend, &dir).unwrap(), image);
+        assert_eq!(image, crate::containment::image_ref());
+
+        let log = std::fs::read_to_string(dir.join("argv.log")).unwrap();
+        let builds: Vec<&str> = log.lines().filter(|l| l.starts_with("build ")).collect();
+        assert_eq!(builds.len(), 1, "{log}");
+        // The folder this was compiled in is not on anyone else's Mac.
+        assert!(!log.contains(env!("CARGO_MANIFEST_DIR")), "{log}");
+        for (name, text) in [
+            ("Dockerfile", crate::containment::DOCKERFILE),
+            ("exeat-forward.c", crate::containment::FORWARDER_SOURCE),
+        ] {
+            let got = std::fs::read_to_string(dir.join("got").join(name)).unwrap();
+            assert_eq!(got, text, "{name}");
+        }
+        // Whoever waits for the daemon can see it's building, and when it's done.
+        let pid = std::fs::read_to_string(dir.join("got").join(PREPARING)).unwrap();
+        assert_eq!(pid, std::process::id().to_string());
+        assert!(!dir.join(PREPARING).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

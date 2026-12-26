@@ -29,12 +29,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-const DOCKERFILE: &str = include_str!("../assets/forwarder/Dockerfile");
-const FORWARDER_SOURCE: &str = include_str!("../assets/forwarder/exeat-forward.c");
+pub(crate) const DOCKERFILE: &str = include_str!("../assets/forwarder/Dockerfile");
+pub(crate) const FORWARDER_SOURCE: &str = include_str!("../assets/forwarder/exeat-forward.c");
 const PROXY_PORT: u16 = 3128;
 const CONTROL_PORT: u16 = 3129;
 
-fn image_ref() -> String {
+pub(crate) fn image_ref() -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     DOCKERFILE.hash(&mut hasher);
     FORWARDER_SOURCE.hash(&mut hasher);

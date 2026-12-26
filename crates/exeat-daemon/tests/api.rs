@@ -2271,6 +2271,171 @@ fn an_install_waits_for_the_person_and_always_allow_covers_its_kind() {
     let _ = std::fs::remove_dir_all(&project);
 }
 
+/// Waits for the one ask that is up.
+fn one_approval(api: std::net::SocketAddr) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let list = json_body(&get(api, "/v1/approvals"));
+        if let Some(first) = list["approvals"].as_array().and_then(|a| a.first()) {
+            return first.clone();
+        }
+        assert!(Instant::now() < deadline, "no approval showed up");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn kept_state(api: std::net::SocketAddr) -> serde_json::Value {
+    json_body(&get(api, "/v1/installs"))["kept"].clone()
+}
+
+fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn software_kept_for_every_sandbox_is_installed_apart_and_each_gets_a_copy() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let ctx = harness.ctx.clone();
+    let api = harness.api;
+    let (a, b, c) = (
+        temp_project("kept-a"),
+        temp_project("kept-b"),
+        temp_project("kept-c"),
+    );
+    let _watching = watch_events(api);
+    let rust = r#"{"kind":"rust","why":"to build it","wait_secs":43200}"#;
+    let ask = |id: &str, body: &'static str| {
+        let path = format!("/v1/sessions/{id}/install");
+        thread::spawn(move || post(api, &path, body))
+    };
+    let answer = |approval: &serde_json::Value, body: &str| {
+        let id = approval["id"].as_str().unwrap();
+        let reply = post(api, &format!("/v1/approvals/{id}/approve"), body);
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    };
+
+    // The first project: it can be kept, and nothing is suggested yet.
+    let first = start_session(api, "tools", &a);
+    let waiting = ask(&first, rust);
+    let approval = one_approval(api);
+    assert_eq!(approval["install"]["every"], true);
+    assert!(approval["install"].get("times").is_none());
+    let expires = approval["expires"].as_str().unwrap();
+    let left = chrono::DateTime::parse_from_rfc3339(expires).unwrap()
+        - chrono::DateTime::parse_from_rfc3339(approval["created"].as_str().unwrap()).unwrap();
+    assert!(left.num_hours() >= 11, "it waits half a day: {left}");
+    answer(&approval, "{}");
+    assert_eq!(json_body(&waiting.join().unwrap())["allowed"], "person");
+    assert_eq!(kept_state(api), serde_json::json!([]));
+    // What this project's agent left in its own toolbox.
+    let own = exeat_daemon::installs::project_toolbox_dir(&ctx.state_dir, &a);
+    std::fs::create_dir_all(own.join("bin")).unwrap();
+    std::fs::write(own.join("bin/git"), "planted").unwrap();
+
+    // A project's own dependencies can't be kept.
+    let waiting = ask(&first, r#"{"kind":"npm"}"#);
+    let approval = one_approval(api);
+    assert!(approval["install"].get("every").is_none());
+    answer(&approval, "{}");
+    waiting.join().unwrap();
+
+    // The second project needs it too, and the person keeps it.
+    let second = start_session(api, "tools", &b);
+    let runs = backend.specs.lock().unwrap().len();
+    // Each sandbox's install leaves a file in its toolbox, as a real one would.
+    *backend.on_exec.lock().unwrap() = Some({
+        let dir = ctx.state_dir.join("kept-toolbox/next");
+        std::sync::Arc::new(move |_: &str| {
+            if dir.is_dir() {
+                std::fs::write(dir.join("rustc"), "real").unwrap();
+            }
+        })
+    });
+    let waiting = ask(&second, rust);
+    let approval = one_approval(api);
+    assert_eq!(approval["install"]["times"], 2);
+    answer(&approval, r#"{"every":true}"#);
+    let reply = json_body(&waiting.join().unwrap());
+    assert_eq!(reply["kept"], true, "{reply}");
+    until("it never got ready", || {
+        kept_state(api)[0]["state"] == "ready"
+    });
+    assert_eq!(kept_state(api)[0]["name"], "Rust");
+    let base = ctx.state_dir.join("kept-toolbox/base");
+    assert!(base.join("rustc").is_file());
+    assert!(
+        !base.join("bin").exists(),
+        "nothing of a project's is in it"
+    );
+    {
+        let specs = backend.specs.lock().unwrap();
+        let apart = &specs[runs];
+        assert!(apart.mounts.iter().all(|m| m.target != "/work"));
+        let toolbox = toolbox_of(apart);
+        assert!(toolbox.ends_with("kept-toolbox/next"));
+        // And no sandbox ever has the folder the others start from.
+        assert!(specs
+            .iter()
+            .all(|s| s.mounts.iter().all(|m| m.source != base)));
+    }
+    // It isn't one of anybody's sessions.
+    let sessions = json_body(&get(api, "/v1/sessions"));
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 2);
+
+    // A new project starts with it, and can only change its own copy.
+    let third = start_session(api, "tools", &c);
+    let copy = exeat_daemon::installs::project_toolbox_dir(&ctx.state_dir, &c);
+    assert_eq!(std::fs::read_to_string(copy.join("rustc")).unwrap(), "real");
+    std::fs::write(copy.join("rustc"), "planted").unwrap();
+    assert_eq!(std::fs::read_to_string(base.join("rustc")).unwrap(), "real");
+    // An ask for it, there or in an older project, needs no card.
+    let reply = json_body(&ask(&third, rust).join().unwrap());
+    assert_eq!(reply["allowed"], "kept");
+    assert!(!ctx.installs.is_allowed("rust"), "only this, not the kind");
+
+    // Taken off the list, new projects start without it.
+    let id = kept_state(api)[0]["id"].as_str().unwrap().to_string();
+    let reply = http(
+        api,
+        &format!("DELETE /v1/installs/{id} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    until("it never went away", || !base.exists());
+    for dir in [&a, &b, &c] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn an_install_nobody_answered_ends_with_its_sandbox() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let api = harness.api;
+    let project = temp_project("kept-stop");
+    let id = start_session(api, "tools", &project);
+    let _watching = watch_events(api);
+    let path = format!("/v1/sessions/{id}/install");
+    let waiting = thread::spawn(move || post(api, &path, r#"{"kind":"rust","wait_secs":43200}"#));
+    one_approval(api);
+    post(api, &format!("/v1/sessions/{id}/stop"), "");
+    let reply = waiting.join().unwrap();
+    assert!(reply.starts_with("HTTP/1.1 408"), "{reply}");
+    assert!(json_body(&get(api, "/v1/approvals"))["approvals"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let _ = std::fs::remove_dir_all(&project);
+}
+
 /// Unix sockets must stay under macOS `SUN_LEN` (104). `/var/folders/.../T/`
 /// plus a long test name does not.
 fn short_state_dir() -> std::path::PathBuf {
