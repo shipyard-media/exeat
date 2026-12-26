@@ -260,8 +260,12 @@ mod tests {
 
     #[test]
     fn summary_and_decide_round_trip() {
-        let yaml = include_str!("../../../policies/demo.yaml");
-        let handle = parse(yaml);
+        // The demo policy says nothing of unlisted sites, so exeat asks about them (#81). This one turns them away.
+        let yaml = format!(
+            "{}\nunlisted_sites: deny\n",
+            include_str!("../../../policies/demo.yaml")
+        );
+        let handle = parse(&yaml);
         assert!(!handle.is_null());
         let mut out = [0u8; 1024];
         let rc =

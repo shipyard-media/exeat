@@ -351,12 +351,22 @@ pub struct AgentStatus {
     /// is non-empty. Metadata only; token bytes are never read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscription_signed_in: Option<bool>,
+    /// An account sign-in for it can be started on this Mac. Grok Build's
+    /// needs Grok Build installed on the Mac itself.
+    pub can_sign_in: bool,
     /// Why a stored credential needs a new sign-in. Left out when signed in
     /// or when nothing is stored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// Claude Code, the agent a run uses when nobody picked one.
     pub default: bool,
+    /// The models the person's plan offers with it, as the tool itself last
+    /// said (`plan_models`). Left out until it has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<crate::plan_models::PlanModel>>,
+    /// What the engine printed about its image.
+    #[serde(skip)]
+    pub inspected: Option<String>,
 }
 
 /// The coding agent a run uses when nobody picked one (planloop's `DEFAULT_EXEAT_AGENT`).
@@ -377,7 +387,7 @@ pub fn agent_statuses(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> Vec<A
             title: agent.title.to_string(),
             description: agent.description.to_string(),
             image: agent.image.to_string(),
-            installed: match check {
+            installed: match &check {
                 ImageCheck::Present(_) => Some(true),
                 ImageCheck::Absent => Some(false),
                 ImageCheck::Unknown => None,
@@ -392,8 +402,14 @@ pub fn agent_statuses(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> Vec<A
             build: crate::toolimages::build_status(agent.name),
             signed_in: crate::signin::signed_in(ctx, agent.name),
             subscription_signed_in: crate::signin::subscription_signed_in(ctx, agent.name),
+            can_sign_in: crate::signin::can_sign_in(ctx, agent.name),
             detail: agent_detail(ctx, agent.name),
             default: agent.name == DEFAULT_AGENT,
+            models: None,
+            inspected: match check {
+                ImageCheck::Present(text) => Some(text),
+                _ => None,
+            },
         })
         .collect()
 }
@@ -433,15 +449,39 @@ fn agent_detail(ctx: &Shared, agent: &str) -> Option<String> {
 
 /// `{"agents": [...], "addons": [...]}`: exeat's own agents, Grok Build
 /// first, then the add-on recipes.
-pub fn list_response(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> HttpResponse {
-    json_response(
-        200,
-        &json!({
-            "agents": agent_statuses(ctx, backend),
-            "addons": statuses(ctx, backend),
-        })
-        .to_string(),
-    )
+///
+/// A family member gets it from their own side: `person` says whose it is, and
+/// an agent's account sign-in is theirs, never the owner's.
+pub fn list_response(
+    ctx: &Arc<Shared>,
+    backend: Option<&Arc<dyn Backend>>,
+    person: Option<String>,
+) -> HttpResponse {
+    let mut agents = agent_statuses(ctx, backend);
+    if let Some(me) = &person {
+        for agent in &mut agents {
+            agent.signed_in = crate::signin::key_signed_in(ctx, &agent.name);
+            agent.subscription_signed_in = crate::people::has_plan(&agent.name)
+                .then(|| crate::people::plan_signed_in(ctx, me, &agent.name));
+            agent.detail = None;
+        }
+    }
+    if let Some(backend) = backend {
+        for agent in agents.iter_mut().filter(|agent| agent.active) {
+            if let Some(image) = &agent.inspected {
+                agent.models =
+                    crate::plan_models::of(ctx, backend, person.as_deref(), &agent.name, image);
+            }
+        }
+    }
+    let mut body = json!({
+        "agents": agents,
+        "addons": statuses(ctx, backend),
+    });
+    if let Some(me) = person {
+        body["person"] = json!(me);
+    }
+    json_response(200, &body.to_string())
 }
 
 #[derive(serde::Deserialize)]
@@ -472,6 +512,18 @@ pub fn add_response(
             let Some(backend) = backend else {
                 return json_response(503, &json!({"error": "no container backend"}).to_string());
             };
+            // A family member may ask for a plan's tool. One that is here is
+            // everybody's, so asking again never downloads it again.
+            let here = crate::people::of_request(request).is_some()
+                && agent_statuses(ctx, Some(backend))
+                    .iter()
+                    .any(|a| a.name == agent.name && a.installed == Some(true));
+            if here {
+                return json_response(
+                    200,
+                    &json!({"agent": agent.name, "building": false}).to_string(),
+                );
+            }
             crate::toolimages::start_build(&ctx.state_dir, backend.name(), agent, false);
             return json_response(
                 202,

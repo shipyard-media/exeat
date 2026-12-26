@@ -217,9 +217,10 @@ fn prepare(
     };
     let credential_ok = credential_matches(provider, &request.headers);
     let secret = upstream_secret(&ctx.policy, &ctx.secrets, provider);
+    let policy = ctx.access.over(&ctx.policy);
     let subscription_only = anthropic_subscription_only(ctx, provider);
     let decision = egress::decide(
-        &ctx.policy,
+        &policy,
         &EgressDecisionInput {
             provider,
             path: &route.path,
@@ -245,8 +246,7 @@ fn prepare(
     // Same rule and same daily cap for `planloopd` and the `skipperd` alias.
     // Remove the alias after planloop repins.
     let policy_client = exeat_core::policy::policy_client_name(caller);
-    let rule =
-        exeat_core::policy::client_rule(&ctx.policy, caller).expect("decide allowed the client");
+    let rule = exeat_core::policy::client_rule(&policy, caller).expect("decide allowed the client");
     let now = chrono::Utc::now();
     let day = UsageFile::local_day(now);
     let (used, rule) = {

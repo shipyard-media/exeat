@@ -39,6 +39,7 @@ pub fn wants_subscription(auth: &str) -> bool {
 }
 
 /// Host directory for `agent`'s subscription home (`<state>/agent-auth/<agent>`).
+/// `state_dir` here and below is one person's (`crate::people::state_dir`).
 pub fn auth_home(state_dir: &Path, agent: &str) -> PathBuf {
     state_dir.join(AUTH_DIR).join(agent)
 }
@@ -80,7 +81,7 @@ fn nofollow_dir_flags() -> i32 {
 /// Create `path` as a real directory (not a symlink) and set `mode` on the
 /// opened directory fd, so a concurrent swap to a symlink cannot redirect
 /// the chmod onto a host path.
-fn ensure_dir(path: &Path, mode: u32) -> Result<()> {
+pub(crate) fn ensure_dir(path: &Path, mode: u32) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -221,12 +222,13 @@ pub fn clear_auth_home(state_dir: &Path, agent: &str) -> Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err).with_context(|| format!("stat {}", home.display())),
     }
+    crate::plan_models::forget(state_dir, agent);
     remove_tree_nofollow(&home)?;
     prepare_auth_home(state_dir, agent)?;
     Ok(())
 }
 
-fn remove_tree_nofollow(path: &Path) -> Result<()> {
+pub(crate) fn remove_tree_nofollow(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
     if meta.file_type().is_symlink() || meta.is_file() {
         fs::remove_file(path).with_context(|| format!("remove {}", path.display()))?;

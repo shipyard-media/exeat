@@ -244,7 +244,7 @@ pub fn local_only_policy(policy: &Policy, port: u16) -> Policy {
         .retain(|host| host.host == "127.0.0.1" && is_local_upstream(host.upstream.as_deref()));
     // A local run reaches nothing else: no asks for unlisted sites, and the
     // sites the person allowed for hosted runs do not apply.
-    policy.unlisted_sites = exeat_core::Action::Deny;
+    policy.unlisted_sites = Some(exeat_core::Action::Deny);
     policy.allowed_sites.clear();
     policy
 }
@@ -268,10 +268,15 @@ pub fn effective_policy(ctx: &Shared, source: Option<&str>) -> Policy {
     let Some(ip) = source.map(str::trim).filter(|ip| !ip.is_empty()) else {
         return deny_all();
     };
-    let Some(id) = ctx.sandbox_for_ip(ip) else {
-        return deny_all();
-    };
-    let policy = match ctx.egress_of(&id) {
+    match ctx.sandbox_for_ip(ip) {
+        Some(id) => policy_of_sandbox(ctx, &id),
+        None => deny_all(),
+    }
+}
+
+/// [`effective_policy`] for a sandbox known by its id.
+pub fn policy_of_sandbox(ctx: &Shared, id: &str) -> Policy {
+    let policy = match ctx.egress_of(id) {
         Some(crate::state::RunEgress::Local { port }) => local_only_policy(&ctx.policy, port),
         Some(crate::state::RunEgress::Hosted) => with_sites(ctx, hosted_policy(&ctx.policy)),
         Some(crate::state::RunEgress::Subscription { agent }) => {
@@ -283,12 +288,29 @@ pub fn effective_policy(ctx: &Shared, source: Option<&str>) -> Policy {
         Some(crate::state::RunEgress::Inherit) => with_sites(ctx, inherit_policy(ctx)),
         None => return deny_all(),
     };
-    with_install_sites(ctx, &id, policy)
+    if ctx.questions.lock().expect("questions").contains(id) {
+        return never_asking(policy);
+    }
+    with_install_sites(ctx, id, policy)
 }
 
-/// The person's allowed sites, for a hosted run.
+/// `policy` for a run nobody started: what it would ask a person is refused.
+fn never_asking(mut policy: Policy) -> Policy {
+    policy.unlisted_sites = Some(exeat_core::Action::Deny);
+    for host in &mut policy.hosts {
+        if host.action == exeat_core::Action::Ask {
+            host.action = exeat_core::Action::Deny;
+        }
+    }
+    policy
+}
+
+/// The person's allowed sites and their choice for new ones, for a hosted run.
 fn with_sites(ctx: &Shared, mut policy: Policy) -> Policy {
     policy.allowed_sites = ctx.sites.allowed();
+    if let Some(choice) = ctx.access.new_sites() {
+        policy.unlisted_sites = Some(choice.action());
+    }
     policy
 }
 
@@ -302,7 +324,8 @@ fn with_install_sites(ctx: &Shared, id: &str, mut policy: Policy) -> Policy {
 }
 
 fn deny_all() -> Policy {
-    exeat_core::load_policy_str("version: 1\ndefault: deny\n").expect("deny-all policy")
+    exeat_core::load_policy_str("version: 1\ndefault: deny\nunlisted_sites: deny\n")
+        .expect("deny-all policy")
 }
 
 /// The loaded policy with every local-model route removed.
@@ -1158,7 +1181,7 @@ hosts:
             "version: 1\ndefault: deny\nunlisted_sites: deny\nhosts:\n  - host: 127.0.0.1\n    action: allow\n    upstream: ollama\n  - host: github.com\n    action: allow\n",
         )
         .unwrap();
-        assert_eq!(policy.unlisted_sites, exeat_core::Action::Deny);
+        assert_eq!(policy.unlisted_sites, Some(exeat_core::Action::Deny));
         let secrets = crate::secrets::SecretStore::load(&policy, None).unwrap();
         let ctx = crate::harness::assemble(
             policy,

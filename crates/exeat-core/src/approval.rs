@@ -53,11 +53,25 @@ pub struct Approval {
     /// the allowed sites.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
+    /// For one ask about files a page needs from other sites: those sites.
+    /// Approving opens each of them as if each had been asked about alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sites: Vec<String>,
+    /// With `sites`: the site of the page that needs them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
     /// For an ask to install software in the sandbox's toolbox: what kind,
     /// which packages and why. Approving with `always` lets that kind of
     /// install go ahead without asking from then on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install: Option<InstallDetails>,
+}
+
+impl Approval {
+    /// Every site this ask would open.
+    pub fn asked_sites(&self) -> impl Iterator<Item = &String> {
+        self.site.iter().chain(&self.sites)
+    }
 }
 
 /// Software the agent asked to install, for the approval card.
@@ -218,6 +232,8 @@ mod tests {
             push: None,
             pull_request: None,
             site: None,
+            sites: Vec::new(),
+            page: None,
             install: None,
         });
         assert_eq!(inbox.pending().len(), 1);
@@ -247,6 +263,8 @@ mod tests {
             push: None,
             pull_request: None,
             site: None,
+            sites: Vec::new(),
+            page: None,
             install: None,
         });
         let json = serde_json::to_string(inbox.get("ap_2").unwrap()).unwrap();

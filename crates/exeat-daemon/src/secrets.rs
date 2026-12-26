@@ -38,6 +38,9 @@ pub struct SecretStore {
     state_dir: Option<PathBuf>,
     /// Attached sources such as the GitHub connection. Kept across reloads.
     dynamic: Dynamic,
+    /// Family members' own Grok sign-ins, by person. One copy each: a refresh
+    /// token works once.
+    people: Arc<RwLock<BTreeMap<String, Arc<GrokSession>>>>,
 }
 
 #[derive(Default)]
@@ -89,7 +92,47 @@ impl SecretStore {
             file: file.map(Path::to_path_buf),
             state_dir: state_dir.map(Path::to_path_buf),
             dynamic: Dynamic::default(),
+            people: Arc::default(),
         })
+    }
+
+    /// A family member's own Grok sign-in, or None when they have none. Never
+    /// the owner's.
+    pub fn person_grok(&self, person: &str) -> Option<Arc<GrokSession>> {
+        let state = self.state_dir.as_ref()?;
+        let mut people = self.people.write().expect("people");
+        if let Some(session) = people.get(person) {
+            return Some(session.clone());
+        }
+        let own = crate::people::state_dir(state, Some(person));
+        match GrokSession::load(&crate::grok_session::auth_path(&own)) {
+            Ok(session) => {
+                let session = Arc::new(session?);
+                people.insert(person.to_string(), session.clone());
+                Some(session)
+            }
+            Err(err) => {
+                eprintln!(
+                    "{}: ignoring a family member's Grok sign-in: {err:#}",
+                    exeat_core::NAME
+                );
+                None
+            }
+        }
+    }
+
+    /// Read this person's sign-in from disk again next time.
+    pub fn forget_person(&self, person: &str) {
+        self.people.write().expect("people").remove(person);
+    }
+
+    /// Replace a family member's Grok session. Tests use this to inject a fake xAI.
+    #[cfg(any(test, feature = "test-harness"))]
+    pub fn set_person_grok_for_tests(&self, person: &str, session: Arc<GrokSession>) {
+        self.people
+            .write()
+            .expect("people")
+            .insert(person.to_string(), session);
     }
 
     /// Serve secret `id` from `source` from now on.
@@ -133,6 +176,7 @@ impl SecretStore {
             file: self.file.clone(),
             state_dir: self.state_dir.clone(),
             dynamic: self.dynamic.clone(),
+            people: self.people.clone(),
         };
         fresh.ensure_session_placeholders(policy, session)?;
         let before = self.needles();
@@ -233,6 +277,9 @@ impl SecretStore {
             .map(|value| value.as_str().to_string())
             .collect();
         for session in loaded.sessions.values() {
+            out.extend(session.needles());
+        }
+        for session in self.people.read().expect("people").values() {
             out.extend(session.needles());
         }
         for source in self.dynamic.read().expect("dynamic secrets").values() {
