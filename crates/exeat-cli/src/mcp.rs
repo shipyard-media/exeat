@@ -704,8 +704,6 @@ impl<S: Sandbox> Tools<S> {
             "project": project,
             "global": opt_bool(args, "global"),
             "why": opt_str(args, "why").unwrap_or(""),
-            // From an app that can wait longer for its person, never from the model.
-            "wait_secs": args.get("wait_secs").and_then(Value::as_u64),
         });
         let reply = match self.sandbox.install(&body) {
             Ok(reply) => reply,
@@ -3565,7 +3563,30 @@ exit 0
         assert_eq!(installer.asked.len(), 1);
         assert_eq!(
             installer.asked[0],
-            json!({"kind": "npm", "packages": [], "project": "/work/Ultra-Water", "global": false, "why": "to build the page", "wait_secs": null})
+            json!({"kind": "npm", "packages": [], "project": "/work/Ultra-Water", "global": false, "why": "to build the page"})
+        );
+    }
+
+    #[test]
+    fn install_ignores_wait_secs_from_the_model() {
+        let mut installer = Installer {
+            reply: Ok(
+                json!({"exit_code": 0, "stdout": "", "stderr": "", "timed_out": false, "label": "install Rust", "allowed": "person"}),
+            ),
+            asked: Vec::new(),
+        };
+        let mut tools = Tools::new(&mut installer, None);
+        let out = tools.call(
+            "install",
+            &json!({"kind": "rust", "why": "to build it", "wait_secs": 86400}),
+        );
+        assert!(!out.is_error, "{}", out.text);
+        drop(tools);
+        assert_eq!(installer.asked.len(), 1);
+        assert!(
+            installer.asked[0].get("wait_secs").is_none(),
+            "{}",
+            installer.asked[0]
         );
     }
 

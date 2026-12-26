@@ -252,12 +252,12 @@ pub fn prepare_toolbox(
         }
         None => run_dir.join(RUN_TOOLBOX_DIR),
     };
-    if !dir.exists() {
-        // A new one starts with what the person keeps for every sandbox.
-        // Without it the toolbox works all the same, and asks.
-        if let Err(err) = kept.start_toolbox(&dir) {
-            eprintln!("{}: {err}", exeat_core::NAME);
-        }
+    // A new one starts with what the person keeps for every sandbox.
+    // `start_toolbox` checks again under its lock, so two first launches of
+    // the same project cannot wipe each other's copy. Without it the toolbox
+    // works all the same, and asks.
+    if let Err(err) = kept.start_toolbox(&dir) {
+        eprintln!("{}: {err}", exeat_core::NAME);
     }
     fs::create_dir_all(&dir)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o777))?;
@@ -926,6 +926,57 @@ mod tests {
             assert_eq!(mode(&lone), 0o777);
             assert_eq!(mode(&state.join(TOOLBOXES_DIR)), 0o700);
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_first_launches_keep_the_toolbox_they_share() {
+        let root = std::env::temp_dir().join(format!(
+            "exeat-toolbox-race-{}-{}",
+            std::process::id(),
+            exeat_core::policy::random_token(4).unwrap()
+        ));
+        let state = root.join("state");
+        let project = root.join("project");
+        let run = root.join("run");
+        for dir in [&state, &project, &run] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let kept = std::sync::Arc::new(crate::kept::Kept::load(&state));
+        let base = state.join(crate::kept::DIR).join("base");
+        fs::create_dir_all(base.join("bin")).unwrap();
+        fs::write(base.join("bin/tool"), "kept").unwrap();
+        std::os::unix::fs::symlink("tool", base.join("bin/link")).unwrap();
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            let state = state.clone();
+            let project = project.clone();
+            let run = run.clone();
+            let kept = kept.clone();
+            joins.push(std::thread::spawn(move || {
+                prepare_toolbox(&state, Some(&project), &run, &kept)
+            }));
+        }
+        let mut dirs = Vec::new();
+        for join in joins {
+            dirs.push(join.join().unwrap().unwrap());
+        }
+        assert!(dirs.iter().all(|dir| dir == &dirs[0]));
+        let toolbox = &dirs[0];
+        assert_eq!(
+            fs::read_to_string(toolbox.join("bin/tool")).unwrap(),
+            "kept"
+        );
+        assert!(fs::symlink_metadata(toolbox.join("bin/link"))
+            .unwrap()
+            .is_symlink());
+        fs::write(toolbox.join("bin/tool"), "planted").unwrap();
+        let again = prepare_toolbox(&state, Some(&project), &run, &kept).unwrap();
+        assert_eq!(again, *toolbox);
+        assert_eq!(
+            fs::read_to_string(toolbox.join("bin/tool")).unwrap(),
+            "planted"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
