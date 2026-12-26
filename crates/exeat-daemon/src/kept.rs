@@ -16,7 +16,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -123,6 +123,10 @@ pub struct Kept {
     state: Mutex<BTreeMap<String, State>>,
     /// Installs the person chose this for, by approval id, until each has run.
     promised: Mutex<BTreeSet<String>>,
+    /// Approvals whose answer is still being recorded, so the install waits
+    /// until `promise` has been written after `resolve`.
+    answering: Mutex<BTreeSet<String>>,
+    answered: Condvar,
     /// Held while `base` is made, and only then.
     building: Mutex<()>,
     /// Held while `base` is swapped or copied.
@@ -148,6 +152,8 @@ impl Kept {
             file: Mutex::new(file),
             state: Mutex::default(),
             promised: Mutex::default(),
+            answering: Mutex::default(),
+            answered: Condvar::new(),
             building: Mutex::default(),
             swap: Mutex::default(),
         }
@@ -180,11 +186,32 @@ impl Kept {
         }
     }
 
+    /// Marks that this approval's answer is being recorded. Call before
+    /// `resolve`, so the install that wakes cannot take the promise too soon.
+    pub fn begin_answer(&self, approval: &str) {
+        lock(&self.answering).insert(approval.to_string());
+    }
+
     pub fn promise(&self, approval: &str) {
         lock(&self.promised).insert(approval.to_string());
     }
 
+    /// Marks that this approval's answer is fully recorded.
+    pub fn finish_answer(&self, approval: &str) {
+        lock(&self.answering).remove(approval);
+        self.answered.notify_all();
+    }
+
     pub fn take_promise(&self, approval: &str) -> bool {
+        {
+            let mut answering = lock(&self.answering);
+            while answering.contains(approval) {
+                answering = self
+                    .answered
+                    .wait(answering)
+                    .unwrap_or_else(|p| p.into_inner());
+            }
+        }
         lock(&self.promised).remove(approval)
     }
 
@@ -208,6 +235,7 @@ impl Kept {
             return Ok(false);
         }
         self.save(&file)?;
+        // Same order as `view` and `behind`: `file`, then `state`.
         lock(&self.state).remove(id);
         Ok(true)
     }
@@ -229,9 +257,10 @@ impl Kept {
     /// `failed` and `waiting` (for the next chat that installs or runs something).
     pub fn view(&self) -> serde_json::Value {
         let made = self.made();
+        // `file` before `state`, as in `remove`.
+        let file = lock(&self.file);
         let state = lock(&self.state);
-        lock(&self.file)
-            .items
+        file.items
             .iter()
             .map(|i| {
                 let id = i.id();
@@ -246,16 +275,44 @@ impl Kept {
             .collect()
     }
 
-    /// Fills a new toolbox with a copy of the kept software. An error leaves it empty.
+    /// Fills a new toolbox with a copy of the kept software. An error leaves
+    /// the destination as it was: a live toolbox is never removed.
     pub fn start_toolbox(&self, to: &Path) -> Result<(), String> {
         let _held = lock(&self.swap);
+        // Another launch may have filled it while this one waited.
+        if to.exists() {
+            return Ok(());
+        }
         let base = self.dir.join(BASE);
         if !base.is_dir() {
             return Ok(());
         }
-        copy_tree(&base, to, true).map_err(|err| {
-            let _ = fs::remove_dir_all(to);
-            let _ = fs::create_dir_all(to);
+        let parent = to.parent().ok_or_else(|| {
+            format!(
+                "copy the kept software: {} has no folder around it",
+                to.display()
+            )
+        })?;
+        let name = to.file_name().and_then(|n| n.to_str()).unwrap_or("toolbox");
+        let token = exeat_core::policy::random_token(6).unwrap_or_else(|_| "tmp".into());
+        let tmp = parent.join(format!(".{name}.{token}"));
+        let copied = (|| {
+            if tmp.exists() {
+                fs::remove_dir_all(&tmp)?;
+            }
+            copy_tree(&base, &tmp, true)?;
+            match fs::rename(&tmp, to) {
+                Ok(()) => Ok(()),
+                Err(_) if to.exists() => {
+                    // The destination appeared; keep it and drop only the copy.
+                    let _ = fs::remove_dir_all(&tmp);
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        })();
+        copied.map_err(|err| {
+            let _ = fs::remove_dir_all(&tmp);
             format!("copy the kept software: {err}")
         })
     }
@@ -263,8 +320,10 @@ impl Kept {
     /// Whether `base` lacks something on the list, or has something that left it.
     fn behind(&self) -> bool {
         let made = self.made();
+        // `file` before `state`, as in `remove`.
+        let file = lock(&self.file);
         let state = lock(&self.state);
-        let wanted: BTreeSet<String> = lock(&self.file).items.iter().map(Item::id).collect();
+        let wanted: BTreeSet<String> = file.items.iter().map(Item::id).collect();
         wanted
             .iter()
             .any(|id| !made.contains(id) && !state.contains_key(id))
@@ -517,6 +576,87 @@ mod tests {
             fs::read_to_string(base.join("cargo/bin/rustup")).unwrap(),
             "real"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn removing_while_listing_does_not_deadlock() {
+        let dir = temp("locks");
+        let kept = Arc::new(Kept::load(&dir));
+        let rust = item("rust", &[], false).unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        let listing = kept.clone();
+        let removing = kept.clone();
+        let listed = rust.clone();
+        let listed_done = done.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2000 {
+                listing.add(listed.clone()).unwrap();
+                let _ = listing.view();
+                let _ = listing.behind();
+            }
+            let _ = listed_done.send(());
+        });
+        let id = rust.id();
+        std::thread::spawn(move || {
+            for _ in 0..2000 {
+                let _ = removing.remove(&id);
+                let _ = removing.view();
+                let _ = removing.behind();
+            }
+            let _ = done.send(());
+        });
+        for _ in 0..2 {
+            wait.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("remove and view deadlocked");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_starts_of_the_same_toolbox_leave_it_whole() {
+        let dir = temp("race");
+        let kept = Arc::new(Kept::load(&dir));
+        let base = dir.join(DIR).join(BASE);
+        fs::create_dir_all(base.join("bin")).unwrap();
+        fs::write(base.join("bin/tool"), "kept").unwrap();
+        std::os::unix::fs::symlink("tool", base.join("bin/link")).unwrap();
+        let dest = dir.join("toolbox");
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            let kept = kept.clone();
+            let dest = dest.clone();
+            joins.push(std::thread::spawn(move || kept.start_toolbox(&dest)));
+        }
+        for join in joins {
+            join.join().unwrap().unwrap();
+        }
+        assert_eq!(fs::read_to_string(dest.join("bin/tool")).unwrap(), "kept");
+        assert!(fs::symlink_metadata(dest.join("bin/link"))
+            .unwrap()
+            .is_symlink());
+        // A later start leaves the live copy alone.
+        fs::write(dest.join("bin/tool"), "planted").unwrap();
+        kept.start_toolbox(&dest).unwrap();
+        assert_eq!(
+            fs::read_to_string(dest.join("bin/tool")).unwrap(),
+            "planted"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_promise_is_taken_only_after_the_answer_is_finished() {
+        let dir = temp("promise");
+        let kept = Arc::new(Kept::load(&dir));
+        kept.begin_answer("ap_1");
+        let waiting = kept.clone();
+        let taken = std::thread::spawn(move || waiting.take_promise("ap_1"));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        kept.promise("ap_1");
+        kept.finish_answer("ap_1");
+        assert!(taken.join().unwrap());
+        assert!(!kept.take_promise("ap_1"));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

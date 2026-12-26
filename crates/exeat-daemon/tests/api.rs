@@ -2436,6 +2436,62 @@ fn an_install_nobody_answered_ends_with_its_sandbox() {
     let _ = std::fs::remove_dir_all(&project);
 }
 
+#[test]
+fn every_is_kept_only_when_the_card_offered_it() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let api = harness.api;
+    let project = temp_project("kept-every");
+    let id = start_session(api, "tools", &project);
+    let _watching = watch_events(api);
+    let ask = |body: &'static str| {
+        let path = format!("/v1/sessions/{id}/install");
+        thread::spawn(move || post(api, &path, body))
+    };
+
+    // A project's own packages cannot be kept, even if the answer says so.
+    let waiting = ask(r#"{"kind":"npm"}"#);
+    let approval = one_approval(api);
+    assert!(approval["install"].get("every").is_none());
+    let reply = post(
+        api,
+        &format!("/v1/approvals/{}/approve", approval["id"].as_str().unwrap()),
+        r#"{"every":true}"#,
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    waiting.join().unwrap();
+    assert_eq!(kept_state(api), serde_json::json!([]));
+
+    // The same answer on a keepable install does keep it, and a second
+    // answer on that card is refused without recording another promise.
+    let waiting = ask(r#"{"kind":"rust","why":"to build it"}"#);
+    let approval = one_approval(api);
+    assert_eq!(approval["install"]["every"], true);
+    let approval_id = approval["id"].as_str().unwrap().to_string();
+    let reply = post(
+        api,
+        &format!("/v1/approvals/{approval_id}/approve"),
+        r#"{"every":true}"#,
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let again = post(
+        api,
+        &format!("/v1/approvals/{approval_id}/approve"),
+        r#"{"every":true}"#,
+    );
+    assert!(again.starts_with("HTTP/1.1 409"), "{again}");
+    let reply = json_body(&waiting.join().unwrap());
+    assert_eq!(reply["kept"], true, "{reply}");
+    until("it was never kept", || {
+        kept_state(api)
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["name"] == "Rust"))
+    });
+    let _ = std::fs::remove_dir_all(&project);
+}
+
 /// Unix sockets must stay under macOS `SUN_LEN` (104). `/var/folders/.../T/`
 /// plus a long test name does not.
 fn short_state_dir() -> std::path::PathBuf {
