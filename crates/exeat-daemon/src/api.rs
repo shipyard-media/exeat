@@ -257,6 +257,11 @@ fn route(
         {
             install_session(ctx, request, path, backend)
         }
+        ("POST", path, Surface::Host)
+            if path.starts_with("/v1/sessions/") && path.ends_with("/sites") =>
+        {
+            ask_sites(ctx, request, path)
+        }
         ("GET", "/v1/stats", Surface::Host) => crate::stats::stats_response(ctx, request),
         ("GET", "/v1/usage", Surface::Host) => {
             crate::usage::usage_response(ctx, crate::people::of_request(request))
@@ -350,6 +355,11 @@ fn route(
             if path.starts_with("/v1/sessions/") && path.ends_with("/log") =>
         {
             session_log(ctx, request)
+        }
+        ("DELETE", path, Surface::Host)
+            if path.starts_with("/v1/sessions/") && path.ends_with("/log") =>
+        {
+            remove_session_log(ctx, path)
         }
         ("GET", path, Surface::Host) if path.starts_with("/v1/sessions/") => {
             session_status(ctx, path)
@@ -528,14 +538,19 @@ fn decide(
     match ctx.broker.resolve(id, approve) {
         Ok(approval) => {
             let mut site_saved = None;
-            if let Some(site) = &approval.site {
-                // An ask about an unlisted site: the answer covers the rest
-                // of that run, and "always" adds the site to the list.
-                if let Some(sandbox) = &approval.sandbox_id {
-                    ctx.sites.remember(sandbox, site, approve);
-                }
-                if approve && always {
-                    site_saved = Some(ctx.sites.allow(site));
+            if approval.asked_sites().next().is_some() {
+                // An ask about unlisted sites: the answer covers the rest
+                // of that run, and "always" adds them to the list.
+                for site in approval.asked_sites() {
+                    if let Some(sandbox) = &approval.sandbox_id {
+                        ctx.sites.remember(sandbox, site, approve);
+                    }
+                    if approve && always {
+                        let saved = ctx.sites.allow(site);
+                        if !matches!(site_saved, Some(Err(_))) {
+                            site_saved = Some(saved);
+                        }
+                    }
                 }
             } else if let Some(install) = &approval.install {
                 // "Always Allow" on an install: that kind goes ahead
@@ -557,7 +572,7 @@ fn decide(
                 "human approved; site added to the allowed sites"
             } else if approve && always && approval.install.is_some() {
                 "human approved; this kind of install is always allowed"
-            } else if approve && always && approval.site.is_none() {
+            } else if approve && always && approval.asked_sites().next().is_none() {
                 "human approved; host allowed for this session"
             } else if approve {
                 "human approved"
@@ -590,12 +605,14 @@ fn session_json(record: &SandboxRecord, secrets: &[String]) -> serde_json::Value
 
 /// `person`: a family member sees only their own sandboxes.
 fn list_sessions(ctx: &Shared, person: Option<String>) -> crate::httpx::HttpResponse {
+    let questions = ctx.questions.lock().expect("questions").clone();
     let records: Vec<SandboxRecord> = ctx
         .sandboxes
         .lock()
         .expect("sandboxes")
         .values()
         .filter(|record| person.is_none() || record.person == person)
+        .filter(|record| !questions.contains(&record.id))
         .cloned()
         .collect();
     let secrets = ctx.secrets.needles();
@@ -680,6 +697,8 @@ fn sandbox_submit(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpResp
         push: None,
         pull_request: None,
         site: None,
+        sites: Vec::new(),
+        page: None,
         install: None,
     };
     ctx.broker.submit(approval.clone());
@@ -768,6 +787,10 @@ struct SessionBody {
     /// coding turn (`agy login --no-browser`, `claude auth login --claudeai`).
     #[serde(default)]
     login: bool,
+    /// Ask the tool which models it has (`plan_models`) instead of starting
+    /// a coding turn. Only exeat itself does.
+    #[serde(skip)]
+    question: bool,
 }
 
 /// Where the project folder appears inside the sandbox. It is also the
@@ -1561,6 +1584,8 @@ fn install_session(
             push: None,
             pull_request: None,
             site: None,
+            sites: Vec::new(),
+            page: None,
             install: Some(plan.details.clone()),
         };
         ctx.broker.submit(approval.clone());
@@ -1659,6 +1684,142 @@ fn install_session(
         }
         Err(err) => error(500, format!("{err:#}")),
     }
+}
+
+#[derive(Deserialize)]
+struct SitesBody {
+    sites: Vec<String>,
+    #[serde(default)]
+    page: Option<String>,
+}
+
+/// The most sites one ask may name: more than a person can weigh is no ask.
+const MAX_ASKED_SITES: usize = 12;
+
+/// `POST /v1/sessions/{id}/sites` `{"sites": ["shopcdn.com"], "page":
+/// "shop.com"}`: one ask for every site a page needs files from, instead of
+/// one each. Waits for the person, then says which are open to this sandbox
+/// and which aren't: `{"open", "denied", "unanswered", "blocked",
+/// "not_asked"}`, each a list. Only sites that really need an OK are asked
+/// about, and the answer lasts as long as one to an ordinary site ask.
+fn ask_sites(ctx: &Arc<Shared>, request: &HttpRequest, path: &str) -> crate::httpx::HttpResponse {
+    let error = |status: u16, message: String| {
+        json_response(status, &json!({ "error": message }).to_string())
+    };
+    let id = path
+        .trim_start_matches("/v1/sessions/")
+        .trim_end_matches("/sites")
+        .trim_matches('/');
+    let body: SitesBody = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(err) => return error(400, err.to_string()),
+    };
+    let mut sites: Vec<String> = Vec::new();
+    for raw in &body.sites {
+        let Some(site) = exeat_core::site::normalize_site(raw) else {
+            return error(400, format!("'{raw}' is not a site"));
+        };
+        if !sites.contains(&site) {
+            sites.push(site);
+        }
+    }
+    if sites.is_empty() || sites.len() > MAX_ASKED_SITES {
+        return error(400, format!("sites must name 1 to {MAX_ASKED_SITES} sites"));
+    }
+    let page = match body.page.as_deref() {
+        None => None,
+        Some(raw) => match exeat_core::site::normalize_site(raw) {
+            Some(site) => Some(site),
+            None => return error(400, format!("'{raw}' is not a site")),
+        },
+    };
+    let _running = ExecGuard::new(ctx, id);
+    match ctx.sandboxes.lock().expect("sandboxes").get(id) {
+        None => return error(404, "no such session".into()),
+        Some(record) if record.status != "running" || record.stop_requested => {
+            return error(409, format!("session {id} is not running"))
+        }
+        Some(_) => {}
+    }
+    let policy = crate::localserver::policy_of_sandbox(ctx, id);
+    let (mut open, mut denied, mut blocked, mut ask) = (vec![], vec![], vec![], vec![]);
+    let headers = Vec::new();
+    for site in sites {
+        let decision = exeat_core::decide_network(
+            &policy,
+            &ctx.session,
+            &exeat_core::NetworkRequest {
+                destination_host: &site,
+                destination_port: 443,
+                method: "CONNECT",
+                path: "",
+                host_header: None,
+                headers: &headers,
+            },
+        );
+        match (decision, ctx.sites.answer(id, &site)) {
+            (exeat_core::Decision::Allow { .. }, _) => open.push(site),
+            (exeat_core::Decision::Ask { site: Some(_), .. }, Some(true)) => open.push(site),
+            (exeat_core::Decision::Ask { site: Some(_), .. }, Some(false)) => denied.push(site),
+            (exeat_core::Decision::Ask { site: Some(_), .. }, None) => ask.push(site),
+            _ => blocked.push(site),
+        }
+    }
+    let (mut unanswered, mut not_asked) = (vec![], vec![]);
+    if !ask.is_empty() && !ctx.events.watching() {
+        not_asked = ask;
+    } else if !ask.is_empty() {
+        let names = ask.join(", ");
+        let label = match &page {
+            Some(page) => format!("load files from {names} for {page}"),
+            None => format!("load files from {names}"),
+        };
+        let approval = exeat_core::Approval {
+            id: format!(
+                "ap_{}",
+                exeat_core::policy::random_token(6).unwrap_or_else(|_| "x".repeat(12))
+            ),
+            session_id: ctx.session.id.clone(),
+            sandbox_id: Some(id.to_string()),
+            label,
+            detail: names,
+            created: chrono::Utc::now().to_rfc3339(),
+            state: exeat_core::ApprovalState::Pending,
+            host: None,
+            expires: Some((chrono::Utc::now() + ctx.approval_timeout).to_rfc3339()),
+            push: None,
+            pull_request: None,
+            site: None,
+            sites: ask.clone(),
+            page,
+            install: None,
+        };
+        ctx.broker.submit(approval.clone());
+        ctx.audit_approval(&approval, "ask", "a page needs files from other sites");
+        ctx.publish_approval(&approval);
+        match ctx.broker.wait(&approval.id, ctx.approval_timeout) {
+            Ok(exeat_core::ApprovalState::Approved) => open.extend(ask),
+            Ok(exeat_core::ApprovalState::Denied) => denied.extend(ask),
+            _ => {
+                if let Some(expired) = ctx.broker.get(&approval.id) {
+                    ctx.audit_approval(&expired, "deny", "approval expired");
+                    ctx.publish_approval(&expired);
+                }
+                unanswered = ask;
+            }
+        }
+    }
+    json_response(
+        200,
+        &json!({
+            "open": open,
+            "denied": denied,
+            "unanswered": unanswered,
+            "blocked": blocked,
+            "not_asked": not_asked,
+        })
+        .to_string(),
+    )
 }
 
 /// The command for the audit line: redacted, one line, at most 200
@@ -2096,6 +2257,9 @@ fn launch(
         }
         let command = if body.login {
             crate::subscription::login_command(&body.agent).map_err(|err| (400, err.to_string()))?
+        } else if body.question {
+            crate::plan_models::question(&body.agent)
+                .ok_or_else(|| (400, format!("'{}' can't be asked", body.agent)))?
         } else {
             let mut command = agent.command.clone();
             command.extend(body.command);
@@ -2567,6 +2731,9 @@ fn launch(
     // starts the agent. Until then an unknown source is deny-all, and the
     // agent is still waiting on the ready file.
     ctx.bind_person(&id, body.person.as_deref());
+    if body.question {
+        ctx.questions.lock().expect("questions").insert(id.clone());
+    }
     ctx.bind_run(&id, egress);
     let container_id = match backend.run(&spec) {
         Ok(id) => id,
@@ -2647,11 +2814,18 @@ fn launch(
         .lock()
         .expect("sandboxes")
         .insert(id.clone(), record.clone());
-    *ctx.active_sandbox.lock().expect("sandbox") = Some(id.clone());
+    if !body.question {
+        *ctx.active_sandbox.lock().expect("sandbox") = Some(id.clone());
+    }
     if let Some((_, _, endpoint)) = &local {
         crate::mlx::note_session(ctx, &id, endpoint.port);
     }
-    audit_session(ctx, &record, "start", start_reason(&record));
+    let reason = if body.question {
+        format!("asked {} which models it has", subject(&record))
+    } else {
+        start_reason(&record)
+    };
+    audit_session(ctx, &record, "start", reason);
     for warning in &warnings {
         audit_guard(
             ctx,
@@ -2772,6 +2946,34 @@ pub(crate) fn stop_login_sandbox(
         }
     };
     finish_stop(ctx, id, &container, backend).map(|_| ())
+}
+
+/// Start a sandbox that asks `agent`'s tool which models `person`'s plan has.
+/// `auth` is the sign-in it uses. [`forget_question`] ends its record.
+pub(crate) fn start_question(
+    ctx: &Arc<Shared>,
+    backend: &Arc<dyn Backend>,
+    person: Option<&str>,
+    agent: &str,
+    auth: &str,
+) -> Result<SandboxRecord, (u16, String)> {
+    launch(
+        ctx,
+        SessionBody {
+            agent: agent.to_string(),
+            auth: auth.to_string(),
+            question: true,
+            person: person.map(str::to_string),
+            ..SessionBody::default()
+        },
+        Some(backend),
+    )
+}
+
+/// Drop the record of a finished sandbox from [`start_question`].
+pub(crate) fn forget_question(ctx: &Shared, id: &str) {
+    ctx.sandboxes.lock().expect("sandboxes").remove(id);
+    ctx.questions.lock().expect("questions").remove(id);
 }
 
 /// What a sandbox runs, for audit lines: the agent, or the image.
@@ -2903,6 +3105,36 @@ fn session_log(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpRespons
     }
     let text = exeat_core::redact(&String::from_utf8_lossy(&buf), &ctx.secrets.needles());
     log_response(200, &text, start > 0)
+}
+
+/// `DELETE /v1/sessions/{id}/log`: remove what a finished run printed. A
+/// chat's log holds what its tools read, and the app that asked has read it
+/// by now. A running sandbox still writes its log, so that is a 409.
+fn remove_session_log(ctx: &Shared, path: &str) -> crate::httpx::HttpResponse {
+    let id = path
+        .trim_start_matches("/v1/sessions/")
+        .trim_end_matches("/log")
+        .trim_matches('/');
+    let record = ctx.sandboxes.lock().expect("sandboxes").get(id).cloned();
+    let Some(record) = record else {
+        return json_response(404, &json!({"error":"no such session"}).to_string());
+    };
+    if record.status == "running" {
+        return json_response(
+            409,
+            &json!({"error": format!("session {id} is running")}).to_string(),
+        );
+    }
+    match std::fs::remove_file(&record.log_path) {
+        Ok(()) => json_response(200, &json!({"ok": true}).to_string()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            json_response(200, &json!({"ok": true}).to_string())
+        }
+        Err(err) => json_response(
+            500,
+            &json!({"error": format!("remove the log of {id}: {err}")}).to_string(),
+        ),
+    }
 }
 
 fn log_response(status: u16, body: &str, truncated: bool) -> crate::httpx::HttpResponse {
@@ -3413,6 +3645,8 @@ mod tests {
             push: None,
             pull_request: None,
             site: None,
+            sites: Vec::new(),
+            page: None,
             install: None,
         });
     }
@@ -3658,6 +3892,38 @@ mod tests {
             .headers
             .iter()
             .any(|(name, value)| name == "x-exeat-truncated" && value == "true"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_finished_run_s_log_can_be_removed_and_a_running_one_s_cannot() {
+        let (ctx, dir) = bare_ctx("remove-log");
+        let log = dir.join("sbx_gone.log");
+        std::fs::write(&log, "a made-up message\n").unwrap();
+        ctx.sandboxes
+            .lock()
+            .unwrap()
+            .insert("sbx_gone".into(), running("sbx_gone", &log));
+        let path = "/v1/sessions/sbx_gone/log";
+        assert_eq!(remove_session_log(&ctx, path).status, 409);
+        assert!(log.exists());
+        ctx.sandboxes
+            .lock()
+            .unwrap()
+            .get_mut("sbx_gone")
+            .unwrap()
+            .status = "exited".into();
+        assert_eq!(remove_session_log(&ctx, path).status, 200);
+        assert!(!log.exists());
+        assert_eq!(remove_session_log(&ctx, path).status, 200, "already gone");
+        assert_eq!(
+            remove_session_log(&ctx, "/v1/sessions/sbx_none/log").status,
+            404
+        );
+        let list = list_sessions(&ctx, None);
+        let list = String::from_utf8(list.body).unwrap();
+        assert!(list.contains("sbx_gone"), "the run itself stays: {list}");
+        assert!(!list.contains("made-up"), "{list}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

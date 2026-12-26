@@ -23,7 +23,7 @@ the 0600 socket, not a secret. With it:
   `/v1/setup`, `/v1/addons`, `/v1/sites`, `/v1/installs`, `/v1/usage`, `/v1/ollama`,
   `/v1/local-server`, `/v1/mlx`, `/v1/approvals`, `/v1/sessions`, `/v1/events`), answering
   approvals, starting sessions and runs, their own `/v1/sign-in/…`, and their own sandboxes' `/v1/sessions/{id}`,
-  `…/log`, `…/stop`, `…/exec` and `…/install` (anyone else's answers 404). Every other
+  `…/log` (read or remove), `…/stop`, `…/exec`, `…/install` and `…/sites` (anyone else's answers 404). Every other
   route, including any added later, answers 403 `owner_only`: for example the daily limit,
   removing allowed sites and installs, add-ons other than a plan's own tool (below), `/v1/keys`, all of `/v1/connections…` (GitHub, Google,
   connectors), the audit, decisions and stats, and the local model servers. `GET /v1/sessions`
@@ -495,6 +495,10 @@ Host surface only. The sandbox's log file as `text/plain; charset=utf-8`. This i
 
 With no query, the whole file is returned. A file larger than 4 MiB (4194304 bytes) is `413` with a one-line note telling the caller to pass `tail_bytes`. `?tail_bytes=N` returns the last N bytes, capped at 4 MiB. When the response is not the whole file, the header `x-exeat-truncated: true` is set. A session that exists but has not written a log yet is `200` with an empty body. An unknown id is `404`.
 
+## `DELETE /v1/sessions/{id}/log`
+
+Host surface only. Removes the log of a finished sandbox, for an app that has read what it needs: the log of a chat holds what the chat's tools read. The session itself stays in the list. `200` also when the log is already gone, `404` for an unknown id, `409` while the sandbox runs. The audit log is not touched.
+
 ## `POST /v1/sessions/{id}/stop`
 
 Force-removes the container. The session turns `exited` within about two seconds, once its log is complete, and the audit log gets an `exit` line that reads "claude stopped by you". `exit_code` is what the engine reports; when it reports none (Apple container 1.7.1 deletes the container without a status), it is `137`, as `docker rm -f` gives. `404` for an unknown id, `409` when it is not running or a stop is already under way ("already stopping").
@@ -530,6 +534,16 @@ Installs software into the toolbox of a running sandbox whose profile sets `exec
 The sandbox's root file system stays read-only and its user unprivileged. Every `exec: true` sandbox mounts a toolbox at `/toolbox`: its project's own (`~/.exeat/toolboxes/<id>`, where `<id>` comes from a SHA-256 of the project's canonical path, made on first use and kept from run to run), or for a sandbox without a project one of its own that goes away with the run. One project's toolbox is never mounted into another's sandbox. Its environment points npm (`NPM_CONFIG_PREFIX`), pip (a virtual environment at `/toolbox/python`), cargo and rustup, and Go there. System packages are downloaded with apt as the sandbox user and unpacked under `/toolbox/root`; `PATH`, `LD_LIBRARY_PATH`, `LIBRARY_PATH`, `C_INCLUDE_PATH`, `PERL5LIB` and `PKG_CONFIG_PATH` find them, and links a package's install script would make (`convert` for ImageMagick) are made there too. System folders come before the toolbox on `PATH`, apart from the Python environment.
 
 Unless the person chose "Always Allow" for that kind, the daemon raises an approval with `install: {kind, what, packages, project?, why}`, a label such as `install Node packages vite, three` and the command in `detail`, and waits for it. Nobody reading `/v1/events` is `409`. Don't Allow is `403` with `"denied": true`; nobody answering in time is `408`. Approving with `"always": true` keeps the kind in `allowed-installs.json`. Once allowed, the install runs as `exec` does, for up to 600 seconds, with the download sites of its kind opened for that sandbox for that command only (`npmjs.org` and `yarnpkg.com`, `pypi.org` and `pythonhosted.org`, `crates.io`, `golang.org`, `debian.org`, `rust-lang.org` and `debian.org`), even under `unlisted_sites: deny`. Installs in one sandbox run one at a time, and the opened sites never change the run's Allow Once or Don't Allow answers. Any other site it reaches is asked about as an unlisted site. The answer is the `exec` one plus `allowed` (`person` or `always`) and `label`. Each install writes an audit line on the `install` channel.
+
+## `POST /v1/sessions/{id}/sites`
+
+One question for every site a page needs files from.
+
+```json
+{ "sites": ["shopcdn.com", "fonts.net"], "page": "shop.com" }
+```
+
+`sites` holds 1 to 12 names as a person knows them; `page` may be left out. Sites that are open or refused already aren't asked about. For the rest the daemon raises one approval with `sites`, `page` and no `site`, and waits for it. Approve and deny count for each of them as they do for a single site, `"always": true` included. The answer lists every site once: `{"open": [], "denied": [], "unanswered": [], "blocked": [], "not_asked": []}` (`not_asked`: nobody is reading `/v1/events`).
 
 ## `GET /v1/installs`
 
@@ -673,6 +687,7 @@ Which coding agents this Mac has, and adding or removing them one at a time. Hos
 ```
 
 - `agents` are exeat's own: Claude Code (the default, `default: true`), Grok Build, Codex, and Antigravity. `installed` is whether the image is on this Mac (left out with no container backend, or when the engine is too busy to say). `outdated: true` means that image was built from an older recipe than this exeat ships, so parts of it (such as the MCP relay) may be missing; `POST /v1/addons/{name}/update` rebuilds it. exeat never rebuilds one by itself. It is left out otherwise. `signed_in` is whether a usable key or sign-in is on this Mac: a stored credential the API rejected, or a Grok session whose refresh already failed, is not signed in. `detail` explains that when it applies. Only names are read.
+- `models` on an agent are the ones the person's plan offers with it: `[{"id": "claude-opus-5-6", "default": true}, {"id": "gpt-6.2-sol", "name": "GPT-6.2-Sol"}]`. `default` marks what the tool runs when nobody picks one. The list comes from the tool itself, so a new model shows up once the installed tool can run it: Claude Code's `initialize` answer, `codex debug models`, `grok models`, `agy models`. exeat asks in a sandbox of its own, with the person's sign-in, in the background: again after 12 hours, and right away when the image changed. No message goes to a model, nothing is asked of the person, and the sandbox isn't in `GET /v1/sessions`. `models` is left out until the tool has answered, when it can't, and when there is no plan. A family member gets the list of their own plan. (#82)
 - `addons` are recipes: the ones exeat ships (`checked: true`) and any installed one. `signed_in` lists the recipe's providers with a usable key on this Mac. `active` is true when the daemon's loaded policy is the add-on's.
 - `build` appears while an image builds (`building`), after (`ready`), or when it failed (`failed`, with the last lines of the build's output in `error`).
 
@@ -870,6 +885,7 @@ With `unlisted_sites: ask` in the policy (the shipped agent policies set it, and
 - Nobody is asked, and the site is refused at once, when no client is reading `/v1/events` (a headless run with no app or agent loop to show the ask), or when the request cannot be tied to one sandbox.
 - Still refused with no ask: IP literals, other ports, hosts with a `deny` rule, private and loopback answers, every run on a local model, and hosts on a site the policy already lists a host on (`code.grok.com` when `cli-chat-proxy.grok.com` is listed). An allowed site never opens such a host either.
 - A refused site gets `403` with a plain-words body an agent can pass on as is, and an `x-site-refusal` header that says why, also on a refused `CONNECT`: `denied` (the person chose Don't Allow, now or earlier in the run: `<site> was not opened because the person chose not to allow it.`), `unanswered` (nobody answered in time), `not-asked` (nobody could be asked) or `blocked` (the policy or this Mac's settings refuse the site, and no question is coming). The last two are also the audit event's `code` on `/v1/events`: `site_not_asked` and `site_blocked`.
+- A request to the proxy with `x-site-ask: no` never raises a question. Where one would be needed it gets `x-site-refusal: left-out`, and the audit event has the code `site_left_out`. It doesn't wait on a question that is up. The browser in the tools sandbox sets it on everything but the page the agent opens. The header is taken off before anything is passed on.
 
 ## `/v1/access`
 

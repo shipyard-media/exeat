@@ -294,7 +294,7 @@ pub fn member_route(method: &str, path: &str) -> MemberRoute {
         let (id, tail) = rest.split_once('/').unwrap_or((rest, ""));
         let ok = matches!(
             (method, tail),
-            ("GET", "" | "log") | ("POST", "stop" | "exec" | "install")
+            ("GET", "" | "log") | ("DELETE", "log") | ("POST", "stop" | "exec" | "install" | "sites")
         );
         if ok && !id.is_empty() {
             return MemberRoute::Session(id.to_string());
@@ -417,6 +417,11 @@ mod tests {
             member_route("GET", "/v1/sessions/sbx_1"),
             Session("sbx_1".into())
         );
+        assert_eq!(
+            member_route("DELETE", "/v1/sessions/sbx_1/log"),
+            Session("sbx_1".into())
+        );
+        assert_eq!(member_route("DELETE", "/v1/sessions/sbx_1"), OwnerOnly);
         for (method, path) in [
             ("PUT", "/v1/usage/limit"),
             ("POST", "/v1/usage/raise"),
