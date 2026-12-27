@@ -14,6 +14,10 @@ autotests = true
 # In-process daemon and the egress upstream override. Off for the shipped
 # binary: that override would send provider traffic somewhere else.
 test-harness = []
+# For trying the vault on a Mac without touching anyone's own Keychain: saves
+# only in `test.keychain-db` in the state directory. Doesn't build with
+# --release, so it can't end up in the shipped binary.
+test-keychain = []
 
 [dependencies]
 anyhow = "1"

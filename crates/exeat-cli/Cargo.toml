@@ -13,6 +13,10 @@ description = "Command line for the exeat sandbox"
 name = "exeat"
 path = "src/main.rs"
 
+[features]
+# See exeat-daemon. Never on by itself, and not in a release build.
+test-keychain = ["exeat-daemon/test-keychain"]
+
 [dependencies]
 ring = "0.17"
 anyhow = "1"

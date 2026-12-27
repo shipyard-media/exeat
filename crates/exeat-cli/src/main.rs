@@ -47,7 +47,13 @@ fn run() -> Result<()> {
         .iter()
         .any(|arg| arg == "--version" || arg == "-V" || arg == "version")
     {
-        outln!("{NAME} {}", env!("CARGO_PKG_VERSION"));
+        // A test build says so wherever it says what it is.
+        let test = if exeat_daemon::vault::keep::TEST_KEYCHAIN {
+            " (test build: saves only in its own test Keychain)"
+        } else {
+            ""
+        };
+        outln!("{NAME} {}{test}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     match args.first().map(String::as_str) {

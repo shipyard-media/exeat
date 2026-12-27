@@ -55,6 +55,12 @@ Not offered. Decided on Dec 27, 2026: not yet. The sandbox's browser refuses pas
 
 The daemon never lets macOS put up a Keychain dialog, since nobody may be at the Mac. If the Keychain is locked, or an item was saved by a build signed by someone else, the person is asked to type the value again.
 
+### Trying it on a Mac
+
+A build made with `cargo build -p exeat-cli --features test-keychain` saves only in `test.keychain-db` in its state directory, a Keychain file made for the test. It uses the same calls as a normal build. Without that file, or with a link in its place, nothing is saved: it never falls back to the person's own Keychain. `exeat --version` says when it is such a build.
+
+It is settled when the program is built, so no setting, variable or file can point a normal build at another Keychain. With `--release` it doesn't compile, and a test checks that no release script asks for it.
+
 ## Not moved: `secrets.env`
 
 The model, search and connector keys stay in `~/.exeat/secrets.env` (0600). Moving them means: the reads in `secrets.rs` and the writes in `signin.rs` go through `vault::Keep`; `exeat login` and `doctor` learn to look there; a file that people edit by hand still has to win; and one start of the daemon copies each key over and removes it from the file only after reading it back. It is a change of its own, with its own way back.
