@@ -263,6 +263,8 @@ pub struct Shared {
     pub subscription_login: Mutex<crate::subscription_login::LoginHub>,
     /// Remote MCP servers the person added, with their tokens.
     pub mcp_remotes: crate::mcp_remote::McpRemotes,
+    /// Passwords and keys people handed over, each for one place.
+    pub vault: crate::vault::Vault,
 }
 
 impl Shared {

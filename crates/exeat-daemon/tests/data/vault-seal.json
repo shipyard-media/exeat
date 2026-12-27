@@ -1,0 +1,16 @@
+{
+  "context": [
+    "ask",
+    "ap_0123456789ab",
+    "Weather key",
+    "site",
+    "api.example.com",
+    "X-Api-Key"
+  ],
+  "plain": "{\"save\":true,\"value\":\"made-up-value-é\"}",
+  "daemon_public": "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c",
+  "sender_private": "65666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081828384",
+  "sender_public": "5714769d116bf76436ae74bc793d2c30ad1903c59ac5273805c7e2698b410c36",
+  "shared": "c9ea6a3f79a000b60b076d4afc990b272f3f0b5aaa3f0b8713c209273e363863",
+  "sealed": "d4d7069bee7d100b302a066cf4a85177058b181a13f62f95c504ee22647bd0d5d5397b981d5d8b9eb09292d072c8a8666da881fa45100f03"
+}

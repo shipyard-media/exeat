@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### The vault: passwords and keys for one place each
+
+- A person can hand the agent a password or key that no policy knows about, without the agent, the app's agent loop or a log seeing it. The agent asks by name (`secret` and `secret_list` in `exeat mcp`, `secrets` on `exec`), the person types it on a card, and it works only at the site, in the header, or for the one command on that card. (shipyard-media/kip#252)
+- `POST /v1/sessions/{id}/secret` gives a stand-in that the proxy swaps on one host and one header. `exec` takes `secrets`, one variable each, and asks every time. An approval for either has `secret`, and is answered at `POST /v1/approvals/{id}/secret` with a value sealed to a one-time key from `POST /v1/vault/key`.
+- Saved ones are in the Mac's Keychain, with where they may go in the same item. `GET /v1/vault` lists a person's own by name, `PUT` and `DELETE /v1/vault/{id}` replace and delete. Off a Mac nothing is saved, and one use still works.
+- How it holds and what it doesn't stop: [docs/VAULT.md](docs/VAULT.md). `GET /v1/health` lists `vault` under `capabilities`.
+
 ### Software kept for every sandbox
 
 - An install approval has a third answer, `"every": true`: keep these packages for every sandbox from now on. They're installed once more, by name, in a sandbox of their own that holds no project and no agent, and each toolbox starts with a copy. What a project installed is still never on another project's `PATH`. `install.times` says how many projects have asked for the same thing. `GET /v1/installs` lists what's kept and `DELETE /v1/installs/keep-…` stops keeping it. (#85)

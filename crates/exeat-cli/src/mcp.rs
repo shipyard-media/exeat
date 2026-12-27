@@ -1,6 +1,6 @@
 //! `exeat mcp`: an MCP server on stdin and stdout that gives another agent
 //! loop (planloop, Claude Code, any MCP client) the usual agent tools:
-//! read, write, edit, glob, grep, exec, install, web_fetch, web_screenshot and the browser_*
+//! read, write, edit, glob, grep, exec, install, secret, web_fetch, web_screenshot and the browser_*
 //! tools (one browser that stays open, for clicking through a site). Every call is one
 //! command in one exeat sandbox, started on the first call and stopped when
 //! the client goes away, so the policy, the proxy, the approvals and the
@@ -51,6 +51,20 @@ pub trait Sandbox {
     /// `sites`, and waits for the answer (`POST /v1/sessions/{id}/sites`).
     fn ask_sites(&mut self, _sites: &[String], _page: &str) -> Result<Value> {
         Err(anyhow!("other sites can't be asked about here"))
+    }
+    /// [`Self::exec`] for a command that needs passwords or keys, once the
+    /// person allows each (`secrets` in `POST /v1/sessions/{id}/exec`).
+    fn exec_with(&mut self, _body: &Value) -> Result<Exec> {
+        Err(anyhow!("passwords and keys can't be used here"))
+    }
+    /// A stand-in for a password or key at one site
+    /// (`POST /v1/sessions/{id}/secret`).
+    fn secret(&mut self, _body: &Value) -> Result<Value> {
+        Err(anyhow!("passwords and keys can't be used here"))
+    }
+    /// The names of what the person saved (`GET /v1/sessions/{id}/secrets`).
+    fn secrets(&mut self) -> Result<Value> {
+        Err(anyhow!("passwords and keys can't be used here"))
     }
     fn stop(&mut self) {}
 }
@@ -155,7 +169,12 @@ pub fn tool_specs() -> Value {
             "description": "Run a shell command in the sandbox, in the project folder. Use it to run programs, tests or scripts; to install software, use install. Network access is limited to what the exeat policy allows, and some actions wait for the user's approval.",
             "inputSchema": {"type": "object", "properties": {
                 "command": {"type": "string", "description": "The command, run with sh -c."},
-                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Stop the command after this many seconds. Default 120. Time spent waiting on an approval does not count."}
+                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Stop the command after this many seconds. Default 120. Time spent waiting on an approval does not count."},
+                "secrets": {"type": "array", "maxItems": 4, "description": "Only when this command can't work without a password or key and secret can't be used, because it isn't for a website: a database password, a signing key's passphrase. The person sees the whole command, types it or allows the saved one, and is asked every time. The command gets the real value in the variable you name; you never do, and it is taken out of what the command prints. Keep the command short and use the variable only where it's needed.", "items": {"type": "object", "properties": {
+                    "name": {"type": "string", "description": "What the person knows it as, such as \"Staging database password\". The same name finds a saved one."},
+                    "env": {"type": "string", "description": "The variable the command reads it from, such as DB_PASSWORD."}
+                }, "required": ["name", "env"], "additionalProperties": false}},
+                "why": {"type": "string", "description": "With secrets: what the command does with them, in a few plain words the person will read."}
             }, "required": ["command"], "additionalProperties": false},
             "annotations": {"destructiveHint": true, "idempotentHint": false, "openWorldHint": true}
         },
@@ -171,6 +190,26 @@ pub fn tool_specs() -> Value {
             }, "required": ["kind", "why"], "additionalProperties": false},
             // Not idempotent for a caller's retries: each call asks the person again.
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true}
+        },
+        {
+            "name": "secret",
+            "description": "Use a password, key or token of the person's at one website or web API, without ever seeing it. The person gets a card that says the name, the site and why, and types it in a hidden field, or it is already saved. You get a stand-in to put in one request header at that site; the real one is put in on the way out. The stand-in works only over https, at exactly that host, in exactly that header, and is safe to put in a file such as .env. Always use this when something needs a key or a password: never ask the person to type one in the conversation, and never look for one in files. It can't fill in a sign-in page.",
+            "inputSchema": {"type": "object", "properties": {
+                "name": {"type": "string", "description": "What the person knows it as, with the service's name: \"Stripe secret key\", \"Notion token\". The same name finds a saved one, so use one name for one secret."},
+                "site": {"type": "string", "description": "The exact host the requests go to, such as api.stripe.com."},
+                "header": {"type": "string", "description": "The request header that carries it. Default Authorization."},
+                "scheme": {"type": "string", "description": "The word before it in the header: Bearer (the default for Authorization), Token, Basic, or none."},
+                "user": {"type": "string", "description": "For Basic only: the user name that goes with it."},
+                "why": {"type": "string", "description": "What it is for, in a few plain words the person will read, such as \"to read last month's sales\"."},
+                "again": {"type": "boolean", "description": "True only when the site itself refused the saved one (401 or 403), so the person types it again."}
+            }, "required": ["name", "site", "why"], "additionalProperties": false},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true}
+        },
+        {
+            "name": "secret_list",
+            "description": "The names of the passwords and keys the person has saved, and the sites each may be used at. Never the values.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": read_only
         },
         {
             "name": "web_fetch",
@@ -401,6 +440,8 @@ impl<S: Sandbox> Tools<S> {
             "grep" => self.grep(args),
             "exec" => self.exec(args),
             "install" => self.install(args),
+            "secret" => self.secret(args),
+            "secret_list" => self.secret_list(),
             "web_fetch" => self.web_fetch(args),
             "web_screenshot" => self.web_screenshot(args),
             "browser_open" => self.browser_open(args),
@@ -650,7 +691,23 @@ impl<S: Sandbox> Tools<S> {
             .and_then(Value::as_u64)
             .unwrap_or(120)
             .clamp(1, 600);
-        let out = self.run(&["sh", "-c", command], "", timeout)?;
+        let secrets = args
+            .get("secrets")
+            .and_then(Value::as_array)
+            .filter(|list| !list.is_empty());
+        let out = match secrets {
+            None => self.run(&["sh", "-c", command], "", timeout)?,
+            Some(secrets) => self
+                .sandbox
+                .exec_with(&json!({
+                    "argv": ["sh", "-c", command.trim()],
+                    "timeout_secs": timeout,
+                    "secrets": secrets,
+                    "why": opt_str(args, "why").unwrap_or(""),
+                    "wait_secs": args.get("wait_secs").and_then(Value::as_u64),
+                }))
+                .map_err(|err| fail(format!("The command didn't run: {}", refused_secret(&err))))?,
+        };
         let mut text = String::new();
         if out.timed_out {
             text.push_str(&format!("timed out after {timeout} seconds\n"));
@@ -678,6 +735,81 @@ impl<S: Sandbox> Tools<S> {
         } else {
             Ok(ok(text))
         }
+    }
+
+    fn secret(&mut self, args: &Value) -> Result<Outcome, Outcome> {
+        let mut body = json!({
+            "name": arg_str(args, "name")?,
+            "site": arg_str(args, "site")?,
+            "why": opt_str(args, "why").unwrap_or(""),
+            "again": opt_bool(args, "again"),
+            // From an app that can wait longer for its person, never from the model.
+            "wait_secs": args.get("wait_secs").and_then(Value::as_u64),
+        });
+        for key in ["header", "scheme", "user"] {
+            if let Some(value) = opt_str(args, key) {
+                body[key] = json!(value);
+            }
+        }
+        let reply = self.sandbox.secret(&body).map_err(|err| {
+            fail(format!(
+                "There is no secret to use: {}",
+                refused_secret(&err)
+            ))
+        })?;
+        let text = |key: &str| reply.get(key).and_then(Value::as_str).unwrap_or("");
+        let (name, site, header) = (text("name"), text("site"), text("header"));
+        let how = if text("user").is_empty() {
+            format!(
+                "Send this header, exactly:\n{header}: {}",
+                text("header_value")
+            )
+        } else {
+            format!(
+                "Use Basic sign-in with this user name and stand-in, exactly:\nuser: {}\npassword: {}",
+                text("user"),
+                text("placeholder")
+            )
+        };
+        let kept = if reply.get("saved").and_then(Value::as_bool) == Some(true) {
+            "It is saved, so the same call gives it again another time."
+        } else {
+            "It is for this one time: it stops working when this work ends."
+        };
+        Ok(ok(format!(
+            "The person allowed \"{name}\" at https://{site}. {how}\n\nThat is a stand-in, not the real one. It is swapped only in this header at {site}, over https; anywhere else, in an address or in a body it does nothing. {kept} If {site} answers 401 or 403, call secret again with again: true."
+        )))
+    }
+
+    fn secret_list(&mut self) -> Result<Outcome, Outcome> {
+        let reply = self
+            .sandbox
+            .secrets()
+            .map_err(|err| fail(format!("{err:#}")))?;
+        let list = reply.get("secrets").and_then(Value::as_array);
+        let lines: Vec<String> = list
+            .into_iter()
+            .flatten()
+            .map(|row| {
+                let sites: Vec<&str> = row["sites"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let name = row["name"].as_str().unwrap_or("");
+                if sites.is_empty() {
+                    format!("{name} (no site yet)")
+                } else {
+                    format!("{name} ({})", sites.join(", "))
+                }
+            })
+            .collect();
+        Ok(ok(if lines.is_empty() {
+            "The person hasn't saved any. Ask for one with secret.".to_string()
+        } else {
+            lines.join("\n")
+        }))
     }
 
     fn install(&mut self, args: &Value) -> Result<Outcome, Outcome> {
@@ -831,6 +963,17 @@ impl<S: Sandbox> Tools<S> {
 }
 
 /// Marks the end of a fetched body and the start of curl's `-w` report.
+/// Why a password or key wasn't given, with what to do about it.
+fn refused_secret(err: &anyhow::Error) -> String {
+    let message = format!("{err:#}");
+    if message.contains("chose not to allow") {
+        return format!(
+            "{message}. Don't ask again for the same use, and don't ask them to type it in the conversation. If it needs a different password or key than a saved one, ask with another name. Otherwise go on without it, or say plainly what you couldn't do."
+        );
+    }
+    message
+}
+
 const FETCH_MARK: &str = "\n__exeat_fetch__ ";
 
 /// curl's `-w` report after the body: the final status, the last proxy
@@ -2215,6 +2358,55 @@ impl DaemonSandbox {
     }
 }
 
+/// The daemon's answer to an exec.
+fn exec_of(reply: &Value) -> Exec {
+    let text = |key: &str| {
+        reply
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    Exec {
+        code: reply
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .and_then(|c| i32::try_from(c).ok()),
+        stdout: text("stdout"),
+        stderr: text("stderr"),
+        timed_out: reply
+            .get("timed_out")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        truncated: reply
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+impl DaemonSandbox {
+    /// A request about this sandbox that may wait for the person first.
+    fn ask(&mut self, method: &str, tail: &str, body: &Value) -> Result<Value> {
+        let id = self.session()?;
+        let reply = request(
+            &self.state,
+            method,
+            &format!("/v1/sessions/{id}/{tail}"),
+            &body.to_string(),
+            Duration::from_secs(600 + 30)
+                + exeat_core::approval::EXEC_WAIT_CAP * 2
+                + Duration::from_secs(body["wait_secs"].as_u64().unwrap_or(0).min(24 * 3600) * 4),
+        );
+        if let Err(err) = &reply {
+            if format!("{err:#}").contains("not running") {
+                self.session = None;
+            }
+        }
+        reply
+    }
+}
+
 impl Sandbox for DaemonSandbox {
     fn exec(&mut self, argv: &[String], stdin: &str, timeout_secs: u64) -> Result<Exec> {
         let id = self.session()?;
@@ -2238,29 +2430,20 @@ impl Sandbox for DaemonSandbox {
                 return Err(err);
             }
         };
-        let text = |key: &str| {
-            reply
-                .get(key)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string()
-        };
-        Ok(Exec {
-            code: reply
-                .get("exit_code")
-                .and_then(Value::as_i64)
-                .and_then(|c| i32::try_from(c).ok()),
-            stdout: text("stdout"),
-            stderr: text("stderr"),
-            timed_out: reply
-                .get("timed_out")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            truncated: reply
-                .get("truncated")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        })
+        Ok(exec_of(&reply))
+    }
+
+    fn secret(&mut self, body: &Value) -> Result<Value> {
+        self.ask("POST", "secret", body)
+    }
+
+    fn secrets(&mut self) -> Result<Value> {
+        self.ask("GET", "secrets", &json!({}))
+    }
+
+    fn exec_with(&mut self, body: &Value) -> Result<Exec> {
+        let reply = self.ask("POST", "exec", body)?;
+        Ok(exec_of(&reply))
     }
 
     fn install(&mut self, body: &Value) -> Result<Value> {
@@ -3626,6 +3809,98 @@ exit 0
         assert!(out.text.contains("Unable to locate package"));
     }
 
+    /// Stands in for the vault: keeps what it was sent, answers as told.
+    struct Asked {
+        sent: Vec<Value>,
+        reply: std::result::Result<Value, &'static str>,
+    }
+
+    impl Sandbox for &mut Asked {
+        fn exec(&mut self, _: &[String], _: &str, _: u64) -> Result<Exec> {
+            panic!("a command with a secret must not run as a plain one")
+        }
+        fn exec_with(&mut self, body: &Value) -> Result<Exec> {
+            self.secret(body).map(|reply| exec_of(&reply))
+        }
+        fn secret(&mut self, body: &Value) -> Result<Value> {
+            self.sent.push(body.clone());
+            self.reply.clone().map_err(|err| anyhow!(err))
+        }
+        fn secrets(&mut self) -> Result<Value> {
+            self.secret(&json!({}))
+        }
+    }
+
+    fn asked(reply: std::result::Result<Value, &'static str>) -> Asked {
+        Asked {
+            sent: Vec::new(),
+            reply,
+        }
+    }
+
+    #[test]
+    fn a_secret_comes_back_as_a_stand_in_with_how_to_send_it() {
+        let mut vault = asked(Ok(json!({
+            "name": "Weather key", "site": "api.weather.test", "header": "x-api-key",
+            "header_value": "stand-in-1", "placeholder": "stand-in-1", "saved": true
+        })));
+        let mut tools = Tools::new(&mut vault, None);
+        let args = json!({"name": "Weather key", "site": "api.weather.test", "header": "X-Api-Key", "why": "to read it", "wait_secs": 60});
+        let out = tools.call("secret", &args);
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.contains("x-api-key: stand-in-1"), "{}", out.text);
+        assert!(out.text.contains("It is saved"), "{}", out.text);
+        assert_eq!(vault.sent[0]["header"], "X-Api-Key");
+        assert_eq!(vault.sent[0]["wait_secs"], 60);
+        assert_eq!(vault.sent[0]["again"], false);
+
+        let mut vault = asked(Ok(json!({
+            "name": "Wiki", "site": "wiki.test.example", "header": "authorization",
+            "user": "sam", "placeholder": "stand-in-2", "saved": false
+        })));
+        let args = json!({"name": "Wiki", "site": "wiki.test.example", "user": "sam", "why": "x"});
+        let out = Tools::new(&mut vault, None).call("secret", &args);
+        assert!(
+            out.text.contains("user: sam\npassword: stand-in-2"),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("this one time"), "{}", out.text);
+
+        let mut vault = asked(Err("the person chose not to allow this: use it"));
+        let out = Tools::new(&mut vault, None).call("secret", &args);
+        assert!(out.is_error);
+        assert!(out.text.contains("Don't ask again"), "{}", out.text);
+    }
+
+    #[test]
+    fn a_command_with_secrets_goes_through_the_ask() {
+        let mut vault = asked(Ok(json!({"exit_code": 0, "stdout": "done"})));
+        let secrets = json!([{"name": "Database password", "env": "DB_PASSWORD"}]);
+        let args = json!({"command": " ./copy.sh ", "secrets": secrets, "why": "to copy"});
+        let out = Tools::new(&mut vault, None).call("exec", &args);
+        assert!(out.text.contains("done"), "{}", out.text);
+        assert_eq!(vault.sent[0]["argv"], json!(["sh", "-c", "./copy.sh"]));
+        assert_eq!(vault.sent[0]["secrets"], secrets);
+        assert_eq!(vault.sent[0]["why"], "to copy");
+    }
+
+    #[test]
+    fn saved_ones_are_listed_by_name() {
+        let mut vault = asked(Ok(json!({"secrets": [
+            {"name": "Weather key", "sites": ["api.weather.test"]},
+            {"name": "Database password", "sites": []}
+        ]})));
+        let out = Tools::new(&mut vault, None).call("secret_list", &json!({}));
+        assert_eq!(
+            out.text,
+            "Weather key (api.weather.test)\nDatabase password (no site yet)"
+        );
+        let mut none = asked(Ok(json!({"secrets": []})));
+        let out = Tools::new(&mut none, None).call("secret_list", &json!({}));
+        assert!(out.text.contains("hasn't saved any"));
+    }
+
     #[test]
     fn html_becomes_readable_text() {
         let html = "<html><head><title>T</title><style>p{}</style></head><body><script>x()</script><h1>Teams</h1><p>Red &amp; Blue&nbsp;win</p><ul><li>one</li><li>two</li></ul></body></html>";
@@ -3684,6 +3959,8 @@ exit 0
                 "grep",
                 "exec",
                 "install",
+                "secret",
+                "secret_list",
                 "web_fetch",
                 "web_screenshot",
                 "browser_open",
