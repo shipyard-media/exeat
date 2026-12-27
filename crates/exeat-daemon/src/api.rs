@@ -584,12 +584,23 @@ fn decide(
             Err(response) => response,
         };
     }
-    // Before the answer goes out: the install looks for it right after.
-    if approve && every {
-        ctx.kept.promise(id);
-    }
+    // The install looks for "every" as soon as it wakes, so the answer is
+    // marked in progress before `resolve` and finished after the promise.
+    ctx.kept.begin_answer(id);
     match ctx.broker.resolve(id, approve) {
         Ok(approval) => {
+            // Only an install the card said could be kept, and only after
+            // the answer went through.
+            if approve
+                && every
+                && approval
+                    .install
+                    .as_ref()
+                    .is_some_and(|install| install.every)
+            {
+                ctx.kept.promise(id);
+            }
+            ctx.kept.finish_answer(id);
             let mut site_saved = None;
             if approval.asked_sites().next().is_some() {
                 // An ask about unlisted sites: the answer covers the rest
@@ -642,7 +653,10 @@ fn decide(
                 &serde_json::to_string(&approval).unwrap_or_else(|_| "{}".into()),
             )
         }
-        Err(err) => json_response(409, &json!({"error": err}).to_string()),
+        Err(err) => {
+            ctx.kept.finish_answer(id);
+            json_response(409, &json!({"error": err}).to_string())
+        }
     }
 }
 
