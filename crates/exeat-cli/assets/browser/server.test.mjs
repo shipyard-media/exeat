@@ -5,7 +5,7 @@ import http from "node:http";
 import net from "node:net";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { Gate, waitUntil, browsersOwn, siteOf, shouldLoad, refuseClick, refuseType } from "./server.mjs";
+import { Gate, waitUntil, browsersOwn, siteOf, shouldLoad, refuseClick, refuseType, wallOf, closeUp, place } from "./server.mjs";
 
 test("site names match exeat's", () => {
   assert.equal(siteOf("www.linkedin.com"), "linkedin.com");
@@ -191,4 +191,35 @@ test("opening a page and following a link wait for the person, and a no is told 
     server.kill();
     p.close();
   }
+});
+
+test("a page that stops Kip is told from one that doesn't", () => {
+  const w = (p) => wallOf({ status: 200, title: "", text: "", frames: [], password: false, path: "/", ...p });
+  assert.equal(w({ title: "Just a moment..." }), "check");
+  assert.equal(w({ text: "Verify you are human by completing the action below." }), "check");
+  assert.equal(w({ text: "One more step", frames: ["https://challenges.cloudflare.com/x"] }), "check");
+  assert.equal(w({ status: 403, text: "Access Denied" }), "blocked");
+  assert.equal(w({ status: 429 }), "blocked");
+  assert.equal(w({ password: true, path: "/account/login" }), "sign_in");
+  // A long page with a check in its contact form, a page with a sign-in in its
+  // header, and a page about signing in are pages like any other.
+  assert.equal(w({ text: "word ".repeat(400), frames: ["https://www.google.com/recaptcha/api2/anchor"] }), null);
+  assert.equal(w({ password: true, path: "/campsites" }), null);
+  assert.equal(w({ path: "/blog/login-tips" }), null);
+  assert.equal(w({ status: 404, text: "Not found" }), null);
+});
+
+test("a close-up stays on the page and keeps its shape", () => {
+  const view = { w: 1280, h: 900 };
+  assert.deepEqual(closeUp(view, { x: 600, y: 440, w: 80, h: 20 }), { x: 320, y: 310, w: 640, h: 280 });
+  assert.deepEqual(closeUp(view, { x: 0, y: 0, w: 40, h: 20 }), { x: 0, y: 0, w: 640, h: 280 });
+  assert.deepEqual(closeUp(view, { x: 1270, y: 890, w: 10, h: 10 }), { x: 640, y: 620, w: 640, h: 280 });
+  assert.deepEqual(closeUp(view, null), { x: 320, y: 0, w: 640, h: 280 });
+});
+
+test("a step names the site the browser is on", () => {
+  assert.deepEqual(place("https://www.shop.test/a?b=1"), { site: "shop.test", secure: true, url: "https://www.shop.test/a?b=1" });
+  assert.equal(place("http://shop.test/").secure, false);
+  assert.deepEqual(place("about:blank"), {});
+  assert.equal(place(`https://shop.test/?${"x".repeat(3000)}`).url, "https://shop.test/");
 });

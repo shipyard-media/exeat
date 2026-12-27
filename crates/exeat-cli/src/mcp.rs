@@ -66,6 +66,10 @@ pub trait Sandbox {
     fn secrets(&mut self) -> Result<Value> {
         Err(anyhow!("passwords and keys can't be used here"))
     }
+    /// Which sandbox the tools run in, once it has started.
+    fn id(&self) -> Option<String> {
+        None
+    }
     fn stop(&mut self) {}
 }
 
@@ -86,12 +90,16 @@ pub struct Tools<S: Sandbox> {
 pub struct Outcome {
     pub text: String,
     pub is_error: bool,
+    /// What a browser step did and where, for the app that shows it to the
+    /// person (`_meta` in the result). It never goes to the model.
+    pub step: Option<Value>,
 }
 
 fn ok(text: impl Into<String>) -> Outcome {
     Outcome {
         text: clip(text.into()),
         is_error: false,
+        step: None,
     }
 }
 
@@ -99,6 +107,7 @@ fn fail(text: impl Into<String>) -> Outcome {
     Outcome {
         text: clip(text.into()),
         is_error: true,
+        step: None,
     }
 }
 
@@ -1384,7 +1393,7 @@ const NO_BROWSER: &str =
 pub const BROWSER_SERVER: &str = include_str!("../assets/browser/server.mjs");
 /// Must match `VERSION` in server.mjs: a server of another version is
 /// stopped and started again, so a new exeat never talks to an old server.
-pub const BROWSER_VERSION: &str = "kip-browser-2";
+pub const BROWSER_VERSION: &str = "kip-browser-3";
 /// The longest one browser command may run, not counting time the person
 /// spends answering a question about a site.
 const BROWSER_SECS: u64 = 180;
@@ -1493,16 +1502,20 @@ impl<S: Sandbox> Tools<S> {
             let refusal = reply.get("refusal").and_then(Value::as_str);
             return Err(fail(not_opened(host.unwrap_or(url), refusal)));
         }
-        Err(fail(error))
+        let mut failed = fail(error);
+        failed.step = reply.get("step").filter(|s| s.is_object()).cloned();
+        Err(failed)
     }
 
     fn browser_text(&mut self, cmd: &str, body: Value) -> Result<Outcome, Outcome> {
         let reply = self.browser(cmd, body)?;
-        Ok(ok(reply
+        let mut done = ok(reply
             .get("text")
             .and_then(Value::as_str)
             .unwrap_or("")
-            .to_string()))
+            .to_string());
+        done.step = reply.get("step").filter(|s| s.is_object()).cloned();
+        Ok(done)
     }
 
     fn browser_open(&mut self, args: &Value) -> Result<Outcome, Outcome> {
@@ -2298,10 +2311,16 @@ pub fn handle<S: Sandbox>(tools: &mut Tools<S>, message: &Value) -> Option<Value
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let outcome = tools.call(name, &args);
-            json!({
+            let mut result = json!({
                 "content": [{"type": "text", "text": outcome.text}],
                 "isError": outcome.is_error
-            })
+            });
+            if let Some(step) = outcome.step {
+                result["_meta"] = json!({
+                    "exeat/browser": {"sandbox": tools.sandbox.id(), "step": step}
+                });
+            }
+            result
         }
         other => {
             return Some(json!({
@@ -2487,6 +2506,10 @@ impl Sandbox for DaemonSandbox {
             .and_then(|v| v.get("sites").cloned())
             .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
             .unwrap_or_default()
+    }
+
+    fn id(&self) -> Option<String> {
+        self.session.clone()
     }
 
     fn stop(&mut self) {
@@ -2927,6 +2950,37 @@ mod tests {
         assert_eq!(cmd["url"], "https://www.shop.test/");
         assert_eq!(cmd["also_load"], json!(["shopcdn.com", "shop.co.uk"]));
         assert_eq!(cmd["allowed"], json!(["shop.test"]));
+    }
+
+    #[test]
+    fn what_a_step_did_goes_beside_the_answer_and_not_in_it() {
+        let step = json!({"did": "press", "label": "Continue", "site": "shop.test", "secure": true,
+                          "spot": {"x": 1, "y": 2, "w": 3, "h": 4}, "page": 7});
+        let call = |b: &mut Browser| {
+            handle(
+                &mut Tools::new(b, None),
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "browser_click", "arguments": {"ref": "e3"}}}),
+            )
+            .unwrap()["result"]
+                .clone()
+        };
+        let mut b = browser(json!({"ok": true, "text": "Page: Shop", "step": step}));
+        let r = call(&mut b);
+        assert_eq!(r["_meta"]["exeat/browser"]["step"], step);
+        assert_eq!(
+            r["content"],
+            json!([{"type": "text", "text": "Page: Shop"}])
+        );
+        // One Kip left to the person says why, too.
+        let left = json!({"did": "left", "site": "shop.test", "wall": "sign_in"});
+        let mut b = browser(json!({"ok": false, "error": "That signs in.", "step": left}));
+        let r = call(&mut b);
+        assert_eq!(r["isError"], true);
+        assert_eq!(r["_meta"]["exeat/browser"]["step"], left);
+        // Anything else has nothing beside it.
+        let mut b = browser(json!({"ok": true, "text": "Page: Shop"}));
+        assert!(call(&mut b).get("_meta").is_none());
     }
 
     #[test]

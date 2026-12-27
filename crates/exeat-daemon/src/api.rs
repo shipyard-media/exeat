@@ -273,6 +273,11 @@ fn route(
             exec_session(ctx, request, path, backend)
         }
         ("POST", path, Surface::Host)
+            if path.starts_with("/v1/sessions/") && path.ends_with("/browser") =>
+        {
+            watch_browser(ctx, request, path, backend)
+        }
+        ("POST", path, Surface::Host)
             if path.starts_with("/v1/sessions/") && path.ends_with("/install") =>
         {
             install_session(ctx, request, path, backend)
@@ -1603,6 +1608,109 @@ fn exec_session(
             )
         }
         Err(err) => error(500, format!("{err:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase", tag = "cmd", deny_unknown_fields)]
+enum BrowserAsk {
+    Look {
+        #[serde(default)]
+        size: PictureSize,
+    },
+    Stop {},
+}
+
+#[derive(Deserialize, serde::Serialize, Clone, Copy, Default)]
+#[serde(rename_all = "lowercase")]
+enum PictureSize {
+    #[default]
+    Card,
+    Full,
+}
+
+/// How long the sandbox's browser gets to answer. Its own limit is 8 s.
+const BROWSER_ANSWER_SECS: u64 = 12;
+
+/// `POST /v1/sessions/{id}/browser` `{"cmd": "look", "size": "card"|"full"}`
+/// or `{"cmd": "stop"}`: for the person watching the sandbox's browser, not
+/// for the agent. It runs beside a step that is still going. The picture is
+/// passed on and kept nowhere, and the audit log says nothing of it.
+fn watch_browser(
+    ctx: &Arc<Shared>,
+    request: &HttpRequest,
+    path: &str,
+    backend: Option<&Arc<dyn Backend>>,
+) -> crate::httpx::HttpResponse {
+    let error = |status: u16, message: &str| {
+        json_response(status, &json!({ "error": message }).to_string())
+    };
+    let id = path
+        .trim_start_matches("/v1/sessions/")
+        .trim_end_matches("/browser")
+        .trim_matches('/');
+    let Some(backend) = backend else {
+        return error(503, "no container backend");
+    };
+    let ask = match serde_json::from_slice(&request.body) {
+        Ok(BrowserAsk::Look { size }) => json!({"cmd": "look", "size": size}),
+        Ok(BrowserAsk::Stop {}) => json!({"cmd": "stop"}),
+        Err(err) => return error(400, &err.to_string()),
+    };
+    let _running = ExecGuard::new(ctx, id);
+    let record = {
+        let sandboxes = ctx.sandboxes.lock().expect("sandboxes");
+        match sandboxes.get(id) {
+            None => return error(404, "no such session"),
+            Some(r) if r.status != "running" || r.stop_requested => {
+                return error(409, "that sandbox is not running")
+            }
+            Some(r) => r.clone(),
+        }
+    };
+    let allowed = record
+        .agent
+        .as_deref()
+        .and_then(|agent| ctx.policy.agent(agent))
+        .is_some_and(|profile| profile.exec);
+    if !allowed {
+        return error(403, "that sandbox has no browser to watch");
+    }
+    let argv = [
+        "curl",
+        "-s",
+        "--noproxy",
+        "*",
+        "-m",
+        "10",
+        "-H",
+        "content-type: application/json",
+        "--data-binary",
+        &ask.to_string(),
+        "http://127.0.0.1:9224/",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    let out = backend.exec(
+        &record.container_id,
+        &crate::backend::ExecRequest {
+            argv,
+            stdin: Vec::new(),
+            env: Vec::new(),
+            timeout: Duration::from_secs(BROWSER_ANSWER_SECS),
+            max_output: MAX_EXEC_OUTPUT,
+            wait_allowance: Duration::ZERO,
+            waiting: None,
+        },
+    );
+    let answer = out
+        .ok()
+        .filter(|o| o.code == Some(0) && !o.truncated)
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .filter(serde_json::Value::is_object);
+    match answer {
+        Some(answer) => json_response(200, &answer.to_string()),
+        None => error(409, "no page is open"),
     }
 }
 

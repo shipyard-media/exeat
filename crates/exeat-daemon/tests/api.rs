@@ -137,6 +137,8 @@ struct FakeBackend {
     unstall: std::sync::Condvar,
     specs: std::sync::Mutex<Vec<exeat_daemon::backend::SandboxSpec>>,
     execs: std::sync::Mutex<Vec<(String, exeat_daemon::backend::ExecRequest)>>,
+    /// What the next commands print, in place of what they were.
+    answer: std::sync::Mutex<Option<String>>,
     /// Runs inside every `exec`, while the daemon waits for it.
     on_exec: std::sync::Mutex<Option<ExecHook>>,
 }
@@ -152,6 +154,7 @@ impl FakeBackend {
             unstall: std::sync::Condvar::new(),
             specs: std::sync::Mutex::new(Vec::new()),
             execs: std::sync::Mutex::new(Vec::new()),
+            answer: std::sync::Mutex::new(None),
             on_exec: std::sync::Mutex::new(None),
         })
     }
@@ -221,12 +224,19 @@ impl exeat_daemon::backend::Backend for FakeBackend {
         }
         Ok(exeat_daemon::backend::ExecOutput {
             code: Some(0),
-            stdout: format!(
-                "ran {} with {} bytes of input",
-                request.argv.join(" "),
-                request.stdin.len()
-            )
-            .into_bytes(),
+            stdout: self
+                .answer
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| {
+                    format!(
+                        "ran {} with {} bytes of input",
+                        request.argv.join(" "),
+                        request.stdin.len()
+                    )
+                })
+                .into_bytes(),
             ..Default::default()
         })
     }
@@ -1594,6 +1604,59 @@ fn the_host_runs_a_command_in_a_tools_sandbox() {
             .any(|l| l.contains("\"exec cat -- /work/a.txt (exit 0)\"") && l.contains(&id)),
         "{audit}"
     );
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn a_person_watches_the_browser_and_nothing_is_written_down() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("watch");
+    let id = start_session(harness.api, "tools", &project);
+    let ask = |id: &str, body: &str| post(harness.api, &format!("/v1/sessions/{id}/browser"), body);
+    let picture = r#"{"ok":true,"image":"cGljdHVyZQ==","site":"shop.test"}"#;
+    *backend.answer.lock().unwrap() = Some(picture.into());
+    let reply = ask(&id, r#"{"cmd":"look","size":"full"}"#);
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert_eq!(json_body(&reply)["image"], "cGljdHVyZQ==");
+    assert!(ask(&id, r#"{"cmd":"stop"}"#).starts_with("HTTP/1.1 200"));
+    let sent: Vec<String> = backend
+        .execs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, e)| {
+            assert_eq!(e.argv[0], "curl");
+            assert_eq!(e.argv.last().unwrap(), "http://127.0.0.1:9224/");
+            e.argv[e.argv.len() - 2].clone()
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [r#"{"cmd":"look","size":"full"}"#, r#"{"cmd":"stop"}"#]
+    );
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    assert!(
+        !audit.contains("curl") && !audit.contains("cGljdHVyZQ"),
+        "{audit}"
+    );
+
+    // Only those two, only a tools sandbox, and nothing when no page is open.
+    for bad in [
+        r#"{"cmd":"handoff"}"#,
+        r#"{"cmd":"look","size":"huge"}"#,
+        r#"{"cmd":"stop","url":"x"}"#,
+        "{}",
+    ] {
+        assert!(ask(&id, bad).starts_with("HTTP/1.1 400"), "{bad}");
+    }
+    *backend.answer.lock().unwrap() = None;
+    assert!(ask(&id, r#"{"cmd":"look"}"#).starts_with("HTTP/1.1 409"));
+    assert!(ask("sbx_nope", r#"{"cmd":"look"}"#).starts_with("HTTP/1.1 404"));
+    let claude = start_session(harness.api, "claude", &project);
+    assert!(ask(&claude, r#"{"cmd":"look"}"#).starts_with("HTTP/1.1 403"));
     let _ = std::fs::remove_dir_all(&project);
 }
 
