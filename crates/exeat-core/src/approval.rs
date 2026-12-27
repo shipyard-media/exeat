@@ -65,6 +65,11 @@ pub struct Approval {
     /// install go ahead without asking from then on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install: Option<InstallDetails>,
+    /// For an ask to use a password or key of the person's: what the card
+    /// shows. It is answered through `/v1/approvals/{id}/secret` when the
+    /// value has to be typed, and never by "always" or an automatic yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<SecretDetails>,
 }
 
 impl Approval {
@@ -100,6 +105,36 @@ pub struct InstallDetails {
     /// first time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub times: Option<u32>,
+}
+
+/// A password or key the agent asked to use, for the approval card. Every
+/// field but `name` and `why` is the daemon's own, checked against what the
+/// value will really be used for. Never holds a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct SecretDetails {
+    /// What the agent calls it: "Stripe secret key".
+    pub name: String,
+    /// `site` or `command`.
+    pub kind: String,
+    /// The one host that receives it, or the whole command that can read it.
+    pub place: String,
+    /// How it is handed over: `Authorization: Bearer`, `Authorization: Basic
+    /// for sam`, `X-Api-Key`, or the command's variable `DB_PASSWORD`.
+    pub how: String,
+    /// Why, in the agent's own words.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub why: String,
+    /// The person has to type it. False when it is saved and only this use
+    /// of it is new.
+    pub type_it: bool,
+    /// The saved one was refused, so it is asked for again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
+    /// Where the saved one may be used already.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub used_at: Vec<String>,
+    /// It can be saved for next time. False where there is no Keychain.
+    pub can_save: bool,
 }
 
 /// A pull request the agent asked to open, for the approval card. Text is
@@ -244,6 +279,7 @@ mod tests {
             sites: Vec::new(),
             page: None,
             install: None,
+            secret: None,
         });
         assert_eq!(inbox.pending().len(), 1);
         let json = serde_json::to_string(inbox.get("ap_1").unwrap()).unwrap();
@@ -275,6 +311,7 @@ mod tests {
             sites: Vec::new(),
             page: None,
             install: None,
+            secret: None,
         });
         let json = serde_json::to_string(inbox.get("ap_2").unwrap()).unwrap();
         assert!(json.contains("\"sandbox\":\"sbx_1\""), "{json}");

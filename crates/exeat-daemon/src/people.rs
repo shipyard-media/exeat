@@ -179,6 +179,14 @@ pub fn forget_response(
         return json_response(500, &json!({"error": err}).to_string());
     }
     ctx.secrets.forget_person(id);
+    if let Err(err) = ctx.vault.forget_person(id) {
+        eprintln!("{}: remove a person's secrets: {err}", exeat_core::NAME);
+        return json_response(
+            500,
+            &json!({"error": "their passwords and keys couldn't be removed from this Mac"})
+                .to_string(),
+        );
+    }
     let dir = state_dir(&ctx.state_dir, Some(id));
     let removed = match std::fs::symlink_metadata(&dir) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -272,6 +280,7 @@ pub fn member_route(method: &str, path: &str) -> MemberRoute {
         "/v1/approvals",
         "/v1/sessions",
         "/v1/events",
+        "/v1/vault",
     ];
     // Their own account sign-ins. `signin` offers a member no other kind, and
     // keys are the owner's (`/v1/keys` falls through to OwnerOnly).
@@ -284,8 +293,15 @@ pub fn member_route(method: &str, path: &str) -> MemberRoute {
         "POST" if path == "/v1/addons" => return MemberRoute::PlanTool,
         "POST"
             if path.starts_with("/v1/approvals/")
-                && (path.ends_with("/approve") || path.ends_with("/deny")) =>
+                && (path.ends_with("/approve")
+                    || path.ends_with("/deny")
+                    || path.ends_with("/secret")) =>
         {
+            return MemberRoute::Allowed
+        }
+        // Their own passwords and keys, kept per person.
+        "POST" if path == "/v1/vault/key" => return MemberRoute::Allowed,
+        "PUT" | "DELETE" if crate::vault::api::id_in(path).is_some() => {
             return MemberRoute::Allowed
         }
         _ => {}
@@ -294,9 +310,9 @@ pub fn member_route(method: &str, path: &str) -> MemberRoute {
         let (id, tail) = rest.split_once('/').unwrap_or((rest, ""));
         let ok = matches!(
             (method, tail),
-            ("GET", "" | "log")
+            ("GET", "" | "log" | "secrets")
                 | ("DELETE", "log")
-                | ("POST", "stop" | "exec" | "install" | "sites")
+                | ("POST", "stop" | "exec" | "install" | "sites" | "secret")
         );
         if ok && !id.is_empty() {
             return MemberRoute::Session(id.to_string());

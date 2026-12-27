@@ -297,7 +297,10 @@ pub fn assemble(
     let mcp_remotes = crate::mcp_remote::McpRemotes::load(&state);
     secrets.attach(crate::mcp_remote::SECRET_ID, mcp_remotes.redaction_source());
     audit.add_needles(mcp_remotes.needles());
+    let vault = crate::vault::Vault::open(&state);
+    audit.add_needles(vault.needles());
     let shared = Arc::new(Shared {
+        vault,
         policy,
         session,
         secrets,
@@ -379,6 +382,18 @@ pub fn spawn_tls_upstream(
     response: Vec<u8>,
     truncate_to: Option<usize>,
 ) -> Result<TestTlsUpstream> {
+    let cut = truncate_to.unwrap_or(response.len()).min(response.len());
+    let bytes = response[..cut].to_vec();
+    spawn_tls_responder(host, Arc::new(move |_| bytes.clone()))
+}
+
+/// What a test server answers to the start of a request.
+#[cfg(feature = "test-harness")]
+pub type Responder = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+
+/// [`spawn_tls_upstream`], with an answer made from each request.
+#[cfg(feature = "test-harness")]
+pub fn spawn_tls_responder(host: &str, respond: Responder) -> Result<TestTlsUpstream> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use rustls::{ServerConfig, ServerConnection, StreamOwned};
     use std::io::{Read, Write};
@@ -408,19 +423,15 @@ pub fn spawn_tls_upstream(
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let config = Arc::clone(&config);
-            let response = response.clone();
+            let respond = Arc::clone(&respond);
             std::thread::spawn(move || {
                 let Ok(conn) = ServerConnection::new(config) else {
                     return;
                 };
                 let mut tls = StreamOwned::new(conn, stream);
                 let mut buf = [0u8; 4096];
-                let _ = tls.read(&mut buf);
-                let bytes = match truncate_to {
-                    Some(n) => &response[..n.min(response.len())],
-                    None => response.as_slice(),
-                };
-                let _ = tls.write_all(bytes);
+                let got = tls.read(&mut buf).unwrap_or(0);
+                let _ = tls.write_all(&respond(&buf[..got]));
                 let _ = tls.flush();
                 // Drop without close_notify: the TCP socket goes away while
                 // the TLS session is still open.

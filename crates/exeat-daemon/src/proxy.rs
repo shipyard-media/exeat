@@ -239,7 +239,12 @@ fn handle_connect<S: ProxyConn>(
             headers: &empty,
         },
     );
+    // A site the person lets a secret go to is read here instead of passed
+    // through, so the placeholder can be swapped. The yes to the secret
+    // opened it; a request without the placeholder is asked about as usual.
+    let for_secret = port == 443 && serves_secret(ctx, &host);
     let opened = match &decision {
+        _ if for_secret => Some((None, true, None)),
         Decision::Deny { reason } => {
             record_refused(ctx, &host, "", "CONNECT", reason, "site_blocked", None);
             write_response(&mut stream, &blocked(reason))?;
@@ -423,6 +428,20 @@ fn finish(
         .iter()
         .find(|(name, _)| name == "host")
         .map(|(_, value)| host_header_name(value));
+    if let Some(reply) = with_vault(
+        ctx,
+        host,
+        port,
+        path,
+        query,
+        https,
+        method,
+        host_header.as_deref(),
+        &headers,
+        body,
+    ) {
+        return reply;
+    }
     let authorize = || {
         let policy = policy_for(ctx, source);
         let decision = decide_network(
@@ -635,6 +654,106 @@ fn finish(
     )
 }
 
+/// Whether the sandbox on this connection may send a saved or one-time
+/// secret to `host`, by the person's yes and still by the settings.
+fn serves_secret(ctx: &Shared, host: &str) -> bool {
+    let Some(sandbox) = crate::source::current() else {
+        return false;
+    };
+    let person = ctx.sandbox_person(&sandbox);
+    ctx.vault.serves(person.as_deref(), &sandbox, host)
+        && crate::vault::api::site_open(ctx, &sandbox, host).is_ok()
+}
+
+/// A request that carries a vault placeholder: sent with the value when the
+/// person allowed this site and header, refused otherwise. None when it
+/// carries none.
+fn with_vault(
+    ctx: &Shared,
+    host: &str,
+    port: u16,
+    path: &str,
+    query: &str,
+    https: bool,
+    method: &str,
+    host_header: Option<&str>,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Option<Reply> {
+    use crate::vault::Swap;
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let host = host.as_str();
+    let sandbox = crate::source::current();
+    let person = sandbox.as_deref().and_then(|id| ctx.sandbox_person(id));
+    let secure = https && port == 443 && host_header.is_none_or(|h| h.eq_ignore_ascii_case(host));
+    let refuse = |reason: &str| {
+        let mut event = AuditEvent::new(&ctx.session.id, "deny", reason, "vault");
+        event.host = Some(host.to_string());
+        event.path = Some(path.to_string());
+        event.method = Some(method.to_string());
+        event.sandbox = sandbox.clone();
+        ctx.publish_audit(&event);
+        Some(response_bytes(&text_response(403, "Forbidden", reason)).into())
+    };
+    let (headers, names, mut needles) =
+        match ctx
+            .vault
+            .swap(person.as_deref(), sandbox.as_deref(), host, secure, headers)
+        {
+            Swap::None => return None,
+            Swap::Refused(reason) => return refuse(&reason),
+            Swap::Send {
+                headers,
+                names,
+                needles,
+            } => (headers, names, needles),
+        };
+    if let Err(reason) =
+        crate::vault::api::site_open(ctx, sandbox.as_deref().unwrap_or_default(), host)
+    {
+        return refuse(&reason);
+    }
+    let sent = forward(
+        ctx, host, port, path, query, https, method, &headers, body, None,
+    );
+    needles.extend(ctx.secrets.needles());
+    let names = names
+        .iter()
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut event = AuditEvent::new(
+        &ctx.session.id,
+        if sent.is_ok() { "allow" } else { "error" },
+        match &sent {
+            Ok(_) => format!("{names} used at {host}"),
+            Err(err) => exeat_core::redact(
+                &format!("{names} for {host}: forward failed: {err}"),
+                &needles,
+            ),
+        },
+        "vault",
+    );
+    event.host = Some(host.to_string());
+    event.path = Some(path.to_string());
+    event.method = Some(method.to_string());
+    event.sandbox = sandbox.clone();
+    event.secret_injected = sent.is_ok();
+    ctx.publish_audit(&event);
+    Some(match sent {
+        Ok(Reply::Bytes(bytes)) => {
+            crate::httpx::redact_http_response_for(&bytes, &needles, method).into()
+        }
+        // Only a loopback upstream streams, and a secret never goes to one.
+        Ok(Reply::Stream(_)) | Err(_) => response_bytes(&text_response(
+            502,
+            "Bad Gateway",
+            "upstream request failed",
+        ))
+        .into(),
+    })
+}
+
 fn forward_and_audit(
     ctx: &Shared,
     host: &str,
@@ -773,6 +892,7 @@ fn wait_approval(
         sites: Vec::new(),
         page: None,
         install: None,
+        secret: None,
     };
     ctx.broker.submit(approval.clone());
     record(
@@ -920,6 +1040,7 @@ fn ask_site(
         sites: Vec::new(),
         page: None,
         install: None,
+        secret: None,
     };
     ctx.broker.submit(approval.clone());
     record(
