@@ -704,6 +704,10 @@ impl<S: Sandbox> Tools<S> {
             "project": project,
             "global": opt_bool(args, "global"),
             "why": opt_str(args, "why").unwrap_or(""),
+            // From the app that made the call, which knows how long its person may take to answer
+            // the card (planloop#182). It isn't in the tool's description, and planloop writes
+            // over whatever a model puts there.
+            "wait_secs": args.get("wait_secs").and_then(Value::as_u64),
         });
         let reply = match self.sandbox.install(&body) {
             Ok(reply) => reply,
@@ -3563,12 +3567,13 @@ exit 0
         assert_eq!(installer.asked.len(), 1);
         assert_eq!(
             installer.asked[0],
-            json!({"kind": "npm", "packages": [], "project": "/work/Ultra-Water", "global": false, "why": "to build the page"})
+            json!({"kind": "npm", "packages": [], "project": "/work/Ultra-Water", "global": false, "why": "to build the page", "wait_secs": null})
         );
     }
 
     #[test]
-    fn install_ignores_wait_secs_from_the_model() {
+    fn install_waits_as_long_as_the_app_asks() {
+        // Without it, a card on an iPhone gives up after minutes instead of half a day.
         let mut installer = Installer {
             reply: Ok(
                 json!({"exit_code": 0, "stdout": "", "stderr": "", "timed_out": false, "label": "install Rust", "allowed": "person"}),
@@ -3578,16 +3583,15 @@ exit 0
         let mut tools = Tools::new(&mut installer, None);
         let out = tools.call(
             "install",
-            &json!({"kind": "rust", "why": "to build it", "wait_secs": 86400}),
+            &json!({"kind": "rust", "why": "to build it", "wait_secs": 43200}),
         );
         assert!(!out.is_error, "{}", out.text);
         drop(tools);
         assert_eq!(installer.asked.len(), 1);
-        assert!(
-            installer.asked[0].get("wait_secs").is_none(),
-            "{}",
-            installer.asked[0]
-        );
+        assert_eq!(installer.asked[0]["wait_secs"], 43200);
+        // The model isn't told about it.
+        let listed = serde_json::to_string(&tool_specs()).unwrap();
+        assert!(!listed.contains("wait_secs"));
     }
 
     #[test]

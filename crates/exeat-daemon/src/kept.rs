@@ -124,8 +124,10 @@ pub struct Kept {
     /// Installs the person chose this for, by approval id, until each has run.
     promised: Mutex<BTreeSet<String>>,
     /// Approvals whose answer is still being recorded, so the install waits
-    /// until `promise` has been written after `resolve`.
-    answering: Mutex<BTreeSet<String>>,
+    /// until `promise` has been written after `resolve`. Counted: when two
+    /// devices answer the same card, the one that comes second must not end
+    /// the wait for the first.
+    answering: Mutex<BTreeMap<String, usize>>,
     answered: Condvar,
     /// Held while `base` is made, and only then.
     building: Mutex<()>,
@@ -189,7 +191,9 @@ impl Kept {
     /// Marks that this approval's answer is being recorded. Call before
     /// `resolve`, so the install that wakes cannot take the promise too soon.
     pub fn begin_answer(&self, approval: &str) {
-        lock(&self.answering).insert(approval.to_string());
+        *lock(&self.answering)
+            .entry(approval.to_string())
+            .or_default() += 1;
     }
 
     pub fn promise(&self, approval: &str) {
@@ -198,14 +202,22 @@ impl Kept {
 
     /// Marks that this approval's answer is fully recorded.
     pub fn finish_answer(&self, approval: &str) {
-        lock(&self.answering).remove(approval);
+        {
+            let mut answering = lock(&self.answering);
+            if let Some(count) = answering.get_mut(approval) {
+                *count -= 1;
+                if *count == 0 {
+                    answering.remove(approval);
+                }
+            }
+        }
         self.answered.notify_all();
     }
 
     pub fn take_promise(&self, approval: &str) -> bool {
         {
             let mut answering = lock(&self.answering);
-            while answering.contains(approval) {
+            while answering.contains_key(approval) {
                 answering = self
                     .answered
                     .wait(answering)
@@ -657,6 +669,23 @@ mod tests {
         kept.finish_answer("ap_1");
         assert!(taken.join().unwrap());
         assert!(!kept.take_promise("ap_1"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_answer_does_not_end_the_wait_for_the_first() {
+        let dir = temp("two-answers");
+        let kept = Arc::new(Kept::load(&dir));
+        kept.begin_answer("ap_1");
+        // The other device's tap, refused because the card is answered already.
+        kept.begin_answer("ap_1");
+        kept.finish_answer("ap_1");
+        let waiting = kept.clone();
+        let taken = std::thread::spawn(move || waiting.take_promise("ap_1"));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        kept.promise("ap_1");
+        kept.finish_answer("ap_1");
+        assert!(taken.join().unwrap());
         fs::remove_dir_all(&dir).unwrap();
     }
 }
