@@ -17,6 +17,9 @@ pub type WaitingCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 pub struct ExecRequest {
     pub argv: Vec<String>,
     pub stdin: Vec<u8>,
+    /// Variables for this command alone, whose values must be on no command
+    /// line: they go in ahead of `stdin` (see [`ENV_SCRIPT`]).
+    pub env: Vec<(String, zeroize::Zeroizing<String>)>,
     /// How long the command may run. Time it spends waiting on an approval
     /// (see `waiting`) does not count.
     pub timeout: Duration,
@@ -35,6 +38,10 @@ impl std::fmt::Debug for ExecRequest {
         f.debug_struct("ExecRequest")
             .field("argv", &self.argv)
             .field("stdin", &self.stdin.len())
+            .field(
+                "env",
+                &self.env.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            )
             .field("timeout", &self.timeout)
             .field("max_output", &self.max_output)
             .field("wait_allowance", &self.wait_allowance)
@@ -61,6 +68,21 @@ const TIMEOUT_CODES: [i32; 2] = [124, 137];
 /// How often the clock checks whether the command waits on an approval.
 const WAITING_CHECK_EVERY: Duration = Duration::from_millis(250);
 
+/// Reads one base64 line from standard input for each name before `--`, puts
+/// it in the environment, and runs the rest with what is left of the input.
+/// `read` takes a pipe one byte at a time, so it leaves the rest alone, and
+/// `printf` and `export` are the shell's own, so no value is an argument of
+/// any process.
+const ENV_SCRIPT: &str = r#"while [ "$1" != -- ]; do
+IFS= read -r v || exit 70
+v=$(printf %s "$v" | base64 -d && printf x) || exit 70
+export "$1=${v%x}"
+shift
+done
+unset v
+shift
+exec "$@""#;
+
 /// Runs `request` through `prefix()`, a container engine's `exec -i <id>`
 /// prefix. Inside the sandbox the command starts in `/work` under
 /// `timeout`, set to the command's own time plus its wait allowance, so a
@@ -79,14 +101,25 @@ pub fn run_exec(prefix: impl Fn() -> Command, request: &ExecRequest) -> Result<E
         "cd /work 2>/dev/null; echo $$ >\"$1\" 2>/dev/null; shift; exec timeout -k 2 \"$0\" \"$@\"",
         &ceiling.to_string(),
         &pid_file,
-    ])
-    .args(&request.argv)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    ]);
+    let mut input = zeroize::Zeroizing::new(Vec::new());
+    if !request.env.is_empty() {
+        cmd.args(["sh", "-c", ENV_SCRIPT, "sh"]);
+        for (name, value) in &request.env {
+            cmd.arg(name);
+            let line = zeroize::Zeroizing::new(exeat_core::b64::encode(value.as_bytes()));
+            input.extend_from_slice(line.as_bytes());
+            input.push(b'\n');
+        }
+        cmd.arg("--");
+    }
+    input.extend_from_slice(&request.stdin);
+    cmd.args(&request.argv)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn().context("start exec")?;
     let mut stdin = child.stdin.take().context("exec stdin")?;
-    let input = request.stdin.clone();
     let writer = std::thread::spawn(move || {
         let _ = stdin.write_all(&input);
     });
@@ -349,6 +382,7 @@ mod tests {
         let request = ExecRequest {
             argv: vec!["cat".into()],
             stdin: b"hello".to_vec(),
+            env: Vec::new(),
             timeout: Duration::from_secs(5),
             max_output: 1024,
             wait_allowance: Duration::ZERO,
@@ -361,6 +395,7 @@ mod tests {
         let slow = ExecRequest {
             argv: vec!["sleep".into(), "30".into()],
             stdin: Vec::new(),
+            env: Vec::new(),
             timeout: Duration::from_secs(1),
             max_output: 1024,
             wait_allowance: Duration::from_secs(30),
@@ -370,6 +405,42 @@ mod tests {
         let out = run_exec(|| Command::new("env"), &slow).unwrap();
         assert!(out.timed_out, "{out:?}");
         assert!(started.elapsed() < Duration::from_secs(8));
+    }
+
+    /// The value reaches the command and its input is left whole, while no
+    /// argument of any process holds it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_hands_a_value_over_without_putting_it_on_a_command_line() {
+        use super::{run_exec, ExecRequest};
+        use std::process::Command;
+        use std::time::Duration;
+        let value = "not-a-real one\n'\"$(x) \u{e9}\n";
+        let request = ExecRequest {
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                // Every command line on this machine, then the value and stdin.
+                "cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' ' ' | grep -c 'not-a-[r]eal'; printf %s \"$A_KEY\"; printf '|%s|' \"$OTHER\"; cat".into(),
+            ],
+            stdin: b"rest\nof it".to_vec(),
+            env: vec![
+                ("A_KEY".into(), value.to_string().into()),
+                ("OTHER".into(), "second".to_string().into()),
+            ],
+            timeout: Duration::from_secs(20),
+            max_output: 4096,
+            wait_allowance: Duration::ZERO,
+            waiting: None,
+        };
+        assert!(!format!("{request:?}").contains("not-a-real"));
+        let out = run_exec(|| Command::new("env"), &request).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("0\n{value}|second|rest\nof it"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// Time spent waiting on an approval does not count: a 2 second command
@@ -385,6 +456,7 @@ mod tests {
         let request = ExecRequest {
             argv: vec!["sh".into(), "-c".into(), "sleep 2; echo done".into()],
             stdin: Vec::new(),
+            env: Vec::new(),
             timeout: Duration::from_secs(1),
             max_output: 1024,
             wait_allowance: Duration::from_secs(30),

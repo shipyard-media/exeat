@@ -195,6 +195,26 @@ fn route(
         {
             decide(ctx, request, path, false)
         }
+        ("POST", path, Surface::Host)
+            if path.starts_with("/v1/approvals/") && path.ends_with("/secret") =>
+        {
+            let id = path
+                .trim_start_matches("/v1/approvals/")
+                .trim_end_matches("/secret");
+            crate::vault::api::answer_response(ctx, request, id)
+        }
+        ("GET", "/v1/vault", Surface::Host) => {
+            crate::vault::api::list_response(ctx, crate::people::of_request(request).as_deref())
+        }
+        ("POST", "/v1/vault/key", Surface::Host) => crate::vault::api::key_response(ctx),
+        ("PUT", path, Surface::Host) if crate::vault::api::id_in(path).is_some() => {
+            let id = crate::vault::api::id_in(path).unwrap_or_default();
+            crate::vault::api::replace_response(ctx, request, id)
+        }
+        ("DELETE", path, Surface::Host) if crate::vault::api::id_in(path).is_some() => {
+            let id = crate::vault::api::id_in(path).unwrap_or_default();
+            crate::vault::api::delete_response(ctx, request, id)
+        }
         ("GET", "/v1/audit", Surface::Host) => audit_body(ctx),
         ("GET", "/v1/sites", Surface::Host) => crate::sites::list_response(ctx),
         (_, path, Surface::Host)
@@ -261,6 +281,23 @@ fn route(
             if path.starts_with("/v1/sessions/") && path.ends_with("/sites") =>
         {
             ask_sites(ctx, request, path)
+        }
+        ("POST", path, Surface::Host)
+            if path.starts_with("/v1/sessions/") && path.ends_with("/secret") =>
+        {
+            let id = path
+                .trim_start_matches("/v1/sessions/")
+                .trim_end_matches("/secret");
+            let _running = ExecGuard::new(ctx, id);
+            crate::vault::api::site_response(ctx, request, id)
+        }
+        ("GET", path, Surface::Host)
+            if path.starts_with("/v1/sessions/") && path.ends_with("/secrets") =>
+        {
+            let id = path
+                .trim_start_matches("/v1/sessions/")
+                .trim_end_matches("/secrets");
+            crate::vault::api::names_response(ctx, id)
         }
         ("GET", "/v1/stats", Surface::Host) => crate::stats::stats_response(ctx, request),
         ("GET", "/v1/usage", Surface::Host) => {
@@ -456,7 +493,7 @@ fn health(ctx: &Shared) -> crate::httpx::HttpResponse {
             "net_mode": ctx.net_mode.lock().expect("mode").clone(),
             "backend": ctx.backend_name.lock().expect("backend").clone(),
             "warnings": ctx.warnings.lock().expect("warnings").clone(),
-            "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress", "person_sign_in", "access"],
+            "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress", "person_sign_in", "access", "vault"],
             "egress": {
                 "providers": crate::egress::configured_providers(ctx),
                 "clients": crate::access::client_providers(ctx),
@@ -477,7 +514,7 @@ struct DecisionBody {
 
 /// Whose an approval is: its sandbox's person, or the owner's (None) when it
 /// came from no sandbox or one started before people.
-fn approval_person(ctx: &Shared, approval: &exeat_core::Approval) -> Option<String> {
+pub(crate) fn approval_person(ctx: &Shared, approval: &exeat_core::Approval) -> Option<String> {
     approval
         .sandbox_id
         .as_deref()
@@ -536,6 +573,17 @@ fn decide(
     } else {
         serde_json::from_slice(&request.body).unwrap_or_default()
     };
+    // A yes to a secret is only ever this one yes: what it allows is on its
+    // card, and one that has to be typed can't be given without typing it.
+    if let Some(asked) = ctx.broker.get(id).filter(|a| approve && a.secret.is_some()) {
+        return match crate::vault::api::settle(ctx, &asked, None) {
+            Ok(approval) => json_response(
+                200,
+                &serde_json::to_string(&approval).unwrap_or_else(|_| "{}".into()),
+            ),
+            Err(response) => response,
+        };
+    }
     // Before the answer goes out: the install looks for it right after.
     if approve && every {
         ctx.kept.promise(id);
@@ -705,6 +753,7 @@ fn sandbox_submit(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpResp
         sites: Vec::new(),
         page: None,
         install: None,
+        secret: None,
     };
     ctx.broker.submit(approval.clone());
     ctx.audit_approval(&approval, "ask", "sandbox asked for approval");
@@ -1363,6 +1412,17 @@ struct ExecBody {
     stdin: String,
     #[serde(default)]
     timeout_secs: Option<u64>,
+    /// Passwords and keys for this one command: the person is asked about
+    /// each, every time. Then `argv` must be `sh -c <command>`.
+    #[serde(default)]
+    secrets: Vec<crate::vault::api::CommandSecret>,
+    /// With `secrets`: what it is for, in the agent's words.
+    #[serde(default)]
+    why: String,
+    /// With `secrets`: how long to wait for the person, when that is longer
+    /// than the policy's `approval_timeout_secs`. At most a day.
+    #[serde(default)]
+    wait_secs: Option<u64>,
 }
 
 /// `POST /v1/sessions/{id}/exec`: run one command in a running sandbox
@@ -1439,6 +1499,33 @@ fn exec_session(
             ),
         );
     }
+    let env = if body.secrets.is_empty() {
+        Vec::new()
+    } else {
+        let asked = crate::vault::api::for_command(
+            ctx,
+            &record,
+            &body.argv,
+            &body.secrets,
+            &body.why,
+            body.wait_secs,
+        );
+        match asked {
+            Ok(env) => env,
+            Err(response) => return response,
+        }
+    };
+    let mut needles = needles;
+    needles.extend(
+        ctx.vault
+            .sandbox_needles(record.person.as_deref(), &record.id),
+    );
+    let with_secrets = body
+        .secrets
+        .iter()
+        .map(|secret| format!("\"{}\"", secret.name.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
     // Time the command spends waiting on a person's approval does not
     // count toward `timeout_secs`; it gets up to two approval windows of it.
     let sandbox = record.id.clone();
@@ -1446,6 +1533,7 @@ fn exec_session(
     let exec = crate::backend::ExecRequest {
         argv: body.argv.clone(),
         stdin: body.stdin.into_bytes(),
+        env,
         timeout: Duration::from_secs(secs),
         max_output: MAX_EXEC_OUTPUT,
         wait_allowance: exec_wait_allowance(ctx.approval_timeout),
@@ -1463,8 +1551,13 @@ fn exec_session(
         if result.is_ok() { "allow" } else { "error" },
         match &result {
             Ok(out) => format!(
-                "exec {} ({})",
+                "exec {}{} ({})",
                 exec_summary(&body.argv, &needles),
+                if with_secrets.is_empty() {
+                    String::new()
+                } else {
+                    format!(" with {}", exeat_core::redact(&with_secrets, &needles))
+                },
                 match (out.timed_out, out.code) {
                     (true, _) => "timed out".to_string(),
                     (false, Some(code)) => format!("exit {code}"),
@@ -1625,6 +1718,7 @@ fn install_session(
             sites: Vec::new(),
             page: None,
             install: Some(details),
+            secret: None,
         };
         ctx.broker.submit(approval.clone());
         ctx.audit_approval(&approval, "ask", "the agent asked to install software");
@@ -1680,6 +1774,7 @@ fn install_session(
     let exec = crate::backend::ExecRequest {
         argv: plan.argv.clone(),
         stdin: Vec::new(),
+        env: Vec::new(),
         timeout: Duration::from_secs(MAX_EXEC_SECS),
         max_output: MAX_EXEC_OUTPUT,
         wait_allowance: exec_wait_allowance(ctx.approval_timeout),
@@ -1693,7 +1788,11 @@ fn install_session(
     };
     let result = backend.exec(&record.container_id, &exec);
     drop(opened);
-    let needles = ctx.secrets.needles();
+    let mut needles = ctx.secrets.needles();
+    needles.extend(
+        ctx.vault
+            .sandbox_needles(record.person.as_deref(), &record.id),
+    );
     let mut event = exeat_core::AuditEvent::new(
         &ctx.session.id,
         if result.is_ok() { "allow" } else { "error" },
@@ -1853,6 +1952,7 @@ fn ask_sites(ctx: &Arc<Shared>, request: &HttpRequest, path: &str) -> crate::htt
             sites: ask.clone(),
             page,
             install: None,
+            secret: None,
         };
         ctx.broker.submit(approval.clone());
         ctx.audit_approval(&approval, "ask", "a page needs files from other sites");
@@ -1919,6 +2019,7 @@ pub(crate) fn install_apart(
             &crate::backend::ExecRequest {
                 argv: plan.argv.clone(),
                 stdin: Vec::new(),
+                env: Vec::new(),
                 timeout: Duration::from_secs(MAX_EXEC_SECS),
                 max_output: MAX_EXEC_OUTPUT,
                 wait_allowance: Duration::ZERO,
@@ -3242,7 +3343,9 @@ fn session_log(ctx: &Shared, request: &HttpRequest) -> crate::httpx::HttpRespons
     {
         return log_response(200, "", start > 0);
     }
-    let text = exeat_core::redact(&String::from_utf8_lossy(&buf), &ctx.secrets.needles());
+    let mut needles = ctx.secrets.needles();
+    needles.extend(ctx.vault.sandbox_needles(record.person.as_deref(), id));
+    let text = exeat_core::redact(&String::from_utf8_lossy(&buf), &needles);
     log_response(200, &text, start > 0)
 }
 
@@ -3688,6 +3791,7 @@ pub(crate) fn finish_session(
         record.guest_ipv6 = guest.ipv6;
     }
     crate::mlx::session_ended(ctx, id);
+    ctx.vault.forget_run(id);
     mark_exited(ctx, id, code);
     let _ = backend.remove(container_id);
     let _ = std::fs::remove_dir_all(run_dir);
@@ -3787,6 +3891,7 @@ mod tests {
             sites: Vec::new(),
             page: None,
             install: None,
+            secret: None,
         });
     }
 

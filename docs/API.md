@@ -23,7 +23,7 @@ the 0600 socket, not a secret. With it:
   `/v1/setup`, `/v1/addons`, `/v1/sites`, `/v1/installs`, `/v1/usage`, `/v1/ollama`,
   `/v1/local-server`, `/v1/mlx`, `/v1/approvals`, `/v1/sessions`, `/v1/events`), answering
   approvals, starting sessions and runs, their own `/v1/sign-in/…`, and their own sandboxes' `/v1/sessions/{id}`,
-  `…/log` (read or remove), `…/stop`, `…/exec`, `…/install` and `…/sites` (anyone else's answers 404). Every other
+  `…/log` (read or remove), `…/stop`, `…/exec`, `…/install`, `…/sites`, `…/secret` and `…/secrets` (anyone else's answers 404), and their own `/v1/vault`. Every other
   route, including any added later, answers 403 `owner_only`: for example the daily limit,
   removing allowed sites and installs, add-ons other than a plan's own tool (below), `/v1/keys`, all of `/v1/connections…` (GitHub, Google,
   connectors), the audit, decisions and stats, and the local model servers. `GET /v1/sessions`
@@ -535,6 +535,40 @@ The sandbox's root file system stays read-only and its user unprivileged. Every 
 
 Unless the person chose "Always Allow" for that kind, the daemon raises an approval with `install: {kind, what, packages, project?, why}`, a label such as `install Node packages vite, three` and the command in `detail`, and waits for it. Nobody reading `/v1/events` is `409`. Don't Allow is `403` with `"denied": true`; nobody answering in time is `408`. Approving with `"always": true` keeps the kind in `allowed-installs.json`. `install.every: true` says it can be kept for every sandbox instead: approving with `"every": true` installs it here and also keeps these packages by name, and later requests for just those packages don't ask (`allowed: "kept"`, `"kept": true` in the answer). `install.times` counts the projects that asked for the same thing so far, this one included, so an app can suggest keeping it. Installs from a project's own files can't be kept. `wait_secs` (1 to 86400) says how long to wait for the person; a sandbox that ends takes its question with it. Once allowed, the install runs as `exec` does, for up to 600 seconds, with the download sites of its kind opened for that sandbox for that command only (`npmjs.org` and `yarnpkg.com`, `pypi.org` and `pythonhosted.org`, `crates.io`, `golang.org`, `debian.org`, `rust-lang.org` and `debian.org`), even under `unlisted_sites: deny`. Installs in one sandbox run one at a time, and the opened sites never change the run's Allow Once or Don't Allow answers. Any other site it reaches is asked about as an unlisted site. The answer is the `exec` one plus `allowed` (`person` or `always`) and `label`. Each install writes an audit line on the `install` channel.
 
+## `POST /v1/sessions/{id}/secret`
+
+A stand-in for a password or key at one site. What it protects and what it doesn't: [VAULT.md](VAULT.md).
+
+```json
+{"name": "Weather key", "site": "api.weather.example", "header": "X-Api-Key", "why": "to read the forecast"}
+```
+
+`header` is `Authorization` when absent, and `scheme` the word before the value in it (`Bearer` for `Authorization`, else none; `Basic` needs `user`). `again: true` says the site refused the saved one, so it is typed again. `wait_secs` is as for an install. Answers at once when this name is saved for this site, header and scheme; otherwise it raises an approval and waits.
+
+```json
+{"name": "Weather key", "site": "api.weather.example", "header": "x-api-key", "header_value": "exeat-placeholder-vault-…", "placeholder": "exeat-placeholder-vault-…", "saved": true}
+```
+
+`400` for a name, site or header it can't show or use, `409` for a site the settings refuse or that has a credential of its own, and when nobody is there; `403` with `"denied": true` for Don't Allow; `408` when nobody answered.
+
+`POST …/exec` takes `secrets: [{"name": "Staging database password", "env": "DB_PASSWORD"}]` (at most four), with `why` and `wait_secs`. `argv` must then be `["sh", "-c", "<command>"]`, which the card shows whole. The person is asked about each, every time, and nothing runs unless all are allowed. The values are in that command's environment only, and taken out of what it prints.
+
+`GET /v1/sessions/{id}/secrets` is `{"secrets": [{"name": "Weather key", "sites": ["api.weather.example"]}]}`, for the agent.
+
+## `/v1/vault`
+
+- `GET /v1/vault`: the asker's own saved secrets, `{"can_save": true, "secrets": [{"id", "name", "places": ["api.weather.example"], "commands": false, "created", "last_used", "last_place", "readable": true}]}`. `readable: false` means the Keychain didn't give it. Never a value.
+- `POST /v1/vault/key`: `{"key": "…", "public": "<base64>"}`, an X25519 public key for one value, good for ten minutes.
+- `PUT /v1/vault/{id}`: a new value, sealed. Where it may go stays as it was.
+- `DELETE /v1/vault/{id}`: takes it out of the Keychain.
+
+A sealed value is `{"key": "…", "sender": "<base64>", "sealed": "<base64>"}`. The app makes its own X25519 key pair (`sender` is the public half) and derives a 32-byte key with HKDF-SHA256: no salt, and as info the bytes `kip-vault-1`, the daemon's public key and the app's. It seals `{"value": "…", "save": true}` with ChaCha20-Poly1305, an all-zero nonce, and as additional data each of these fields as its length in bytes, a colon and the field:
+
+- answering an ask: `ask`, the approval's id, and `name`, `kind`, `place` and `how` of its `secret`, as shown;
+- replacing: `replace`, the id, the name.
+
+`crates/exeat-daemon/tests/data/vault-seal.json` is a worked example.
+
 ## `POST /v1/sessions/{id}/sites`
 
 One question for every site a page needs files from.
@@ -871,6 +905,12 @@ Body is optional. `{}` or an empty body records the decision. `"always": true` o
 ```
 
 A second decision for the same id is `409`.
+
+An approval with `secret` is allowed this way only when `secret.type_it` is false, and `always` and `every` mean nothing for it.
+
+## `POST /v1/approvals/{id}/secret`
+
+Allows an approval that has `secret`, with the value the person typed, sealed as `/v1/vault` says. `save: true` keeps it in the Keychain. `400` when it can't be opened, also when the card showed something else than the ask; `409` with the reason when the value can't be used or saved, and the approval is still up. The approval's `secret` is `{"name", "kind": "site" | "command", "place": "api.weather.example", "how": "X-Api-Key", "why", "type_it": true, "again"?, "used_at"?: ["…"], "can_save": true}`. Everything but `name` and `why` is the daemon's own.
 
 ### Unlisted sites
 

@@ -64,6 +64,7 @@ pub mod subscription_login;
 pub mod timezone;
 pub mod toolimages;
 pub mod usage;
+pub mod vault;
 
 pub use backend::select::{
     apple_facts, choose, current_facts, engine_report, install_hint, standing_refusal, Choice,

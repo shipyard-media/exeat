@@ -29,7 +29,7 @@ pub mod site;
 
 pub use approval::{
     Approval, ApprovalState, Inbox, InboxError, InstallDetails, PullRequestDetails, PushCommit,
-    PushDetails,
+    PushDetails, SecretDetails,
 };
 pub use audit::AuditEvent;
 pub use brand::NAME;
