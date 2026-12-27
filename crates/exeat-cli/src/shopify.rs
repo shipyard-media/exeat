@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 /// supports (search and carts, never checkout). `EXEAT_UCP_PROFILE` points
 /// it somewhere else, for testing a copy before it is published.
 pub const DEFAULT_PROFILE: &str =
-    "https://raw.githubusercontent.com/shipyard-media/kip/main/ucp/agent-profile.json";
+    "https://raw.githubusercontent.com/shipyard-media/exeat/main/ucp/agent-profile.json";
 
 pub fn profile() -> String {
     std::env::var("EXEAT_UCP_PROFILE")
