@@ -13,6 +13,10 @@ const PAGES = {
   "/": `<style>body{margin:0;font:20px sans-serif}</style><div style="height:1500px">Alder Lake</div>
     <button onclick="this.textContent='Added'">Add dates</button><label>Dates <input name="dates"></label>
     <select><option>1 night<option>2 nights</select><a href="/private">Pick a site</a><a href="/hang">Go</a>`,
+  "/hours": `<h1>Opening hours</h1><p>Monday 9 to 5. Put it in your cart.</p><a href="https://elsewhere.test/cart">Partner</a>`,
+  "/mug": `<h1>Blue mug</h1><script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","name":"Blue mug"}</script>`,
+  "/shop": `<a href="/cart">Bag</a>`,
+  "/stay": `<input name="checkin">`,
   // One box alone on a row of 100 points, each filled with solid red or shown to be seen.
   "/private": `<style>body{margin:0}input,iframe{position:absolute;left:0;width:300px;height:60px;border:0;background:#f00;color:#f00}</style>
     <input type="password" style="top:0" value="x"><input name="cardnumber" style="top:100px" value="4242">
@@ -83,6 +87,13 @@ test("a person can watch and stop", { skip: !process.env.EXEAT_BROWSER && "needs
   })()` } }));
   assert.deepEqual((await answer).result.result.value, [false, false, false, false, true], "password, card, code and payment frame are covered; the search box isn't");
   ws.close();
+
+  for (const [path, sells] of [["/hours", undefined], ["/mug", true], ["/shop", true], ["/stay", true]]) {
+    page = await ask({ cmd: "open", url: base + path });
+    assert.equal(page.step.sells, sells, path);
+  }
+  look = await ask({ cmd: "look", size: "card" });
+  assert.deepEqual([look.cut.w, look.cut.h], [960, 420], "a page just opened shows a bit more");
 
   page = await ask({ cmd: "open", url: `${base}/` });
   const go = ref(page.text, 'link "Go"');

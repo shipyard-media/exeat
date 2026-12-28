@@ -214,7 +214,7 @@ test("a close-up stays on the page and keeps its shape", () => {
   assert.deepEqual(closeUp(view, { x: 600, y: 440, w: 80, h: 20 }), { x: 320, y: 310, w: 640, h: 280 });
   assert.deepEqual(closeUp(view, { x: 0, y: 0, w: 40, h: 20 }), { x: 0, y: 0, w: 640, h: 280 });
   assert.deepEqual(closeUp(view, { x: 1270, y: 890, w: 10, h: 10 }), { x: 640, y: 620, w: 640, h: 280 });
-  assert.deepEqual(closeUp(view, null), { x: 320, y: 0, w: 640, h: 280 });
+  assert.deepEqual(closeUp(view, null), { x: 160, y: 0, w: 960, h: 420 });
 });
 
 test("a step names the site the browser is on", () => {
