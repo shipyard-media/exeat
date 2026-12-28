@@ -1171,6 +1171,68 @@ fn subscription_login_timeout_and_failure_are_generic() {
     assert!(failed["account"]["url"].is_null(), "{failed}");
 }
 
+/// A CLI that gives up before it shows a page says why, and so does the app
+/// (#66). After the page, what it says may repeat the pasted code.
+#[test]
+fn a_sign_in_that_ends_without_a_page_says_why() {
+    let failure = |agent: &str, lines: &[&str]| {
+        let harness =
+            exeat_daemon::harness::start_with_backend(MULTI_POLICY, "", FakeBackend::new())
+                .unwrap();
+        exeat_daemon::subscription_login::set_scripted_login(
+            &harness.ctx,
+            exeat_daemon::subscription_login::ScriptedLogin::basic(
+                lines.iter().map(|l| l.to_string()).collect(),
+                None,
+                None,
+                true,
+                false,
+            ),
+        );
+        let reply = json_body(&post(
+            harness.api,
+            &format!("/v1/sign-in/{agent}"),
+            &format!(r#"{{"method":"{agent}-subscription"}}"#),
+        ));
+        assert_eq!(reply["account"]["status"], "failed", "{reply}");
+        reply["account"]["error"].as_str().unwrap().to_string()
+    };
+    // What agy 1.6.1 said on a Mac, Dec 28.
+    let agy = failure(
+        "agy",
+        &["modelProvider is set to \"gemini\" in settings.json, but the GEMINI_API_KEY environment variable is not set"],
+    );
+    assert!(
+        agy.contains("Antigravity on this Mac is set to use an API key"),
+        "{agy}"
+    );
+    assert_eq!(
+        failure(
+            "claude",
+            &["starting", "Error: the service is not available in your region"]
+        ),
+        "Claude Code ended the sign-in. It said: Error: the service is not available in your region"
+    );
+    for doubtful in [
+        "Error: bad code ABCD-1234",
+        "Error: token=super-secret-value",
+        "Error: see https://claude.ai/oauth/authorize?code=1",
+        "Error: no account for someone@example.com",
+        "Error: rejected sk4ant8abc",
+    ] {
+        let shown = failure("codex", &[doubtful]);
+        assert_eq!(shown, "the sign-in didn't finish", "{doubtful}");
+    }
+    let after_the_page = failure(
+        "claude",
+        &[
+            "Open https://claude.ai/oauth/authorize?x=1",
+            "Error: invalid reply",
+        ],
+    );
+    assert_eq!(after_the_page, "the sign-in didn't finish");
+}
+
 #[test]
 fn reauth_does_not_finish_before_the_cli_exits() {
     let harness =

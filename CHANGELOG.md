@@ -5,7 +5,8 @@
 ### Coding tools update themselves
 
 - Once a day exeat looks up the newest release of each coding tool on this Mac and rebuilds its image in the background when there is one. A run that is going keeps the version it started with, and a release that can't start is not used. `GET /v1/addons` has `version`, `updated_at` and `automatic_updates`, and `PUT /v1/addons/automatic-updates` turns it off. (shipyard-media/kip#304)
-- An Antigravity image from an older recipe is updated when somebody starts its Google sign-in, which says so. An image from before subscription runs left `modelProvider: gemini` in the sign-in's home, and with that agy refuses a Google account; it is now taken out there too. This may not be all of #66: the sign-in hasn't been seen to work. (#66)
+- An Antigravity image from an older recipe is updated when somebody starts its Google sign-in, which says so. An image from before subscription runs left `modelProvider: gemini` in the sign-in's home, and with that agy refuses a Google account; it is now taken out there too. With the setting gone, agy 1.6.1 showed its page on a Mac; nobody has signed in with it yet. (#66)
+- A subscription sign-in that ends before it shows a page says why in `account.error`: a reason in plain words when it is known, or the tool's own last sentence. A line that could hold a link, a code, a key or an account is never shown. (#66)
 - Removing a tool and adding it again installs its newest release, not the one left in the build cache.
 
 ### Seeing a page, and handing it to the person
