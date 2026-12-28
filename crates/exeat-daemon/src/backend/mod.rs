@@ -303,12 +303,36 @@ pub trait Backend: Send + Sync {
     fn take_warnings(&self) -> Vec<String> {
         Vec::new()
     }
+    /// The host command whose input and output are those of `argv`, running in
+    /// the container with `env` added, for something that stays open.
+    fn exec_client(
+        &self,
+        _container_id: &str,
+        _argv: &[String],
+        _env: &[(&str, &str)],
+    ) -> Result<Command> {
+        Err(anyhow::anyhow!(
+            "this backend cannot run a command in a sandbox"
+        ))
+    }
     /// Run one command in a running container (`POST /v1/sessions/{id}/exec`).
     fn exec(&self, _container_id: &str, _request: &ExecRequest) -> Result<ExecOutput> {
         Err(anyhow::anyhow!(
             "this backend cannot run a command in a sandbox"
         ))
     }
+}
+
+/// The arguments of `exec` for [`Backend::exec_client`], the same for both
+/// container engines.
+pub fn exec_client_args(id: &str, argv: &[String], env: &[(&str, &str)]) -> Vec<String> {
+    let mut args = vec!["exec".to_string(), "-i".into()];
+    for (key, value) in env {
+        args.extend(["--env".to_string(), format!("{key}={value}")]);
+    }
+    args.push(id.into());
+    args.extend(argv.iter().cloned());
+    args
 }
 
 /// `--env-file` contents for values that must not appear in `ps` output,

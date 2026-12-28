@@ -44,7 +44,7 @@ These are real. They are not blocked.
 
 ## Typing a saved password into a website
 
-Not offered. Decided on Dec 27, 2026: not yet. The sandbox's browser refuses password boxes (`browser_type`), and stays that way; people sign in to websites themselves. If it is added later, it is a third kind of place next to `site` and `command`, with its own ask: filled by the daemon and not by the model, only when the page's own address is the exact host on the card, over https, in the top page and not a frame, into a box whose type is `password`. What it would add: the page's own scripts get the value, and once signed in the agent can do on that site whatever the person can.
+Not offered. Decided on Dec 27, 2026: not yet. The sandbox's browser refuses password boxes (`browser_type`), and stays that way; people sign in to websites themselves: an app can hand them the page, and what they type is sealed on their device and opened by the daemon for that one box (docs/API.md, `browser/type`). It is never saved. If it is added later, it is a third kind of place next to `site` and `command`, with its own ask: filled by the daemon and not by the model, only when the page's own address is the exact host on the card, over https, in the top page and not a frame, into a box whose type is `password`. What it would add: the page's own scripts get the value, and once signed in the agent can do on that site whatever the person can.
 
 ## Where it runs
 

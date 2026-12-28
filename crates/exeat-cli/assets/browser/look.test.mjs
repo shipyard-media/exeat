@@ -1,18 +1,13 @@
-// Watching Kip browse (kip#262), against a real Chromium. Skipped without one:
-//   EXEAT_BROWSER=/usr/bin/chromium node --test crates/exeat-cli/assets/browser/look.test.mjs
+// Watching Kip browse (kip#262), against a real Chromium. Skipped without one.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import http from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { ref, skip, sleep, start } from "./real.mjs";
 
 const PAGES = {
   "/": `<style>body{margin:0;font:20px sans-serif}</style><div style="height:1500px">Alder Lake</div>
     <button onclick="this.textContent='Added'">Add dates</button><label>Dates <input name="dates"></label>
     <select><option>1 night<option>2 nights</select><a href="/private">Pick a site</a><a href="/hang">Go</a>`,
+  "/hang": () => undefined,
   "/hours": `<h1>Opening hours</h1><p>Monday 9 to 5. Put it in your cart.</p><a href="https://elsewhere.test/cart">Partner</a>`,
   "/mug": `<h1>Blue mug</h1><script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","name":"Blue mug"}</script>`,
   "/shop": `<a href="/cart">Bag</a>`,
@@ -25,31 +20,9 @@ const PAGES = {
     <script>host.attachShadow({mode:"open"}).innerHTML='<input aria-label="Security code" style="position:absolute;left:0;top:200px;width:300px;height:60px;border:0;background:#f00">'</script>`,
 };
 
-test("a person can watch and stop", { skip: !process.env.EXEAT_BROWSER && "needs EXEAT_BROWSER" }, async (t) => {
-  let hung = 0;
-  const site = http.createServer((req, res) => {
-    if (req.url === "/hang") { hung++; return; }
-    res.writeHead(200, { "content-type": "text/html" });
-    res.end(PAGES[req.url] || "");
-  });
-  await new Promise((r) => site.listen(0, "127.0.0.1", r));
-  const home = mkdtempSync(join(tmpdir(), "kip-look-"));
-  const [port, cdp] = [19224, 19223];
-  const env = { ...process.env, HOME: home, EXEAT_BROWSER_PORT: String(port), EXEAT_BROWSER_CDP_PORT: String(cdp), EXEAT_BROWSER_NO_SHM: "1" };
-  for (const k of ["HTTPS_PROXY", "https_proxy"]) delete env[k];
-  env.EXEAT_BROWSER_TEST_ARGS = JSON.stringify(["--host-resolver-rules=MAP * 127.0.0.1"]);
-  const server = spawn(process.execPath, [fileURLToPath(new URL("./server.mjs", import.meta.url)), "serve"], { env, stdio: "ignore", detached: true });
-  t.after(async () => {
-    try { process.kill(-server.pid, "SIGKILL"); } catch { /* already gone */ }
-    site.closeAllConnections();
-    site.close();
-    await new Promise((r) => setTimeout(r, 200));
-    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
-  });
-  const ask = async (b) => (await fetch(`http://127.0.0.1:${port}/`, { method: "POST", body: JSON.stringify(b) })).json();
-  for (let i = 0; i < 50; i++) { try { await ask({ cmd: "version" }); break; } catch { await new Promise((r) => setTimeout(r, 100)); } }
-  const ref = (text, words) => new RegExp(`\\[(e\\d+)\\] ${words}`).exec(text)[1];
-  const base = `http://camp.example.test:${site.address().port}`;
+test("a person can watch and stop", { skip }, async (t) => {
+  const { ask, asked, colors, url } = await start(t, PAGES);
+  const base = url("camp.example.test").replace(/\/$/, "");
 
   assert.equal((await ask({ cmd: "look" })).ok, false, "nothing to see yet");
   let page = await ask({ cmd: "open", url: `${base}/` });
@@ -74,19 +47,9 @@ test("a person can watch and stop", { skip: !process.env.EXEAT_BROWSER && "needs
   assert.equal(page.step.page, before, "the press was on the page before");
   look = await ask({ cmd: "look", size: "full" });
   assert.ok(look.page > before && !look.spot, "nothing to point at on the new page");
-  // Read the picture back in the page: red is what must never show.
-  const { webSocketDebuggerUrl } = (await (await fetch(`http://127.0.0.1:${cdp}/json/list`)).json()).find((p) => p.type === "page");
-  const ws = new WebSocket(webSocketDebuggerUrl);
-  await new Promise((r) => ws.addEventListener("open", r, { once: true }));
-  const answer = new Promise((r) => ws.addEventListener("message", (e) => r(JSON.parse(e.data)), { once: true }));
-  ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { awaitPromise: true, returnByValue: true, expression: `(async () => {
-    const b = await createImageBitmap(new Blob([Uint8Array.from(atob("${look.image}"), (c) => c.charCodeAt(0))]));
-    const c = new OffscreenCanvas(b.width, b.height).getContext("2d");
-    c.drawImage(b, 0, 0);
-    return [0, 100, 200, 300, 400].map((y) => { const p = c.getImageData(150, y + 30, 1, 1).data; return p[0] > 200 && p[1] < 60; });
-  })()` } }));
-  assert.deepEqual((await answer).result.result.value, [false, false, false, false, true], "password, card, code and payment frame are covered; the search box isn't");
-  ws.close();
+  // Red is what must never show.
+  const { at } = await colors(look.image, [0, 100, 200, 300, 400].map((y) => [150, y + 30]));
+  assert.deepEqual(at.map(([r, g]) => r > 200 && g < 60), [false, false, false, false, true], "password, card, code and payment frame are covered; the search box isn't");
 
   for (const [path, sells] of [["/hours", undefined], ["/mug", true], ["/shop", true], ["/stay", true]]) {
     page = await ask({ cmd: "open", url: base + path });
@@ -98,12 +61,12 @@ test("a person can watch and stop", { skip: !process.env.EXEAT_BROWSER && "needs
   page = await ask({ cmd: "open", url: `${base}/` });
   const go = ref(page.text, 'link "Go"');
   const going = ask({ cmd: "click", ref: go });
-  while (!hung) await new Promise((r) => setTimeout(r, 50));
+  while (!asked.includes("GET /hang")) await sleep(50);
   let since = Date.now();
   assert.equal((await ask({ cmd: "look" })).opening, true);
   assert.deepEqual((await ask({ cmd: "stop" })).press, { label: "Go", went: "unsure" });
   await going;
   assert.ok(Date.now() - since < 5000, "neither waited for the slow page");
   assert.match((await ask({ cmd: "click", ref: go })).error, /pressed Stop/);
-  assert.equal(hung, 1);
+  assert.equal(asked.filter((a) => a === "GET /hang").length, 1);
 });

@@ -323,6 +323,8 @@ fn with_sites(ctx: &Shared, mut policy: Policy) -> Policy {
 /// to that install, and only to this sandbox, only until the install ends.
 fn with_install_sites(ctx: &Shared, id: &str, mut policy: Policy) -> Policy {
     policy.allowed_sites.extend(ctx.sites.install_sites(id));
+    // And what a check for a person is loaded from, while they do it.
+    policy.allowed_sites.extend(ctx.sites.person_sites(id));
     policy
 }
 

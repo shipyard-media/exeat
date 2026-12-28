@@ -4,8 +4,11 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
 import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Gate, waitUntil, browsersOwn, siteOf, shouldLoad, refuseClick, refuseType, wallOf, closeUp, place } from "./server.mjs";
+import { Gate, waitUntil, browsersOwn, siteOf, shouldLoad, refuseClick, refusePress, refuseType, needsYes, wallOf, closeUp, place } from "./server.mjs";
 
 test("site names match exeat's", () => {
   assert.equal(siteOf("www.linkedin.com"), "linkedin.com");
@@ -38,6 +41,34 @@ test("buttons that order or pay are the person's", () => {
   for (const t of ["Add to cart", "Checkout", "Proceed to checkout", "View cart", "Search", "Size M", "Paypal info", "Payment options"]) {
     assert.equal(refuseClick(t), null, t);
   }
+});
+
+test("a spot in a picture meets the same check as a button from the list", () => {
+  assert.equal(refusePress({ words: ["Add to cart"] }), null);
+  // The words may be on the thing around what was pointed at.
+  assert.match(refusePress({ words: ["", "arrow", "Place your order"] }).error, /places an order/);
+  assert.equal(refusePress({ words: ["Continue"], signsIn: true }).wall, "sign_in");
+  assert.equal(refusePress({ words: [], check: true }).wall, "check");
+  assert.match(refusePress({ words: ["Pay"], foreign: true }).error, /order or pays|another site/);
+  assert.match(refusePress({ words: [""], foreign: true }).error, /another site/);
+  // A button that is only a picture is fine on a map, and not at a checkout.
+  assert.equal(refusePress({ words: [] }), null);
+  assert.match(refusePress({ words: [" "], paying: true }).error, /takes payments/);
+});
+
+test("on a site the person signed in to, only looking around goes without a yes", () => {
+  const link = (words, href) => needsYes({ words: [words], href }, "press");
+  assert.equal(link("Sites near the lake", "https://camp.test/sites/lake"), false);
+  assert.equal(link("Cancel booking", "https://camp.test/b/1"), true);
+  assert.equal(link("Yes", "https://camp.test/booking/1/cancel?sure=1"), true);
+  assert.equal(link("Go", "javascript:void(0)"), true);
+  for (const w of ["Reserve", "Send", "Speichern", "", "Book now", "Continue"]) assert.equal(needsYes({ words: [w] }, "press"), true, w);
+  for (const w of ["Show map", "Next month", "Close"]) assert.equal(needsYes({ words: [w] }, "press"), false, w);
+  assert.equal(needsYes({ words: ["Show and delete"] }, "press"), true);
+  assert.equal(needsYes({ words: ["Dates"], expands: true }, "press"), false);
+  assert.equal(needsYes({ words: ["Search"], search: true }, "enter"), false);
+  assert.equal(needsYes({ words: ["Message"] }, "enter"), true);
+  assert.equal(needsYes({ words: ["Delete"] }, "hover"), false);
 });
 
 test("passwords and card details are never typed", () => {
@@ -151,14 +182,13 @@ test("a step doesn't end while the person is being asked", async () => {
 test("opening a page and following a link wait for the person, and a no is told apart", async () => {
   const asked = [];
   const p = await proxy(asked);
-  const free = () => new Promise((r) => { const s = net.createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)); }); });
-  const [port, cdp] = [await free(), await free()];
+  const home = mkdtempSync(join(tmpdir(), "kip-fake-"));
   const file = (name) => fileURLToPath(new URL(name, import.meta.url));
   const server = spawn(process.execPath, [file("server.mjs"), "serve"], {
-    env: { ...process.env, HTTPS_PROXY: p.url, EXEAT_BROWSER: file("fake-chromium.mjs"), EXEAT_BROWSER_PORT: port, EXEAT_BROWSER_CDP_PORT: cdp },
+    env: { ...process.env, HTTPS_PROXY: p.url, EXEAT_BROWSER: file("fake-chromium.mjs"), HOME: home },
   });
   const say = (body) => new Promise((resolve, reject) => {
-    const req = http.request({ host: "127.0.0.1", port, method: "POST" }, (res) => { let s = ""; res.on("data", (d) => { s += d; }); res.on("end", () => resolve(JSON.parse(s))); });
+    const req = http.request({ socketPath: `${home}/door`, method: "POST" }, (res) => { let s = ""; res.on("data", (d) => { s += d; }); res.on("end", () => resolve(JSON.parse(s))); });
     req.on("error", reject);
     req.end(JSON.stringify(body));
   });
@@ -190,6 +220,7 @@ test("opening a page and following a link wait for the person, and a no is told 
   } finally {
     server.kill();
     p.close();
+    rmSync(home, { recursive: true, force: true });
   }
 });
 
@@ -201,6 +232,7 @@ test("a page that stops Kip is told from one that doesn't", () => {
   assert.equal(w({ status: 403, text: "Access Denied" }), "blocked");
   assert.equal(w({ status: 429 }), "blocked");
   assert.equal(w({ password: true, path: "/account/login" }), "sign_in");
+  assert.equal(w({ code: true, path: "/step2", text: "Enter the code we sent" }), "sign_in");
   // A long page with a check in its contact form, a page with a sign-in in its
   // header, and a page about signing in are pages like any other.
   assert.equal(w({ text: "word ".repeat(400), frames: ["https://www.google.com/recaptcha/api2/anchor"] }), null);

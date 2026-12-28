@@ -320,6 +320,7 @@ pub fn assemble(
         state_dir: state.clone(),
         session_allows: Mutex::new(BTreeSet::new()),
         sites: crate::sites::Sites::load(&state),
+        browser: crate::browser::Holds::default(),
         access: crate::access::Access::load(&state),
         installs: crate::installs::Installs::load(&state),
         kept: crate::kept::Kept::load(&state),

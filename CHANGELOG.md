@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Seeing a page, and handing it to the person
+
+- `browser_see` gives the model a picture of the window its browser shows, with private boxes gray. `browser_click_at` clicks a spot on it, and `browser_key` presses one key. A spot goes through the same checks as a ref: nothing that orders, pays or signs in, no check for a person, no password box. `browser_read` takes `part` for the rest of a long page and `whole` for its text alone. (#95)
+- The browser runs in a sandbox of its own, apart from the one the agent's commands run in, and is driven over a pipe, with no control port. Commands can't see its pages, its sign-ins or what somebody types into it. (#95)
+- A person can take the page for a sign-in or a check: `hold` and `release` on `POST /v1/sessions/{id}/browser`, `GET …/browser/live` for pictures as the page changes, `POST …/browser/input` and `POST …/browser/type` for what they do. Typed text is sealed on their device. The agent sees and does nothing meanwhile, and never reads what was typed. (shipyard-media/kip#293)
+- On a site the person signed in to, a press that sends, books, changes or deletes something waits for their yes to that one press. The browser and its sign-ins end with the job.
+
 ### Watching the browser
 
 - `POST /v1/sessions/{id}/browser` gives an app one picture of the page the agent's browser is on, when somebody looks and only then, and stops the browser at once. Password, code and card boxes are painted over in the sandbox. Each `browser_*` result says beside its text what the step touched and where, and when a page wants a sign-in, checks for a person or turns the browser away. (shipyard-media/kip#262)
