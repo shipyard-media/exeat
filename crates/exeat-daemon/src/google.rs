@@ -31,9 +31,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-/// Used until a Google OAuth client is registered. With it, Google
-/// reports as not set up and nothing is sent to Google.
+/// Stands for "no client registered". With it, Google reports as not set up
+/// and nothing is sent to Google.
 pub const CLIENT_ID_PLACEHOLDER: &str = "exeat-placeholder.apps.googleusercontent.com";
+/// The registered client exeat uses unless `google-oauth.json` or
+/// `EXEAT_GOOGLE_CLIENT_ID` names another. An "iOS" client: not a secret.
+/// While it is in Testing, only its test users can sign in.
+pub const CLIENT_ID_BUILT_IN: &str =
+    "915842564436-b6l2sl05b4pap38cem1gb2snh9sck93p.apps.googleusercontent.com";
 const CLIENT_ID_SUFFIX: &str = ".apps.googleusercontent.com";
 
 /// Read, draft, send, label and trash mail. Not permanent delete, filters,
@@ -63,7 +68,7 @@ pub struct OAuthConfig {
 impl OAuthConfig {
     pub fn built_in() -> Self {
         Self {
-            client_id: CLIENT_ID_PLACEHOLDER.into(),
+            client_id: CLIENT_ID_BUILT_IN.into(),
         }
     }
 
@@ -1054,10 +1059,22 @@ mod tests {
     }
 
     #[test]
+    fn built_in_client_is_set_up() {
+        let config = OAuthConfig::built_in();
+        assert!(config.configured());
+        assert_eq!(
+            config.redirect_uri(),
+            "com.googleusercontent.apps.915842564436-b6l2sl05b4pap38cem1gb2snh9sck93p:/oauth2redirect"
+        );
+    }
+
+    #[test]
     fn placeholder_is_not_set_up() {
         let dir = temp();
-        let google =
-            GoogleConnection::with_config(&dir, OAuthConfig::built_in(), Arc::new(Fake::default()));
+        let placeholder = OAuthConfig {
+            client_id: CLIENT_ID_PLACEHOLDER.into(),
+        };
+        let google = GoogleConnection::with_config(&dir, placeholder, Arc::new(Fake::default()));
         assert_eq!(google.status()["state"], "not_set_up");
         assert!(google.start_sign_in().is_err());
         for bad in [

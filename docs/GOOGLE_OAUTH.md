@@ -15,7 +15,7 @@ The Google connection (Gmail and Google Calendar) uses a Google OAuth client. It
 6. **Clients** page: **Create client**. **Application type:** iOS. **Name:** your app's name. **Bundle ID:** the app's bundle identifier. **Team ID:** your Apple developer team ID (optional). Create. Don't add a client secret; there isn't one for this type.
 7. Copy the **Client ID**. It ends in `.apps.googleusercontent.com`. It isn't a secret.
 
-Then either build it in as the default (`CLIENT_ID_PLACEHOLDER` in `crates/exeat-daemon/src/google.rs`), or, for a test on one Mac, write `~/.exeat/google-oauth.json`:
+exeat ships with a registered client built in (`CLIENT_ID_BUILT_IN` in `crates/exeat-daemon/src/google.rs`). To use your own instead, change that value, or, for one Mac, write `~/.exeat/google-oauth.json`:
 
 ```json
 { "client_id": "1234567890-abc.apps.googleusercontent.com" }

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Google sign-in works out of the box
+
+- exeat now has a registered Google OAuth client built in, so the Gmail and Google Calendar connection no longer reports `not_set_up` on a fresh install. While the client is in Google's Testing mode, only its test users can connect, and Google asks for a new sign-in every 7 days. `google-oauth.json` and `EXEAT_GOOGLE_CLIENT_ID` still override it. (shipyard-media/kip#70)
+
 ### Watching the browser
 
 - `POST /v1/sessions/{id}/browser` gives an app one picture of the page the agent's browser is on, when somebody looks and only then, and stops the browser at once. Password, code and card boxes are painted over in the sandbox. Each `browser_*` result says beside its text what the step touched and where, and when a page wants a sign-in, checks for a person or turns the browser away. (shipyard-media/kip#262)
