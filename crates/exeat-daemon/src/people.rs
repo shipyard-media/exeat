@@ -461,6 +461,7 @@ mod tests {
             ("DELETE", "/v1/installs/brew"),
             ("DELETE", "/v1/addons/gh"),
             ("POST", "/v1/addons/claude/update"),
+            ("PUT", "/v1/addons/automatic-updates"),
             ("GET", "/v1/connections/github"),
             ("POST", "/v1/connections/mcp"),
             ("POST", "/v1/connections/mcp/notion/sign-in"),

@@ -762,7 +762,7 @@ Which coding agents this Mac has, and adding or removing them one at a time. Hos
 }
 ```
 
-- `agents` are exeat's own: Claude Code (the default, `default: true`), Grok Build, Codex, and Antigravity. `installed` is whether the image is on this Mac (left out with no container backend, or when the engine is too busy to say). `outdated: true` means that image was built from an older recipe than this exeat ships, so parts of it (such as the MCP relay) may be missing; `POST /v1/addons/{name}/update` rebuilds it. exeat never rebuilds one by itself. It is left out otherwise. `signed_in` is whether a usable key or sign-in is on this Mac: a stored credential the API rejected, or a Grok session whose refresh already failed, is not signed in. `detail` explains that when it applies. Only names are read.
+- `agents` are exeat's own: Claude Code (the default, `default: true`), Grok Build, Codex, and Antigravity. `installed` is whether the image is on this Mac (left out with no container backend, or when the engine is too busy to say). `outdated: true` means that image was built from an older recipe than this exeat ships, so parts of it (such as the MCP relay) may be missing; `POST /v1/addons/{name}/update` rebuilds it. It is left out otherwise. `version` is what the tool in the image says its version is and `updated_at` when that image was built, both left out until exeat knows; add-ons have them too. `signed_in` is whether a usable key or sign-in is on this Mac: a stored credential the API rejected, or a Grok session whose refresh already failed, is not signed in. `detail` explains that when it applies. Only names are read.
 - `models` on an agent are the ones the person's plan offers with it: `[{"id": "claude-opus-5-6", "default": true}, {"id": "gpt-6.2-sol", "name": "GPT-6.2-Sol"}]`. `default` marks what the tool runs when nobody picks one. The list comes from the tool itself, so a new model shows up once the installed tool can run it: Claude Code's `initialize` answer, `codex debug models`, `grok models`, `agy models`. exeat asks in a sandbox of its own, with the person's sign-in, in the background: again after 12 hours, and right away when the image changed. No message goes to a model, nothing is asked of the person, and the sandbox isn't in `GET /v1/sessions`. `models` is left out until the tool has answered, when it can't, and when there is no plan. A family member gets the list of their own plan. (#82)
 - `addons` are recipes: the ones exeat ships (`checked: true`) and any installed one. `signed_in` lists the recipe's providers with a usable key on this Mac. `active` is true when the daemon's loaded policy is the add-on's.
 - `build` appears while an image builds (`building`), after (`ready`), or when it failed (`failed`, with the last lines of the build's output in `error`).
@@ -777,7 +777,13 @@ The image build itself runs outside the sandbox, with network access, like `dock
 
 ### `POST /v1/addons/{name}/update`
 
-Rebuilds the image from fresh packages (`--pull --no-cache`), which is how an agent picks up a new release. `202`.
+Rebuilds the image from fresh packages (`--pull --no-cache`), for a new release right now. `202`.
+
+### `PUT /v1/addons/automatic-updates`
+
+`{"on": false}` stops automatic updates and `{"on": true}` starts them again; `automatic_updates` in `GET /v1/addons` says which it is. They are on unless turned off, and only the Mac's owner can change it.
+
+While they are on, exeat looks up the newest release of each tool on this Mac about once a day, at npm, or in Google's public changelog for Antigravity, and rebuilds the image in the background when there is a newer one. A run that is going keeps the version it started with; the next one starts on the new image. Each image runs its tool once while it builds, so a release that can't start fails the build (`build.state` is `failed`) and the image that works stays. The image that was replaced is removed. An add-on from a recipe exeat hasn't checked is never rebuilt by itself. (shipyard-media/kip#304)
 
 ### `DELETE /v1/addons/{name}`
 

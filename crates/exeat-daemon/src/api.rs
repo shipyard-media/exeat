@@ -341,6 +341,9 @@ fn route(
             crate::addons::list_response(ctx, backend, crate::people::of_request(request))
         }
         ("POST", "/v1/addons", Surface::Host) => crate::addons::add_response(ctx, request, backend),
+        ("PUT", "/v1/addons/automatic-updates", Surface::Host) => {
+            crate::toolupdates::set_response(ctx, request)
+        }
         ("POST", path, Surface::Host) if crate::addons::name_in_path(path, "/update").is_some() => {
             crate::addons::update_response(
                 ctx,

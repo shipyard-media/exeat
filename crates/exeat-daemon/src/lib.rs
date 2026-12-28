@@ -64,6 +64,7 @@ pub mod subscription;
 pub mod subscription_login;
 pub mod timezone;
 pub mod toolimages;
+pub mod toolupdates;
 pub mod usage;
 pub mod vault;
 

@@ -217,37 +217,68 @@ pub fn build_image(program: &Path, recipe: &Recipe, fresh: bool) -> Result<(), S
     result
 }
 
-fn start_build(program: PathBuf, recipe: Recipe, fresh: bool) {
-    let name = recipe.name.clone();
-    {
-        let mut map = builds().lock().expect("builds");
-        if map
-            .get(&name)
-            .is_some_and(|s| s.state == BuildState::Building)
-        {
-            return;
-        }
-        map.insert(
-            name.clone(),
-            BuildStatus {
-                state: BuildState::Building,
-                error: None,
-            },
-        );
+fn start_build(state_dir: &Path, engine: &str, recipe: Recipe, fresh: bool) {
+    if !claim(&recipe.name) {
+        return;
     }
-    std::thread::spawn(move || {
-        let status = match build_image(&program, &recipe, fresh) {
-            Ok(()) => BuildStatus {
+    let state_dir = state_dir.to_path_buf();
+    let engine = engine.to_string();
+    std::thread::spawn(move || build(&state_dir, &engine, &recipe, fresh));
+}
+
+/// Rebuilds an add-on from fresh packages and waits for it. `false` when it couldn't be
+/// built, or when a build of it is already running.
+pub fn update_now(state_dir: &Path, engine: &str, recipe: &Recipe) -> bool {
+    claim(&recipe.name) && build(state_dir, engine, recipe, true)
+}
+
+/// Marks the add-on as building, unless it already is.
+fn claim(name: &str) -> bool {
+    let mut map = builds().lock().expect("builds");
+    if map
+        .get(name)
+        .is_some_and(|s| s.state == BuildState::Building)
+    {
+        return false;
+    }
+    map.insert(
+        name.to_string(),
+        BuildStatus {
+            state: BuildState::Building,
+            error: None,
+        },
+    );
+    true
+}
+
+fn build(state_dir: &Path, engine: &str, recipe: &Recipe, fresh: bool) -> bool {
+    let status = match build_image(&engine_program(engine), recipe, fresh) {
+        Ok(()) => {
+            let check: Vec<&str> = recipe.install.check.iter().map(String::as_str).collect();
+            crate::toolupdates::built(
+                state_dir,
+                engine,
+                &recipe.name,
+                &recipe.image(),
+                &check,
+                None,
+            );
+            BuildStatus {
                 state: BuildState::Ready,
                 error: None,
-            },
-            Err(error) => BuildStatus {
-                state: BuildState::Failed,
-                error: Some(error),
-            },
-        };
-        builds().lock().expect("builds").insert(name, status);
-    });
+            }
+        }
+        Err(error) => BuildStatus {
+            state: BuildState::Failed,
+            error: Some(error),
+        },
+    };
+    let ok = status.state == BuildState::Ready;
+    builds()
+        .lock()
+        .expect("builds")
+        .insert(recipe.name.clone(), status);
+    ok
 }
 
 /// One row of `GET /v1/addons`.
@@ -266,6 +297,9 @@ pub struct AddonStatus {
     pub signed_in: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
+    /// The version in its image and when that was built, once exeat knows.
+    #[serde(flatten)]
+    pub kept: crate::toolupdates::Kept,
 }
 
 pub fn statuses(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> Vec<AddonStatus> {
@@ -303,6 +337,10 @@ pub fn statuses(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> Vec<AddonSt
                     .display()
                     .to_string()
             }),
+            kept: backend
+                .filter(|_| is_installed)
+                .map(|b| crate::toolupdates::kept(&ctx.state_dir, b.name(), &recipe.name))
+                .unwrap_or_default(),
         }
     };
     for item in &installed {
@@ -364,6 +402,9 @@ pub struct AgentStatus {
     /// said (`plan_models`). Left out until it has.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<crate::plan_models::PlanModel>>,
+    /// The version in its image and when that was built, once exeat knows.
+    #[serde(flatten)]
+    pub kept: crate::toolupdates::Kept,
     /// What the engine printed about its image.
     #[serde(skip)]
     pub inspected: Option<String>,
@@ -406,6 +447,12 @@ pub fn agent_statuses(ctx: &Shared, backend: Option<&Arc<dyn Backend>>) -> Vec<A
             detail: agent_detail(ctx, agent.name),
             default: agent.name == DEFAULT_AGENT,
             models: None,
+            kept: match (backend, &check) {
+                (Some(b), ImageCheck::Present(_)) => {
+                    crate::toolupdates::kept(&ctx.state_dir, b.name(), agent.name)
+                }
+                _ => Default::default(),
+            },
             inspected: match check {
                 ImageCheck::Present(text) => Some(text),
                 _ => None,
@@ -477,6 +524,7 @@ pub fn list_response(
     let mut body = json!({
         "agents": agents,
         "addons": statuses(ctx, backend),
+        "automatic_updates": crate::toolupdates::automatic(&ctx.state_dir),
     });
     if let Some(me) = person {
         body["person"] = json!(me);
@@ -572,7 +620,7 @@ pub fn add_response(
     let mut building = false;
     if !body.no_build {
         if let Some(backend) = backend {
-            start_build(engine_program(backend.name()), item.recipe.clone(), false);
+            start_build(&ctx.state_dir, backend.name(), item.recipe.clone(), false);
             building = true;
         }
     }
@@ -608,7 +656,7 @@ pub fn update_response(
     let Some(backend) = backend else {
         return json_response(503, &json!({"error": "no container backend"}).to_string());
     };
-    start_build(engine_program(backend.name()), item.recipe, true);
+    start_build(&ctx.state_dir, backend.name(), item.recipe, true);
     json_response(202, &json!({"building": true}).to_string())
 }
 

@@ -6,6 +6,12 @@
 
 - `/v1/egress/mcp/kip_food` reaches Square's ordering server, for menus and pickup baskets. The address is exeat's own: it needs no token, isn't listed, and nobody can point the name somewhere else. (shipyard-media/kip#270)
 
+### Coding tools update themselves
+
+- Once a day exeat looks up the newest release of each coding tool on this Mac and rebuilds its image in the background when there is one. A run that is going keeps the version it started with, and a release that can't start is not used. `GET /v1/addons` has `version`, `updated_at` and `automatic_updates`, and `PUT /v1/addons/automatic-updates` turns it off. (shipyard-media/kip#304)
+- Antigravity's sign-in needs `agy` 1.5.28 or newer, the first with `agy login`. An older image is updated when somebody starts the sign-in, which says so instead of ending with nothing shown. Whether the sign-in then works hasn't been tried. (#66)
+- Removing a tool and adding it again installs its newest release, not the one left in the build cache.
+
 ### Seeing a page, and handing it to the person
 
 - `browser_see` gives the model a picture of the window its browser shows, with private boxes gray. `browser_click_at` clicks a spot on it, and `browser_key` presses one key. A spot goes through the same checks as a ref: nothing that orders, pays or signs in, no check for a person, no password box. `browser_read` takes `part` for the rest of a long page and `whole` for its text alone. (#95)

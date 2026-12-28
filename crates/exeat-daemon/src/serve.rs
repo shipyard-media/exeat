@@ -342,6 +342,13 @@ pub fn serve(config: ServeConfig) -> Result<()> {
         std::thread::spawn(move || crate::api::idle_reaper_loop(ctx, backend, shutdown));
     }
 
+    {
+        let ctx = Arc::clone(&ctx);
+        let backend = Arc::clone(&backend);
+        let shutdown = Arc::clone(&shutdown);
+        std::thread::spawn(move || crate::toolupdates::update_loop(ctx, backend, shutdown));
+    }
+
     let (tx, rx) = mpsc::channel();
     ctrlc::set_handler(move || {
         let _ = tx.send(());
