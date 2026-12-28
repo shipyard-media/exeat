@@ -130,7 +130,9 @@ fn wait_id(api: std::net::SocketAddr) -> String {
 /// Stands in for a container engine: `run` succeeds, the container "runs"
 /// until `remove` is called, and the log is a short echo.
 struct FakeBackend {
+    /// Whether any was, and which.
     stopped: std::sync::Mutex<bool>,
+    removed: std::sync::Mutex<std::collections::HashSet<String>>,
     wake: std::sync::Condvar,
     /// A container whose `remove` blocks until this is cleared.
     stall: std::sync::Mutex<Option<String>>,
@@ -141,6 +143,8 @@ struct FakeBackend {
     answer: std::sync::Mutex<Option<String>>,
     /// Runs inside every `exec`, while the daemon waits for it.
     on_exec: std::sync::Mutex<Option<ExecHook>>,
+    /// Commands end with an error while this is set.
+    fail: std::sync::atomic::AtomicBool,
 }
 
 type ExecHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
@@ -149,6 +153,7 @@ impl FakeBackend {
     fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             stopped: std::sync::Mutex::new(false),
+            removed: Default::default(),
             wake: std::sync::Condvar::new(),
             stall: std::sync::Mutex::new(None),
             unstall: std::sync::Condvar::new(),
@@ -156,6 +161,7 @@ impl FakeBackend {
             execs: std::sync::Mutex::new(Vec::new()),
             answer: std::sync::Mutex::new(None),
             on_exec: std::sync::Mutex::new(None),
+            fail: Default::default(),
         })
     }
 }
@@ -192,9 +198,9 @@ impl exeat_daemon::backend::Backend for FakeBackend {
             .stdout(file)
             .spawn()?)
     }
-    fn wait(&self, _: &str) -> anyhow::Result<Option<i32>> {
+    fn wait(&self, container: &str) -> anyhow::Result<Option<i32>> {
         let mut stopped = self.stopped.lock().unwrap();
-        while !*stopped {
+        while !self.removed.lock().unwrap().contains(container) {
             stopped = self.wake.wait(stopped).unwrap();
         }
         Ok(Some(137))
@@ -205,9 +211,21 @@ impl exeat_daemon::backend::Backend for FakeBackend {
             stall = self.unstall.wait(stall).unwrap();
         }
         drop(stall);
-        *self.stopped.lock().unwrap() = true;
+        let mut stopped = self.stopped.lock().unwrap();
+        self.removed.lock().unwrap().insert(container.to_string());
+        *stopped = true;
+        drop(stopped);
         self.wake.notify_all();
         Ok(())
+    }
+    fn exec_client(
+        &self,
+        _: &str,
+        argv: &[String],
+        _: &[(&str, &str)],
+    ) -> anyhow::Result<std::process::Command> {
+        assert_eq!(argv, ["node", "/tmp/exeat-browser/server.mjs", "live"]);
+        Ok(std::process::Command::new("cat"))
     }
     fn exec(
         &self,
@@ -222,8 +240,9 @@ impl exeat_daemon::backend::Backend for FakeBackend {
         if let Some(hook) = hook {
             hook(container);
         }
+        let failed = self.fail.load(std::sync::atomic::Ordering::SeqCst);
         Ok(exeat_daemon::backend::ExecOutput {
-            code: Some(0),
+            code: Some(failed.into()),
             stdout: self
                 .answer
                 .lock()
@@ -1629,7 +1648,7 @@ fn a_person_watches_the_browser_and_nothing_is_written_down() {
         .iter()
         .map(|(_, e)| {
             assert_eq!(e.argv[0], "curl");
-            assert_eq!(e.argv.last().unwrap(), "http://127.0.0.1:9224/");
+            assert_eq!(e.argv.last().unwrap(), "http://browser/");
             e.argv[e.argv.len() - 2].clone()
         })
         .collect();
@@ -1648,15 +1667,233 @@ fn a_person_watches_the_browser_and_nothing_is_written_down() {
         r#"{"cmd":"handoff"}"#,
         r#"{"cmd":"look","size":"huge"}"#,
         r#"{"cmd":"stop","url":"x"}"#,
+        r#"{"cmd":"hold","kind":"pay"}"#,
         "{}",
     ] {
         assert!(ask(&id, bad).starts_with("HTTP/1.1 400"), "{bad}");
     }
     *backend.answer.lock().unwrap() = None;
     assert!(ask(&id, r#"{"cmd":"look"}"#).starts_with("HTTP/1.1 409"));
+    // Where the agent's commands run too, nobody is handed a page to type in.
+    let shared = ask(&id, r#"{"cmd":"hold","kind":"sign_in"}"#);
+    assert!(shared.contains("no sandbox of its own"), "{shared}");
     assert!(ask("sbx_nope", r#"{"cmd":"look"}"#).starts_with("HTTP/1.1 404"));
     let claude = start_session(harness.api, "claude", &project);
     assert!(ask(&claude, r#"{"cmd":"look"}"#).starts_with("HTTP/1.1 403"));
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn the_browser_gets_a_sandbox_with_nothing_of_the_agents_in_it() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("browser-of");
+    let id = start_session(harness.api, "tools", &project);
+    let start = |body: &str| post(harness.api, "/v1/sessions", body);
+    let reply = start(&format!(
+        r#"{{"browser_of":"{id}","project":"/etc","command":["sh"],"mounts":[{{"source":"/etc","target":"/x"}}]}}"#
+    ));
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let record = json_body(&reply);
+    let browser = record["id"].as_str().unwrap().to_string();
+    // It is told apart, and still counts as this project's work.
+    assert_eq!(record["browser"], true);
+    assert_eq!(record["agent"], "tools");
+    assert_eq!(
+        record["project"].as_str().unwrap(),
+        project.canonicalize().unwrap().to_str().unwrap()
+    );
+    let specs = backend.specs.lock().unwrap();
+    let (shell, own) = (&specs[0], &specs[1]);
+    assert_eq!(shell.image, own.image);
+    let targets = |spec: &exeat_daemon::backend::SandboxSpec| -> Vec<String> {
+        spec.mounts.iter().map(|m| m.target.clone()).collect()
+    };
+    assert!(targets(shell).iter().any(|t| t == "/work"));
+    assert!(targets(shell).iter().any(|t| t == "/toolbox"));
+    assert!(
+        targets(own).iter().all(|t| t.starts_with("/run/exeat")),
+        "{:?}",
+        targets(own)
+    );
+    assert!(own
+        .env
+        .iter()
+        .all(|(k, v)| !k.contains("TOKEN") && !v.contains("/toolbox")));
+    drop(specs);
+
+    // Somebody at the browser keeps the commands' sandbox up too.
+    let dyn_backend: std::sync::Arc<dyn exeat_daemon::backend::Backend> = backend.clone();
+    let reap = |mins: u64| {
+        let at = Instant::now() + Duration::from_secs(mins * 60);
+        exeat_daemon::api::reap_idle(&harness.ctx, &dyn_backend, at)
+    };
+    assert!(reap(0).is_empty());
+    {
+        let mut activity = harness.ctx.exec_activity.lock().unwrap();
+        activity.get_mut(&browser).unwrap().running = 1;
+    }
+    assert!(reap(31).is_empty());
+    {
+        let mut activity = harness.ctx.exec_activity.lock().unwrap();
+        activity.get_mut(&browser).unwrap().running = 0;
+    }
+
+    // An answer about a site holds in both.
+    harness.ctx.sites.remember(&id, "shop.test", true);
+    assert_eq!(harness.ctx.sites.answer(&browser, "shop.test"), Some(true));
+
+    for (path, body) in [
+        ("install", r#"{"kind":"npm","packages":["x"],"why":"y"}"#),
+        (
+            "secret",
+            r#"{"name":"Key","site":"api.shop.test","why":"y"}"#,
+        ),
+        (
+            "exec",
+            r#"{"argv":["env"],"secrets":[{"name":"Key","env":"KEY"}],"why":"y"}"#,
+        ),
+    ] {
+        let no = post(harness.api, &format!("/v1/sessions/{browser}/{path}"), body);
+        assert!(no.starts_with("HTTP/1.1 403"), "{path}: {no}");
+    }
+    assert!(start(&format!(r#"{{"browser_of":"{browser}"}}"#)).starts_with("HTTP/1.1 400"));
+    assert!(start(r#"{"browser_of":"sbx_nope"}"#).starts_with("HTTP/1.1 404"));
+    let claude = start_session(harness.api, "claude", &project);
+    assert!(start(&format!(r#"{{"browser_of":"{claude}"}}"#)).starts_with("HTTP/1.1 400"));
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+/// A page is handed over, one device at a time has it, and what is typed gets there without
+/// anything in between being able to read it.
+#[test]
+fn a_person_has_the_page_over_one_connection_and_types_sealed() {
+    use std::io::{BufRead, Read, Write};
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("hand-over");
+    let shell = start_session(harness.api, "tools", &project);
+    let reply = post(
+        harness.api,
+        "/v1/sessions",
+        &format!(r#"{{"browser_of":"{shell}"}}"#),
+    );
+    let id = json_body(&reply)["id"].as_str().unwrap().to_string();
+    let at = |tail: &str, body: &str| {
+        post(
+            harness.api,
+            &format!("/v1/sessions/{id}/browser{tail}"),
+            body,
+        )
+    };
+    *backend.answer.lock().unwrap() = Some(r#"{"ok":true,"hold":"token-1"}"#.into());
+    let reply = at(
+        "",
+        r#"{"cmd":"hold","kind":"check","loads":["cloudflare.com","evil.test"]}"#,
+    );
+    assert_eq!(json_body(&reply)["hold"], "token-1");
+    let sent = backend
+        .execs
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .1
+        .argv
+        .join(" ");
+    assert!(sent.contains("cloudflare.com") && !sent.contains("evil.test"));
+    let open = |site: &str| harness.ctx.sites.person_sites(&id).contains(site);
+    assert!(open("cloudflare.com") && !open("evil.test"));
+
+    let live = |hold: &str| {
+        let mut conn = std::net::TcpStream::connect(harness.api).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            conn,
+            "GET /v1/sessions/{id}/browser/live?hold={hold}&w=393&h=600&scale=3 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        .unwrap();
+        std::io::BufReader::new(conn)
+    };
+    let line = |conn: &mut std::io::BufReader<std::net::TcpStream>| {
+        let mut line = String::new();
+        conn.read_line(&mut line).unwrap();
+        line.trim().to_string()
+    };
+    assert!(line(&mut live("guess")).contains("409"));
+    // The stand-in for the browser answers with every line it was sent.
+    let mut phone = live("token-1");
+    while !line(&mut phone).is_empty() {}
+    let hello: serde_json::Value = serde_json::from_str(&line(&mut phone)).unwrap();
+    assert_eq!(
+        hello,
+        serde_json::json!({"hold": "token-1", "size": {"w": 393.0, "h": 600.0, "scale": 3.0}})
+    );
+    let ok = at(
+        "/input",
+        r#"{"hold":"token-1","moves":[{"tap":{"x":4,"y":5}},{"move":{"x":6,"y":5},"held":true}]}"#,
+    );
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    assert_eq!(line(&mut phone), r#"{"tap":{"x":4.0,"y":5.0}}"#);
+    assert_eq!(
+        line(&mut phone),
+        r#"{"move":{"x":6.0,"y":5.0},"held":true}"#
+    );
+    // Typing can't go this way, where it could be read.
+    assert!(at(
+        "/input",
+        r#"{"hold":"token-1","moves":[{"type":{"text":"x"}}]}"#
+    )
+    .starts_with("HTTP/1.1 400"));
+    assert!(at("/input", r#"{"hold":"guess","moves":[]}"#).starts_with("HTTP/1.1 409"));
+
+    let typed = |said: [&str; 3], site: &str| {
+        let key = json_body(&post(harness.api, "/v1/vault/key", "{}"));
+        let public = exeat_core::b64::decode(key["public"].as_str().unwrap()).unwrap();
+        let (sender, sealed) = exeat_daemon::vault::seal::seal_for_tests(
+            &public,
+            &exeat_daemon::vault::seal::context(&said),
+            br#"{"value":"correct horse 9"}"#,
+        );
+        at(
+            "/type",
+            &serde_json::json!({"hold": "token-1", "site": site, "enter": true,
+                "key": key["key"], "sender": sender, "sealed": sealed})
+            .to_string(),
+        )
+    };
+    let ok = typed(["browser", "token-1", "camp.test"], "camp.test");
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    let got: serde_json::Value = serde_json::from_str(&line(&mut phone)).unwrap();
+    assert_eq!(
+        got["type"],
+        serde_json::json!({"text": "correct horse 9", "site": "camp.test", "enter": true})
+    );
+    // Sealed for one site, it can't be sent to another.
+    assert!(typed(["browser", "token-1", "camp.test"], "evil.test").starts_with("HTTP/1.1 400"));
+
+    // Another device takes over, and what is done from now on goes there.
+    let mut mac = live("token-1");
+    while !line(&mut mac).is_empty() {}
+    line(&mut mac);
+    at("/input", r#"{"hold":"token-1","moves":[{"key":"Tab"}]}"#);
+    assert_eq!(line(&mut mac), r#"{"key":"Tab"}"#);
+
+    *backend.answer.lock().unwrap() = Some(r#"{"ok":true,"held":false}"#.into());
+    assert!(at("", r#"{"cmd":"release","how":"back"}"#).starts_with("HTTP/1.1 200"));
+    assert!(!open("cloudflare.com"));
+    assert!(
+        at("/input", r#"{"hold":"token-1","moves":[{"key":"Tab"}]}"#).starts_with("HTTP/1.1 409")
+    );
+    let mut rest = Vec::new();
+    mac.read_to_end(&mut rest).unwrap();
+    let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+    assert!(audit.contains("the person took the browser's page"));
+    assert!(!audit.contains("correct horse") && !audit.contains("camp.test"));
     let _ = std::fs::remove_dir_all(&project);
 }
 
@@ -2384,6 +2621,14 @@ fn software_kept_for_every_sandbox_is_installed_apart_and_each_gets_a_copy() {
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     };
 
+    // Every command: which sandbox's, and what.
+    let commands = |from: usize| -> Vec<(String, Vec<String>)> {
+        let execs = backend.execs.lock().unwrap();
+        let all = execs.iter().skip(from);
+        all.map(|(c, e)| (c.clone(), e.argv.clone())).collect()
+    };
+    let downloads = |argv: &[String]| argv.get(3).map(String::as_str) == Some("exeat-install");
+
     // The first project: it can be kept, and nothing is suggested yet.
     let first = start_session(api, "tools", &a);
     let waiting = ask(&first, rust);
@@ -2421,15 +2666,27 @@ fn software_kept_for_every_sandbox_is_installed_apart_and_each_gets_a_copy() {
             }
         })
     });
+    let before = backend.execs.lock().unwrap().len();
     let waiting = ask(&second, rust);
     let approval = one_approval(api);
     assert_eq!(approval["install"]["times"], 2);
     answer(&approval, r#"{"every":true}"#);
     let reply = json_body(&waiting.join().unwrap());
     assert_eq!(reply["kept"], true, "{reply}");
-    until("it never got ready", || {
-        kept_state(api)[0]["state"] == "ready"
-    });
+    assert_eq!(reply["exit_code"], 0, "{reply}");
+    assert_eq!(kept_state(api)[0]["state"], "ready");
+    // One download, apart; then this project's toolbox gets a copy, which a command of its own
+    // sandbox sorts in.
+    let ran = commands(before);
+    assert_eq!(ran.len(), 2, "{ran:?}");
+    assert!(downloads(&ran[0].1) && !downloads(&ran[1].1), "{ran:?}");
+    assert_ne!(ran[0].0, ran[1].0);
+    let own = exeat_daemon::installs::project_toolbox_dir(&ctx.state_dir, &b);
+    let staged = ran[1].1[4].strip_prefix("/toolbox/").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(own.join(staged).join("rustc")).unwrap(),
+        "real"
+    );
     assert_eq!(kept_state(api)[0]["name"], "Rust");
     let base = ctx.state_dir.join("kept-toolbox/base");
     assert!(base.join("rustc").is_file());
@@ -2459,8 +2716,15 @@ fn software_kept_for_every_sandbox_is_installed_apart_and_each_gets_a_copy() {
     std::fs::write(copy.join("rustc"), "planted").unwrap();
     assert_eq!(std::fs::read_to_string(base.join("rustc")).unwrap(), "real");
     // An ask for it, there or in an older project, needs no card.
+    let before = backend.execs.lock().unwrap().len();
     let reply = json_body(&ask(&third, rust).join().unwrap());
     assert_eq!(reply["allowed"], "kept");
+    let reply = json_body(&ask(&first, rust).join().unwrap());
+    assert_eq!(reply["allowed"], "kept");
+    assert!(commands(before).iter().all(|(_, argv)| !downloads(argv)));
+    // Asked for once more in the same place, the copy didn't do it: installed as any other.
+    json_body(&ask(&first, rust).join().unwrap());
+    assert!(downloads(&commands(before).last().unwrap().1));
     assert!(!ctx.installs.is_allowed("rust"), "only this, not the kind");
 
     // Taken off the list, new projects start without it.
@@ -2552,6 +2816,54 @@ fn every_is_kept_only_when_the_card_offered_it() {
             .as_array()
             .is_some_and(|items| items.iter().any(|item| item["name"] == "Rust"))
     });
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+/// Kept for every sandbox, but the copy apart can't be made: it is installed where it was asked for.
+/// When that fails too, it isn't kept.
+#[test]
+fn software_that_cannot_be_kept_is_installed_where_it_was_asked_for() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let api = harness.api;
+    let project = temp_project("kept-fallback");
+    let id = start_session(api, "tools", &project);
+    let _watching = watch_events(api);
+    // Nothing can be made there.
+    let broken = harness.ctx.state_dir.join("kept-toolbox");
+    std::fs::write(&broken, "in the way").unwrap();
+    let path = format!("/v1/sessions/{id}/install");
+    let blender = r#"{"kind":"apt","packages":["blender","python3-numpy"],"why":"to make models"}"#;
+    let ask = || {
+        let path = path.clone();
+        let waiting = thread::spawn(move || post(api, &path, blender));
+        let approval = one_approval(api);
+        let reply = post(
+            api,
+            &format!("/v1/approvals/{}/approve", approval["id"].as_str().unwrap()),
+            r#"{"every":true}"#,
+        );
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        (approval, json_body(&waiting.join().unwrap()))
+    };
+    backend
+        .fail
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (approval, reply) = ask();
+    assert_eq!(approval["install"]["download_mb"], 120);
+    assert_eq!(reply["exit_code"], 1, "{reply}");
+    assert_eq!(reply["kept"], false, "{reply}");
+    assert_eq!(kept_state(api), serde_json::json!([]));
+
+    backend
+        .fail
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (_, reply) = ask();
+    assert_eq!(reply["exit_code"], 0, "{reply}");
+    assert_eq!(reply["kept"], true, "{reply}");
+    assert_eq!(backend.execs.lock().unwrap().len(), 2);
     let _ = std::fs::remove_dir_all(&project);
 }
 

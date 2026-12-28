@@ -47,6 +47,11 @@ pub struct Sites {
     /// Sandboxes with an install running, and the wait for one to end.
     installing: Mutex<BTreeSet<String>>,
     install_done: Condvar,
+    /// A browser's own sandbox to the one it works for: an answer given for
+    /// one of them holds in both, so nobody is asked twice about a site.
+    beside: Mutex<BTreeMap<String, String>>,
+    /// Sites open for one browser while the person has its page.
+    for_person: Mutex<BTreeMap<String, BTreeSet<String>>>,
 }
 
 /// Sites opened for one sandbox while it holds this. Dropping it closes
@@ -125,6 +130,8 @@ impl Sites {
             install_grants: Mutex::new(BTreeMap::new()),
             installing: Mutex::new(BTreeSet::new()),
             install_done: Condvar::new(),
+            beside: Mutex::new(BTreeMap::new()),
+            for_person: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -157,19 +164,66 @@ impl Sites {
         Ok(true)
     }
 
+    /// From now on `browser` shares the answers given for `sandbox`.
+    pub fn share(&self, browser: &str, sandbox: &str) {
+        self.beside
+            .lock()
+            .expect("shared answers")
+            .insert(browser.to_string(), sandbox.to_string());
+    }
+
+    fn answers_of(&self, sandbox: &str) -> String {
+        self.beside
+            .lock()
+            .expect("shared answers")
+            .get(sandbox)
+            .cloned()
+            .unwrap_or_else(|| sandbox.to_string())
+    }
+
+    /// Opens `sites` for one browser until [`Self::close_for_person`].
+    pub fn open_for_person(&self, browser: &str, sites: &[&str]) {
+        self.for_person.lock().expect("sites for a person").insert(
+            browser.to_string(),
+            sites
+                .iter()
+                .filter_map(|site| normalize_site(site))
+                .collect(),
+        );
+    }
+
+    pub fn close_for_person(&self, browser: &str) {
+        self.for_person
+            .lock()
+            .expect("sites for a person")
+            .remove(browser);
+    }
+
+    /// The sites open for `browser` because the person has its page.
+    pub fn person_sites(&self, browser: &str) -> BTreeSet<String> {
+        self.for_person
+            .lock()
+            .expect("sites for a person")
+            .get(browser)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn answer(&self, sandbox: &str, site: &str) -> Option<bool> {
+        let sandbox = self.answers_of(sandbox);
         self.answers
             .lock()
             .expect("site answers")
-            .get(&key(sandbox, site))
+            .get(&key(&sandbox, site))
             .copied()
     }
 
     pub fn remember(&self, sandbox: &str, site: &str, allowed: bool) {
+        let sandbox = self.answers_of(sandbox);
         self.answers
             .lock()
             .expect("site answers")
-            .insert(key(sandbox, site), allowed);
+            .insert(key(&sandbox, site), allowed);
     }
 
     /// Waits for any other install in `sandbox` to finish, then opens
@@ -230,6 +284,8 @@ impl Sites {
 
     /// Drops every answer given for one run.
     pub fn forget_run(&self, sandbox: &str) {
+        self.close_for_person(sandbox);
+        self.beside.lock().expect("shared answers").remove(sandbox);
         let prefix = format!("{sandbox}|");
         self.answers
             .lock()
@@ -358,6 +414,19 @@ mod tests {
         assert_eq!(sites.answer("sbx_a", "linkedin.com"), Some(true));
         assert_eq!(sites.answer("sbx_a", "example.com"), Some(false));
         assert_eq!(sites.answer("sbx_b", "linkedin.com"), Some(false));
+        // A browser beside it shares its answers, both ways, and takes none
+        // along when it ends.
+        sites.share("sbx_browser", "sbx_a");
+        assert_eq!(sites.answer("sbx_browser", "linkedin.com"), Some(true));
+        sites.remember("sbx_browser", "shop.com", true);
+        assert_eq!(sites.answer("sbx_a", "shop.com"), Some(true));
+        sites.open_for_person("sbx_browser", &["cloudflare.com"]);
+        assert!(sites.person_sites("sbx_browser").contains("cloudflare.com"));
+        assert!(sites.person_sites("sbx_a").is_empty());
+        sites.forget_run("sbx_browser");
+        assert!(sites.person_sites("sbx_browser").is_empty());
+        assert_eq!(sites.answer("sbx_browser", "linkedin.com"), None);
+        assert_eq!(sites.answer("sbx_a", "shop.com"), Some(true));
         sites.forget_run("sbx_a");
         assert_eq!(sites.answer("sbx_a", "linkedin.com"), None);
         assert_eq!(sites.answer("sbx_b", "linkedin.com"), Some(false));

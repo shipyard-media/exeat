@@ -310,11 +310,18 @@ pub fn member_route(method: &str, path: &str) -> MemberRoute {
         let (id, tail) = rest.split_once('/').unwrap_or((rest, ""));
         let ok = matches!(
             (method, tail),
-            ("GET", "" | "log" | "secrets")
+            ("GET", "" | "log" | "secrets" | "browser/live")
                 | ("DELETE", "log")
                 | (
                     "POST",
-                    "stop" | "exec" | "browser" | "install" | "sites" | "secret"
+                    "stop"
+                        | "exec"
+                        | "browser"
+                        | "browser/input"
+                        | "browser/type"
+                        | "install"
+                        | "sites"
+                        | "secret"
                 )
         );
         if ok && !id.is_empty() {

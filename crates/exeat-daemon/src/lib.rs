@@ -19,6 +19,7 @@ pub mod api;
 pub mod auditlog;
 pub mod backend;
 pub mod broker;
+pub mod browser;
 pub mod ca;
 pub mod containment;
 pub mod credhealth;

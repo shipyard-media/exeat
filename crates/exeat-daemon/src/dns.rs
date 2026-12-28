@@ -225,6 +225,7 @@ mod tests {
                 log_path: dir.join("sbx_dns.log").display().to_string(),
                 agent: None,
                 guest_ipv6: None,
+                browser: false,
                 started: None,
                 project: None,
                 model: None,

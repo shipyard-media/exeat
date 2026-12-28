@@ -523,14 +523,41 @@ A profile with `exec: true` gets no credential placeholder, and `GET /v1/setup` 
 
 ## `POST /v1/sessions/{id}/browser`
 
+`{id}` is the browser's own sandbox, which `exeat mcp` starts with `{"browser_of": "<its tools sandbox>"}` on `POST /v1/sessions` and names in `_meta`. It has the project in its record, and no project folder. `exeat mcp` stops both; otherwise each stops as idle, and work in the browser keeps the other one up too. The vault never gives it anything.
+
 For an app that lets the person watch the browser in a tools sandbox (`browser_*` in `exeat mcp`), or stop it. Host surfaces only, and only for a profile with `exec: true`. Both run beside a step that is still going, so neither waits for a slow page.
 
 - `{"cmd": "look", "size": "card"}` gives one picture of the page as it is now: `image` (WebP, base64), `cut` (the part of the page shown, from the page's own top left: with `card` a close-up of what the last step touched, with `full` everything in view), `spot` (where that is now, measured the same way, when it's still there), `page` (a number that changes with each page), `site`, `secure` and `url`. Password, code and card boxes are painted over inside the sandbox; when they can't be found, there is no picture. `{"ok": false, "opening": true}` means the next page hasn't arrived.
 - `{"cmd": "stop"}` stops the page from loading and refuses every later press. `press` says what became of the last one: `{"label": "Continue", "went": "no" | "yes" | "unsure"}`.
 
+- `{"cmd": "awake"}` keeps the sandbox from being stopped as idle while a question about its page is up.
+- `{"cmd": "hold", "kind": "sign_in" | "check", "loads": [...]}` gives the page to the person and answers `{"ok": true, "hold": "…"}`. `loads` are hosts the page needs for its check, from `browser_need`; only the hosts of well-known checks are opened, and only until the page is given back. `409` in a sandbox the agent's commands also run in.
+- `{"cmd": "release", "how": "back" | "cancel"}` gives it back.
+
 Nothing is taken unless this is called. The picture isn't kept, and there is no audit line for it. `409` when no page is open.
 
-A `browser_*` result carries what the step did in `_meta["exeat/browser"]`: `sandbox`, and `step` with `did` (`open`, `read`, `press`, `type`, `pick`, `scroll`, `back` or `left`), `label` (the button or the box, never what was typed), `entered` when Enter was pressed after typing, `spot`, `page`, `site`, `secure`, `url`, and `wall` (`check`, `blocked` or `sign_in`) when the page stops the agent. MCP clients don't show `_meta` to the model.
+### While the person has the page
+
+The agent's browser commands answer that the person has the page, and it gets no picture of it. After ten minutes with nothing from the person, `browser_wait` says `away`; the page stays theirs.
+
+`GET /v1/sessions/{id}/browser/live?hold=…&w=393&h=700&scale=3` is one connection for one device, a line of JSON at a time. A second device takes over from the first, which gets `{"ended": "elsewhere"}`.
+
+| Line | |
+|---|---|
+| `{"frame": "…", "w", "h", "at"}` | JPEG (base64) of the page, when it changes. `at` is when it was taken |
+| `{"page": {"site", "secure", "back", "google", "loading", "focus", "wall"}}` | Where they are. `focus` is the box with the cursor: `kind` (`password`, `code`, `email`, `username`, `phone`, `number`, `long`, `text`, `select`, `other`), `label`, its place, whether it's `filled`, and `options` for a `select` |
+| `{"dialog": {"kind", "message"}}` | The page asks something and waits |
+| `{"tick"}` | Nothing changed, and the connection is alive |
+| `{"typed"}`, `{"refused": "site" \| "box" \| "page"}` | What became of typed text |
+| `{"ended": "back" \| "cancel" \| "stop" \| "elsewhere" \| "gone" \| "again"}` | The last line. After `again` the page is still theirs: connect again |
+
+`POST /v1/sessions/{id}/browser/input` with `{"hold", "moves": [...]}`: `tap`, `down`, `move` with `held`, `up` (each with `x`, `y`), `scroll` (`x`, `y`, `dx`, `dy`), `key`, `pick` (an option), `size`, `go` (`back` or `reload`), `dialog` (true for OK).
+
+`POST /v1/sessions/{id}/browser/type` with `{"hold", "site", "enter", "key", "sender", "sealed"}` types into the box with the cursor, in place of what is there. `sealed` is `{"value": "…"}` sealed as in [VAULT.md](VAULT.md) to a key from `POST /v1/vault/key`, with the context `["browser", hold, site]`. It is typed only if the page is still on `site`.
+
+A `browser_*` result carries what the step did in `_meta["exeat/browser"]`: `sandbox`, and `step` with `did` (`open`, `read`, `press`, `type`, `pick`, `scroll`, `look`, `back` or `left`), `label` (the button or the box, never what was typed), `entered` when Enter was pressed after typing, `spot`, `page`, `site`, `secure`, `url`, `sells` when the page is there to buy or book something, and `wall` (`check`, `blocked` or `sign_in`) when the page stops the agent. MCP clients don't show `_meta` to the model.
+
+When a press on a site the person signed in to needs their yes, the result is an error and `ask` beside `step` holds `id`, `label`, `site` and `secure`. The same call with `yes` set to that id goes through, once, for exactly that press. Strip `yes` from what the model writes. `browser_need`, `browser_wait` and `browser_handoff` are not in `tools/list`: they are for the agent loop, and the first two answer JSON as text.
 
 ## `POST /v1/sessions/{id}/install`
 
@@ -544,7 +571,7 @@ Installs software into the toolbox of a running sandbox whose profile sets `exec
 
 The sandbox's root file system stays read-only and its user unprivileged. Every `exec: true` sandbox mounts a toolbox at `/toolbox`: its project's own (`~/.exeat/toolboxes/<id>`, where `<id>` comes from a SHA-256 of the project's canonical path, made on first use and kept from run to run), or for a sandbox without a project one of its own that goes away with the run. One project's toolbox is never mounted into another's sandbox. Its environment points npm (`NPM_CONFIG_PREFIX`), pip (a virtual environment at `/toolbox/python`), cargo and rustup, and Go there. System packages are downloaded with apt as the sandbox user and unpacked under `/toolbox/root`; `PATH`, `LD_LIBRARY_PATH`, `LIBRARY_PATH`, `C_INCLUDE_PATH`, `PERL5LIB` and `PKG_CONFIG_PATH` find them, and links a package's install script would make (`convert` for ImageMagick) are made there too. System folders come before the toolbox on `PATH`, apart from the Python environment.
 
-Unless the person chose "Always Allow" for that kind, the daemon raises an approval with `install: {kind, what, packages, project?, why}`, a label such as `install Node packages vite, three` and the command in `detail`, and waits for it. Nobody reading `/v1/events` is `409`. Don't Allow is `403` with `"denied": true`; nobody answering in time is `408`. Approving with `"always": true` keeps the kind in `allowed-installs.json`. `install.every: true` says it can be kept for every sandbox instead: approving with `"every": true` installs it here and also keeps these packages by name, and later requests for just those packages don't ask (`allowed: "kept"`, `"kept": true` in the answer). `install.times` counts the projects that asked for the same thing so far, this one included, so an app can suggest keeping it. Installs from a project's own files can't be kept. `wait_secs` (1 to 86400) says how long to wait for the person; a sandbox that ends takes its question with it. Once allowed, the install runs as `exec` does, for up to 600 seconds, with the download sites of its kind opened for that sandbox for that command only (`npmjs.org` and `yarnpkg.com`, `pypi.org` and `pythonhosted.org`, `crates.io`, `golang.org`, `debian.org`, `rust-lang.org` and `debian.org`), even under `unlisted_sites: deny`. Installs in one sandbox run one at a time, and the opened sites never change the run's Allow Once or Don't Allow answers. Any other site it reaches is asked about as an unlisted site. The answer is the `exec` one plus `allowed` (`person` or `always`) and `label`. Each install writes an audit line on the `install` channel.
+Unless the person chose "Always Allow" for that kind, the daemon raises an approval with `install: {kind, what, packages, project?, why}`, a label such as `install Node packages vite, three` and the command in `detail`, and waits for it. Nobody reading `/v1/events` is `409`. Don't Allow is `403` with `"denied": true`; nobody answering in time is `408`. Approving with `"always": true` keeps the kind in `allowed-installs.json`. `install.every: true` says it can be kept for every sandbox instead: approving with `"every": true` keeps these packages by name, and later requests for just those packages don't ask (`allowed: "kept"`, `"kept": true` in the answer). They are downloaded once: the copy every new toolbox starts from is made first, and this sandbox's toolbox gets what it lacks from it. If that copy can't be made, the packages are installed here as any others. `install.times` counts the projects that asked for the same thing so far, this one included, so an app can suggest keeping it. `install.download_mb` is about how much is downloaded, for software large enough to say so (Blender); it comes from exeat's own list, never from the agent. Installs from a project's own files can't be kept. `wait_secs` (1 to 86400) says how long to wait for the person; a sandbox that ends takes its question with it. Once allowed, the install runs as `exec` does, for up to 600 seconds, with the download sites of its kind opened for that sandbox for that command only (`npmjs.org` and `yarnpkg.com`, `pypi.org` and `pythonhosted.org`, `crates.io`, `golang.org`, `debian.org`, `rust-lang.org` and `debian.org`), even under `unlisted_sites: deny`. Installs in one sandbox run one at a time, and the opened sites never change the run's Allow Once or Don't Allow answers. Any other site it reaches is asked about as an unlisted site. The answer is the `exec` one plus `allowed` (`person` or `always`) and `label`. Each install writes an audit line on the `install` channel.
 
 ## `POST /v1/sessions/{id}/secret`
 
@@ -594,7 +621,7 @@ One question for every site a page needs files from.
 
 ## `DELETE /v1/installs/{kind}`
 
-Host surfaces only. `GET` answers `{"allowed": [{"kind": "npm", "what": "Node packages"}], "kinds": [...every kind...], "kept": [{"id": "keep-…", "kind", "what", "name", "packages", "state"}]}`. `kept` is what every new toolbox starts with; `state` is `ready`, `installing`, `failed` or `waiting` (for the next sandbox that runs something). It is installed apart, by name, in a sandbox that holds no project and no agent, into `~/.exeat/kept-toolbox`, and copied into each toolbox. Nothing is ever copied out of a project's toolbox. `DELETE /v1/installs/keep-…` stops keeping one: toolboxes made from then on don't have it. `DELETE` takes a kind off the always-allowed list, so the next install of that kind asks again, and answers with the new list, or `404`.
+Host surfaces only. `GET` answers `{"allowed": [{"kind": "npm", "what": "Node packages"}], "kinds": [...every kind...], "kept": [{"id": "keep-…", "kind", "what", "name", "packages", "state"}]}`. `kept` is what every new toolbox starts with; `state` is `ready`, `installing`, `failed` or `waiting` (for the next sandbox that runs something). It is installed apart, by name, in a sandbox that holds no project and no agent, into `~/.exeat/kept-toolbox`, and copied into each toolbox: whole into a new one, and only what's missing into one in use, by a command inside its own sandbox, so the daemon never follows a link a sandbox made. Nothing is ever copied out of a project's toolbox. `DELETE /v1/installs/keep-…` stops keeping one: toolboxes made from then on don't have it. `DELETE` takes a kind off the always-allowed list, so the next install of that kind asks again, and answers with the new list, or `404`.
 
 ## `GET /v1/stats?since=today`
 

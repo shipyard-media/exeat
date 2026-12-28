@@ -298,6 +298,17 @@ impl Backend for AppleBackend {
         Ok(cmd)
     }
 
+    fn exec_client(
+        &self,
+        container_id: &str,
+        argv: &[String],
+        env: &[(&str, &str)],
+    ) -> Result<Command> {
+        let mut cmd = self.base_command()?;
+        cmd.args(super::exec_client_args(container_id, argv, env));
+        Ok(cmd)
+    }
+
     fn exec(&self, container_id: &str, request: &super::ExecRequest) -> Result<super::ExecOutput> {
         self.base_command()?; // refuses early where Apple container cannot run
         super::run_exec(

@@ -165,6 +165,11 @@ fn handle_stream<S: Read + Write>(
         let person = crate::people::of_request(&request);
         return write_events(&mut stream, &ctx, person.as_deref());
     }
+    if surface == Surface::Host {
+        if let Some(id) = crate::browser::live_id(&request) {
+            return crate::browser::live(&mut stream, &ctx, &request, id, backend.as_ref());
+        }
+    }
     let response = route(&request, &ctx, surface, backend.as_ref());
     write_response(&mut stream, &response).ok();
     Ok(())
@@ -275,7 +280,26 @@ fn route(
         ("POST", path, Surface::Host)
             if path.starts_with("/v1/sessions/") && path.ends_with("/browser") =>
         {
-            watch_browser(ctx, request, path, backend)
+            let id = path
+                .trim_start_matches("/v1/sessions/")
+                .trim_end_matches("/browser");
+            crate::browser::ask(ctx, request, id, backend)
+        }
+        ("POST", path, Surface::Host)
+            if path.starts_with("/v1/sessions/") && path.ends_with("/browser/input") =>
+        {
+            let id = path
+                .trim_start_matches("/v1/sessions/")
+                .trim_end_matches("/browser/input");
+            crate::browser::input(ctx, request, id)
+        }
+        ("POST", path, Surface::Host)
+            if path.starts_with("/v1/sessions/") && path.ends_with("/browser/type") =>
+        {
+            let id = path
+                .trim_start_matches("/v1/sessions/")
+                .trim_end_matches("/browser/type");
+            crate::browser::type_text(ctx, request, id)
         }
         ("POST", path, Surface::Host)
             if path.starts_with("/v1/sessions/") && path.ends_with("/install") =>
@@ -811,6 +835,11 @@ struct SessionBody {
     /// A toolbox folder in place of the project's own (`install_apart`).
     #[serde(skip)]
     toolbox: Option<PathBuf>,
+    /// A sandbox that is up: start one beside it for its browser, and leave
+    /// everything else out. It gets the same image and the same answers about
+    /// sites, and no project folder, toolbox or key.
+    #[serde(default)]
+    browser_of: String,
     #[serde(default)]
     agent: String,
     #[serde(default)]
@@ -1343,6 +1372,21 @@ fn claim_idle(ctx: &Shared, now: Instant) -> Vec<(String, String, Duration)> {
                 .get(id)
                 .is_some_and(|record| record.status == "running")
     });
+    // A person can have the browser's page for an hour. The job that waits for them still has
+    // its commands' sandbox after that.
+    for (browser, parent) in ctx.browser.pairs() {
+        let (last, running) = match activity.get(&browser) {
+            Some(b) => (b.last, b.running),
+            None => continue,
+        };
+        if let Some(entry) = activity.get_mut(&parent) {
+            entry.last = if running > 0 {
+                now
+            } else {
+                entry.last.max(last)
+            };
+        }
+    }
     let candidates: Vec<(String, Duration)> = sandboxes
         .values()
         .filter(|record| record.status == "running" && !record.stop_requested)
@@ -1369,13 +1413,13 @@ fn claim_idle(ctx: &Shared, now: Instant) -> Vec<(String, String, Duration)> {
 }
 
 /// Counts one command as running in a sandbox until dropped.
-struct ExecGuard<'a> {
+pub(crate) struct ExecGuard<'a> {
     ctx: &'a Shared,
     id: String,
 }
 
 impl<'a> ExecGuard<'a> {
-    fn new(ctx: &'a Shared, id: &str) -> Self {
+    pub(crate) fn new(ctx: &'a Shared, id: &str) -> Self {
         let now = Instant::now();
         ctx.exec_activity
             .lock()
@@ -1407,6 +1451,10 @@ impl Drop for ExecGuard<'_> {
         }
     }
 }
+
+/// A browser's own sandbox runs the browser.
+pub(crate) const NO_KEYS_FOR_A_BROWSER: &str =
+    "a browser's sandbox takes no software, passwords or keys";
 
 /// The longest a single exec may run.
 pub const MAX_EXEC_SECS: u64 = 600;
@@ -1518,6 +1566,9 @@ fn exec_session(
             ),
         );
     }
+    if record.browser && !body.secrets.is_empty() {
+        return error(403, NO_KEYS_FOR_A_BROWSER.into());
+    }
     let env = if body.secrets.is_empty() {
         Vec::new()
     } else {
@@ -1611,109 +1662,6 @@ fn exec_session(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase", tag = "cmd", deny_unknown_fields)]
-enum BrowserAsk {
-    Look {
-        #[serde(default)]
-        size: PictureSize,
-    },
-    Stop {},
-}
-
-#[derive(Deserialize, serde::Serialize, Clone, Copy, Default)]
-#[serde(rename_all = "lowercase")]
-enum PictureSize {
-    #[default]
-    Card,
-    Full,
-}
-
-/// How long the sandbox's browser gets to answer. Its own limit is 8 s.
-const BROWSER_ANSWER_SECS: u64 = 12;
-
-/// `POST /v1/sessions/{id}/browser` `{"cmd": "look", "size": "card"|"full"}`
-/// or `{"cmd": "stop"}`: for the person watching the sandbox's browser, not
-/// for the agent. It runs beside a step that is still going. The picture is
-/// passed on and kept nowhere, and the audit log says nothing of it.
-fn watch_browser(
-    ctx: &Arc<Shared>,
-    request: &HttpRequest,
-    path: &str,
-    backend: Option<&Arc<dyn Backend>>,
-) -> crate::httpx::HttpResponse {
-    let error = |status: u16, message: &str| {
-        json_response(status, &json!({ "error": message }).to_string())
-    };
-    let id = path
-        .trim_start_matches("/v1/sessions/")
-        .trim_end_matches("/browser")
-        .trim_matches('/');
-    let Some(backend) = backend else {
-        return error(503, "no container backend");
-    };
-    let ask = match serde_json::from_slice(&request.body) {
-        Ok(BrowserAsk::Look { size }) => json!({"cmd": "look", "size": size}),
-        Ok(BrowserAsk::Stop {}) => json!({"cmd": "stop"}),
-        Err(err) => return error(400, &err.to_string()),
-    };
-    let _running = ExecGuard::new(ctx, id);
-    let record = {
-        let sandboxes = ctx.sandboxes.lock().expect("sandboxes");
-        match sandboxes.get(id) {
-            None => return error(404, "no such session"),
-            Some(r) if r.status != "running" || r.stop_requested => {
-                return error(409, "that sandbox is not running")
-            }
-            Some(r) => r.clone(),
-        }
-    };
-    let allowed = record
-        .agent
-        .as_deref()
-        .and_then(|agent| ctx.policy.agent(agent))
-        .is_some_and(|profile| profile.exec);
-    if !allowed {
-        return error(403, "that sandbox has no browser to watch");
-    }
-    let argv = [
-        "curl",
-        "-s",
-        "--noproxy",
-        "*",
-        "-m",
-        "10",
-        "-H",
-        "content-type: application/json",
-        "--data-binary",
-        &ask.to_string(),
-        "http://127.0.0.1:9224/",
-    ]
-    .map(str::to_string)
-    .to_vec();
-    let out = backend.exec(
-        &record.container_id,
-        &crate::backend::ExecRequest {
-            argv,
-            stdin: Vec::new(),
-            env: Vec::new(),
-            timeout: Duration::from_secs(BROWSER_ANSWER_SECS),
-            max_output: MAX_EXEC_OUTPUT,
-            wait_allowance: Duration::ZERO,
-            waiting: None,
-        },
-    );
-    let answer = out
-        .ok()
-        .filter(|o| o.code == Some(0) && !o.truncated)
-        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
-        .filter(serde_json::Value::is_object);
-    match answer {
-        Some(answer) => json_response(200, &answer.to_string()),
-        None => error(409, "no page is open"),
-    }
-}
-
 /// `POST /v1/sessions/{id}/install`: install software into the toolbox of a
 /// running sandbox whose profile has `exec: true`, once the person allows
 /// it (or always allows that kind). The download sites the kind needs are
@@ -1755,6 +1703,9 @@ fn install_session(
         }
         record.clone()
     };
+    if record.browser {
+        return error(403, NO_KEYS_FOR_A_BROWSER.into());
+    }
     let allowed = record
         .agent
         .as_deref()
@@ -1887,17 +1838,39 @@ fn install_session(
             }
         }
     };
+    // For every sandbox: made ready apart first, and this one filled from
+    // that copy, so it is downloaded once. If that can't be done, it is
+    // installed here as any other.
+    let started = Instant::now();
+    let mut added = false;
+    let mut filled = None;
+    if let Some(item) = keepable.as_ref().filter(|_| keep || kept) {
+        if keep {
+            match ctx.kept.add(item.clone()) {
+                Ok(()) => added = true,
+                Err(err) => ctx.warn(format!("could not keep the software: {err}")),
+            }
+        }
+        if ctx.kept.first_fill(item, &place) {
+            filled = fill_from_kept(ctx, backend, &record, item, keep);
+        }
+    }
     // Takes this sandbox's install turn and opens the kind's registry sites
     // for this sandbox alone; both end when `opened` is dropped, right
     // after the command.
-    let opened = ctx.sites.open_for_install(&record.id, plan.kind.sites);
+    let opened = filled
+        .is_none()
+        .then(|| ctx.sites.open_for_install(&record.id, plan.kind.sites));
     let sandbox = record.id.clone();
     let waiting_ctx = ctx.clone();
     let exec = crate::backend::ExecRequest {
         argv: plan.argv.clone(),
         stdin: Vec::new(),
         env: Vec::new(),
-        timeout: Duration::from_secs(MAX_EXEC_SECS),
+        // What the shared copy took counts, but a second try gets a minute.
+        timeout: Duration::from_secs(MAX_EXEC_SECS)
+            .saturating_sub(started.elapsed())
+            .max(Duration::from_secs(60)),
         max_output: MAX_EXEC_OUTPUT,
         wait_allowance: exec_wait_allowance(ctx.approval_timeout),
         waiting: Some(std::sync::Arc::new(move || {
@@ -1908,7 +1881,10 @@ fn install_session(
                 .any(|a| a.sandbox_id.as_deref() == Some(sandbox.as_str()))
         })),
     };
-    let result = backend.exec(&record.container_id, &exec);
+    let result = match filled {
+        Some(out) => Ok(out),
+        None => backend.exec(&record.container_id, &exec),
+    };
     drop(opened);
     let mut needles = ctx.secrets.needles();
     needles.extend(
@@ -1935,12 +1911,11 @@ fn install_session(
     event.sandbox = Some(record.id.clone());
     event.command = Some(plan.detail.clone());
     ctx.publish_audit(&event);
-    // Only what could be installed here is worth keeping for every sandbox.
+    // Only what could be installed is worth keeping for every sandbox.
     let worked = matches!(&result, Ok(out) if out.code == Some(0) && !out.timed_out);
-    if let (Some(item), true, true) = (keepable, keep, worked) {
-        match ctx.kept.add(item) {
-            Ok(()) => crate::kept::catch_up(ctx, backend, record.agent.as_deref().unwrap_or("")),
-            Err(err) => ctx.warn(format!("could not keep the software: {err}")),
+    if let (Some(item), true, false) = (keepable, added, worked) {
+        if let Err(err) = ctx.kept.remove(&item.id()) {
+            ctx.warn(format!("could not stop keeping the software: {err}"));
         }
     }
     match result {
@@ -1956,7 +1931,7 @@ fn install_session(
                     "stderr": text(&out.stderr),
                     "timed_out": out.timed_out,
                     "truncated": out.truncated,
-                    "kept": keep && worked,
+                    "kept": added && worked,
                     "allowed": allowed_by,
                     "label": plan.label,
                 })
@@ -2102,6 +2077,58 @@ fn ask_sites(ctx: &Arc<Shared>, request: &HttpRequest, path: &str) -> crate::htt
         })
         .to_string(),
     )
+}
+
+/// Gives a sandbox in use what is kept for every one, without another
+/// download. None when that didn't work, so it is installed there instead.
+fn fill_from_kept(
+    ctx: &Arc<Shared>,
+    backend: &Arc<dyn Backend>,
+    record: &SandboxRecord,
+    item: &crate::kept::Item,
+    again: bool,
+) -> Option<crate::backend::ExecOutput> {
+    let agent = record.agent.as_deref().unwrap_or("");
+    if !crate::kept::ready(ctx, backend, agent, item, again) {
+        return None;
+    }
+    let toolbox = match &record.project {
+        Some(project) => {
+            crate::installs::project_toolbox_dir(&ctx.state_dir, std::path::Path::new(project))
+        }
+        None => run_dir_of(&ctx.state_dir, &record.id).join(crate::installs::RUN_TOOLBOX_DIR),
+    };
+    let done = ctx.kept.stage(&toolbox).and_then(|(staged, argv)| {
+        let exec = crate::backend::ExecRequest {
+            argv,
+            stdin: Vec::new(),
+            env: Vec::new(),
+            timeout: Duration::from_secs(MAX_EXEC_SECS / 2),
+            max_output: MAX_EXEC_OUTPUT,
+            wait_allowance: Duration::ZERO,
+            waiting: None,
+        };
+        let result = match backend.exec(&record.container_id, &exec) {
+            Ok(out) if out.code == Some(0) && !out.timed_out => return Ok(()),
+            Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            Err(err) => format!("{err:#}"),
+        };
+        let _ = std::fs::remove_dir_all(&staged);
+        Err(result)
+    });
+    match done {
+        Ok(()) => Some(crate::backend::ExecOutput {
+            code: Some(0),
+            stdout: b"It's installed here, and every new chat has it.\n".to_vec(),
+            ..Default::default()
+        }),
+        Err(err) => {
+            ctx.warn(format!(
+                "could not use the software kept for every chat: {err}"
+            ));
+            None
+        }
+    }
 }
 
 /// Runs installs in a sandbox of their own, with `toolbox` as its `/toolbox`:
@@ -2323,11 +2350,52 @@ fn choose_own_plan(ctx: &Shared, body: &mut SessionBody) -> Result<(), (u16, Str
 
 /// Start one sandbox. Shared by `POST /v1/sessions` (`exeat run`) and
 /// `POST /v1/runs` (the Mac app).
+/// The running sandbox a browser is started beside: one for commands, and of
+/// the same person.
+fn browser_beside(ctx: &Shared, body: &SessionBody) -> Result<SandboxRecord, (u16, String)> {
+    let parent = match ctx
+        .sandboxes
+        .lock()
+        .expect("sandboxes")
+        .get(&body.browser_of)
+    {
+        Some(record) if record.person == body.person => record.clone(),
+        _ => return Err((404, "no such session".into())),
+    };
+    if parent.status != "running" || parent.stop_requested {
+        return Err((409, format!("session {} is not running", parent.id)));
+    }
+    let runs_commands = parent
+        .agent
+        .as_deref()
+        .and_then(|agent| ctx.policy.agent(agent))
+        .is_some_and(|profile| profile.exec);
+    if !runs_commands || parent.browser {
+        return Err((
+            400,
+            format!("session {} has no use for a browser", parent.id),
+        ));
+    }
+    Ok(parent)
+}
+
 fn launch(
     ctx: &Arc<Shared>,
     mut body: SessionBody,
     backend: Option<&Arc<dyn Backend>>,
 ) -> Result<SandboxRecord, (u16, String)> {
+    let beside = if body.browser_of.is_empty() {
+        None
+    } else {
+        let parent = browser_beside(ctx, &body)?;
+        body = SessionBody {
+            person: body.person.take(),
+            agent: parent.agent.clone().unwrap_or_default(),
+            tz: std::mem::take(&mut body.tz),
+            ..SessionBody::default()
+        };
+        Some(parent)
+    };
     choose_own_plan(ctx, &mut body)?;
     if body.login && body.agent.trim().is_empty() {
         return Err((400, "login needs an agent (agy, claude, or codex)".into()));
@@ -2752,7 +2820,7 @@ fn launch(
         // it as dubious ownership. Trust /work only.
         exeat_core::add_git_safe_directory(&mut guest, PROJECT_TARGET);
     }
-    if body.person.is_some() {
+    if body.person.is_some() || beside.is_some() {
         // GitHub is connected for the Mac's owner; a family member's sandbox
         // gets none of it (the proxy refuses the token for them too).
         guest.remove("GH_TOKEN");
@@ -2810,7 +2878,7 @@ fn launch(
     // A sandbox that runs commands for `exeat mcp` keeps installed software
     // in /toolbox, the one writable place for it. The folder is mounted
     // below, once the run has its folder.
-    if exec_only {
+    if exec_only && beside.is_none() {
         env.extend(crate::installs::environment());
     }
     env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
@@ -2979,7 +3047,7 @@ fn launch(
     }
     let mut warnings = Vec::new();
     let mut guard = None;
-    if exec_only {
+    if exec_only && beside.is_none() {
         // The project's own toolbox, or with no project the run's own: what
         // one project installed is never on another's PATH.
         let own = match &body.toolbox {
@@ -3090,6 +3158,10 @@ fn launch(
     // starts the agent. Until then an unknown source is deny-all, and the
     // agent is still waiting on the ready file.
     ctx.bind_person(&id, body.person.as_deref());
+    if let Some(parent) = &beside {
+        ctx.sites.share(&id, &parent.id);
+        ctx.browser.runs_beside(&id, &parent.id);
+    }
     let for_nobody = body.question || body.toolbox.is_some();
     if for_nobody {
         ctx.questions.lock().expect("questions").insert(id.clone());
@@ -3145,7 +3217,11 @@ fn launch(
         },
         guest_ipv6: None,
         started: Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-        project: project.as_ref().map(|path| path.display().to_string()),
+        project: match &beside {
+            Some(parent) => parent.project.clone(),
+            None => project.as_ref().map(|path| path.display().to_string()),
+        },
+        browser: beside.is_some(),
         model: match &local {
             Some((_, tag, _)) => Some(tag.clone()),
             None => (!body.model.is_empty()).then(|| body.model.clone()),
@@ -3174,7 +3250,7 @@ fn launch(
         .lock()
         .expect("sandboxes")
         .insert(id.clone(), record.clone());
-    if !for_nobody {
+    if !for_nobody && beside.is_none() {
         *ctx.active_sandbox.lock().expect("sandbox") = Some(id.clone());
     }
     if let Some((_, _, endpoint)) = &local {
@@ -3728,6 +3804,11 @@ struct RunDir {
     hosts: Option<PathBuf>,
 }
 
+/// One run's own folder.
+fn run_dir_of(state_dir: &std::path::Path, id: &str) -> std::path::PathBuf {
+    state_dir.join("run").join(id)
+}
+
 fn prepare_run_dir(
     state_dir: &std::path::Path,
     id: &str,
@@ -3735,7 +3816,7 @@ fn prepare_run_dir(
     with_hosts: bool,
 ) -> anyhow::Result<RunDir> {
     use anyhow::Context as _;
-    let dir = state_dir.join("run").join(id);
+    let dir = run_dir_of(state_dir, id);
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     #[cfg(unix)]
     {
@@ -3921,6 +4002,8 @@ pub(crate) fn finish_session(
 
 pub fn mark_exited(ctx: &Shared, id: &str, code: Option<i32>) {
     ctx.stop_signals.lock().expect("stop signals").remove(id);
+    crate::browser::let_go(ctx, id);
+    ctx.browser.ended(id);
     ctx.sites.forget_run(id);
     let exited = {
         let mut sandboxes = ctx.sandboxes.lock().expect("sandboxes");
@@ -3982,6 +4065,7 @@ mod tests {
             log_path: log.display().to_string(),
             agent: None,
             guest_ipv6: None,
+            browser: false,
             started: None,
             project: None,
             model: None,
@@ -4541,6 +4625,7 @@ mod tests {
                 log_path: log_path.display().to_string(),
                 agent: None,
                 guest_ipv6: None,
+                browser: false,
                 started: None,
                 project: None,
                 model: None,
@@ -4661,6 +4746,7 @@ mod tests {
                 log_path: log_path.display().to_string(),
                 agent: Some("demo".into()),
                 guest_ipv6: None,
+                browser: false,
                 started: None,
                 project: None,
                 model: None,

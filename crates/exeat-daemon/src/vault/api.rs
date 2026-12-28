@@ -61,6 +61,7 @@ fn running(ctx: &Shared, id: &str) -> Result<SandboxRecord, HttpResponse> {
         Some(record) if record.status != "running" || record.stop_requested => {
             Err(error(409, format!("session {id} is not running")))
         }
+        Some(record) if record.browser => Err(error(403, crate::api::NO_KEYS_FOR_A_BROWSER)),
         Some(record) => Ok(record.clone()),
     }
 }
@@ -416,6 +417,20 @@ fn typed(vault: &Vault, body: &[u8], context: &[&str]) -> Result<Typed, HttpResp
         value: Zeroizing::new(inside.value.clone()),
         save: inside.save,
     })
+}
+
+/// Text a person sealed for somewhere other than an ask, with what their app showed.
+pub(crate) fn opened(
+    vault: &Vault,
+    sealed: &seal::Sealed,
+    context: &[&str],
+) -> Result<Zeroizing<String>, HttpResponse> {
+    let plain = vault
+        .unseal(sealed, &seal::context(context))
+        .map_err(|err| error(400, err))?;
+    let inside: Inside =
+        serde_json::from_slice(&plain).map_err(|_| error(400, "that couldn't be read"))?;
+    Ok(Zeroizing::new(inside.value.clone()))
 }
 
 /// `POST /v1/approvals/{id}/secret`: yes, with the value the person typed.
