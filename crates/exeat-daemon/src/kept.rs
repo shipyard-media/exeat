@@ -8,6 +8,11 @@
 //! folder. A project's toolbox starts as a **copy** of it (on macOS the copy shares the disk space
 //! until something changes), so a project can change its own copy and nobody else's.
 //!
+//! The chat that asked gets it from there too, so it is downloaded once ([`ready`], then
+//! [`Kept::stage`]). A toolbox in use belongs to its sandbox, which may have put links anywhere in
+//! it, so the daemon never writes along its paths: it moves a whole copy in under a new name, and a
+//! command inside the sandbox puts the pieces in their places.
+//!
 //! `kept-installs.json` (0600) has the list, and how many places asked for the same software, so
 //! an app can suggest it after a few times.
 
@@ -34,6 +39,21 @@ const NEXT: &str = "next";
 const MANIFEST: &str = "base.json";
 /// Downloads kept for the next install. Not worth a copy in every toolbox.
 const NOT_COPIED: &str = "cache";
+/// A copy of `base` on its way into a toolbox in use is called this and a random name.
+const STAGED: &str = ".kept-";
+/// Run in the sandbox: moves everything from the first folder to the same place in the second.
+/// What is there already stays, because the project may have its own version.
+const MERGE: &str = r#"import os, shutil, sys
+def put(a, b):
+    for name in os.listdir(a):
+        x, y = os.path.join(a, name), os.path.join(b, name)
+        if os.path.isdir(x) and not os.path.islink(x) and os.path.isdir(y):
+            put(x, y)
+        elif not os.path.lexists(y):
+            shutil.move(x, y)
+put(sys.argv[1], sys.argv[2])
+shutil.rmtree(sys.argv[1], ignore_errors=True)
+"#;
 /// Places remembered for one piece of software, and pieces remembered.
 const MOST_PLACES: usize = 50;
 const MOST_ASKED: usize = 500;
@@ -123,6 +143,9 @@ pub struct Kept {
     state: Mutex<BTreeMap<String, State>>,
     /// Installs the person chose this for, by approval id, until each has run.
     promised: Mutex<BTreeSet<String>>,
+    /// Which software was put into which toolbox in use. Asked for there again, it is
+    /// installed the usual way: something about the copy didn't work.
+    filled: Mutex<BTreeSet<(String, String)>>,
     /// Approvals whose answer is still being recorded, so the install waits
     /// until `promise` has been written after `resolve`. Counted: when two
     /// devices answer the same card, the one that comes second must not end
@@ -154,6 +177,7 @@ impl Kept {
             file: Mutex::new(file),
             state: Mutex::default(),
             promised: Mutex::default(),
+            filled: Mutex::default(),
             answering: Mutex::default(),
             answered: Condvar::new(),
             building: Mutex::default(),
@@ -329,6 +353,44 @@ impl Kept {
         })
     }
 
+    /// Whether this toolbox can still get this software from `base`: true once.
+    pub fn first_fill(&self, item: &Item, place: &str) -> bool {
+        lock(&self.filled).insert((item.id(), place.to_string()))
+    }
+
+    /// Puts a whole copy of `base` into a toolbox in use, under a name nothing in it has, and
+    /// gives where it is and the command that sorts it in from inside the sandbox.
+    pub fn stage(&self, toolbox: &Path) -> Result<(PathBuf, Vec<String>), String> {
+        let failed = |err: std::io::Error| format!("copy the kept software: {err}");
+        let _held = lock(&self.swap);
+        let base = self.dir.join(BASE);
+        let (Some(parent), true) = (toolbox.parent(), base.is_dir()) else {
+            return Err("there is no kept software to copy".into());
+        };
+        let name = format!(
+            "{STAGED}{}",
+            exeat_core::policy::random_token(6).unwrap_or_else(|_| "tmp".into())
+        );
+        // Made beside the toolbox, where the sandbox can't reach, and moved in whole.
+        let (tmp, staged) = (parent.join(&name), toolbox.join(&name));
+        copy_tree(&base, &tmp, true)
+            .and_then(|()| fs::rename(&tmp, &staged))
+            .map_err(|err| {
+                let _ = fs::remove_dir_all(&tmp);
+                failed(err)
+            })?;
+        let into = installs::TOOLBOX;
+        let argv = [
+            "python3",
+            "-I",
+            "-c",
+            MERGE,
+            &format!("{into}/{name}"),
+            into,
+        ];
+        Ok((staged, argv.map(String::from).to_vec()))
+    }
+
     /// Whether `base` lacks something on the list, or has something that left it.
     fn behind(&self) -> bool {
         let made = self.made();
@@ -391,18 +453,41 @@ pub fn catch_up(ctx: &Arc<Shared>, backend: &Arc<dyn Backend>, agent: &str) {
     }
     let (ctx, backend, agent) = (ctx.clone(), backend.clone(), agent.to_string());
     std::thread::spawn(move || {
-        let kept = &ctx.kept;
         // One at a time; whoever waited looks again at what is left to do.
-        let _building = lock(&kept.building);
-        while kept.behind() {
-            if let Err(err) = make(&ctx, &backend, &agent) {
-                ctx.warn(format!(
-                    "could not prepare the software for every chat: {err}"
-                ));
-                break;
-            }
-        }
+        let _building = lock(&ctx.kept.building);
+        bring_up(&ctx, &backend, &agent);
     });
+}
+
+fn bring_up(ctx: &Arc<Shared>, backend: &Arc<dyn Backend>, agent: &str) {
+    while ctx.kept.behind() {
+        if let Err(err) = make(ctx, backend, agent) {
+            ctx.warn(format!(
+                "could not prepare the software for every chat: {err}"
+            ));
+            break;
+        }
+    }
+}
+
+/// Makes `base` hold this software now, for a chat that waits for it, and says whether it does.
+/// `again` tries once more what failed before.
+pub fn ready(
+    ctx: &Arc<Shared>,
+    backend: &Arc<dyn Backend>,
+    agent: &str,
+    item: &Item,
+    again: bool,
+) -> bool {
+    let kept = &ctx.kept;
+    let id = item.id();
+    // Another chat may be getting the same thing; then this one waits for it.
+    let _building = lock(&kept.building);
+    if again {
+        lock(&kept.state).remove(&id);
+    }
+    bring_up(ctx, backend, agent);
+    kept.made().contains(&id)
 }
 
 fn make(ctx: &Arc<Shared>, backend: &Arc<dyn Backend>, agent: &str) -> Result<(), String> {
@@ -588,6 +673,56 @@ mod tests {
             fs::read_to_string(base.join("cargo/bin/rustup")).unwrap(),
             "real"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The toolbox is the sandbox's own, so nothing outside it changes, whatever it put there.
+    #[test]
+    fn a_toolbox_in_use_gets_what_it_lacks_and_keeps_its_own() {
+        let dir = temp("stage");
+        let kept = Kept::load(&dir);
+        let own = dir.join("toolboxes/one");
+        fs::create_dir_all(own.join("root/usr")).unwrap();
+        assert!(kept.stage(&own).is_err(), "nothing kept yet");
+        let base = dir.join(DIR).join(BASE);
+        fs::create_dir_all(base.join("root/usr/bin")).unwrap();
+        fs::create_dir_all(base.join("npm/bin")).unwrap();
+        fs::create_dir_all(base.join("cache")).unwrap();
+        fs::write(base.join("root/usr/bin/blender"), "real").unwrap();
+        fs::write(base.join("root/usr/version"), "kept").unwrap();
+        fs::write(base.join("npm/bin/tool"), "kept").unwrap();
+        std::os::unix::fs::symlink("blender", base.join("root/usr/bin/b")).unwrap();
+        // The project's own version, and a link that leads out of the toolbox.
+        fs::write(own.join("root/usr/version"), "own").unwrap();
+        let outside = dir.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, own.join("npm")).unwrap();
+
+        let (staged, argv) = kept.stage(&own).unwrap();
+        assert!(!outside.join("bin").exists(), "the daemon follows no link");
+        assert!(!own.join("root/usr/bin").exists());
+        assert!(staged.join("root/usr/bin/blender").is_file());
+        assert!(!staged.join("cache").exists());
+        let name = staged.strip_prefix(&own).unwrap().to_str().unwrap();
+        assert_eq!(argv[4..], [format!("/toolbox/{name}"), "/toolbox".into()]);
+        // The same command, with the folder where it is here.
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..4])
+            .args([&staged, &own])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let read = |path: &str| fs::read_to_string(own.join(path)).unwrap();
+        assert_eq!(read("root/usr/bin/blender"), "real");
+        assert_eq!(read("root/usr/bin/b"), "real");
+        assert_eq!(read("root/usr/version"), "own");
+        assert!(!staged.exists(), "nothing is left lying around");
+        assert!(base.join("root/usr/bin/blender").is_file());
+
+        let blender = item("apt", &["python3-numpy", "blender"], false).unwrap();
+        assert!(kept.first_fill(&blender, "one"));
+        assert!(!kept.first_fill(&blender, "one"));
+        assert!(kept.first_fill(&blender, "two"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

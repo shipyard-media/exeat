@@ -105,6 +105,11 @@ pub struct InstallDetails {
     /// first time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub times: Option<u32>,
+    /// About how many megabytes are downloaded, for software large enough to
+    /// say so. From exeat's own list, never from the agent. Absent for the
+    /// rest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_mb: Option<u32>,
 }
 
 /// A password or key the agent asked to use, for the approval card. Every

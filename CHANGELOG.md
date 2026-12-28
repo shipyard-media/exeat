@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Installs
+
+- Software kept for every sandbox is downloaded once. The shared copy is made first, and the sandbox that asked is filled from it, where it used to download everything twice. A sandbox that already ran something gets it that way too. An install approval says how much is downloaded for large software (`install.download_mb`), from exeat's own list. (shipyard-media/kip#295)
+
 ### Watching the browser
 
 - `POST /v1/sessions/{id}/browser` gives an app one picture of the page the agent's browser is on, when somebody looks and only then, and stops the browser at once. Password, code and card boxes are painted over in the sandbox. Each `browser_*` result says beside its text what the step touched and where, and when a page wants a sign-in, checks for a person or turns the browser away. (shipyard-media/kip#262)

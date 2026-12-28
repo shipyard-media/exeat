@@ -130,7 +130,9 @@ fn wait_id(api: std::net::SocketAddr) -> String {
 /// Stands in for a container engine: `run` succeeds, the container "runs"
 /// until `remove` is called, and the log is a short echo.
 struct FakeBackend {
+    /// Whether any was, and which.
     stopped: std::sync::Mutex<bool>,
+    removed: std::sync::Mutex<std::collections::HashSet<String>>,
     wake: std::sync::Condvar,
     /// A container whose `remove` blocks until this is cleared.
     stall: std::sync::Mutex<Option<String>>,
@@ -141,6 +143,8 @@ struct FakeBackend {
     answer: std::sync::Mutex<Option<String>>,
     /// Runs inside every `exec`, while the daemon waits for it.
     on_exec: std::sync::Mutex<Option<ExecHook>>,
+    /// Commands end with an error while this is set.
+    fail: std::sync::atomic::AtomicBool,
 }
 
 type ExecHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
@@ -149,6 +153,7 @@ impl FakeBackend {
     fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             stopped: std::sync::Mutex::new(false),
+            removed: Default::default(),
             wake: std::sync::Condvar::new(),
             stall: std::sync::Mutex::new(None),
             unstall: std::sync::Condvar::new(),
@@ -156,6 +161,7 @@ impl FakeBackend {
             execs: std::sync::Mutex::new(Vec::new()),
             answer: std::sync::Mutex::new(None),
             on_exec: std::sync::Mutex::new(None),
+            fail: Default::default(),
         })
     }
 }
@@ -192,9 +198,9 @@ impl exeat_daemon::backend::Backend for FakeBackend {
             .stdout(file)
             .spawn()?)
     }
-    fn wait(&self, _: &str) -> anyhow::Result<Option<i32>> {
+    fn wait(&self, container: &str) -> anyhow::Result<Option<i32>> {
         let mut stopped = self.stopped.lock().unwrap();
-        while !*stopped {
+        while !self.removed.lock().unwrap().contains(container) {
             stopped = self.wake.wait(stopped).unwrap();
         }
         Ok(Some(137))
@@ -205,7 +211,10 @@ impl exeat_daemon::backend::Backend for FakeBackend {
             stall = self.unstall.wait(stall).unwrap();
         }
         drop(stall);
-        *self.stopped.lock().unwrap() = true;
+        let mut stopped = self.stopped.lock().unwrap();
+        self.removed.lock().unwrap().insert(container.to_string());
+        *stopped = true;
+        drop(stopped);
         self.wake.notify_all();
         Ok(())
     }
@@ -222,8 +231,9 @@ impl exeat_daemon::backend::Backend for FakeBackend {
         if let Some(hook) = hook {
             hook(container);
         }
+        let failed = self.fail.load(std::sync::atomic::Ordering::SeqCst);
         Ok(exeat_daemon::backend::ExecOutput {
-            code: Some(0),
+            code: Some(failed.into()),
             stdout: self
                 .answer
                 .lock()
@@ -2384,6 +2394,14 @@ fn software_kept_for_every_sandbox_is_installed_apart_and_each_gets_a_copy() {
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     };
 
+    // Every command: which sandbox's, and what.
+    let commands = |from: usize| -> Vec<(String, Vec<String>)> {
+        let execs = backend.execs.lock().unwrap();
+        let all = execs.iter().skip(from);
+        all.map(|(c, e)| (c.clone(), e.argv.clone())).collect()
+    };
+    let downloads = |argv: &[String]| argv.get(3).map(String::as_str) == Some("exeat-install");
+
     // The first project: it can be kept, and nothing is suggested yet.
     let first = start_session(api, "tools", &a);
     let waiting = ask(&first, rust);
@@ -2421,15 +2439,27 @@ fn software_kept_for_every_sandbox_is_installed_apart_and_each_gets_a_copy() {
             }
         })
     });
+    let before = backend.execs.lock().unwrap().len();
     let waiting = ask(&second, rust);
     let approval = one_approval(api);
     assert_eq!(approval["install"]["times"], 2);
     answer(&approval, r#"{"every":true}"#);
     let reply = json_body(&waiting.join().unwrap());
     assert_eq!(reply["kept"], true, "{reply}");
-    until("it never got ready", || {
-        kept_state(api)[0]["state"] == "ready"
-    });
+    assert_eq!(reply["exit_code"], 0, "{reply}");
+    assert_eq!(kept_state(api)[0]["state"], "ready");
+    // One download, apart; then this project's toolbox gets a copy, which a command of its own
+    // sandbox sorts in.
+    let ran = commands(before);
+    assert_eq!(ran.len(), 2, "{ran:?}");
+    assert!(downloads(&ran[0].1) && !downloads(&ran[1].1), "{ran:?}");
+    assert_ne!(ran[0].0, ran[1].0);
+    let own = exeat_daemon::installs::project_toolbox_dir(&ctx.state_dir, &b);
+    let staged = ran[1].1[4].strip_prefix("/toolbox/").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(own.join(staged).join("rustc")).unwrap(),
+        "real"
+    );
     assert_eq!(kept_state(api)[0]["name"], "Rust");
     let base = ctx.state_dir.join("kept-toolbox/base");
     assert!(base.join("rustc").is_file());
@@ -2459,8 +2489,15 @@ fn software_kept_for_every_sandbox_is_installed_apart_and_each_gets_a_copy() {
     std::fs::write(copy.join("rustc"), "planted").unwrap();
     assert_eq!(std::fs::read_to_string(base.join("rustc")).unwrap(), "real");
     // An ask for it, there or in an older project, needs no card.
+    let before = backend.execs.lock().unwrap().len();
     let reply = json_body(&ask(&third, rust).join().unwrap());
     assert_eq!(reply["allowed"], "kept");
+    let reply = json_body(&ask(&first, rust).join().unwrap());
+    assert_eq!(reply["allowed"], "kept");
+    assert!(commands(before).iter().all(|(_, argv)| !downloads(argv)));
+    // Asked for once more in the same place, the copy didn't do it: installed as any other.
+    json_body(&ask(&first, rust).join().unwrap());
+    assert!(downloads(&commands(before).last().unwrap().1));
     assert!(!ctx.installs.is_allowed("rust"), "only this, not the kind");
 
     // Taken off the list, new projects start without it.
@@ -2552,6 +2589,54 @@ fn every_is_kept_only_when_the_card_offered_it() {
             .as_array()
             .is_some_and(|items| items.iter().any(|item| item["name"] == "Rust"))
     });
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+/// Kept for every sandbox, but the copy apart can't be made: it is installed where it was asked for.
+/// When that fails too, it isn't kept.
+#[test]
+fn software_that_cannot_be_kept_is_installed_where_it_was_asked_for() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let api = harness.api;
+    let project = temp_project("kept-fallback");
+    let id = start_session(api, "tools", &project);
+    let _watching = watch_events(api);
+    // Nothing can be made there.
+    let broken = harness.ctx.state_dir.join("kept-toolbox");
+    std::fs::write(&broken, "in the way").unwrap();
+    let path = format!("/v1/sessions/{id}/install");
+    let blender = r#"{"kind":"apt","packages":["blender","python3-numpy"],"why":"to make models"}"#;
+    let ask = || {
+        let path = path.clone();
+        let waiting = thread::spawn(move || post(api, &path, blender));
+        let approval = one_approval(api);
+        let reply = post(
+            api,
+            &format!("/v1/approvals/{}/approve", approval["id"].as_str().unwrap()),
+            r#"{"every":true}"#,
+        );
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        (approval, json_body(&waiting.join().unwrap()))
+    };
+    backend
+        .fail
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (approval, reply) = ask();
+    assert_eq!(approval["install"]["download_mb"], 120);
+    assert_eq!(reply["exit_code"], 1, "{reply}");
+    assert_eq!(reply["kept"], false, "{reply}");
+    assert_eq!(kept_state(api), serde_json::json!([]));
+
+    backend
+        .fail
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (_, reply) = ask();
+    assert_eq!(reply["exit_code"], 0, "{reply}");
+    assert_eq!(reply["kept"], true, "{reply}");
+    assert_eq!(backend.execs.lock().unwrap().len(), 2);
     let _ = std::fs::remove_dir_all(&project);
 }
 
