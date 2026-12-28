@@ -204,14 +204,10 @@ pub fn forget(state_dir: &Path, engine: &str, tool: &str) {
     }
 }
 
-/// The first Antigravity with a sign-in of its own, `agy login`:
-/// https://github.com/google-antigravity/antigravity-cli, CHANGELOG 1.5.28.
-/// An older one takes the word for something else and ends, or waits, with
-/// nothing to show (#66).
-const AGY_SIGN_IN: &str = "1.5.28";
-
-/// Antigravity's image keeps the version it was built with. One too old to
-/// sign in is updated first, and this says so; `None` means go ahead.
+/// Antigravity's image from before exeat had subscription runs writes the
+/// API-key settings into the sign-in's own home, and with those agy asks for
+/// a key and refuses a Google account (#45, #66). So an image from an older
+/// recipe is updated first, and this says so; `None` means go ahead.
 pub fn update_before_sign_in(
     ctx: &Shared,
     backend: Option<&Arc<dyn Backend>>,
@@ -219,31 +215,21 @@ pub fn update_before_sign_in(
 ) -> Option<String> {
     let agent = crate::toolimages::agent(agent).filter(|a| a.name == "agy")?;
     let backend = backend?;
-    if !too_old_to_sign_in(&kept(&ctx.state_dir, backend.name(), agent.name)) {
-        return None;
-    }
     let images = [agent.image.to_string()];
-    let here = crate::setup::check_images(backend.as_ref(), &images)
+    let old = crate::setup::check_images(backend.as_ref(), &images)
         .into_iter()
-        .any(|check| matches!(check, ImageCheck::Present(_)));
-    if !here {
+        .any(|check| match check {
+            ImageCheck::Present(text) => agent.outdated(&ctx.state_dir, backend.name(), &text),
+            _ => false,
+        });
+    if !old {
         return None;
     }
     crate::toolimages::start_build(&ctx.state_dir, backend.name(), agent, true);
     Some(format!(
-        "{} on this Mac is too old to sign in, so it's being updated first. Try again in a few minutes.",
+        "{} on this Mac has to be updated before it can sign in, and that has started. Try again in a few minutes.",
         agent.title
     ))
-}
-
-/// An image from before exeat noted versions counts as too old. One that was
-/// built since and won't say its version doesn't: it was the newest then, and
-/// updating it again would never end.
-fn too_old_to_sign_in(kept: &Kept) -> bool {
-    match &kept.version {
-        Some(version) => newer(AGY_SIGN_IN, version),
-        None => kept.updated_at.is_none(),
-    }
 }
 
 /// Runs the tool's version command in its image, with no network and none of
@@ -713,19 +699,6 @@ mod tests {
         forget(&state, "container", "claude");
         assert_eq!(record(), Record::default());
         let _ = fs::remove_dir_all(&state);
-    }
-
-    #[test]
-    fn an_antigravity_without_its_own_sign_in_is_updated_first() {
-        let kept = |version: Option<&str>, built: bool| Kept {
-            version: version.map(str::to_string),
-            updated_at: built.then(|| "2026-12-28T09:00:00Z".to_string()),
-        };
-        assert!(too_old_to_sign_in(&kept(None, false)));
-        assert!(too_old_to_sign_in(&kept(Some("1.5.27"), true)));
-        assert!(!too_old_to_sign_in(&kept(Some("1.5.28"), true)));
-        assert!(!too_old_to_sign_in(&kept(Some("1.6.4"), true)));
-        assert!(!too_old_to_sign_in(&kept(None, true)));
     }
 
     #[test]

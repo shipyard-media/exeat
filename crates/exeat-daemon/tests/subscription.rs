@@ -824,6 +824,64 @@ fn agy_entrypoint_keeps_existing_subscription_settings() {
         std::fs::read_to_string(&settings).unwrap(),
         "{\"keep\":true}\n"
     );
+    // What an older image left: agy would ask for a key and refuse the
+    // Google account (#66). Only that goes.
+    std::fs::write(&settings, b"{\"modelProvider\":\"gemini\",\"keep\":true}\n").unwrap();
+    let run = |auth: &str| {
+        let status = Command::new("sh")
+            .arg(&local)
+            .env("HOME", &home)
+            .env("EXEAT_AGY_AUTH", auth)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        json_text(&settings)
+    };
+    let after = run("subscription");
+    assert!(after.get("modelProvider").is_none(), "{after}");
+    // Settings that can't be read are replaced.
+    std::fs::write(&settings, b"{\"modelProvider\": broken").unwrap();
+    assert_eq!(run("subscription"), serde_json::json!({}));
+    // An API-key run still gets its provider.
+    assert_eq!(run("api-key")["modelProvider"], "gemini");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn json_text(path: &std::path::Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// An Antigravity image from before subscription runs can't sign in to a
+/// Google account, so the sign-in updates it first and says so (#66).
+#[test]
+fn an_old_antigravity_is_updated_before_its_sign_in() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("exeat-old-agy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let engine = dir.join("engine");
+    std::fs::write(&engine, "#!/bin/sh\necho '[{}]'\n").unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let backend = FakeBackend::with_engine(engine.to_str().unwrap());
+    let harness =
+        exeat_daemon::harness::start_with_backend(POLICY, "", backend.clone()).expect("harness");
+    let start = || {
+        post(
+            harness.api,
+            "/v1/sign-in/agy",
+            r#"{"method":"agy-subscription"}"#,
+        )
+    };
+    let reply = start();
+    assert!(reply.starts_with("HTTP/1.1 409"), "{reply}");
+    assert!(reply.contains("has to be updated"), "{reply}");
+    assert!(backend.specs.lock().unwrap().is_empty());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    while start().contains("has to be updated") {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(!backend.specs.lock().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1111,6 +1169,68 @@ fn subscription_login_timeout_and_failure_are_generic() {
     assert!(!text.contains("super-secret-value"), "{text}");
     assert_eq!(failed["account"]["error"], "the sign-in didn't finish");
     assert!(failed["account"]["url"].is_null(), "{failed}");
+}
+
+/// A CLI that gives up before it shows a page says why, and so does the app
+/// (#66). After the page, what it says may repeat the pasted code.
+#[test]
+fn a_sign_in_that_ends_without_a_page_says_why() {
+    let failure = |agent: &str, lines: &[&str]| {
+        let harness =
+            exeat_daemon::harness::start_with_backend(MULTI_POLICY, "", FakeBackend::new())
+                .unwrap();
+        exeat_daemon::subscription_login::set_scripted_login(
+            &harness.ctx,
+            exeat_daemon::subscription_login::ScriptedLogin::basic(
+                lines.iter().map(|l| l.to_string()).collect(),
+                None,
+                None,
+                true,
+                false,
+            ),
+        );
+        let reply = json_body(&post(
+            harness.api,
+            &format!("/v1/sign-in/{agent}"),
+            &format!(r#"{{"method":"{agent}-subscription"}}"#),
+        ));
+        assert_eq!(reply["account"]["status"], "failed", "{reply}");
+        reply["account"]["error"].as_str().unwrap().to_string()
+    };
+    // What agy 1.6.1 said on a Mac, Dec 28.
+    let agy = failure(
+        "agy",
+        &["modelProvider is set to \"gemini\" in settings.json, but the GEMINI_API_KEY environment variable is not set"],
+    );
+    assert!(
+        agy.contains("Antigravity on this Mac is set to use an API key"),
+        "{agy}"
+    );
+    assert_eq!(
+        failure(
+            "claude",
+            &["starting", "Error: the service is not available in your region"]
+        ),
+        "Claude Code ended the sign-in. It said: Error: the service is not available in your region"
+    );
+    for doubtful in [
+        "Error: bad code ABCD-1234",
+        "Error: token=super-secret-value",
+        "Error: see https://claude.ai/oauth/authorize?code=1",
+        "Error: no account for someone@example.com",
+        "Error: rejected sk4ant8abc",
+    ] {
+        let shown = failure("codex", &[doubtful]);
+        assert_eq!(shown, "the sign-in didn't finish", "{doubtful}");
+    }
+    let after_the_page = failure(
+        "claude",
+        &[
+            "Open https://claude.ai/oauth/authorize?x=1",
+            "Error: invalid reply",
+        ],
+    );
+    assert_eq!(after_the_page, "the sign-in didn't finish");
 }
 
 #[test]

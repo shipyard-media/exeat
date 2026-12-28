@@ -13,7 +13,6 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates git curl gcc libc6-dev \
   && rm -rf /var/lib/apt/lists/*
 # https://antigravity.google/docs/cli/install
-# Signing in with a Google account needs 1.5.28 or newer (`agy login`).
 # exeat names a version only so that a new one isn't answered from the build
 # cache; the installer takes none. An agy that can't start fails the build, so
 # the image that works stays.
