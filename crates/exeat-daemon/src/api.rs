@@ -1838,17 +1838,39 @@ fn install_session(
             }
         }
     };
+    // For every sandbox: made ready apart first, and this one filled from
+    // that copy, so it is downloaded once. If that can't be done, it is
+    // installed here as any other.
+    let started = Instant::now();
+    let mut added = false;
+    let mut filled = None;
+    if let Some(item) = keepable.as_ref().filter(|_| keep || kept) {
+        if keep {
+            match ctx.kept.add(item.clone()) {
+                Ok(()) => added = true,
+                Err(err) => ctx.warn(format!("could not keep the software: {err}")),
+            }
+        }
+        if ctx.kept.first_fill(item, &place) {
+            filled = fill_from_kept(ctx, backend, &record, item, keep);
+        }
+    }
     // Takes this sandbox's install turn and opens the kind's registry sites
     // for this sandbox alone; both end when `opened` is dropped, right
     // after the command.
-    let opened = ctx.sites.open_for_install(&record.id, plan.kind.sites);
+    let opened = filled
+        .is_none()
+        .then(|| ctx.sites.open_for_install(&record.id, plan.kind.sites));
     let sandbox = record.id.clone();
     let waiting_ctx = ctx.clone();
     let exec = crate::backend::ExecRequest {
         argv: plan.argv.clone(),
         stdin: Vec::new(),
         env: Vec::new(),
-        timeout: Duration::from_secs(MAX_EXEC_SECS),
+        // What the shared copy took counts, but a second try gets a minute.
+        timeout: Duration::from_secs(MAX_EXEC_SECS)
+            .saturating_sub(started.elapsed())
+            .max(Duration::from_secs(60)),
         max_output: MAX_EXEC_OUTPUT,
         wait_allowance: exec_wait_allowance(ctx.approval_timeout),
         waiting: Some(std::sync::Arc::new(move || {
@@ -1859,7 +1881,10 @@ fn install_session(
                 .any(|a| a.sandbox_id.as_deref() == Some(sandbox.as_str()))
         })),
     };
-    let result = backend.exec(&record.container_id, &exec);
+    let result = match filled {
+        Some(out) => Ok(out),
+        None => backend.exec(&record.container_id, &exec),
+    };
     drop(opened);
     let mut needles = ctx.secrets.needles();
     needles.extend(
@@ -1886,12 +1911,11 @@ fn install_session(
     event.sandbox = Some(record.id.clone());
     event.command = Some(plan.detail.clone());
     ctx.publish_audit(&event);
-    // Only what could be installed here is worth keeping for every sandbox.
+    // Only what could be installed is worth keeping for every sandbox.
     let worked = matches!(&result, Ok(out) if out.code == Some(0) && !out.timed_out);
-    if let (Some(item), true, true) = (keepable, keep, worked) {
-        match ctx.kept.add(item) {
-            Ok(()) => crate::kept::catch_up(ctx, backend, record.agent.as_deref().unwrap_or("")),
-            Err(err) => ctx.warn(format!("could not keep the software: {err}")),
+    if let (Some(item), true, false) = (keepable, added, worked) {
+        if let Err(err) = ctx.kept.remove(&item.id()) {
+            ctx.warn(format!("could not stop keeping the software: {err}"));
         }
     }
     match result {
@@ -1907,7 +1931,7 @@ fn install_session(
                     "stderr": text(&out.stderr),
                     "timed_out": out.timed_out,
                     "truncated": out.truncated,
-                    "kept": keep && worked,
+                    "kept": added && worked,
                     "allowed": allowed_by,
                     "label": plan.label,
                 })
@@ -2053,6 +2077,58 @@ fn ask_sites(ctx: &Arc<Shared>, request: &HttpRequest, path: &str) -> crate::htt
         })
         .to_string(),
     )
+}
+
+/// Gives a sandbox in use what is kept for every one, without another
+/// download. None when that didn't work, so it is installed there instead.
+fn fill_from_kept(
+    ctx: &Arc<Shared>,
+    backend: &Arc<dyn Backend>,
+    record: &SandboxRecord,
+    item: &crate::kept::Item,
+    again: bool,
+) -> Option<crate::backend::ExecOutput> {
+    let agent = record.agent.as_deref().unwrap_or("");
+    if !crate::kept::ready(ctx, backend, agent, item, again) {
+        return None;
+    }
+    let toolbox = match &record.project {
+        Some(project) => {
+            crate::installs::project_toolbox_dir(&ctx.state_dir, std::path::Path::new(project))
+        }
+        None => run_dir_of(&ctx.state_dir, &record.id).join(crate::installs::RUN_TOOLBOX_DIR),
+    };
+    let done = ctx.kept.stage(&toolbox).and_then(|(staged, argv)| {
+        let exec = crate::backend::ExecRequest {
+            argv,
+            stdin: Vec::new(),
+            env: Vec::new(),
+            timeout: Duration::from_secs(MAX_EXEC_SECS / 2),
+            max_output: MAX_EXEC_OUTPUT,
+            wait_allowance: Duration::ZERO,
+            waiting: None,
+        };
+        let result = match backend.exec(&record.container_id, &exec) {
+            Ok(out) if out.code == Some(0) && !out.timed_out => return Ok(()),
+            Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            Err(err) => format!("{err:#}"),
+        };
+        let _ = std::fs::remove_dir_all(&staged);
+        Err(result)
+    });
+    match done {
+        Ok(()) => Some(crate::backend::ExecOutput {
+            code: Some(0),
+            stdout: b"It's installed here, and every new chat has it.\n".to_vec(),
+            ..Default::default()
+        }),
+        Err(err) => {
+            ctx.warn(format!(
+                "could not use the software kept for every chat: {err}"
+            ));
+            None
+        }
+    }
 }
 
 /// Runs installs in a sandbox of their own, with `toolbox` as its `/toolbox`:
@@ -3728,6 +3804,11 @@ struct RunDir {
     hosts: Option<PathBuf>,
 }
 
+/// One run's own folder.
+fn run_dir_of(state_dir: &std::path::Path, id: &str) -> std::path::PathBuf {
+    state_dir.join("run").join(id)
+}
+
 fn prepare_run_dir(
     state_dir: &std::path::Path,
     id: &str,
@@ -3735,7 +3816,7 @@ fn prepare_run_dir(
     with_hosts: bool,
 ) -> anyhow::Result<RunDir> {
     use anyhow::Context as _;
-    let dir = state_dir.join("run").join(id);
+    let dir = run_dir_of(state_dir, id);
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     #[cfg(unix)]
     {

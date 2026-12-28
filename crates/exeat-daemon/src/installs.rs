@@ -39,6 +39,19 @@ pub const TOOLBOX: &str = "/toolbox";
 pub const TOOLBOXES_DIR: &str = "toolboxes";
 /// A run's own toolbox, in its run folder, when it has no project.
 pub const RUN_TOOLBOX_DIR: &str = "toolbox";
+
+/// Software so large that its card says how much is downloaded, with what it
+/// brings along, in megabytes: `(kind, package, size)`. Measured, not guessed.
+const LARGE: &[(&str, &str, u32)] = &[("apt", "blender", 120)];
+
+fn download_mb(kind: &str, packages: &[String]) -> Option<u32> {
+    let total = LARGE
+        .iter()
+        .filter(|(of, name, _)| *of == kind && packages.iter().any(|p| p == name))
+        .map(|(_, _, size)| size)
+        .sum();
+    (total > 0).then_some(total)
+}
 /// What runs in the sandbox for an install. It is passed to `sh -c`, so the
 /// image needs nothing of exeat's own.
 pub const SCRIPT: &str = include_str!("../assets/tools/exeat-install");
@@ -511,6 +524,7 @@ pub fn plan(request: &InstallRequest) -> Result<Plan, String> {
     Ok(Plan {
         kind,
         details: exeat_core::InstallDetails {
+            download_mb: download_mb(kind.name, &packages),
             kind: kind.name.to_string(),
             what: kind.what.to_string(),
             packages,

@@ -9,6 +9,10 @@
 - A person can take the page for a sign-in or a check: `hold` and `release` on `POST /v1/sessions/{id}/browser`, `GET …/browser/live` for pictures as the page changes, `POST …/browser/input` and `POST …/browser/type` for what they do. Typed text is sealed on their device. The agent sees and does nothing meanwhile, and never reads what was typed. (shipyard-media/kip#293)
 - On a site the person signed in to, a press that sends, books, changes or deletes something waits for their yes to that one press. The browser and its sign-ins end with the job.
 
+### Installs
+
+- Software kept for every sandbox is downloaded once. The shared copy is made first, and the sandbox that asked is filled from it, where it used to download everything twice. A sandbox that already ran something gets it that way too. An install approval says how much is downloaded for large software (`install.download_mb`), from exeat's own list. (shipyard-media/kip#295)
+
 ### Watching the browser
 
 - `POST /v1/sessions/{id}/browser` gives an app one picture of the page the agent's browser is on, when somebody looks and only then, and stops the browser at once. Password, code and card boxes are painted over in the sandbox. Each `browser_*` result says beside its text what the step touched and where, and when a page wants a sign-in, checks for a person or turns the browser away. (shipyard-media/kip#262)
