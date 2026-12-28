@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Coding tools update themselves
+
+- Once a day exeat looks up the newest release of each coding tool on this Mac and rebuilds its image in the background when there is one. A run that is going keeps the version it started with, and a release that can't start is not used. `GET /v1/addons` has `version`, `updated_at` and `automatic_updates`, and `PUT /v1/addons/automatic-updates` turns it off. (shipyard-media/kip#304)
+- Removing a tool and adding it again installs its newest release, not the one left in the build cache.
+
 ### Seeing a page, and handing it to the person
 
 - `browser_see` gives the model a picture of the window its browser shows, with private boxes gray. `browser_click_at` clicks a spot on it, and `browser_key` presses one key. A spot goes through the same checks as a ref: nothing that orders, pays or signs in, no check for a person, no password box. `browser_read` takes `part` for the rest of a long page and `whole` for its text alone. (#95)

@@ -189,7 +189,7 @@ fn an_agent_image_from_an_older_recipe_is_outdated_until_updated() {
     let engine = dir.join("engine");
     std::fs::write(
         &engine,
-        "#!/bin/sh\n[ \"$1\" = image ] && [ \"$3\" != exeat-claude:local ] && exit 1\necho '[{}]'\n",
+        "#!/bin/sh\n[ \"$1\" = run ] && echo '2.1.400 (Claude Code)' && exit 0\n[ \"$1\" = image ] && [ \"$3\" != exeat-claude:local ] && exit 1\necho '[{}]'\n",
     )
     .unwrap();
     std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -210,19 +210,47 @@ fn an_agent_image_from_an_older_recipe_is_outdated_until_updated() {
     };
     assert_eq!(row("claude")["installed"], true);
     assert_eq!(row("claude")["outdated"], true);
+    assert!(row("claude").get("version").is_none());
     // One that isn't here is not outdated, it is not added.
     assert_eq!(row("codex")["installed"], false);
     assert!(row("codex").get("outdated").is_none());
 
     let reply = post(harness.api, "/v1/addons/claude/update", "");
     assert!(reply.starts_with("HTTP/1.1 202"), "{reply}");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Looking up the newest version may take a while when there is no network.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
     while row("claude")["build"]["state"] != "ready" {
         assert!(std::time::Instant::now() < deadline, "{}", row("claude"));
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(row("claude").get("outdated").is_none(), "{}", row("claude"));
+    // The tool's own word for its version, and when it was built (kip#304).
+    assert_eq!(row("claude")["version"], "2.1.400");
+    assert!(row("claude")["updated_at"].is_string());
+    assert!(row("codex").get("version").is_none());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Tools are updated by themselves until the owner turns that off (kip#304).
+#[test]
+fn automatic_updates_have_a_switch() {
+    let harness =
+        exeat_daemon::harness::start_with_backend(POLICY, "", FakeBackend::new()).expect("harness");
+    let on = || json_body(&get(harness.api, "/v1/addons"))["automatic_updates"].clone();
+    let put = |body: &str| {
+        let length = body.len();
+        http(
+            harness.api,
+            &format!("PUT /v1/addons/automatic-updates HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n{body}"),
+        )
+    };
+    assert_eq!(on(), true);
+    assert!(put(r#"{"on": false}"#).starts_with("HTTP/1.1 200"));
+    assert_eq!(on(), false);
+    assert!(put(r#"{"on": "yes"}"#).starts_with("HTTP/1.1 400"));
+    assert_eq!(on(), false);
+    assert!(put(r#"{"on": true}"#).starts_with("HTTP/1.1 200"));
+    assert_eq!(on(), true);
 }
 
 #[test]

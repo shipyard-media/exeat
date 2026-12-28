@@ -6,7 +6,10 @@ RUN sh /tmp/base-packages.sh && rm /tmp/base-packages.sh
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates git curl \
   && rm -rf /var/lib/apt/lists/*
-RUN npm install -g @openai/codex
+# exeat names the version when it updates the image; a version that can't
+# start fails the build, so the image that works stays.
+ARG AGENT_VERSION=latest
+RUN npm install -g "@openai/codex@${AGENT_VERSION}" && codex --version
 COPY demo/entrypoint.sh /entrypoint.sh
 RUN chmod 755 /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]
