@@ -1036,9 +1036,9 @@ export function place(url) {
 }
 
 const WALL_WORDS = {
-  check: "This page is checking for a person. That check is the person's, so don't work it and don't try to get round it. If you can't go on without this site, tell them so plainly; they can open it themselves.",
+  check: "This page is checking for a person. That check is the person's, so don't work it and don't try to get round it. If you can't go on without this site, hand them this page if you have a tool for that; if you don't, tell them so plainly, and they can open it themselves.",
   blocked: "This site turned your browser away. Don't try to get round that. If you can't go on without it, tell the person so plainly; they can open it themselves.",
-  sign_in: "This page asks for a sign-in, and signing in is the person's step. If you can't go on without it, tell them so plainly; they can open the site themselves.",
+  sign_in: "This page asks for a sign-in, and signing in is the person's step. If you can't go on without it, hand them this page if you have a tool for that; if you don't, tell them so plainly, and they can open the site themselves.",
 };
 
 /// What a page that stops Kip looks like, from the few things a page can't
