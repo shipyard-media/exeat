@@ -63,10 +63,27 @@ struct Held {
 #[derive(Default)]
 pub struct Holds {
     held: Mutex<BTreeMap<String, Held>>,
+    /// Each browser's sandbox, and the one its agent's commands run in.
+    beside: Mutex<BTreeMap<String, String>>,
     count: std::sync::atomic::AtomicU64,
 }
 
 impl Holds {
+    pub(crate) fn runs_beside(&self, id: &str, parent: &str) {
+        let mut beside = self.beside.lock().expect("beside");
+        beside.insert(id.to_string(), parent.to_string());
+    }
+
+    pub(crate) fn ended(&self, id: &str) {
+        self.beside.lock().expect("beside").remove(id);
+    }
+
+    /// Browsers and the sandbox each belongs to.
+    pub(crate) fn pairs(&self) -> Vec<(String, String)> {
+        let beside = self.beside.lock().expect("beside");
+        beside.iter().map(|(b, p)| (b.clone(), p.clone())).collect()
+    }
+
     fn known(&self, id: &str, token: &str) -> bool {
         let held = self.held.lock().expect("holds");
         held.get(id).is_some_and(|h| h.token == token)

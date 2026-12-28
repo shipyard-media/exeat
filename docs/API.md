@@ -523,7 +523,7 @@ A profile with `exec: true` gets no credential placeholder, and `GET /v1/setup` 
 
 ## `POST /v1/sessions/{id}/browser`
 
-`{id}` is the browser's own sandbox, which `exeat mcp` starts with `{"browser_of": "<its tools sandbox>"}` on `POST /v1/sessions` and names in `_meta`. It has the project in its record, no project folder, and stops with the other one. The vault never gives it anything.
+`{id}` is the browser's own sandbox, which `exeat mcp` starts with `{"browser_of": "<its tools sandbox>"}` on `POST /v1/sessions` and names in `_meta`. It has the project in its record, and no project folder. `exeat mcp` stops both; otherwise each stops as idle, and work in the browser keeps the other one up too. The vault never gives it anything.
 
 For an app that lets the person watch the browser in a tools sandbox (`browser_*` in `exeat mcp`), or stop it. Host surfaces only, and only for a profile with `exec: true`. Both run beside a step that is still going, so neither waits for a slow page.
 

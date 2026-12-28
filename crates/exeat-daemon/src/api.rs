@@ -1372,6 +1372,21 @@ fn claim_idle(ctx: &Shared, now: Instant) -> Vec<(String, String, Duration)> {
                 .get(id)
                 .is_some_and(|record| record.status == "running")
     });
+    // A person can have the browser's page for an hour. The job that waits for them still has
+    // its commands' sandbox after that.
+    for (browser, parent) in ctx.browser.pairs() {
+        let (last, running) = match activity.get(&browser) {
+            Some(b) => (b.last, b.running),
+            None => continue,
+        };
+        if let Some(entry) = activity.get_mut(&parent) {
+            entry.last = if running > 0 {
+                now
+            } else {
+                entry.last.max(last)
+            };
+        }
+    }
     let candidates: Vec<(String, Duration)> = sandboxes
         .values()
         .filter(|record| record.status == "running" && !record.stop_requested)
@@ -3069,6 +3084,7 @@ fn launch(
     ctx.bind_person(&id, body.person.as_deref());
     if let Some(parent) = &beside {
         ctx.sites.share(&id, &parent.id);
+        ctx.browser.runs_beside(&id, &parent.id);
     }
     let for_nobody = body.question || body.toolbox.is_some();
     if for_nobody {
@@ -3906,6 +3922,7 @@ pub(crate) fn finish_session(
 pub fn mark_exited(ctx: &Shared, id: &str, code: Option<i32>) {
     ctx.stop_signals.lock().expect("stop signals").remove(id);
     crate::browser::let_go(ctx, id);
+    ctx.browser.ended(id);
     ctx.sites.forget_run(id);
     let exited = {
         let mut sandboxes = ctx.sandboxes.lock().expect("sandboxes");

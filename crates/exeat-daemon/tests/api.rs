@@ -1714,6 +1714,23 @@ fn the_browser_gets_a_sandbox_with_nothing_of_the_agents_in_it() {
         .all(|(k, v)| !k.contains("TOKEN") && !v.contains("/toolbox")));
     drop(specs);
 
+    // Somebody at the browser keeps the commands' sandbox up too.
+    let dyn_backend: std::sync::Arc<dyn exeat_daemon::backend::Backend> = backend.clone();
+    let reap = |mins: u64| {
+        let at = Instant::now() + Duration::from_secs(mins * 60);
+        exeat_daemon::api::reap_idle(&harness.ctx, &dyn_backend, at)
+    };
+    assert!(reap(0).is_empty());
+    {
+        let mut activity = harness.ctx.exec_activity.lock().unwrap();
+        activity.get_mut(&browser).unwrap().running = 1;
+    }
+    assert!(reap(31).is_empty());
+    {
+        let mut activity = harness.ctx.exec_activity.lock().unwrap();
+        activity.get_mut(&browser).unwrap().running = 0;
+    }
+
     // An answer about a site holds in both.
     harness.ctx.sites.remember(&id, "shop.test", true);
     assert_eq!(harness.ctx.sites.answer(&browser, "shop.test"), Some(true));
