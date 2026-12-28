@@ -41,6 +41,10 @@ pub struct SandboxRecord {
     /// RFC3339 time the sandbox started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started: Option<String>,
+    /// The browser of another sandbox runs here, and nothing else (`browser_of`). `project`
+    /// then says whose work it is for; the folder isn't mounted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browser: bool,
     /// Host folder mounted at the sandbox's working directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
@@ -265,6 +269,8 @@ pub struct Shared {
     pub mcp_remotes: crate::mcp_remote::McpRemotes,
     /// Passwords and keys people handed over, each for one place.
     pub vault: crate::vault::Vault,
+    /// Browser pages that are a person's right now.
+    pub browser: crate::browser::Holds,
 }
 
 impl Shared {

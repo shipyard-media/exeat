@@ -1,19 +1,14 @@
 #!/usr/bin/env node
-// Tests only: speaks just enough of Chromium's debugging protocol to open an
-// address and to follow the one link (e1) to https://new.test/.
-import http from "node:http";
-import { createHash } from "node:crypto";
+// Tests only: speaks just enough of Chromium's debugging protocol, over its
+// pipe, to open an address and to follow the one link (e1) to https://new.test/.
+import { createReadStream, createWriteStream } from "node:fs";
 
-const arg = (name) => process.argv.find((a) => a.startsWith(`--${name}=`))?.split("=").slice(1).join("=");
-const port = Number(arg("remote-debugging-port"));
-let sock, at = "about:blank", nextRequest = 1;
+const input = createReadStream(null, { fd: 3 });
+const output = createWriteStream(null, { fd: 4 });
+let at = "about:blank", nextRequest = 1;
 const paused = new Map();
 
-function send(msg) {
-  const data = Buffer.from(JSON.stringify(msg));
-  const head = data.length < 126 ? Buffer.from([0x81, data.length]) : Buffer.from([0x81, 126, data.length >> 8, data.length & 255]);
-  sock.write(Buffer.concat([head, data]));
-}
+const send = (msg) => output.write(JSON.stringify(msg) + "\0");
 const event = (method, params) => send({ method, params, sessionId: "S" });
 
 /// Resolves true once the page is let through and shown, false when refused.
@@ -40,38 +35,22 @@ async function answer({ method, params }) {
     case "Runtime.evaluate": {
       const js = params.expression;
       let value = null;
-      if (js.includes("const MAX")) value = { title: "Fake", url: at, lines: [], text: "" };
-      else if (js.includes("formHasPassword")) value = { tag: "a", type: "", text: "Next", w: 0, h: 0 };
-      else if (js.includes(".click()")) go("https://new.test/");
+      if (js.startsWith("kip.snapshot(")) value = { title: "Fake", url: at, lines: [], text: "", part: 1, parts: 1 };
+      else if (js.includes("kip.info(")) value = { tag: "a", type: "", words: ["Next"], called: "Next", href: "https://new.test/", w: 0, h: 0 };
+      else if (js.includes("?.click()")) go("https://new.test/");
       return { result: { value } };
     }
     default: return {};
   }
 }
 
-const server = http.createServer((req, res) => res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${port}/x` })));
-server.on("upgrade", (req, s) => {
-  sock = s;
-  const accept = createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
-  s.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
-  let buf = Buffer.alloc(0);
-  s.on("error", () => process.exit());
-  s.on("close", () => process.exit());
-  s.on("data", (d) => {
-    buf = Buffer.concat([buf, d]);
-    for (;;) {
-      if (buf.length < 6) return;
-      let len = buf[1] & 127, p = 2;
-      if (len === 126) { len = buf.readUInt16BE(2); p = 4; } else if (len === 127) { len = Number(buf.readBigUInt64BE(2)); p = 10; }
-      if (buf.length < p + 4 + len) return;
-      const mask = buf.subarray(p, p + 4);
-      const body = Buffer.from(buf.subarray(p + 4, p + 4 + len)).map((b, i) => b ^ mask[i % 4]);
-      const op = buf[0] & 15;
-      buf = buf.subarray(p + 4 + len);
-      if (op !== 1) continue;
-      const msg = JSON.parse(body.toString());
-      answer(msg).then((result) => send({ id: msg.id, result }));
-    }
-  });
+let buf = "";
+input.on("data", (d) => {
+  buf += d;
+  for (let i; (i = buf.indexOf("\0")) >= 0;) {
+    const msg = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    answer(msg).then((result) => send({ id: msg.id, result }));
+  }
 });
-server.listen(port, "127.0.0.1");
+input.on("close", () => process.exit());

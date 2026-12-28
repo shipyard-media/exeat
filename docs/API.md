@@ -523,14 +523,41 @@ A profile with `exec: true` gets no credential placeholder, and `GET /v1/setup` 
 
 ## `POST /v1/sessions/{id}/browser`
 
+`{id}` is the browser's own sandbox, which `exeat mcp` starts with `{"browser_of": "<its tools sandbox>"}` on `POST /v1/sessions` and names in `_meta`. It has the project in its record, and no project folder. `exeat mcp` stops both; otherwise each stops as idle, and work in the browser keeps the other one up too. The vault never gives it anything.
+
 For an app that lets the person watch the browser in a tools sandbox (`browser_*` in `exeat mcp`), or stop it. Host surfaces only, and only for a profile with `exec: true`. Both run beside a step that is still going, so neither waits for a slow page.
 
 - `{"cmd": "look", "size": "card"}` gives one picture of the page as it is now: `image` (WebP, base64), `cut` (the part of the page shown, from the page's own top left: with `card` a close-up of what the last step touched, with `full` everything in view), `spot` (where that is now, measured the same way, when it's still there), `page` (a number that changes with each page), `site`, `secure` and `url`. Password, code and card boxes are painted over inside the sandbox; when they can't be found, there is no picture. `{"ok": false, "opening": true}` means the next page hasn't arrived.
 - `{"cmd": "stop"}` stops the page from loading and refuses every later press. `press` says what became of the last one: `{"label": "Continue", "went": "no" | "yes" | "unsure"}`.
 
+- `{"cmd": "awake"}` keeps the sandbox from being stopped as idle while a question about its page is up.
+- `{"cmd": "hold", "kind": "sign_in" | "check", "loads": [...]}` gives the page to the person and answers `{"ok": true, "hold": "…"}`. `loads` are hosts the page needs for its check, from `browser_need`; only the hosts of well-known checks are opened, and only until the page is given back. `409` in a sandbox the agent's commands also run in.
+- `{"cmd": "release", "how": "back" | "cancel"}` gives it back.
+
 Nothing is taken unless this is called. The picture isn't kept, and there is no audit line for it. `409` when no page is open.
 
-A `browser_*` result carries what the step did in `_meta["exeat/browser"]`: `sandbox`, and `step` with `did` (`open`, `read`, `press`, `type`, `pick`, `scroll`, `back` or `left`), `label` (the button or the box, never what was typed), `entered` when Enter was pressed after typing, `spot`, `page`, `site`, `secure`, `url`, and `wall` (`check`, `blocked` or `sign_in`) when the page stops the agent. MCP clients don't show `_meta` to the model.
+### While the person has the page
+
+The agent's browser commands answer that the person has the page, and it gets no picture of it. After ten minutes with nothing from the person, `browser_wait` says `away`; the page stays theirs.
+
+`GET /v1/sessions/{id}/browser/live?hold=…&w=393&h=700&scale=3` is one connection for one device, a line of JSON at a time. A second device takes over from the first, which gets `{"ended": "elsewhere"}`.
+
+| Line | |
+|---|---|
+| `{"frame": "…", "w", "h", "at"}` | JPEG (base64) of the page, when it changes. `at` is when it was taken |
+| `{"page": {"site", "secure", "back", "google", "loading", "focus", "wall"}}` | Where they are. `focus` is the box with the cursor: `kind` (`password`, `code`, `email`, `username`, `phone`, `number`, `long`, `text`, `select`, `other`), `label`, its place, whether it's `filled`, and `options` for a `select` |
+| `{"dialog": {"kind", "message"}}` | The page asks something and waits |
+| `{"tick"}` | Nothing changed, and the connection is alive |
+| `{"typed"}`, `{"refused": "site" \| "box" \| "page"}` | What became of typed text |
+| `{"ended": "back" \| "cancel" \| "stop" \| "elsewhere" \| "gone" \| "again"}` | The last line. After `again` the page is still theirs: connect again |
+
+`POST /v1/sessions/{id}/browser/input` with `{"hold", "moves": [...]}`: `tap`, `down`, `move` with `held`, `up` (each with `x`, `y`), `scroll` (`x`, `y`, `dx`, `dy`), `key`, `pick` (an option), `size`, `go` (`back` or `reload`), `dialog` (true for OK).
+
+`POST /v1/sessions/{id}/browser/type` with `{"hold", "site", "enter", "key", "sender", "sealed"}` types into the box with the cursor, in place of what is there. `sealed` is `{"value": "…"}` sealed as in [VAULT.md](VAULT.md) to a key from `POST /v1/vault/key`, with the context `["browser", hold, site]`. It is typed only if the page is still on `site`.
+
+A `browser_*` result carries what the step did in `_meta["exeat/browser"]`: `sandbox`, and `step` with `did` (`open`, `read`, `press`, `type`, `pick`, `scroll`, `look`, `back` or `left`), `label` (the button or the box, never what was typed), `entered` when Enter was pressed after typing, `spot`, `page`, `site`, `secure`, `url`, `sells` when the page is there to buy or book something, and `wall` (`check`, `blocked` or `sign_in`) when the page stops the agent. MCP clients don't show `_meta` to the model.
+
+When a press on a site the person signed in to needs their yes, the result is an error and `ask` beside `step` holds `id`, `label`, `site` and `secure`. The same call with `yes` set to that id goes through, once, for exactly that press. Strip `yes` from what the model writes. `browser_need`, `browser_wait` and `browser_handoff` are not in `tools/list`: they are for the agent loop, and the first two answer JSON as text.
 
 ## `POST /v1/sessions/{id}/install`
 

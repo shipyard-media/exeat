@@ -77,6 +77,14 @@ A Google account subscription uses the unmodified CLI inside the sandbox (`agy l
 
 agy runs with `--dangerously-skip-permissions` in the sandbox, because nobody is there to answer its prompts; the sandbox, proxy, and approvals are the limits. The image downloads `agy` from Google's installer when it is built, and agy may try to update itself; the update host is not in the policy, so that is denied.
 
+## The browser's own sandbox
+
+`exeat mcp` runs its browser in a second sandbox, without the project folder, so nothing the agent runs shares a file system, a process list or a loopback address with the browser. Chromium is driven over a pipe and has no debugging port. The server that drives it listens on two Unix sockets in a 0700 folder.
+
+A person can take the page for a sign-in or a check. Until they hand it back, every command of the agent's is refused and no picture is taken for it. What they type is sealed on their device to a one-time key of the daemon's, and the seal names the page and the site, so whatever carries it can neither read it nor use it elsewhere. The daemon opens it in memory and passes it to the browser. It isn't logged, and the audit log has only that a page was taken and given back.
+
+After a sign-in the agent works in the person's account until the job ends, when the sandbox is removed with every cookie in it. Meanwhile it isn't given that site's cookies, what was typed is hidden from everything it reads, and a press that sends, books, changes or deletes something needs the person's yes to that press. This doesn't stop a website from showing the agent something private in its own words, or from acting on a press whose label says nothing about what it does.
+
 ## Signing in from the Mac app
 
 The app on this Mac can save keys and tokens through `/v1/sign-in/{agent}`,

@@ -70,6 +70,15 @@ pub trait Sandbox {
     fn id(&self) -> Option<String> {
         None
     }
+    /// [`Self::exec`] in the browser's sandbox. The daemon gives the browser
+    /// one of its own, where nothing the agent runs can reach it.
+    fn browser_exec(&mut self, argv: &[String], stdin: &str, timeout_secs: u64) -> Result<Exec> {
+        self.exec(argv, stdin, timeout_secs)
+    }
+    /// Which sandbox the browser runs in, once it has started.
+    fn browser_id(&self) -> Option<String> {
+        self.id()
+    }
     fn stop(&mut self) {}
 }
 
@@ -93,6 +102,12 @@ pub struct Outcome {
     /// What a browser step did and where, for the app that shows it to the
     /// person (`_meta` in the result). It never goes to the model.
     pub step: Option<Value>,
+    /// The one press that waits for the person's yes, as `{id, label, site}`:
+    /// the same call with `yes` set to that id goes through. Beside the answer
+    /// too, so the model can't say yes for them.
+    pub ask: Option<Value>,
+    /// A picture for the model to look at: its type and its bytes in base64.
+    pub image: Option<Box<(String, String)>>,
 }
 
 fn ok(text: impl Into<String>) -> Outcome {
@@ -100,6 +115,8 @@ fn ok(text: impl Into<String>) -> Outcome {
         text: clip(text.into()),
         is_error: false,
         step: None,
+        ask: None,
+        image: None,
     }
 }
 
@@ -108,6 +125,8 @@ fn fail(text: impl Into<String>) -> Outcome {
         text: clip(text.into()),
         is_error: true,
         step: None,
+        ask: None,
+        image: None,
     }
 }
 
@@ -248,6 +267,24 @@ pub fn tool_specs() -> Value {
     specs
 }
 
+/// The keys `browser_key` presses. The same as `KEYS` in server.mjs.
+const BROWSER_KEYS: [&str; 14] = [
+    "Enter",
+    "Escape",
+    "Tab",
+    "Space",
+    "Backspace",
+    "Delete",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+    "ArrowLeft",
+    "ArrowUp",
+    "ArrowRight",
+    "ArrowDown",
+];
+
 /// The browser that stays open between calls: for using a site the way a
 /// person does (searching a store, picking a size, adding to the cart). Every
 /// answer is the page as text with a ref for each thing to click or type in.
@@ -266,14 +303,41 @@ fn browser_specs() -> Vec<Value> {
         }),
         json!({
             "name": "browser_read",
-            "description": "Read the page your browser is on again: its text, and a ref for each link, button and box.",
-            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "description": "Read the page your browser is on again: its text, and a ref for each link, button and box. A long page comes in parts; the answer says how many. Refs stay good while the page does.",
+            "inputSchema": {"type": "object", "properties": {
+                "part": {"type": "integer", "minimum": 1, "description": "Which part of a long page. Default 1."},
+                "whole": {"type": "boolean", "description": "Read the page's menus, sidebars and footer too, not only its main part. Default false."}
+            }, "additionalProperties": false},
             "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
         }),
         json!({
             "name": "browser_click",
             "description": "Click a link or button on the page, by its ref, and read the page after. It won't press buttons that place an order, pay or sign in: those steps are the person's.",
             "inputSchema": {"type": "object", "properties": {"ref": ref_prop}, "required": ["ref"], "additionalProperties": false},
+            "annotations": acts
+        }),
+        json!({
+            "name": "browser_see",
+            "description": "Look at the page your browser is on: a picture of the window as it is now. Use it only when the words aren't enough: a map, a calendar, a chart, a grid of photos, a button with no name, or a page that doesn't do what you expect. It costs as much as reading a page, so don't take one after every step.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+        }),
+        json!({
+            "name": "browser_click_at",
+            "description": "Click a spot in the picture browser_see gave, and read the page after. For things that have no ref, such as a place on a map; use browser_click for the rest. Look again first if the page has changed or scrolled since. Like browser_click, it won't order, pay, sign in or do a check for a person, and it won't press a spot it can't check.",
+            "inputSchema": {"type": "object", "properties": {
+                "x": {"type": "integer", "minimum": 0, "description": "How far from the left edge of the picture."},
+                "y": {"type": "integer", "minimum": 0, "description": "How far from the top edge of the picture."},
+                "hover": {"type": "boolean", "description": "Only move the pointer there, for a menu or a tip that shows then. Default false."}
+            }, "required": ["x", "y"], "additionalProperties": false},
+            "annotations": acts
+        }),
+        json!({
+            "name": "browser_key",
+            "description": "Press one key on the page, and read it after: Escape to close something, arrows in a calendar or a list, Tab to the next box. It types no text.",
+            "inputSchema": {"type": "object", "properties": {
+                "key": {"type": "string", "enum": BROWSER_KEYS}
+            }, "required": ["key"], "additionalProperties": false},
             "annotations": acts
         }),
         json!({
@@ -299,7 +363,9 @@ fn browser_specs() -> Vec<Value> {
             "name": "browser_scroll",
             "description": "Scroll the page down (or up) to see more of it, and read it.",
             "inputSchema": {"type": "object", "properties": {
-                "direction": {"type": "string", "enum": ["down", "up"], "description": "Default down."}
+                "direction": {"type": "string", "enum": ["down", "up"], "description": "Default down."},
+                "x": {"type": "integer", "minimum": 0, "description": "With y: scroll the part of the page at this spot of the picture browser_see gave, such as a list that scrolls by itself."},
+                "y": {"type": "integer", "minimum": 0, "description": "See x."}
             }, "additionalProperties": false},
             "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}
         }),
@@ -311,7 +377,7 @@ fn browser_specs() -> Vec<Value> {
         }),
         json!({
             "name": "browser_screenshot",
-            "description": "Save a picture of what your browser shows now in the project folder, to send the person. Returns the saved path.",
+            "description": "Save a picture of what your browser shows now in the project folder, to send the person. Returns the saved path. To look at the page yourself, use browser_see.",
             "inputSchema": {"type": "object", "properties": {
                 "path": {"type": "string", "description": "Where to save it, relative to the project folder, ending in .png. Default: .screenshots/<host>-<time>.png, kept out of git."}
             }, "additionalProperties": false},
@@ -454,19 +520,29 @@ impl<S: Sandbox> Tools<S> {
             "web_fetch" => self.web_fetch(args),
             "web_screenshot" => self.web_screenshot(args),
             "browser_open" => self.browser_open(args),
-            "browser_read" => self.browser_text("read", json!({})),
+            "browser_read" => self.browser_text(
+                "read",
+                json!({"part": opt_usize(args, "part").unwrap_or(1), "whole": opt_bool(args, "whole")}),
+            ),
+            "browser_see" => self.browser_text("see", json!({})),
             "browser_click" => self.browser_ref("click", args),
+            "browser_click_at" => self.browser_click_at(args),
+            "browser_key" => self.browser_key(args),
             "browser_type" => self.browser_type(args),
             "browser_select" => self.browser_select(args),
-            "browser_scroll" => self.browser_text(
-                "scroll",
-                json!({"direction": opt_str(args, "direction").unwrap_or("down")}),
-            ),
+            "browser_scroll" => self.browser_scroll(args),
             "browser_back" => self.browser_text("back", json!({})),
             "browser_screenshot" => self.browser_screenshot(args),
             // Not offered to the model: the agent loop calls it when it shows
             // the person a cart, so they can open the same cart themselves.
             "browser_handoff" => self.browser_handoff(),
+            // Nor are these: the loop asks what on the page is the person's to
+            // do, and waits here while they do it.
+            "browser_need" => self.browser_said("need", json!({})),
+            "browser_wait" => self.browser_said(
+                "wait",
+                json!({"ms": opt_usize(args, "ms").unwrap_or(0).min(60_000)}),
+            ),
             "shop_search" => self.shop_search(args),
             "shop_cart" => self.shop_cart(args),
             // Not offered to the model: the agent loop reads the cart from
@@ -1393,10 +1469,20 @@ const NO_BROWSER: &str =
 pub const BROWSER_SERVER: &str = include_str!("../assets/browser/server.mjs");
 /// Must match `VERSION` in server.mjs: a server of another version is
 /// stopped and started again, so a new exeat never talks to an old server.
-pub const BROWSER_VERSION: &str = "kip-browser-3";
+pub const BROWSER_VERSION: &str = "kip-browser-4";
 /// The longest one browser command may run, not counting time the person
 /// spends answering a question about a site.
 const BROWSER_SECS: u64 = 180;
+
+/// Saves the picture that comes in as base64 on stdin at `$1`, in one rename,
+/// and says how big it is. The folder for screenshots is kept out of git.
+const SAVE_PICTURE_SCRIPT: &str = r#"out=$1 dir=$(dirname "$1")
+mkdir -p "$dir" && [ ! -d "$out" ] || exit 4
+case "$dir" in */.screenshots) [ -e "$dir/.gitignore" ] || printf '*\n' > "$dir/.gitignore" ;; esac
+staged="$dir/.$(basename "$out").$$.tmp"
+if ! base64 -d > "$staged" || ! mv -f "$staged" "$out"; then rm -f "$staged"; exit 4; fi
+wc -c < "$out"
+"#;
 
 /// Starts the browser server in the sandbox if it isn't running, then sends it
 /// one command. The server's source comes in on stdin; `$1` is the command as
@@ -1405,7 +1491,7 @@ const BROWSER_SECS: u64 = 180;
 /// start; 6: no answer.
 const BROWSER_SCRIPT: &str = r#"cmd=$1 version=$2 wait=$3
 export HOME=/tmp/exeat-browser
-mkdir -p "$HOME" || exit 4
+mkdir -p "$HOME" && chmod 700 "$HOME" || exit 4
 browser=$(command -v chromium || command -v chromium-browser || command -v google-chrome || true)
 [ -n "$browser" ] || exit 3
 command -v node >/dev/null 2>&1 || exit 3
@@ -1417,7 +1503,7 @@ if [ -n "${SSL_CERT_FILE:-}" ] && [ -r "$SSL_CERT_FILE" ] && command -v certutil
     && certutil -d "sql:$HOME/.pki/nssdb" -N --empty-password >/dev/null 2>&1 \
     && certutil -d "sql:$HOME/.pki/nssdb" -A -t C,, -n exeat -i "$SSL_CERT_FILE" >/dev/null 2>&1
 fi
-ask() { curl -s --noproxy '*' -m "$1" -H 'content-type: application/json' --data-binary "$2" http://127.0.0.1:9224/; }
+ask() { curl -s --unix-socket "$HOME/door" -m "$1" -H 'content-type: application/json' --data-binary "$2" http://browser/; }
 case "$(ask 3 '{"cmd":"version"}' 2>/dev/null)" in
   *"\"$version\""*) ;;
   *)
@@ -1453,19 +1539,20 @@ impl<S: Sandbox> Tools<S> {
         }
         // The person's time to answer is on top of the command's own.
         let wait = (BROWSER_SECS + exeat_core::approval::EXEC_WAIT_CAP.as_secs()).to_string();
-        let out = self.run(
-            &[
-                "sh",
-                "-c",
-                BROWSER_SCRIPT,
-                "exeat-browser",
-                &body.to_string(),
-                BROWSER_VERSION,
-                &wait,
-            ],
-            BROWSER_SERVER,
-            BROWSER_SECS,
-        )?;
+        let argv = [
+            "sh",
+            "-c",
+            BROWSER_SCRIPT,
+            "exeat-browser",
+            &body.to_string(),
+            BROWSER_VERSION,
+            &wait,
+        ]
+        .map(str::to_string);
+        let out = self
+            .sandbox
+            .browser_exec(&argv, BROWSER_SERVER, BROWSER_SECS)
+            .map_err(|err| fail(format!("the browser could not be started: {err:#}")))?;
         if out.timed_out {
             return Err(fail("the page took too long to answer"));
         }
@@ -1504,7 +1591,18 @@ impl<S: Sandbox> Tools<S> {
         }
         let mut failed = fail(error);
         failed.step = reply.get("step").filter(|s| s.is_object()).cloned();
+        failed.ask = reply.get("ask").filter(|a| a.is_object()).cloned();
         Err(failed)
+    }
+
+    /// An answer for the agent loop and not for the model, as JSON. A no comes
+    /// back as one too, with its reason.
+    fn browser_said(&mut self, cmd: &str, body: Value) -> Result<Outcome, Outcome> {
+        let reply = match self.browser(cmd, body) {
+            Ok(reply) => reply,
+            Err(no) => json!({"ok": false, "error": no.text}),
+        };
+        Ok(ok(reply.to_string()))
     }
 
     fn browser_text(&mut self, cmd: &str, body: Value) -> Result<Outcome, Outcome> {
@@ -1515,7 +1613,50 @@ impl<S: Sandbox> Tools<S> {
             .unwrap_or("")
             .to_string());
         done.step = reply.get("step").filter(|s| s.is_object()).cloned();
+        if let (Some(image), Some("image/jpeg")) = (
+            reply.get("image").and_then(Value::as_str),
+            reply.get("type").and_then(Value::as_str),
+        ) {
+            done.image = Some(Box::new(("image/jpeg".into(), image.to_string())));
+        }
         Ok(done)
+    }
+
+    /// `body` with the person's yes to one press, when the agent loop passed
+    /// one on. The model is never shown the id a yes has to name.
+    fn with_yes(args: &Value, mut body: Value) -> Value {
+        if let Some(yes) = opt_str(args, "yes") {
+            body["yes"] = json!(yes);
+        }
+        body
+    }
+
+    fn browser_click_at(&mut self, args: &Value) -> Result<Outcome, Outcome> {
+        let (Some(x), Some(y)) = (opt_usize(args, "x"), opt_usize(args, "y")) else {
+            return Err(fail("x and y must be a spot in the picture browser_see gave, counted from its top left corner"));
+        };
+        let body = json!({"x": x, "y": y, "hover": opt_bool(args, "hover")});
+        self.browser_text("click_at", Self::with_yes(args, body))
+    }
+
+    fn browser_key(&mut self, args: &Value) -> Result<Outcome, Outcome> {
+        let key = arg_str(args, "key")?;
+        if !BROWSER_KEYS.contains(&key) {
+            return Err(fail(format!(
+                "key must be one of {}",
+                BROWSER_KEYS.join(", ")
+            )));
+        }
+        self.browser_text("key", Self::with_yes(args, json!({"key": key})))
+    }
+
+    fn browser_scroll(&mut self, args: &Value) -> Result<Outcome, Outcome> {
+        let mut body = json!({"direction": opt_str(args, "direction").unwrap_or("down")});
+        if let (Some(x), Some(y)) = (opt_usize(args, "x"), opt_usize(args, "y")) {
+            body["x"] = json!(x);
+            body["y"] = json!(y);
+        }
+        self.browser_text("scroll", body)
     }
 
     fn browser_open(&mut self, args: &Value) -> Result<Outcome, Outcome> {
@@ -1531,7 +1672,7 @@ impl<S: Sandbox> Tools<S> {
         if !also.is_empty() {
             body["also_load"] = json!(also);
         }
-        let mut page = self.browser_text("open", body)?;
+        let mut page = self.browser_text("open", Self::with_yes(args, body))?;
         page.text.push_str(&note);
         Ok(page)
     }
@@ -1599,7 +1740,7 @@ impl<S: Sandbox> Tools<S> {
 
     fn browser_ref(&mut self, cmd: &str, args: &Value) -> Result<Outcome, Outcome> {
         let r = page_ref(args)?;
-        self.browser_text(cmd, json!({"ref": r}))
+        self.browser_text(cmd, Self::with_yes(args, json!({"ref": r})))
     }
 
     fn browser_type(&mut self, args: &Value) -> Result<Outcome, Outcome> {
@@ -1613,7 +1754,10 @@ impl<S: Sandbox> Tools<S> {
         }
         self.browser_text(
             "type",
-            json!({"ref": r, "text": text, "enter": opt_bool(args, "enter")}),
+            Self::with_yes(
+                args,
+                json!({"ref": r, "text": text, "enter": opt_bool(args, "enter")}),
+            ),
         )
     }
 
@@ -1637,21 +1781,28 @@ impl<S: Sandbox> Tools<S> {
         if !path.to_ascii_lowercase().ends_with(".png") || path == WORK {
             return Err(fail("path must name a file ending in .png"));
         }
-        if let Some(dir) = Path::new(&path).parent() {
-            if dir.ends_with(".screenshots") {
-                let ignore = format!("{}/.gitignore", dir.display());
-                let _ = self.run(
-                    &["sh", "-c", "mkdir -p \"$(dirname \"$1\")\" && { [ -e \"$1\" ] || printf '*\\n' > \"$1\"; }", "x", &ignore],
-                    "",
-                    20,
-                );
+        // The browser has no way into the project folder, so its picture comes
+        // back here and is saved by the sandbox that has it.
+        let reply = self.browser("screenshot", json!({}))?;
+        let image = reply.get("image").and_then(Value::as_str).unwrap_or("");
+        let saved = self.run(
+            &["sh", "-c", SAVE_PICTURE_SCRIPT, "exeat-picture", &path],
+            image,
+            30,
+        )?;
+        let bytes: u64 = match (saved.code, saved.stdout.trim().parse()) {
+            (Some(0), Ok(bytes)) if bytes > 0 => bytes,
+            _ => {
+                return Err(fail(format!(
+                    "the picture could not be saved to {}",
+                    shown(&path)
+                )))
             }
-        }
-        let reply = self.browser("screenshot", json!({"path": path}))?;
-        let bytes = reply.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        };
         let url = reply
             .get("url")
             .and_then(Value::as_str)
+            .filter(|url| !url.is_empty())
             .unwrap_or("the page");
         Ok(ok(format!(
             "Saved a picture of {url} to {} ({} KB).",
@@ -2279,7 +2430,7 @@ pub fn serve<S: Sandbox, R: BufRead, W: Write>(
     Ok(())
 }
 
-pub const INSTRUCTIONS: &str = "Tools that work in one exeat sandbox. The project folder is the working folder: use paths relative to it. Use glob to find real paths before reading or writing. Node.js 22 with npm, and Python 3, are there; install anything else a task needs, including a project's own dependencies, with the install tool, which asks the person first. Network access, from exec, web_fetch, web_screenshot and the browser, is limited to sites the person allows; to use a site the way a person does (search a store, pick a size, add to the cart), try shop_search and shop_cart first, which work through the store's own cart service when it has one, and otherwise use browser_open and then browser_click, browser_type and browser_select with the refs it gives; when a site is not opened, tell the person plainly that you couldn't open it, with no technical details.";
+pub const INSTRUCTIONS: &str = "Tools that work in one exeat sandbox. The project folder is the working folder: use paths relative to it. Use glob to find real paths before reading or writing. Node.js 22 with npm, and Python 3, are there; install anything else a task needs, including a project's own dependencies, with the install tool, which asks the person first. Network access, from exec, web_fetch, web_screenshot and the browser, is limited to sites the person allows; to use a site the way a person does (search a store, pick a size, add to the cart), try shop_search and shop_cart first, which work through the store's own cart service when it has one, and otherwise use browser_open and then browser_click, browser_type and browser_select with the refs it gives; look at the page with browser_see only when its words aren't enough; when a site is not opened, tell the person plainly that you couldn't open it, with no technical details.";
 
 pub fn handle<S: Sandbox>(tools: &mut Tools<S>, message: &Value) -> Option<Value> {
     let id = message.get("id").cloned();
@@ -2311,14 +2462,19 @@ pub fn handle<S: Sandbox>(tools: &mut Tools<S>, message: &Value) -> Option<Value
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let outcome = tools.call(name, &args);
-            let mut result = json!({
-                "content": [{"type": "text", "text": outcome.text}],
-                "isError": outcome.is_error
-            });
-            if let Some(step) = outcome.step {
-                result["_meta"] = json!({
-                    "exeat/browser": {"sandbox": tools.sandbox.id(), "step": step}
-                });
+            let mut content = vec![json!({"type": "text", "text": outcome.text})];
+            if let Some((mime, data)) = outcome.image.map(|image| *image) {
+                content.push(json!({"type": "image", "mimeType": mime, "data": data}));
+            }
+            let mut result = json!({"content": content, "isError": outcome.is_error});
+            if outcome.step.is_some() || outcome.ask.is_some() {
+                let mut beside = json!({"sandbox": tools.sandbox.browser_id()});
+                for (key, value) in [("step", outcome.step), ("ask", outcome.ask)] {
+                    if let Some(value) = value {
+                        beside[key] = value;
+                    }
+                }
+                result["_meta"] = json!({"exeat/browser": beside});
             }
             result
         }
@@ -2340,6 +2496,8 @@ pub struct DaemonSandbox {
     profile: String,
     project: Option<PathBuf>,
     session: Option<String>,
+    /// The browser's own sandbox, started with the first page.
+    browser: Option<String>,
 }
 
 impl DaemonSandbox {
@@ -2349,7 +2507,61 @@ impl DaemonSandbox {
             profile,
             project,
             session: None,
+            browser: None,
         }
+    }
+
+    /// The browser's own sandbox: beside the one the agent's commands run in,
+    /// with no project folder, no toolbox and no keys.
+    fn browser_session(&mut self) -> Result<String> {
+        if let Some(id) = &self.browser {
+            return Ok(id.clone());
+        }
+        let beside = self.session()?;
+        let reply = request(
+            &self.state,
+            "POST",
+            "/v1/sessions",
+            &json!({"browser_of": beside}).to_string(),
+            Duration::from_secs(150),
+        )?;
+        let id = reply
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("the daemon started no session: {reply}"))?
+            .to_string();
+        self.browser = Some(id.clone());
+        Ok(id)
+    }
+
+    fn exec_in(
+        &mut self,
+        id: &str,
+        argv: &[String],
+        stdin: &str,
+        timeout_secs: u64,
+    ) -> Result<Exec> {
+        let body = json!({"argv": argv, "stdin": stdin, "timeout_secs": timeout_secs});
+        let reply = request(
+            &self.state,
+            "POST",
+            &format!("/v1/sessions/{id}/exec"),
+            &body.to_string(),
+            // Time spent waiting on approvals does not count toward the
+            // command's own time, so wait for that too.
+            Duration::from_secs(timeout_secs + 30) + exeat_core::approval::EXEC_WAIT_CAP,
+        );
+        if let Err(err) = &reply {
+            // The sandbox stopped under us: start a new one next time.
+            if format!("{err:#}").contains("not running") {
+                for held in [&mut self.session, &mut self.browser] {
+                    if held.as_deref() == Some(id) {
+                        *held = None;
+                    }
+                }
+            }
+        }
+        Ok(exec_of(&reply?))
     }
 
     fn session(&mut self) -> Result<String> {
@@ -2429,27 +2641,16 @@ impl DaemonSandbox {
 impl Sandbox for DaemonSandbox {
     fn exec(&mut self, argv: &[String], stdin: &str, timeout_secs: u64) -> Result<Exec> {
         let id = self.session()?;
-        let body = json!({"argv": argv, "stdin": stdin, "timeout_secs": timeout_secs});
-        let reply = request(
-            &self.state,
-            "POST",
-            &format!("/v1/sessions/{id}/exec"),
-            &body.to_string(),
-            // Time spent waiting on approvals does not count toward the
-            // command's own time, so wait for that too.
-            Duration::from_secs(timeout_secs + 30) + exeat_core::approval::EXEC_WAIT_CAP,
-        );
-        let reply = match reply {
-            Ok(reply) => reply,
-            Err(err) => {
-                // The sandbox stopped under us: start a new one next time.
-                if format!("{err:#}").contains("not running") {
-                    self.session = None;
-                }
-                return Err(err);
-            }
-        };
-        Ok(exec_of(&reply))
+        self.exec_in(&id, argv, stdin, timeout_secs)
+    }
+
+    fn browser_exec(&mut self, argv: &[String], stdin: &str, timeout_secs: u64) -> Result<Exec> {
+        let id = self.browser_session()?;
+        self.exec_in(&id, argv, stdin, timeout_secs)
+    }
+
+    fn browser_id(&self) -> Option<String> {
+        self.browser.clone()
     }
 
     fn secret(&mut self, body: &Value) -> Result<Value> {
@@ -2513,7 +2714,10 @@ impl Sandbox for DaemonSandbox {
     }
 
     fn stop(&mut self) {
-        if let Some(id) = self.session.take() {
+        for id in [self.browser.take(), self.session.take()]
+            .into_iter()
+            .flatten()
+        {
             let _ = request(
                 &self.state,
                 "POST",
@@ -2926,10 +3130,20 @@ mod tests {
             "browser_scroll",
             "browser_back",
             "browser_screenshot",
+            "browser_see",
+            "browser_click_at",
+            "browser_key",
         ] {
             assert!(names.contains(&n.to_string()), "{n}");
         }
-        assert!(!names.contains(&"browser_handoff".to_string()));
+        for n in ["browser_handoff", "browser_need", "browser_wait"] {
+            assert!(!names.contains(&n.to_string()), "{n}");
+        }
+        // Nor does the model learn that a press can carry a yes.
+        assert!(!tool_specs().to_string().contains("\"yes\""));
+        for key in BROWSER_KEYS {
+            assert!(BROWSER_SERVER.contains(&format!("{key}: ")), "{key}");
+        }
         // The server's version and the one exeat asks for are the same.
         assert!(BROWSER_SERVER.contains(&format!("export const VERSION = \"{BROWSER_VERSION}\"")));
     }
@@ -2984,6 +3198,91 @@ mod tests {
     }
 
     #[test]
+    fn the_model_gets_a_picture_only_when_it_looks_and_the_yes_is_not_its_to_give() {
+        let call = |b: &mut Browser, name: &str, args: Value| {
+            handle(
+                &mut Tools::new(b, None),
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": name, "arguments": args}}),
+            )
+            .unwrap()["result"]
+                .clone()
+        };
+        let mut b = browser(
+            json!({"ok": true, "text": "The window", "image": "/9j/", "type": "image/jpeg"}),
+        );
+        let r = call(&mut b, "browser_see", json!({}));
+        assert_eq!(sent(&b), json!({"cmd": "see"}));
+        assert_eq!(
+            r["content"],
+            json!([{"type": "text", "text": "The window"},
+                   {"type": "image", "mimeType": "image/jpeg", "data": "/9j/"}])
+        );
+        call(
+            &mut b,
+            "browser_click_at",
+            json!({"x": 10, "y": 20, "yes": "id-1"}),
+        );
+        assert_eq!(
+            sent(&b),
+            json!({"cmd": "click_at", "x": 10, "y": 20, "hover": false, "yes": "id-1"})
+        );
+        call(&mut b, "browser_scroll", json!({"x": 1, "y": 2}));
+        assert_eq!(
+            sent(&b),
+            json!({"cmd": "scroll", "direction": "down", "x": 1, "y": 2})
+        );
+        call(&mut b, "browser_read", json!({"part": 3}));
+        assert_eq!(sent(&b), json!({"cmd": "read", "part": 3, "whole": false}));
+
+        // The ask goes beside the answer, with the browser's own sandbox.
+        let ask = json!({"id": "id-1", "label": "Reserve", "site": "camp.test"});
+        let mut b = browser(json!({"ok": false, "error": "This needs their yes.", "ask": ask}));
+        let r = call(&mut b, "browser_click", json!({"ref": "e3"}));
+        assert_eq!(r["isError"], true);
+        assert_eq!(r["_meta"]["exeat/browser"]["ask"], ask);
+        assert!(!r["content"].to_string().contains("id-1"));
+
+        // What only the agent loop asks comes back as it is, a no as well.
+        let mut b = browser(json!({"ok": false, "error": "Nothing of theirs here."}));
+        let r = call(&mut b, "browser_need", json!({}));
+        let text: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text["error"], "Nothing of theirs here.");
+    }
+
+    /// Two sandboxes: the browser's picture is saved by the one with the project.
+    #[test]
+    fn a_picture_for_the_person_goes_from_one_sandbox_to_the_other() {
+        struct Two(Folder);
+        impl Sandbox for &mut Two {
+            fn exec(&mut self, argv: &[String], stdin: &str, secs: u64) -> Result<Exec> {
+                assert!(!stdin.contains("kip-browser"), "not where commands run");
+                (&self.0).exec(argv, stdin, secs)
+            }
+            fn browser_exec(&mut self, _: &[String], stdin: &str, _: u64) -> Result<Exec> {
+                assert_eq!(stdin, BROWSER_SERVER);
+                Ok(Exec {
+                    code: Some(0),
+                    stdout: json!({"ok": true, "image": "UE5H", "url": "https://shop.test/"})
+                        .to_string(),
+                    ..Exec::default()
+                })
+            }
+        }
+        let mut two = Two(Folder::new("two"));
+        let r = Tools::new(&mut two, None).call("browser_screenshot", &json!({"path": "a/b.png"}));
+        assert!(!r.is_error, "{}", r.text);
+        assert!(
+            r.text.contains("https://shop.test/ to a/b.png"),
+            "{}",
+            r.text
+        );
+        assert_eq!(std::fs::read(two.0.root.join("a/b.png")).unwrap(), b"PNG");
+        let r = Tools::new(&mut two, None).call("browser_screenshot", &json!({"path": "../x.png"}));
+        assert!(r.is_error);
+    }
+
+    #[test]
     fn bad_urls_and_refs_never_reach_the_browser() {
         let mut b = browser(json!({"ok": true, "text": ""}));
         for (tool, args) in [
@@ -2993,6 +3292,9 @@ mod tests {
             ("browser_click", json!({"ref": "12"})),
             ("browser_type", json!({"ref": "e2"})),
             ("browser_select", json!({"ref": "x9", "option": "M"})),
+            ("browser_click_at", json!({"x": -4, "y": 2})),
+            ("browser_click_at", json!({"x": 4})),
+            ("browser_key", json!({"key": "a"})),
         ] {
             let r = Tools::new(&mut b, None).call(tool, &args);
             assert!(r.is_error, "{tool} {args}");
@@ -3078,24 +3380,6 @@ mod tests {
             .map(|c| c["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, ["cart", "sid"]);
-    }
-
-    #[test]
-    fn a_browser_picture_goes_in_the_project_folder() {
-        let mut b = browser(json!({"ok": true, "bytes": 2048, "url": "https://shop.test/cart"}));
-        let r =
-            Tools::new(&mut b, None).call("browser_screenshot", &json!({"path": "shots/cart.png"}));
-        assert!(!r.is_error, "{}", r.text);
-        assert_eq!(
-            sent(&b),
-            json!({"cmd": "screenshot", "path": "/work/shots/cart.png"})
-        );
-        assert_eq!(
-            r.text,
-            "Saved a picture of https://shop.test/cart to shots/cart.png (2 KB)."
-        );
-        let r = Tools::new(&mut b, None).call("browser_screenshot", &json!({"path": "../x.png"}));
-        assert!(r.is_error);
     }
 
     #[test]
@@ -4020,6 +4304,9 @@ exit 0
                 "browser_open",
                 "browser_read",
                 "browser_click",
+                "browser_see",
+                "browser_click_at",
+                "browser_key",
                 "browser_type",
                 "browser_select",
                 "browser_scroll",

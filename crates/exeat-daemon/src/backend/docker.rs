@@ -280,6 +280,17 @@ impl Backend for DockerBackend {
         self.inspect_ipv4(id, network)
     }
 
+    fn exec_client(
+        &self,
+        container_id: &str,
+        argv: &[String],
+        env: &[(&str, &str)],
+    ) -> Result<Command> {
+        let mut cmd = self.command();
+        cmd.args(super::exec_client_args(container_id, argv, env));
+        Ok(cmd)
+    }
+
     fn exec(&self, container_id: &str, request: &super::ExecRequest) -> Result<super::ExecOutput> {
         super::run_exec(
             || {

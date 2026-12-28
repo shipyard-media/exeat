@@ -109,6 +109,7 @@ impl Test {
             log_path: self.daemon.state.join("none.log").display().to_string(),
             agent: Some("tools".into()),
             guest_ipv6: None,
+            browser: false,
             started: None,
             project: None,
             model: None,

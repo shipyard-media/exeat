@@ -30,7 +30,7 @@ jobs:
           cargo test --workspace --features test-harness
           cargo build -p exeat-daemon --example planloop_e2e --features test-harness
       - name: browser server
-        run: node --test crates/exeat-cli/assets/browser/server.test.mjs crates/exeat-cli/assets/browser/look.test.mjs
+        run: cd crates/exeat-cli/assets/browser && node --test server.test.mjs look.test.mjs eyes.test.mjs hand.test.mjs
       - name: install script parses
         run: sh -n install.sh && cmp install.sh site/install.sh
       - name: packaged assets match the originals
