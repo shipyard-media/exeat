@@ -312,7 +312,10 @@ pub fn member_route(method: &str, path: &str) -> MemberRoute {
             (method, tail),
             ("GET", "" | "log" | "secrets")
                 | ("DELETE", "log")
-                | ("POST", "stop" | "exec" | "install" | "sites" | "secret")
+                | (
+                    "POST",
+                    "stop" | "exec" | "browser" | "install" | "sites" | "secret"
+                )
         );
         if ok && !id.is_empty() {
             return MemberRoute::Session(id.to_string());
@@ -423,6 +426,10 @@ mod tests {
         assert_eq!(member_route("POST", "/v1/runs"), Allowed);
         assert_eq!(member_route("GET", "/v1/usage"), Allowed);
         assert_eq!(member_route("POST", "/v1/sign-in/claude"), Allowed);
+        assert_eq!(
+            member_route("POST", "/v1/sessions/sbx_1/browser"),
+            Session("sbx_1".into())
+        );
         assert_eq!(
             member_route("POST", "/v1/sessions/sbx_1/stop"),
             Session("sbx_1".into())

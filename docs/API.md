@@ -521,6 +521,17 @@ stdout and stderr are each cut at 4 MiB (`truncated`), read as UTF-8 with bad by
 
 A profile with `exec: true` gets no credential placeholder, and `GET /v1/setup` does not list it as an agent. The daemon stops a sandbox of such a profile once it has gone `idle_stop_secs` (default 1800, `0` for never) with no command running, and writes an `exec` audit line saying so; a command that arrives after that gets `409`. Such a session shows `idle_stopped_after` (the limit in seconds), and its exit line says exeat stopped it, not you. Each idle sandbox is removed on its own, so one the container engine stalls on does not hold the others; after 60 seconds the daemon writes a `warn` line for it and logs the outcome when the engine answers.
 
+## `POST /v1/sessions/{id}/browser`
+
+For an app that lets the person watch the browser in a tools sandbox (`browser_*` in `exeat mcp`), or stop it. Host surfaces only, and only for a profile with `exec: true`. Both run beside a step that is still going, so neither waits for a slow page.
+
+- `{"cmd": "look", "size": "card"}` gives one picture of the page as it is now: `image` (WebP, base64), `cut` (the part of the page shown, from the page's own top left: with `card` a close-up of what the last step touched, with `full` everything in view), `spot` (where that is now, measured the same way, when it's still there), `page` (a number that changes with each page), `site`, `secure` and `url`. Password, code and card boxes are painted over inside the sandbox; when they can't be found, there is no picture. `{"ok": false, "opening": true}` means the next page hasn't arrived.
+- `{"cmd": "stop"}` stops the page from loading and refuses every later press. `press` says what became of the last one: `{"label": "Continue", "went": "no" | "yes" | "unsure"}`.
+
+Nothing is taken unless this is called. The picture isn't kept, and there is no audit line for it. `409` when no page is open.
+
+A `browser_*` result carries what the step did in `_meta["exeat/browser"]`: `sandbox`, and `step` with `did` (`open`, `read`, `press`, `type`, `pick`, `scroll`, `back` or `left`), `label` (the button or the box, never what was typed), `entered` when Enter was pressed after typing, `spot`, `page`, `site`, `secure`, `url`, and `wall` (`check`, `blocked` or `sign_in`) when the page stops the agent. MCP clients don't show `_meta` to the model.
+
 ## `POST /v1/sessions/{id}/install`
 
 Installs software into the toolbox of a running sandbox whose profile sets `exec: true`, after the person allows it. Host surfaces only.

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Watching the browser
+
+- `POST /v1/sessions/{id}/browser` gives an app one picture of the page the agent's browser is on, when somebody looks and only then, and stops the browser at once. Password, code and card boxes are painted over in the sandbox. Each `browser_*` result says beside its text what the step touched and where, and when a page wants a sign-in, checks for a person or turns the browser away. (shipyard-media/kip#262)
+
 ### The vault: passwords and keys for one place each
 
 - A person can hand the agent a password or key that no policy knows about, without the agent, the app's agent loop or a log seeing it. The agent asks by name (`secret` and `secret_list` in `exeat mcp`, `secrets` on `exec`), the person types it on a card, and it works only at the site, in the header, or for the one command on that card. (shipyard-media/kip#252)
