@@ -313,6 +313,8 @@ pub fn start(
         driver
             .start(ctx, backend, person, agent)
             .map_err(|err| (500, err))
+    } else if let Some(why) = crate::toolupdates::update_before_sign_in(ctx, backend, agent) {
+        Err((409, why))
     } else {
         ContainerSession::start(ctx, backend, person, agent)
             .map(|session| Box::new(session) as Box<dyn LoginSession>)
