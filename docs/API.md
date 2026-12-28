@@ -530,7 +530,7 @@ For an app that lets the person watch the browser in a tools sandbox (`browser_*
 
 Nothing is taken unless this is called. The picture isn't kept, and there is no audit line for it. `409` when no page is open.
 
-A `browser_*` result carries what the step did in `_meta["exeat/browser"]`: `sandbox`, and `step` with `did` (`open`, `read`, `press`, `type`, `pick`, `scroll`, `back` or `left`), `label` (the button or the box, never what was typed), `entered` when Enter was pressed after typing, `spot`, `page`, `site`, `secure`, `url`, and `wall` (`check`, `blocked` or `sign_in`) when the page stops the agent. MCP clients don't show `_meta` to the model.
+A `browser_*` result carries what the step did in `_meta["exeat/browser"]`: `sandbox`, and `step` with `did` (`open`, `read`, `press`, `type`, `pick`, `scroll`, `back` or `left`), `label` (the button or the box, never what was typed), `entered` when Enter was pressed after typing, `spot`, `page`, `site`, `secure`, `url`, `sells` when the page is there to buy or book something, and `wall` (`check`, `blocked` or `sign_in`) when the page stops the agent. MCP clients don't show `_meta` to the model.
 
 ## `POST /v1/sessions/{id}/install`
 

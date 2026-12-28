@@ -709,6 +709,25 @@ export function wallOf({ status, title, text, frames, password, path }) {
   return null;
 }
 
+/// Whether a page is there to buy or book something, so the person gets to see
+/// it before Kip presses anything. From the page's own product data, a cart to
+/// go to, or a form with dates; never from words in its text.
+const SELLS = String.raw`(() => {
+  const shown = (el) => el.getClientRects().length > 0;
+  if (document.querySelector('meta[property="og:type"][content*="product" i],[itemtype*="schema.org/Product" i],[itemtype*="schema.org/Offer" i]')) return true;
+  for (const s of [...document.querySelectorAll('script[type="application/ld+json"]')].slice(0, 20)) {
+    if (/"@type"\s*:\s*\[?\s*"(Product|ProductGroup|Offer|AggregateOffer|Reservation|LodgingReservation)"/.test(s.textContent.slice(0, 200000))) return true;
+  }
+  for (const a of document.querySelectorAll('a[href]')) {
+    if (a.host === location.host && /\/(cart|basket|bag|checkout)(\/|\.|$)/i.test(a.pathname)) return true;
+  }
+  return [...document.querySelectorAll('input[type=date],input[name*="checkin" i],input[name*="check-in" i],input[name*="check_in" i],input[name*="arrival" i]')].some(shown);
+})()`;
+
+async function sells() {
+  try { return (await evaluate(SELLS)) === true; } catch { return false; }
+}
+
 async function wall() {
   try {
     const seen = await evaluate(`(() => {
@@ -745,6 +764,7 @@ async function stepOf(what, info, stop) {
     // from the page's own top left, as in a picture, so scrolling changes nothing.
     ...(info.w > 0 && info.h > 0 ? { spot: box({ x: info.x - info.w / 2 + info.sx, y: info.y - info.h / 2 + info.sy, w: info.w, h: info.h }), page: info.page } : {}),
     ...(stop ? { wall: stop } : {}),
+    ...(await sells() ? { sells: true } : {}),
   };
 }
 
@@ -809,8 +829,9 @@ const PAINT = String.raw`async function (png, boxes, view, cut, width, quality) 
 /// The part of the page a card shows: a close-up around what Kip touched, or
 /// the top of what's in view when there is nothing to point at.
 export function closeUp(view, spot) {
-  const w = Math.min(640, view.w);
-  const h = Math.min(280, view.h);
+  // With nothing to point at, a little more of the page, so it can be told.
+  const w = Math.min(spot ? 640 : 960, view.w);
+  const h = Math.min(spot ? 280 : 420, view.h);
   const between = (v, most) => Math.round(Math.max(0, Math.min(v, most)));
   if (!spot) return { x: between((view.w - w) / 2, view.w - w), y: 0, w, h };
   return { x: between(spot.x + spot.w / 2 - w / 2, view.w - w), y: between(spot.y + spot.h / 2 - h / 2, view.h - h), w, h };
