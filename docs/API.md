@@ -1029,7 +1029,7 @@ Status:
 
 `state` is `not_set_up` (this build has no GitHub App yet), `not_connected`, `signing_in`, `connected`, or `needs_sign_in` (GitHub refused the refresh token). `error` says why the last sign-in ended without a token.
 
-Which app: `EXEAT_GITHUB_CLIENT_ID` and `EXEAT_GITHUB_APP_SLUG`, else `~/.exeat/github-app.json` (`{"client_id": "Iv23…", "slug": "…"}`), else placeholders. The device flow and the refresh need no client secret, so none ships.
+Which app: `EXEAT_GITHUB_CLIENT_ID` and `EXEAT_GITHUB_APP_SLUG`, else `~/.exeat/github-app.json` (`{"client_id": "Iv23…", "slug": "…"}`), else what those two variables were when exeat was compiled, else placeholders ([GITHUB_APP.md](GITHUB_APP.md)). The device flow and the refresh need no client secret, so none ships.
 
 What a sandbox may do once connected: fetch and read; push (asks, with the push card; a force push or a branch deletion is refused); open a pull request or comment (asks, with the pull request on the card); nothing else that changes GitHub. A repository not in `repositories` is refused when the token would be sent.
 

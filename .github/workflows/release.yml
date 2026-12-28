@@ -10,6 +10,10 @@ name: Release
 # The team ID is 5JJZ666ZG4. There is no Developer ID Installer certificate;
 # the Mac artifact is a signed DMG, not a pkg.
 # The local path, including the one-time notary keychain profile, is docs/RELEASING.md.
+#
+# Which GitHub App and Google client people sign in with comes from three
+# repository variables (not secrets: these IDs are public). A release without
+# them works, and says "not set up" for GitHub or Google. docs/RELEASING.md.
 
 on:
   push:
@@ -17,6 +21,11 @@ on:
 
 permissions:
   contents: write
+
+env:
+  EXEAT_GITHUB_CLIENT_ID: ${{ vars.EXEAT_GITHUB_CLIENT_ID }}
+  EXEAT_GITHUB_APP_SLUG: ${{ vars.EXEAT_GITHUB_APP_SLUG }}
+  EXEAT_GOOGLE_CLIENT_ID: ${{ vars.EXEAT_GOOGLE_CLIENT_ID }}
 
 jobs:
   build:
@@ -46,6 +55,12 @@ jobs:
           sudo apt-get install -y gcc-aarch64-linux-gnu
           mkdir -p .cargo
           printf '[target.aarch64-unknown-linux-gnu]\nlinker = "aarch64-linux-gnu-gcc"\n' >> .cargo/config.toml
+      - name: Say which sign-in IDs are missing
+        shell: bash
+        run: |
+          for name in EXEAT_GITHUB_CLIENT_ID EXEAT_GITHUB_APP_SLUG EXEAT_GOOGLE_CLIENT_ID; do
+            [ -n "${!name}" ] || echo "::warning::$name isn't set as a repository variable, so this release can't offer that sign-in. See docs/RELEASING.md."
+          done
       - name: build
         run: cargo build --release --target ${{ matrix.target }} -p exeat-cli
       - name: Sign the macOS binary when the certificate secret is set

@@ -13,9 +13,9 @@
 
 - Software kept for every sandbox is downloaded once. The shared copy is made first, and the sandbox that asked is filled from it, where it used to download everything twice. A sandbox that already ran something gets it that way too. An install approval says how much is downloaded for large software (`install.download_mb`), from exeat's own list. (shipyard-media/kip#295)
 
-### Google sign-in works out of the box
+### GitHub and Google sign-in come with the build
 
-- exeat now has a registered Google OAuth client built in, so the Gmail and Google Calendar connection no longer reports `not_set_up` on a fresh install. While the client is in Google's Testing mode, only its test users can connect, and Google asks for a new sign-in every 7 days. `google-oauth.json` and `EXEAT_GOOGLE_CLIENT_ID` still override it. (shipyard-media/kip#70)
+- `EXEAT_GITHUB_CLIENT_ID`, `EXEAT_GITHUB_APP_SLUG` and `EXEAT_GOOGLE_CLIENT_ID` are read while exeat compiles too, so a build can come with the apps that its maker registered. The files in the state directory and the daemon's own environment still win. No ID is in the source, and a build without them reports `not_set_up` as before. (#97, shipyard-media/kip#70)
 
 ### Watching the browser
 

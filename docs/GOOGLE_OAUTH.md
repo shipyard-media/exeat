@@ -2,6 +2,8 @@
 
 The Google connection (Gmail and Google Calendar) uses a Google OAuth client. It has to be registered once, by the person who owns the Google Cloud project. Nothing secret from it ships with the app: the client is Google's "iOS" type, which has no client secret. The sign-in uses PKCE, and exeat on the Mac trades the code for tokens itself.
 
+If you fork Kip or exeat, or build a copy for other people, register a client of your own: Google shows the project's name when somebody signs in, and only that project's test users can. That's why no ID is in the source.
+
 1. Open https://console.cloud.google.com/projectcreate and make a project.
 2. In that project, turn on the two APIs: open https://console.cloud.google.com/apis/library/gmail.googleapis.com and press **Enable**, then https://console.cloud.google.com/apis/library/calendar-json.googleapis.com and press **Enable**.
 3. Open **Google Auth Platform** (https://console.cloud.google.com/auth/overview) and press **Get started**. **App name:** your app's name. **User support email:** yours. **Audience:** External. **Contact information:** your email. Finish.
@@ -15,13 +17,21 @@ The Google connection (Gmail and Google Calendar) uses a Google OAuth client. It
 6. **Clients** page: **Create client**. **Application type:** iOS. **Name:** your app's name. **Bundle ID:** the app's bundle identifier. **Team ID:** your Apple developer team ID (optional). Create. Don't add a client secret; there isn't one for this type.
 7. Copy the **Client ID**. It ends in `.apps.googleusercontent.com`. It isn't a secret.
 
-exeat ships with a registered client built in (`CLIENT_ID_BUILT_IN` in `crates/exeat-daemon/src/google.rs`). To use your own instead, change that value, or, for one Mac, write `~/.exeat/google-oauth.json`:
+Then have the build put it in, by setting it while exeat compiles:
+
+```sh
+EXEAT_GOOGLE_CLIENT_ID=1234567890-abc.apps.googleusercontent.com cargo build --release -p exeat-cli
+```
+
+Kip's build scripts take it from a file that git ignores (`Config/SignInIDs.local.env` in Kip's repository), and the release workflow here from a repository variable of the same name ([RELEASING.md](RELEASING.md)). A build without it works as before, and Google reports as `not_set_up`.
+
+Or, for a test on one Mac with any build, write `~/.exeat/google-oauth.json`:
 
 ```json
 { "client_id": "1234567890-abc.apps.googleusercontent.com" }
 ```
 
-`EXEAT_GOOGLE_CLIENT_ID` overrides both.
+That file wins over what was built in. `EXEAT_GOOGLE_CLIENT_ID` in the environment of the running daemon wins over both.
 
 ## What to expect while it's in Testing
 

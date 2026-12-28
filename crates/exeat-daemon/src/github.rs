@@ -27,14 +27,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-/// Used until Shipyard's GitHub App is registered. With these, GitHub
-/// reports as not set up and nothing is sent to GitHub.
+/// Stand for "no app registered". With these, GitHub reports as not set up
+/// and nothing is sent to GitHub.
 pub const CLIENT_ID_PLACEHOLDER: &str = "Iv23-exeat-placeholder";
 pub const SLUG_PLACEHOLDER: &str = "exeat-placeholder";
 
 /// What the app was registered as. `EXEAT_GITHUB_CLIENT_ID` and
 /// `EXEAT_GITHUB_APP_SLUG` win, then `<state>/github-app.json`
-/// (`{"client_id": "...", "slug": "..."}`), then the built-in values.
+/// (`{"client_id": "...", "slug": "..."}`), then what those two variables were
+/// when exeat was compiled. Neither is a secret, but whoever ships exeat uses
+/// their own app, so none is in the source.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AppConfig {
     pub client_id: String,
@@ -43,9 +45,21 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn built_in() -> Self {
+        Self::from_build(
+            option_env!("EXEAT_GITHUB_CLIENT_ID"),
+            option_env!("EXEAT_GITHUB_APP_SLUG"),
+        )
+    }
+
+    /// A build without the values, or with empty ones, isn't set up.
+    fn from_build(client_id: Option<&str>, slug: Option<&str>) -> Self {
+        let given = |value: Option<&str>, placeholder: &str| {
+            let value = value.map(str::trim).filter(|v| !v.is_empty());
+            value.unwrap_or(placeholder).to_string()
+        };
         Self {
-            client_id: CLIENT_ID_PLACEHOLDER.into(),
-            slug: SLUG_PLACEHOLDER.into(),
+            client_id: given(client_id, CLIENT_ID_PLACEHOLDER),
+            slug: given(slug, SLUG_PLACEHOLDER),
         }
     }
 
@@ -1423,11 +1437,31 @@ mod tests {
     }
 
     #[test]
+    fn the_app_comes_from_the_build() {
+        let config = AppConfig::from_build(Some(" Iv23liBuild\n"), Some("an-app"));
+        assert!(config.configured());
+        assert_eq!(config.client_id, "Iv23liBuild");
+        assert_eq!(
+            config.install_url(),
+            "https://github.com/apps/an-app/installations/new"
+        );
+        // One without the other can't sign anybody in.
+        for (id, slug) in [
+            (None, None),
+            (Some(""), Some("")),
+            (Some("Iv23liBuild"), None),
+            (None, Some("an-app")),
+        ] {
+            assert!(!AppConfig::from_build(id, slug).configured());
+        }
+    }
+
+    #[test]
     fn placeholder_app_is_not_set_up_and_sends_nothing() {
         let fake = Arc::new(Fake::default());
         let conn = Arc::new(GithubConnection::with_app(
             &dir("placeholder"),
-            AppConfig::built_in(),
+            AppConfig::from_build(None, None),
             fake.clone(),
         ));
         assert_eq!(conn.status()["state"], "not_set_up");
