@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Ordering food
+
+- `/v1/egress/mcp/kip_food` reaches Square's ordering server, for menus and pickup baskets. The address is exeat's own: it needs no token, isn't listed, and nobody can point the name somewhere else. (shipyard-media/kip#270)
+
 ### Seeing a page, and handing it to the person
 
 - `browser_see` gives the model a picture of the window its browser shows, with private boxes gray. `browser_click_at` clicks a spot on it, and `browser_key` presses one key. A spot goes through the same checks as a ref: nothing that orders, pays or signs in, no check for a person, no password box. `browser_read` takes `part` for the rest of a long page and `whole` for its text alone. (#95)

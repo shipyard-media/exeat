@@ -392,6 +392,10 @@ address. Calls do not move token or dollar caps.
 method or path) or `needs_sign_in` (the server wants the person to sign in, or
 to sign in again). `502 connect_failed` when the server cannot be reached.
 
+`kip_food` is a server exeat already has the address of (Square's ordering server, for Kip's
+menus and pickup baskets): it needs no token, isn't listed, and the name can't be given to
+another server.
+
 ## Remote MCP servers (`/v1/connections/mcp`)
 
 Host API only.
