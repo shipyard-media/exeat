@@ -1469,7 +1469,7 @@ const NO_BROWSER: &str =
 pub const BROWSER_SERVER: &str = include_str!("../assets/browser/server.mjs");
 /// Must match `VERSION` in server.mjs: a server of another version is
 /// stopped and started again, so a new exeat never talks to an old server.
-pub const BROWSER_VERSION: &str = "kip-browser-4";
+pub const BROWSER_VERSION: &str = "kip-browser-5";
 /// The longest one browser command may run, not counting time the person
 /// spends answering a question about a site.
 const BROWSER_SECS: u64 = 180;

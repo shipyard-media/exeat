@@ -40,7 +40,7 @@ import net from "node:net";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 
-export const VERSION = "kip-browser-4";
+export const VERSION = "kip-browser-5";
 const HOME = process.env.HOME || "/tmp/exeat-browser";
 
 // ---- Site names, the same rule as exeat_core::site::site_of -----------------
@@ -188,11 +188,17 @@ class Cdp {
     if (sessionId) msg.sessionId = sessionId;
     return new Promise((resolve, reject) => {
       if (this.closed) { reject(new Error("the browser closed")); return; }
-      this.pending.set(id, { resolve, reject });
+      this.pending.set(id, { resolve, reject, sessionId });
       this.input.write(JSON.stringify(msg) + "\0");
     });
   }
   on(handler) { this.handlers.push(handler); }
+  /// What waits for an answer from a page that can't give one any more.
+  giveUp(sessionId, why) {
+    for (const [id, waiting] of this.pending) {
+      if (waiting.sessionId === sessionId) { this.pending.delete(id); waiting.reject(new Error(why)); }
+    }
+  }
 }
 
 // ---- The gate: Chromium's one way out ----------------------------------------
@@ -328,6 +334,7 @@ const state = {
   busy: false, // a command is running
   asking: 0, // pages waiting for the person's answer
   opening: false, // a page was let through and hasn't shown yet
+  crashed: false, // the page's tab is gone, and nothing in it answers
   refused: null, // { host, kind } when the page the agent wanted wasn't opened
   spot: null, // { objectId, sessionId } of what the last step touched
   press: null, // { label, went } of the last press: "no", "unsure" or "yes"
@@ -418,27 +425,42 @@ async function ensureBrowser() {
 
 async function setUpTarget(sessionId, info) {
   const cdp = state.cdp;
+  // A new tab waits to be let go and answers some of these only then, so all of them go out
+  // at once, in this order, and the last one lets it go.
   const s = (m, p) => cdp.send(m, p, sessionId).catch(() => ({}));
-  await s("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] });
-  await s("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+  const sent = [
+    s("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] }),
+    s("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }),
+  ];
+  let tree = null;
   if (info.type === "page") {
     state.pages.set(info.targetId, sessionId);
-    await s("Page.enable");
-    await s("Network.enable");
-    await s("Runtime.enable");
-    // Links that open a new tab, and window.open, stay in this tab.
-    await s("Page.addScriptToEvaluateOnNewDocument", {
-      source: "window.open = function (u) { if (u) location.assign(u); return null; };" +
-        "try { Object.defineProperty(navigator, 'serviceWorker', { get: () => undefined }); } catch (e) {}" +
-        // There is no passkey here, so a site that asks first offers a password.
-        "try { delete window.PublicKeyCredential; } catch (e) {}",
-    });
-    await s("Network.setBypassServiceWorker", { bypass: true });
     state.page = { sessionId, targetId: info.targetId };
-    const tree = await s("Page.getFrameTree");
-    state.mainFrame = tree?.frameTree?.frame?.id || state.mainFrame;
+    state.crashed = false;
+    // The main frame of a tab goes by the tab's own name.
+    state.mainFrame = info.targetId;
+    tree = s("Page.getFrameTree");
+    sent.push(
+      s("Page.enable"),
+      s("Network.enable"),
+      s("Runtime.enable"),
+      // Links that open a new tab, and window.open, stay in this tab.
+      s("Page.addScriptToEvaluateOnNewDocument", {
+        source: "window.open = function (u) { if (u) location.assign(u); return null; };" +
+          "try { Object.defineProperty(navigator, 'serviceWorker', { get: () => undefined }); } catch (e) {}" +
+          // There is no passkey here, so a site that asks first offers a password.
+          "try { delete window.PublicKeyCredential; } catch (e) {}",
+      }),
+      s("Network.setBypassServiceWorker", { bypass: true }),
+    );
   }
-  await s("Runtime.runIfWaitingForDebugger");
+  sent.push(s("Runtime.runIfWaitingForDebugger"));
+  if (tree) {
+    const frame = (await tree)?.frameTree?.frame?.id;
+    if (frame && state.page?.sessionId === sessionId) state.mainFrame = frame;
+    otherPage();
+  }
+  await Promise.all(sent);
 }
 
 function onEvent(msg) {
@@ -454,6 +476,7 @@ function onEvent(msg) {
         if (state.page?.sessionId === sid) {
           const last = [...state.pages.entries()].at(-1);
           state.page = last ? { targetId: last[0], sessionId: last[1] } : null;
+          otherPage();
         }
       }
     }
@@ -461,6 +484,10 @@ function onEvent(msg) {
   }
   if (method === "Fetch.requestPaused") {
     decide(sessionId, params);
+    return;
+  }
+  if (method === "Target.targetCrashed") {
+    if (params.targetId === state.page?.targetId) crashed();
     return;
   }
   if (method === "Page.screencastFrame") {
@@ -476,6 +503,8 @@ function onEvent(msg) {
     state.mainFrame = params.frame.id;
     state.navigations++;
     state.opening = false;
+    state.crashed = false;
+    seeing = null;
   } else if (method === "Page.loadEventFired") {
     state.loads++;
   } else if (method === "Network.responseReceived" && params.type === "Document" && params.frameId === state.mainFrame) {
@@ -1263,24 +1292,42 @@ function say(conn, message) {
   });
 }
 
+/// While a site hasn't answered yet, or when its tab crashed, the page answers nothing. The
+/// person's connection never waits longer than this for it, so they are told instead.
+const STUCK_MS = 3000;
+const soon = (promise, ms = STUCK_MS) => withTimeout(promise, ms, "the page");
+
+/// One question to the page at a time: they would pile up in one that is stuck.
+let seeing = null;
+function seen() {
+  if (!seeing || Date.now() - seeing.at > 10_000) {
+    const mine = { at: Date.now() };
+    mine.answer = ask("({ focus: kip.focus(), wall: kip.wall() })").catch(() => null).finally(() => { if (seeing === mine) seeing = null; });
+    seeing = mine;
+  }
+  return soon(seeing.answer, 1500).catch(() => null);
+}
+
 /// What the person's device shows around the page.
 async function howItIs() {
-  const url = await address();
-  const h = await page("Page.getNavigationHistory").catch(() => null);
-  const seen = await ask("({ focus: kip.focus(), wall: kip.wall() })").catch(() => null);
+  const h = await soon(page("Page.getNavigationHistory")).catch(() => null);
+  const url = h?.entries?.[h.currentIndex]?.url || "";
+  const now_ = state.crashed ? null : await seen();
   return {
     ...place(url), url: undefined,
     back: !!h && h.currentIndex > 0 && /^https?:/.test(h.entries[h.currentIndex - 1]?.url || ""),
     google: hostOf(url) === "accounts.google.com",
     loading: state.opening,
-    ...(seen ? { focus: seen.focus, wall: wallOf({ ...seen.wall, status: state.lastStatus }) || (seen.wall.password || seen.wall.code ? "sign_in" : null) } : {}),
+    ...(state.crashed ? { crashed: true } : {}),
+    ...(now_ ? { focus: now_.focus, wall: wallOf({ ...now_.wall, status: state.lastStatus }) || (now_.wall.password || now_.wall.code ? "sign_in" : null) } : {}),
   };
 }
 
 async function sendState(conn) {
   if (state.hold?.live !== conn) return;
   const now = await howItIs().catch(() => null);
-  if (!now) return;
+  // Without an address there is nothing to say, and the device keeps the site it has.
+  if (!now?.site || state.hold?.live !== conn) return;
   const text = JSON.stringify(now);
   if (text !== conn.told) { conn.told = text; await say(conn, { page: now }); }
 }
@@ -1289,10 +1336,55 @@ async function startFrames(conn, size) {
   const n = (v, least, most, or) => (Number.isFinite(v) ? Math.min(most, Math.max(least, v)) : or);
   const w = Math.round(n(size.w, 280, 1600, 1280)), h = Math.round(n(size.h, 300, 1400, 900));
   const scale = n(size.scale, 1, 3, 1);
-  await page("Page.stopScreencast").catch(() => {});
-  await page("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: scale, mobile: false });
-  conn.size = { w, h };
-  await page("Page.startScreencast", { format: "jpeg", quality: 70, maxWidth: Math.round(w * scale), maxHeight: Math.round(h * scale) });
+  conn.size = { w, h, scale };
+  conn.streams = false;
+  // In this order, but none waits for the one before: a page that is stuck answers the second
+  // only once it goes on, and what it shows until then can be seen all the same.
+  await Promise.all([
+    page("Page.stopScreencast"),
+    page("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: scale, mobile: false }),
+    page("Page.startScreencast", { format: "jpeg", quality: 70, maxWidth: Math.round(w * scale), maxHeight: Math.round(h * scale) }),
+  ].map((p) => soon(p).catch(() => {})));
+}
+
+/// The pictures come by themselves. Where none has, one is taken, again and again until they do.
+async function still(conn) {
+  if (conn.streams || conn.taking || state.crashed || state.hold?.live !== conn) return;
+  conn.taking = true;
+  const from = state.page?.sessionId;
+  try {
+    const { data } = await soon(page("Page.captureScreenshot", { format: "jpeg", quality: 70, captureBeyondViewport: false, optimizeForSpeed: true }));
+    if (data && !conn.streams && state.hold?.live === conn && from === state.page?.sessionId) {
+      await say(conn, { frame: data, w: conn.size.w, h: conn.size.h, at: Date.now() });
+    }
+  } catch { /* the next second tries again */ } finally { conn.taking = false; }
+}
+
+/// The tab that shows is another one now: a link opened one, or theirs closed.
+function otherPage() {
+  const conn = state.hold?.live;
+  if (!conn?.size || !state.page) return;
+  startFrames(conn, conn.size);
+  sendState(conn);
+}
+
+/// The page's tab is gone. While the person has the page it's opened again, by its address, so
+/// that nothing they sent goes out twice. Not over and over: a page may do this every time.
+const CRASHED = "This page crashed. Open its address again.";
+let opened = 0;
+function crashed() {
+  state.crashed = true;
+  state.opening = false;
+  state.cdp.giveUp(state.page.sessionId, CRASHED);
+  seeing = null;
+  if (state.hold && Date.now() - opened > 20_000) openAgain();
+  if (state.hold?.live) sendState(state.hold.live);
+}
+
+async function openAgain() {
+  opened = Date.now();
+  const url = await address();
+  if (/^https?:/.test(url)) await page("Page.navigate", { url }).catch(() => {});
 }
 
 /// A frame goes out only once the one before has left, so a slow connection
@@ -1300,6 +1392,7 @@ async function startFrames(conn, size) {
 async function frame(params, sessionId) {
   const conn = state.hold?.live;
   if (conn && sessionId === state.page?.sessionId) {
+    conn.streams = true;
     await say(conn, { frame: params.data, w: conn.size?.w, h: conn.size?.h, at: Date.now() });
   }
   state.cdp?.send("Page.screencastFrameAck", { sessionId: params.sessionId }, sessionId).catch(() => {});
@@ -1330,7 +1423,7 @@ async function theirMove(m) {
   else if (m.pick !== undefined) await ask(`(() => { const el = kip.focused(); if (el?.localName !== "select") return null; kip.mark(el); return kip.pick(el, "", ${Number(m.pick) | 0}); })()`);
   else if (m.size) await startFrames(state.hold.live, m.size);
   else if (m.go === "back") await ask("history.back()");
-  else if (m.go === "reload") await page("Page.reload");
+  else if (m.go === "reload") await (state.crashed ? openAgain() : page("Page.reload"));
   else if (m.dialog !== undefined) await page("Page.handleJavaScriptDialog", { accept: m.dialog === true });
   else if (m.type) return theirText(m.type);
   return null;
@@ -1379,16 +1472,18 @@ function serveLive(conn) {
       mine.live = conn;
       clearTimeout(mine.timer);
       if (before) { say(before, { ended: "elsewhere" }); before.end(); }
-      await startFrames(conn, m.size || {}).catch(() => {});
-      if (mine.dialog) say(conn, { dialog: mine.dialog });
-      sendState(conn);
       // The page can change with nobody touching it, and a device has to know
-      // that a still picture is a still page and not a lost connection.
-      conn.beat = setInterval(() => { say(conn, { tick: Date.now() }); sendState(conn); }, 1000);
+      // that a still picture is a still page and not a lost connection. It comes
+      // before anything the page has to answer.
+      conn.beat = setInterval(() => { say(conn, { tick: Date.now() }); sendState(conn); still(conn); }, 1000);
+      if (mine.dialog) say(conn, { dialog: mine.dialog });
+      if (state.crashed) openAgain();
+      sendState(conn);
+      await startFrames(conn, m.size || {}).catch(() => {});
       return;
     }
     if (!hold()) return;
-    const answer = await theirMove(m).catch(() => ({ refused: "page" }));
+    const answer = await soon(theirMove(m), 6000).catch(() => ({ refused: "page" }));
     if (answer) await say(conn, answer);
     setTimeout(() => sendState(conn), 200).unref();
   };
@@ -1694,10 +1789,12 @@ const commands = {
     state.hold = hold;
     leftAlone(hold);
     for (const s of body.loads || []) if (siteOf(s) === s) state.forCheck.add(s);
-    if (state.forCheck.size) {
+    if (state.crashed) await openAgain();
+    else if (state.forCheck.size) {
+      // Not for long: a check may never be done loading, and they see it come.
       const beforeLoad = state.loads;
       await page("Page.reload");
-      await waitUntil(() => state.loads !== beforeLoad, 10_000);
+      await waitUntil(() => state.loads !== beforeLoad, 4000);
     }
     return { ok: true, hold: hold.token };
   },
@@ -1708,8 +1805,7 @@ const commands = {
     const site = place(await address()).site;
     const hold = endHold(how);
     if (!hold) return { ok: true, held: false };
-    await page("Page.stopScreencast").catch(() => {});
-    await page("Emulation.clearDeviceMetricsOverride").catch(() => {});
+    await Promise.all([page("Page.stopScreencast"), page("Emulation.clearDeviceMetricsOverride")].map((p) => soon(p).catch(() => {})));
     if (hold.kind === "check" && site) state.checked.add(site);
     if (hold.kind === "sign_in" || state.typed.size) {
       const s = siteOf(hostOf(await address()));
@@ -1751,6 +1847,7 @@ function serve() {
           const cmd = Object.hasOwn(commands, parsed.cmd) ? commands[parsed.cmd] : null;
           if (!cmd) out = { ok: false, error: `no browser command named ${parsed.cmd}` };
           else if (state.hold && !["version", "hold", "release"].includes(parsed.cmd)) out = { ok: false, held: true, error: HELD };
+          else if (state.crashed && !["version", "hold", "release", "open"].includes(parsed.cmd)) out = { ok: false, error: CRASHED };
           else {
             remember(parsed);
             state.refused = null;

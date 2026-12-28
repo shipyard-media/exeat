@@ -5,7 +5,7 @@ import net from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 export const skip = !process.env.EXEAT_BROWSER && "needs EXEAT_BROWSER";
@@ -86,5 +86,12 @@ export async function start(t, pages, more = {}) {
     const { text } = await ask({ cmd: "read" });
     return JSON.parse(/colors(.*)end/.exec(text)[1]);
   };
-  return { ask, asked, device, colors, home, url: (host, path = "/") => `http://${host}:${port}${path}` };
+  /// Ends the browser's tabs the hard way, as when the memory runs out.
+  const crash = () => {
+    for (const line of execFileSync("ps", ["-axo", "pid,pgid,args"], { encoding: "utf8" }).split("\n")) {
+      const [, pid, group] = /^\s*(\d+)\s+(\d+).*--type=renderer/.exec(line) || [];
+      if (Number(group) === server.pid) process.kill(Number(pid), "SIGKILL");
+    }
+  };
+  return { ask, asked, crash, device, colors, home, url: (host, path = "/") => `http://${host}:${port}${path}` };
 }

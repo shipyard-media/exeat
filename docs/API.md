@@ -548,10 +548,10 @@ The agent's browser commands answer that the person has the page, and it gets no
 
 | Line | |
 |---|---|
-| `{"frame": "…", "w", "h", "at"}` | JPEG (base64) of the page, when it changes. `at` is when it was taken |
-| `{"page": {"site", "secure", "back", "google", "loading", "focus", "wall"}}` | Where they are. `focus` is the box with the cursor: `kind` (`password`, `code`, `email`, `username`, `phone`, `number`, `long`, `text`, `select`, `other`), `label`, its place, whether it's `filled`, and `options` for a `select` |
+| `{"frame": "…", "w", "h", "at"}` | JPEG (base64) of the page, when it changes, or once a second while the browser sends none by itself. `at` is when it was taken |
+| `{"page": {"site", "secure", "back", "google", "loading", "crashed", "focus", "wall"}}` | Where they are. `loading`: the site hasn't sent the page yet. `crashed`: its tab stopped working; it is opened again once by itself, and `go: reload` does it again. `focus` is the box with the cursor: `kind` (`password`, `code`, `email`, `username`, `phone`, `number`, `long`, `text`, `select`, `other`), `label`, its place, whether it's `filled`, and `options` for a `select` |
 | `{"dialog": {"kind", "message"}}` | The page asks something and waits |
-| `{"tick"}` | Nothing changed, and the connection is alive |
+| `{"tick"}` | Every second, also while the page itself answers nothing |
 | `{"typed"}`, `{"refused": "site" \| "box" \| "page"}` | What became of typed text |
 | `{"ended": "back" \| "cancel" \| "stop" \| "elsewhere" \| "gone" \| "again"}` | The last line. After `again` the page is still theirs: connect again |
 

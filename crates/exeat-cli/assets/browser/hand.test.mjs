@@ -16,7 +16,7 @@ const PAGES = {
     <a href="/login2">Again</a><a href="/list">See sites</a><button onclick="document.title='RESERVED'">Reserve</button><button onclick="document.title='MAP'">Show map</button>
     <form action="/msg"><input name="message"><button>Send</button></form>`,
   "/login2": `<style>body{margin:0}</style><input id="pw" type="password" style="${BIG};top:0;background:#f00;color:#f00"><input id="z" style="${BIG};top:100px;background:#f00">`,
-  "/list": "<h1>List</h1>", "/msg": "<h1>Sent</h1>", "/plain": "<h1>Hours</h1>",
+  "/list": `<title>List</title><h1>List</h1><a href="/plain" target="_blank" style="${BIG};top:100px">Hours</a>`, "/msg": "<h1>Sent</h1>", "/plain": "<h1>Hours</h1>",
   "/check": `<title>Just a moment...</title><style>body{margin:0}</style><div id="b" style="${BIG};top:0;background:#ccc">Press and hold</div>
     <script src="http://js.hcaptcha.com:PORT/api.js"></script><script>let t; b.onmousedown = () => { t = Date.now(); }; b.onmouseup = () => { if (Date.now() - t > 700) location = "/list"; };</script>`,
   "/api.js": "document.title += ' loaded'",
@@ -160,4 +160,82 @@ test("a check for a person is theirs, and an empty chair isn't Kip's turn", { sk
   await ask({ cmd: "stop" });
   assert.equal((await ask({ cmd: "wait", ms: 10 })).how, "stop");
   assert.match((await ask({ cmd: "click_at", x: 10, y: 10 })).error, /check for a person|pressed Stop/);
+});
+
+test("a page that is stuck says so, and the way out works", { skip }, async (t) => {
+  let port = "", late = false, asks = 0;
+  const { ask, asked, crash, device, url } = await start(t, {
+    ...PAGES,
+    // The site answers once, and then not again until `late` is over.
+    "/check": () => (late && ++asks > 1 ? undefined : PAGES["/check"].replace("PORT", port)),
+  });
+  port = new URL(url("x")).port;
+  const loads = ["hcaptcha.com"], size = { w: 393, h: 600, scale: 3 };
+  const took = async (what) => { const from = Date.now(); await what; return Date.now() - from; };
+
+  // The site doesn't send its page again when the check's files are let in.
+  late = true;
+  await ask({ cmd: "open", url: url("walled.test", "/check") });
+  let hold;
+  assert.ok(await took(ask({ cmd: "hold", kind: "check", loads }).then((h) => { hold = h.hold; })) < 6000);
+  let phone = device({ hold, size });
+  await phone.until((m) => m.tick, 2500);
+  await phone.until((m) => m.frame, 2500);
+  const at = (await phone.until((m) => m.page, 2500)).page;
+  assert.deepEqual([at.site, at.loading], ["walled.test", true]);
+  // Loaded again once the site answers.
+  late = false;
+  phone.send({ go: "reload" });
+  await phone.until((m) => m.page && !m.page.loading && m.page.wall === "check");
+  late = true; asks = 1;
+  phone.send({ go: "reload" });
+  await phone.until((m) => m.page?.loading && m === phone.got.findLast((n) => n.page));
+  assert.ok(await took(ask({ cmd: "release", how: "cancel" })) < 5000);
+  assert.equal((await ask({ cmd: "wait", ms: 10 })).how, "cancel");
+
+  // The tab crashes: it's opened again by itself, once.
+  late = false;
+  assert.equal((await ask({ cmd: "open", url: url("walled.test", "/login") })).ok, true);
+  ({ hold } = await ask({ cmd: "hold", kind: "sign_in" }));
+  phone = device({ hold, size });
+  await phone.until((m) => m.frame);
+  const before = asked.filter((a) => a === "GET /login").length;
+  let seen = phone.got.length;
+  const later = (find) => phone.until((m) => phone.got.indexOf(m) >= seen && find(m));
+  crash();
+  await later((m) => m.frame);
+  await later((m) => m.page && !m.page.crashed && !m.page.loading);
+  assert.equal(asked.filter((a) => a === "GET /login").length, before + 1);
+  phone.send({ tap: { x: 40, y: 120 } });
+  await later((m) => m.page?.focus?.kind === "password");
+
+  // Again right away: now it's said, and Reload brings it back.
+  seen = phone.got.length;
+  crash();
+  assert.equal((await later((m) => m.page?.crashed)).page.site, "walled.test");
+  await sleep(1200);
+  assert.ok(phone.got.at(-1).tick || phone.got.at(-2).tick);
+  seen = phone.got.length;
+  phone.send({ go: "reload" });
+  await later((m) => m.frame);
+  await later((m) => m.page && !m.page.crashed);
+  await ask({ cmd: "release", how: "cancel" });
+
+  // Kip's own turn: it's told, and nothing waits for good.
+  crash();
+  await sleep(500);
+  assert.match((await ask({ cmd: "read" })).error, /crashed/);
+  assert.match((await ask({ cmd: "open", url: url("walled.test", "/list") })).text, /List/);
+
+  // A link that opens another tab: the person sees that one.
+  ({ hold } = await ask({ cmd: "hold", kind: "check" }));
+  phone = device({ hold, size });
+  await phone.until((m) => m.frame);
+  await sleep(500);
+  seen = phone.got.length;
+  phone.send({ tap: { x: 40, y: 120 } });
+  for (let i = 0; i < 60 && !asked.includes("GET /plain"); i++) await sleep(50);
+  await later((m) => m.frame);
+  await ask({ cmd: "release", how: "back" });
+  assert.match((await ask({ cmd: "read" })).text, /Hours/);
 });
