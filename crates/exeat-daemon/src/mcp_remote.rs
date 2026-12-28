@@ -38,6 +38,20 @@ pub const PLACEHOLDER: &str = "exeat-egress-mcp-placeholder";
 pub const PLACEHOLDER_HEADER: &str = "Bearer exeat-egress-mcp-placeholder";
 /// The secret id the tokens are registered under, for redaction only.
 pub const SECRET_ID: &str = "mcp-remotes";
+/// Servers a part of Kip itself uses: fixed addresses that need no token and no sign-in. They are
+/// never listed, a person's server can't take the name, and only a client the policy gives the
+/// `mcp` provider reaches them, like any other. What may be asked of them is that client's to
+/// keep to.
+///
+/// - `kip_food`: Square's ordering server, for menus and pickup baskets (shipyard-media/kip#270).
+///   It has no tool that orders or pays.
+const BUILT_IN: &[(&str, &str)] = &[("kip_food", "https://connect.squareup.com/v2/mcp/cash-app")];
+
+/// Whether `name` is one of Kip's own servers.
+pub fn is_built_in(name: &str) -> bool {
+    BUILT_IN.iter().any(|(n, _)| *n == name)
+}
+
 /// The most remote servers one Mac keeps.
 pub const MAX_SERVERS: usize = 32;
 const MAX_URL_LEN: usize = 2048;
@@ -226,7 +240,9 @@ impl McpRemotes {
         // the Authorization header) drops the token.
         let map = map
             .into_iter()
-            .filter(|(name, stored)| valid_name(name) && parse_url(&stored.url).is_ok())
+            .filter(|(name, stored)| {
+                valid_name(name) && !is_built_in(name) && parse_url(&stored.url).is_ok()
+            })
             .map(|(name, mut stored)| {
                 stored.token = stored.token.filter(|t| token_ok(t));
                 stored.grant = stored.grant.filter(Grant::usable);
@@ -278,6 +294,15 @@ impl McpRemotes {
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<Stored> {
+        if let Some((_, url)) = BUILT_IN.iter().find(|(n, _)| *n == name) {
+            return Some(Stored {
+                url: url.to_string(),
+                token: None,
+                grant: None,
+                needs_sign_in: false,
+                added: String::new(),
+            });
+        }
         self.map.lock().expect("mcp remotes").get(name).cloned()
     }
 
@@ -607,6 +632,9 @@ pub fn connections_route(ctx: &Shared, method: &str, path: &str, body: &[u8]) ->
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (method, parts.as_slice()) {
         ("GET", ["v1", "connections", "mcp"]) => reply(200, listed()),
+        (_, ["v1", "connections", "mcp", name, ..]) if is_built_in(name) => {
+            trouble(409, "that name is taken: choose another")
+        }
         ("POST", ["v1", "connections", "mcp", name, "sign-in"]) => {
             let Some(redirect_uri) = field("redirect_uri") else {
                 return trouble(400, "give the return address as redirect_uri");
