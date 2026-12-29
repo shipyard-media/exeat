@@ -6,6 +6,9 @@
 
 - With GitHub connected, a sandbox of an `exec: true` profile gets the connection's placeholder, so `git` and `gh` in it can fetch private repositories. It still gets no other credential, and a push still asks. `gh` is in the tools image; an image from before has to be built again. (#98)
 - A rules file from before the GitHub connection gets GitHub's rules when it is loaded: the sign-in for `github.com`, `api.github.com`, and the rules for `git push`. Only a file that opens `github.com` and doesn't know the connection; a rule that denies or asks stays as written, and so does the file. The daemon's log and `exeat policy check` say what was added. (#99)
+### Agents start without waiting for input
+
+- Only a sign-in has a standard input in its sandbox. Every other command gets an empty one, so Claude Code doesn't wait 3 seconds for it where the runtime leaves it open (shipyard-media/kip#310).
 
 ### Ordering food
 

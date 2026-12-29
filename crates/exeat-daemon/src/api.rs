@@ -2968,7 +2968,7 @@ fn launch(
             command.insert(1, "--mcp-config".into());
         }
     }
-    let command = wrap_command(&command, GUEST_STATUS_PATH);
+    let command = wrap_command(&command, GUEST_STATUS_PATH, body.login);
     for mount in body.mounts {
         if crate::people::holds_sign_ins(&ctx.state_dir, std::path::Path::new(&mount.source)) {
             let _ = std::fs::remove_dir_all(&run_dir.dir);
@@ -3736,7 +3736,12 @@ fn write_ready(ready: &std::path::Path) -> Result<(), String> {
 /// source map, so the first probe is not denied for lack of a policy. Docker
 /// and Apple container both report the address after the container exists,
 /// which is why the wait is in the guest rather than before `run`.
-pub fn wrap_command(command: &[String], status_path: &str) -> Vec<String> {
+///
+/// Only a sign-in `keeps_input`. Nobody types anything for the others, and an agent that finds its
+/// standard input open but silent waits for it first: Claude Code does so for 3 seconds of every
+/// answer (shipyard-media/kip#310). What the runtime leaves there differs, so it's closed here.
+pub fn wrap_command(command: &[String], status_path: &str, keeps_input: bool) -> Vec<String> {
+    let input = if keeps_input { "" } else { " </dev/null" };
     let ready = std::path::Path::new(status_path)
         .parent()
         .map(|dir| dir.join("ready"))
@@ -3747,7 +3752,7 @@ pub fn wrap_command(command: &[String], status_path: &str) -> Vec<String> {
 v6=off; for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do [ -r \"$f\" ] || continue; case \"$f\" in */lo/*) continue;; esac; [ \"$(cat \"$f\")\" = 1 ] || v6=on; done; \
 [ \"$v6\" = on ] && echo 'exeat: warning: IPv6 is enabled inside this sandbox' >&2; \
 printf 'ipv6=%s\\n' \"$v6\" > '{status_path}' 2>/dev/null; \
-code=0; \"$@\" || code=$?; \
+code=0; \"$@\"{input} || code=$?; \
 printf 'ipv6=%s\\nexit=%s\\n' \"$v6\" \"$code\" > '{status_path}' 2>/dev/null; \
 exit \"$code\""
     );
@@ -4425,7 +4430,7 @@ mod tests {
         let status = dir.join("status");
         std::fs::write(dir.join("ready"), b"ready\n").unwrap();
         let owned: Vec<String> = command.iter().map(|part| part.to_string()).collect();
-        let wrapped = wrap_command(&owned, status.to_str().unwrap());
+        let wrapped = wrap_command(&owned, status.to_str().unwrap(), false);
         let out = std::process::Command::new(&wrapped[0])
             .args(&wrapped[1..])
             .output()
@@ -4455,6 +4460,33 @@ mod tests {
         assert_eq!(guest.exit, Some(127));
     }
 
+    /// A pipe that stays open and brings nothing: the agent sees an end at once, a sign-in waits.
+    #[test]
+    fn only_a_sign_in_keeps_its_input() {
+        let dir = std::env::temp_dir().join(format!(
+            "exeat-input-{}-{}",
+            std::process::id(),
+            exeat_core::policy::random_token(4).unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = dir.join("status");
+        std::fs::write(dir.join("ready"), b"ready\n").unwrap();
+        for (keeps, ends) in [(false, true), (true, false)] {
+            let wrapped = wrap_command(&["cat".into()], status.to_str().unwrap(), keeps);
+            let mut child = std::process::Command::new(&wrapped[0])
+                .args(&wrapped[1..])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let open = child.stdin.take();
+            thread::sleep(Duration::from_millis(500));
+            assert_eq!(child.try_wait().unwrap().is_some(), ends, "keeps {keeps}");
+            drop(open);
+            assert!(child.wait().unwrap().success());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_agent_does_not_start_until_its_address_is_registered() {
         let dir = std::env::temp_dir().join(format!(
@@ -4468,7 +4500,7 @@ mod tests {
         let marker = dir.join("marker");
         let ready = dir.join("ready");
         let owned = vec!["touch".into(), marker.display().to_string()];
-        let wrapped = wrap_command(&owned, status.to_str().unwrap());
+        let wrapped = wrap_command(&owned, status.to_str().unwrap(), false);
         let mut child = std::process::Command::new(&wrapped[0])
             .args(&wrapped[1..])
             .spawn()
@@ -4497,7 +4529,7 @@ mod tests {
         let status = dir.join("status");
         let marker = dir.join("marker");
         let owned = vec!["touch".into(), marker.display().to_string()];
-        let wrapped = wrap_command(&owned, status.to_str().unwrap());
+        let wrapped = wrap_command(&owned, status.to_str().unwrap(), false);
         let out = std::process::Command::new(&wrapped[0])
             .args(&wrapped[1..])
             .output()
