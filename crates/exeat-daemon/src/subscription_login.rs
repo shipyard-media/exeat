@@ -75,6 +75,8 @@ struct Job {
     view: AccountView,
     session: Option<SessionHandle>,
     started: Instant,
+    /// The last thing the CLI said that is fit to show (`reason`).
+    said: Option<String>,
 }
 
 /// Whose sign-in (None: the owner's) and to which agent.
@@ -230,6 +232,9 @@ pub fn refresh(ctx: &Shared, person: Option<&str>, agent: &str) {
             return;
         }
         apply_output(agent, &mut job.view, &chunk);
+        if let Some(said) = chunk.lines().rev().find_map(reason) {
+            job.said = Some(said);
+        }
         // Claude Code asks with `Paste code here if prompted > ` and no
         // newline. A page is read from finished lines only.
         if waiting_for_code(&open_line) {
@@ -246,9 +251,25 @@ pub fn refresh(ctx: &Shared, person: Option<&str>, agent: &str) {
                         Ok(()) => "the CLI ended without saving a sign-in".to_string(),
                         Err(why) => why,
                     };
-                    log_failure(ctx, agent, "didn't finish", &why);
+                    // Before there was a page or a question, nothing the CLI said can come
+                    // from the person's sign-in, so its reason is shown (#66). After that
+                    // it may repeat what they pasted.
+                    let needles = ctx.secrets.needles();
+                    let said = job
+                        .said
+                        .take()
+                        .filter(|_| job.view.url.is_none() && !job.view.needs_code)
+                        .filter(|said| !needles.iter().any(|n| !n.is_empty() && said.contains(n)));
+                    let log = match &said {
+                        Some(said) => format!("{why}: {said}"),
+                        None => why,
+                    };
+                    log_failure(ctx, agent, "didn't finish", &log);
                     job.view.status = "failed".into();
-                    job.view.error = Some("the sign-in didn't finish".into());
+                    job.view.error = Some(match said {
+                        Some(said) => plain_reason(agent, &said),
+                        None => "the sign-in didn't finish".into(),
+                    });
                 }
             }
             clear_secrets_from_view(&mut job.view);
@@ -294,6 +315,7 @@ pub fn start(
                 },
                 session: None,
                 started: Instant::now(),
+                said: None,
             },
         );
         generation
@@ -313,6 +335,8 @@ pub fn start(
         driver
             .start(ctx, backend, person, agent)
             .map_err(|err| (500, err))
+    } else if let Some(why) = crate::toolupdates::update_before_sign_in(ctx, backend, agent) {
+        Err((409, why))
     } else {
         ContainerSession::start(ctx, backend, person, agent)
             .map(|session| Box::new(session) as Box<dyn LoginSession>)
@@ -458,6 +482,7 @@ pub fn cancel(
         session.lock().expect("login session").cancel();
     }
     if sign_out {
+        crate::waiting::stop_all(ctx, agent, person);
         crate::people::prepare_state_dir(&ctx.state_dir, person)
             .and_then(|own| crate::subscription::clear_auth_home(&own, agent))
             .map_err(|_| (500, "the sign-in couldn't be removed".into()))?;
@@ -470,6 +495,7 @@ pub fn cancel(
                 view: cancelled.clone(),
                 session: None,
                 started: Instant::now(),
+                said: None,
             },
         );
     }
@@ -533,6 +559,56 @@ fn failure_line(agent: &str, what: &str, why: &str, secrets: &[String]) -> Strin
         "{}: the {agent} subscription sign-in {what}: {why}",
         exeat_core::NAME
     )
+}
+
+/// A line that says why the CLI gave up and holds nothing that could be a
+/// link, a code, a key or an account. Anything doubtful is left out.
+fn reason(line: &str) -> Option<String> {
+    let line = strip_escapes(line);
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = line.to_ascii_lowercase();
+    let gives_up = [
+        "error",
+        "fail",
+        "cannot",
+        "can't",
+        "could not",
+        "couldn't",
+        "unable",
+        "denied",
+        "refused",
+        "invalid",
+        "expired",
+        "timed out",
+        "timeout",
+        "not set",
+        "not found",
+        "not supported",
+        "not available",
+        "unknown",
+        "requires",
+        "must ",
+    ]
+    .iter()
+    .any(|word| lower.contains(word));
+    let plain = line.split(' ').all(|word| {
+        let digits = word.chars().filter(char::is_ascii_digit).count();
+        let letters = word.chars().filter(char::is_ascii_alphabetic).count();
+        word.len() <= 32 && !word.contains(['=', '@', '/', '\\']) && !(digits > 0 && letters > 2)
+    });
+    (gives_up && plain && line.len() <= 240 && login_user_code(&line).is_none()).then_some(line)
+}
+
+/// What an app shows for it: one known reason in plain words, or the CLI's
+/// own sentence with the name of the tool that said it.
+fn plain_reason(agent: &str, said: &str) -> String {
+    let title = crate::toolimages::agent(agent).map_or(agent, |a| a.title);
+    if said.contains("modelProvider") || said.contains("GEMINI_API_KEY") {
+        return format!(
+            "{title} on this Mac is set to use an API key, so it turned the account sign-in away. Update {title} in Settings, then sign in again."
+        );
+    }
+    format!("{title} ended the sign-in. It said: {said}")
 }
 
 fn waiting_for_code(line: &str) -> bool {

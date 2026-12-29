@@ -29,6 +29,8 @@ pub struct AgentImage {
     pub image: &'static str,
     /// Path of its Dockerfile inside the build context.
     pub dockerfile: &'static str,
+    /// Its package on npm, or nothing for one with an installer of its own.
+    pub npm: Option<&'static str>,
     /// Every file the Dockerfile copies, by its path in the build context.
     pub files: &'static [(&'static str, &'static str)],
 }
@@ -37,6 +39,11 @@ pub struct AgentImage {
 pub const RECIPE_LABEL: &str = "dev.exeat.recipe";
 
 impl AgentImage {
+    /// The program the image runs, which is also what answers `--version`.
+    pub fn command(&self) -> &'static str {
+        self.name
+    }
+
     /// A digest of everything exeat packages for this agent's image.
     pub fn recipe_id(&self) -> String {
         let mut context = ring::digest::Context::new(&ring::digest::SHA256);
@@ -92,6 +99,12 @@ const BASE_PACKAGES: (&str, &str) = (
     include_str!("../assets/agent-images/images/base-packages.sh"),
 );
 
+/// Rust and a C compiler: a coding agent builds and tests what it changes.
+const RUST: (&str, &str) = (
+    "images/rust.sh",
+    include_str!("../assets/agent-images/images/rust.sh"),
+);
+
 /// Claude Code first: it is the default coding agent.
 /// Grok Build is the first fallback.
 pub const AGENTS: &[AgentImage] = &[
@@ -101,6 +114,7 @@ pub const AGENTS: &[AgentImage] = &[
         description: "Anthropic's coding agent. Signs in with an Anthropic API key or a Claude Pro/Max subscription.",
         image: "exeat-claude:local",
         dockerfile: "images/Dockerfile.claude",
+        npm: Some("@anthropic-ai/claude-code"),
         files: &[
             (
                 "images/Dockerfile.claude",
@@ -108,6 +122,7 @@ pub const AGENTS: &[AgentImage] = &[
             ),
             ENTRYPOINT,
             BASE_PACKAGES,
+            RUST,
             (
                 "images/exeat-mcp-relay.c",
                 include_str!("../assets/agent-images/images/exeat-mcp-relay.c"),
@@ -120,6 +135,7 @@ pub const AGENTS: &[AgentImage] = &[
         description: "xAI's coding agent. Signs in with your SuperGrok or X Premium account, or an xAI API key.",
         image: "exeat-grok:local",
         dockerfile: "images/Dockerfile.grok",
+        npm: Some("@xai-official/grok"),
         files: &[
             (
                 "images/Dockerfile.grok",
@@ -127,6 +143,7 @@ pub const AGENTS: &[AgentImage] = &[
             ),
             ENTRYPOINT,
             BASE_PACKAGES,
+            RUST,
             (
                 "images/grok/entrypoint.sh",
                 include_str!("../assets/agent-images/images/grok/entrypoint.sh"),
@@ -143,6 +160,7 @@ pub const AGENTS: &[AgentImage] = &[
         description: "OpenAI's coding agent. Signs in with a Codex access token or an OpenAI API key.",
         image: "exeat-codex:local",
         dockerfile: "images/Dockerfile.codex",
+        npm: Some("@openai/codex"),
         files: &[
             (
                 "images/Dockerfile.codex",
@@ -150,6 +168,7 @@ pub const AGENTS: &[AgentImage] = &[
             ),
             ENTRYPOINT,
             BASE_PACKAGES,
+            RUST,
         ],
     },
     AgentImage {
@@ -158,6 +177,7 @@ pub const AGENTS: &[AgentImage] = &[
         description: "Google's coding agent. Signs in with a Gemini API key or a Google account subscription.",
         image: "exeat-agy:local",
         dockerfile: "images/Dockerfile.agy",
+        npm: None,
         files: &[
             (
                 "images/Dockerfile.agy",
@@ -165,6 +185,7 @@ pub const AGENTS: &[AgentImage] = &[
             ),
             ENTRYPOINT,
             BASE_PACKAGES,
+            RUST,
             (
                 "images/agy/entrypoint.sh",
                 include_str!("../assets/agent-images/images/agy/entrypoint.sh"),
@@ -204,7 +225,14 @@ pub fn build_status(name: &str) -> Option<BuildStatus> {
 }
 
 /// Lay the agent's files out as they are in the source tree and build.
-pub fn build_image(program: &Path, agent: &AgentImage, fresh: bool) -> Result<(), String> {
+/// `version` is the release to install, and makes the build skip a cached
+/// layer that holds another one; without it, the newest.
+pub fn build_image(
+    program: &Path,
+    agent: &AgentImage,
+    fresh: bool,
+    version: Option<&str>,
+) -> Result<(), String> {
     let dir: PathBuf = std::env::temp_dir().join(format!(
         "{}-agent-{}-{}",
         exeat_core::NAME,
@@ -233,6 +261,11 @@ pub fn build_image(program: &Path, agent: &AgentImage, fresh: bool) -> Result<()
         command
             .arg("--label")
             .arg(format!("{RECIPE_LABEL}={}", agent.recipe_id()));
+        if let Some(version) = version {
+            command
+                .arg("--build-arg")
+                .arg(format!("AGENT_VERSION={version}"));
+        }
         if fresh {
             command.arg("--pull").arg("--no-cache");
         }
@@ -255,46 +288,86 @@ pub fn build_image(program: &Path, agent: &AgentImage, fresh: bool) -> Result<()
 
 /// Build in the background; a second call while one runs does nothing.
 pub fn start_build(state_dir: &Path, engine: &str, agent: &'static AgentImage, fresh: bool) {
-    {
-        let mut map = builds().lock().expect("builds");
-        if map
-            .get(agent.name)
-            .is_some_and(|s| s.state == BuildState::Building)
-        {
-            return;
-        }
-        map.insert(
-            agent.name.to_string(),
-            BuildStatus {
-                state: BuildState::Building,
-                error: None,
-            },
-        );
+    if !claim(agent) {
+        return;
     }
-    let program = crate::addons::engine_program(engine);
     let state_dir = state_dir.to_path_buf();
     let engine = engine.to_string();
     std::thread::spawn(move || {
-        let status = match build_image(&program, agent, fresh) {
-            Ok(()) => {
-                if let Err(e) = note_build(&state_dir, &engine, agent) {
-                    eprintln!("{}: note the {} image: {e}", exeat_core::NAME, agent.title);
-                }
-                BuildStatus {
-                    state: BuildState::Ready,
-                    error: None,
-                }
-            }
-            Err(error) => BuildStatus {
-                state: BuildState::Failed,
-                error: Some(error),
-            },
-        };
-        builds()
-            .lock()
-            .expect("builds")
-            .insert(agent.name.to_string(), status);
+        // The newest version by name, so a cached layer can't bring back an older one.
+        let version = crate::toolupdates::latest_agent(agent).ok();
+        build(&state_dir, &engine, agent, fresh, version.as_deref());
     });
+}
+
+/// Updates the image to `version` and waits for it. `false` when it couldn't be built, or
+/// when a build of it is already running.
+pub fn update_to(
+    state_dir: &Path,
+    engine: &str,
+    agent: &'static AgentImage,
+    version: &str,
+) -> bool {
+    claim(agent) && build(state_dir, engine, agent, false, Some(version))
+}
+
+/// Marks the agent as building, unless it already is.
+fn claim(agent: &AgentImage) -> bool {
+    let mut map = builds().lock().expect("builds");
+    if map
+        .get(agent.name)
+        .is_some_and(|s| s.state == BuildState::Building)
+    {
+        return false;
+    }
+    map.insert(
+        agent.name.to_string(),
+        BuildStatus {
+            state: BuildState::Building,
+            error: None,
+        },
+    );
+    true
+}
+
+fn build(
+    state_dir: &Path,
+    engine: &str,
+    agent: &AgentImage,
+    fresh: bool,
+    version: Option<&str>,
+) -> bool {
+    let program = crate::addons::engine_program(engine);
+    let status = match build_image(&program, agent, fresh, version) {
+        Ok(()) => {
+            if let Err(e) = note_build(state_dir, engine, agent) {
+                eprintln!("{}: note the {} image: {e}", exeat_core::NAME, agent.title);
+            }
+            crate::toolupdates::built(
+                state_dir,
+                engine,
+                agent.name,
+                agent.image,
+                &[agent.command(), "--version"],
+                // What npm was asked for is what it installed.
+                version.filter(|_| agent.npm.is_some()),
+            );
+            BuildStatus {
+                state: BuildState::Ready,
+                error: None,
+            }
+        }
+        Err(error) => BuildStatus {
+            state: BuildState::Failed,
+            error: Some(error),
+        },
+    };
+    let ok = status.state == BuildState::Ready;
+    builds()
+        .lock()
+        .expect("builds")
+        .insert(agent.name.to_string(), status);
+    ok
 }
 
 /// Remove the image. Its policy stays, so adding it again is one build.
@@ -334,6 +407,7 @@ pub fn remove_image(state_dir: &Path, engine: &str, agent: &AgentImage) -> Resul
     builds().lock().expect("builds").remove(agent.name);
     if output.status.success() {
         let _ = fs::remove_file(note_path(state_dir, engine, agent));
+        crate::toolupdates::forget(state_dir, engine, agent.name);
         Ok(())
     } else {
         Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
@@ -420,6 +494,16 @@ mod tests {
         }
         let tools = std::fs::read_to_string(repo.join("images/Dockerfile.tools")).unwrap();
         assert!(tools.contains("RUN sh /tmp/base-packages.sh"));
+        assert!(
+            tools.contains(" gh git "),
+            "gh, for a connected GitHub (#98)"
+        );
+        for part in [
+            " gcc g++ libc6-dev make pkg-config ",
+            "--component clippy --component rustfmt --default-toolchain stable",
+        ] {
+            assert!(tools.contains(part), "Rust and its linker (#102): {part}");
+        }
         let base = std::fs::read_to_string(repo.join("images/base-packages.sh")).unwrap();
         for package in [
             "python3-pip",
@@ -463,13 +547,34 @@ mod tests {
         .unwrap();
         fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
         let grok = agent("grok").unwrap();
-        build_image(&engine, grok, true).unwrap();
+        build_image(&engine, grok, true, Some("0.3.11")).unwrap();
         let argv = fs::read_to_string(dir.join("argv")).unwrap();
         assert!(
             argv.contains(&format!("--label {RECIPE_LABEL}={}", grok.recipe_id())),
             "{argv}"
         );
+        assert!(argv.contains("--build-arg AGENT_VERSION=0.3.11"), "{argv}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An update names its version, or a cached layer would answer with the old one, and a
+    /// tool that can't start fails its build, or it would replace one that works.
+    #[test]
+    fn every_agent_image_takes_a_version_and_tries_its_tool() {
+        for agent in AGENTS {
+            let dockerfile = agent.files[0].1;
+            let arg = dockerfile.find("ARG AGENT_VERSION=").expect(agent.name);
+            let used = dockerfile.find("${AGENT_VERSION}").expect(agent.name);
+            assert!(arg < used, "{}", agent.name);
+            assert!(
+                dockerfile.contains(&format!("{} --version", agent.command())),
+                "{}",
+                agent.name
+            );
+            if let Some(package) = agent.npm {
+                assert!(dockerfile.contains(&format!("{package}@${{AGENT_VERSION}}")));
+            }
+        }
     }
 
     #[test]

@@ -70,6 +70,16 @@ Codesign and notarization in that workflow are optional. They run only when thes
 | `APPLE_ID` | Apple ID for `notarytool` |
 | `APPLE_APP_PASSWORD` | App-specific password |
 
+The Client IDs that people sign in to GitHub and Google with go in while exeat compiles. Set them once as repository **variables** (Settings, Secrets and variables, Actions, Variables), not secrets, because they're public:
+
+| Variable | What it is |
+| --- | --- |
+| `EXEAT_GITHUB_CLIENT_ID` | The GitHub App's Client ID ([GITHUB_APP.md](GITHUB_APP.md)) |
+| `EXEAT_GITHUB_APP_SLUG` | The end of its public link, `https://github.com/apps/<slug>` |
+| `EXEAT_GOOGLE_CLIENT_ID` | The Google client's ID ([GOOGLE_OAUTH.md](GOOGLE_OAUTH.md)) |
+
+Without them the workflow warns, and that release says `not_set_up` for the one that's missing. For a disk image you build yourself, set the same three in the shell that runs `scripts/build-dmg.sh`.
+
 The team ID in the workflow is `5JJZ666ZG4`. A release built without those secrets is unsigned. The local `scripts/build-dmg.sh` path above is the one that produces the notarized DMG. Prefer that DMG. If the workflow attached an unsigned image, replace `Exeat-0.1.0.dmg` on the release with the stapled file and rebuild `SHA256SUMS` so the DMG line matches the file you shipped:
 
 ```sh

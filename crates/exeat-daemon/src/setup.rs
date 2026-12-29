@@ -467,7 +467,7 @@ fn quick_ok(mut command: Command, timeout: Duration) -> bool {
 
 /// Whether the child succeeded, or `None` when it was still running at the
 /// timeout and was stopped.
-fn wait_exit(child: &mut std::process::Child, timeout: Duration) -> Option<bool> {
+pub(crate) fn wait_exit(child: &mut std::process::Child, timeout: Duration) -> Option<bool> {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {

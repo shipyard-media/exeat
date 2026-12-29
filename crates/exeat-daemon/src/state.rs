@@ -51,6 +51,13 @@ pub struct SandboxRecord {
     /// Local model name, for an Ollama run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The most memory it can use, in megabytes, when exeat chose it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u64>,
+    /// Something in it was stopped for lack of memory. Only said of a coding
+    /// job's agent; a command's reply says it for a command.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ran_out: bool,
     /// Container engine that runs it (`apple` or `docker`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
@@ -203,6 +210,10 @@ pub struct Shared {
     pub approval_timeout: Duration,
     pub events: Events,
     pub sandboxes: Mutex<BTreeMap<String, SandboxRecord>>,
+    /// Which sandbox has which project's disk for builds.
+    pub build_disks: crate::room::Disks,
+    /// How often each sandbox was seen to stop something for lack of memory.
+    pub ran_out: Mutex<BTreeMap<String, u64>>,
     pub network: Mutex<Option<LiveNetwork>>,
     pub state_dir: PathBuf,
     /// Hosts the human marked "always allow" for this daemon process.
@@ -229,6 +240,9 @@ pub struct Shared {
     /// Sandboxes exeat started to ask a tool something (`plan_models`). They
     /// never raise an approval and aren't listed as sessions.
     pub questions: Mutex<BTreeSet<String>>,
+    /// Sandboxes whose agent is up and waits for its one message (`crate::waiting`). They aren't
+    /// listed as sessions until it has come.
+    pub waiting: Mutex<BTreeMap<String, crate::waiting::Waiting>>,
     /// Source address to sandbox id. An address claimed by two runs is dropped.
     pub sandbox_ips: Mutex<BTreeMap<String, String>>,
     /// Ports this daemon is listening on. A local model server must not use one.

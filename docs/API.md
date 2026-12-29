@@ -392,6 +392,10 @@ address. Calls do not move token or dollar caps.
 method or path) or `needs_sign_in` (the server wants the person to sign in, or
 to sign in again). `502 connect_failed` when the server cannot be reached.
 
+`kip_food` is a server exeat already has the address of (Square's ordering server, for Kip's
+menus and pickup baskets): it needs no token, isn't listed, and the name can't be given to
+another server.
+
 ## Remote MCP servers (`/v1/connections/mcp`)
 
 Host API only.
@@ -489,6 +493,20 @@ Without `prompt`, the run still starts (a terminal user may pass their own argum
 
 Errors carry `command` too. An agent the loaded policy does not define is `404`, and the error names the policy under `~/.exeat/policies` that does, for example `exeat daemon --policy ~/.exeat/policies/codex.yaml`. No container backend or no network is `503`.
 
+## `POST /v1/sessions/{id}/message`
+
+Starting a sandbox and Claude Code in it takes seconds. With `"waits": true`, `POST /v1/sessions` does that before there is a message, and this gives it the message: `{"prompt": "Fix the failing test"}`.
+
+- Only for `"agent": "claude"`, with an API key or a plan, and without `prompt`. Anything else is a 400.
+- Claude Code runs with `-p --input-format stream-json`, its own way of taking a message from a program. It connects its MCP servers and asks no model anything until the message is there. It gets one message, works on it as with `prompt`, and exits.
+- Until then `GET /v1/sessions` leaves it out: nobody asked it anything yet. After that it is a sandbox like any other. `POST /v1/sessions/{id}/stop` works at any time.
+- What a run is checked for at its start (the project's `.git`) is recorded when the message comes, so somebody's own work in the folder meanwhile isn't taken for the agent's.
+- It ends by itself after 10 minutes without a message, when its tool is removed, and when the person signs out of the plan it uses.
+
+The answer is the sandbox, as from `POST /v1/sessions`. 400: no `prompt`. 404: no such sandbox. 409: it isn't waiting (any more), or the project's `.git` was replaced since; start a new one with the message.
+
+`/v1/health` lists `waiting_sessions` under `capabilities` when this exeat can do it.
+
 ## `GET /v1/sessions/{id}/log`
 
 Host surface only. The sandbox's log file as `text/plain; charset=utf-8`. This is the sandbox's own output: treat it as untrusted text. Known real keys the daemon holds are replaced with `[redacted]`. ANSI sequences are left in the body.
@@ -514,12 +532,14 @@ Runs one command in a running sandbox whose agent profile sets `exec: true` (the
 The command runs as the sandbox user, in `/work`, under `timeout` inside the sandbox. `timeout_secs` is 1 to 600 (default 60). Time the command spends waiting on an approval for its sandbox (a host the policy marks `ask`, or a `git push`) does not count toward `timeout_secs`. It may wait up to twice the approval window in all (at most 30 minutes) on top of its own time. When its own time runs out, the daemon stops it inside the sandbox and answers `"timed_out": true`. `stdin` is at most 8 MiB. An argv or stdin that holds a real secret from `secrets.env` is refused with `400`, and the error does not repeat it. Unknown fields are `400`.
 
 ```json
-{ "exit_code": 0, "stdout": "...", "stderr": "", "timed_out": false, "truncated": false }
+{ "exit_code": 0, "stdout": "...", "stderr": "", "timed_out": false, "truncated": false, "out_of_memory": false, "memory_mb": 4096 }
 ```
+
+`out_of_memory` is true when something in the sandbox was stopped for lack of memory while the command ran, and `memory_mb` is the most it can use. A running sandbox can't grow: start another with `"more_than": <memory_mb>` on `POST /v1/sessions`, which gives it twice as much, up to what the computer can spare, and stop this one. `"job": true` there says that the commands are a coding job's, so it starts with a quarter of the computer's memory (2 to 8 GB) in place of 1 or 2 GB. The project's own disk at `/build` (Apple's engine only) goes from one to the next. With an agent that isn't `exec: true`, `"job": true` gives that agent the same memory and the same disk: the sandboxes that ran commands on the project make way first, and its record in `GET /v1/sessions` has `ran_out: true` once something in it was stopped for lack of memory.
 
 stdout and stderr are each cut at 4 MiB (`truncated`), read as UTF-8 with bad bytes replaced, and redacted of real secrets. `timed_out` is true when the time ran out; `exit_code` is then `124` or `137`, or null when the engine itself had to be stopped. Each call writes one audit line on the `exec` channel with the command (redacted, at most 200 characters) and how it ended. `403` when the session's profile lacks `exec: true`, `404` for an unknown session, `409` when it is not running.
 
-A profile with `exec: true` gets no credential placeholder, and `GET /v1/setup` does not list it as an agent. The daemon stops a sandbox of such a profile once it has gone `idle_stop_secs` (default 1800, `0` for never) with no command running, and writes an `exec` audit line saying so; a command that arrives after that gets `409`. Such a session shows `idle_stopped_after` (the limit in seconds), and its exit line says exeat stopped it, not you. Each idle sandbox is removed on its own, so one the container engine stalls on does not hold the others; after 60 seconds the daemon writes a `warn` line for it and logs the outcome when the engine answers.
+A profile with `exec: true` gets no credential placeholder but the GitHub connection's, once GitHub is connected, so that commands can fetch private repositories; what holds for GitHub elsewhere holds there (a push asks; merging, deleting and force pushing are refused). `GET /v1/setup` does not list such a profile as an agent. The daemon stops a sandbox of such a profile once it has gone `idle_stop_secs` (default 1800, `0` for never) with no command running, and writes an `exec` audit line saying so; a command that arrives after that gets `409`. Such a session shows `idle_stopped_after` (the limit in seconds), and its exit line says exeat stopped it, not you. Each idle sandbox is removed on its own, so one the container engine stalls on does not hold the others; after 60 seconds the daemon writes a `warn` line for it and logs the outcome when the engine answers.
 
 ## `POST /v1/sessions/{id}/browser`
 
@@ -544,10 +564,10 @@ The agent's browser commands answer that the person has the page, and it gets no
 
 | Line | |
 |---|---|
-| `{"frame": "…", "w", "h", "at"}` | JPEG (base64) of the page, when it changes. `at` is when it was taken |
-| `{"page": {"site", "secure", "back", "google", "loading", "focus", "wall"}}` | Where they are. `focus` is the box with the cursor: `kind` (`password`, `code`, `email`, `username`, `phone`, `number`, `long`, `text`, `select`, `other`), `label`, its place, whether it's `filled`, and `options` for a `select` |
+| `{"frame": "…", "w", "h", "at"}` | JPEG (base64) of the page, when it changes, or once a second while the browser sends none by itself. `at` is when it was taken |
+| `{"page": {"site", "secure", "back", "google", "loading", "crashed", "focus", "wall"}}` | Where they are. `loading`: the site hasn't sent the page yet. `crashed`: its tab stopped working; it is opened again once by itself, and `go: reload` does it again. `focus` is the box with the cursor: `kind` (`password`, `code`, `email`, `username`, `phone`, `number`, `long`, `text`, `select`, `other`), `label`, its place, whether it's `filled`, and `options` for a `select` |
 | `{"dialog": {"kind", "message"}}` | The page asks something and waits |
-| `{"tick"}` | Nothing changed, and the connection is alive |
+| `{"tick"}` | Every second, also while the page itself answers nothing |
 | `{"typed"}`, `{"refused": "site" \| "box" \| "page"}` | What became of typed text |
 | `{"ended": "back" \| "cancel" \| "stop" \| "elsewhere" \| "gone" \| "again"}` | The last line. After `again` the page is still theirs: connect again |
 
@@ -758,7 +778,7 @@ Which coding agents this Mac has, and adding or removing them one at a time. Hos
 }
 ```
 
-- `agents` are exeat's own: Claude Code (the default, `default: true`), Grok Build, Codex, and Antigravity. `installed` is whether the image is on this Mac (left out with no container backend, or when the engine is too busy to say). `outdated: true` means that image was built from an older recipe than this exeat ships, so parts of it (such as the MCP relay) may be missing; `POST /v1/addons/{name}/update` rebuilds it. exeat never rebuilds one by itself. It is left out otherwise. `signed_in` is whether a usable key or sign-in is on this Mac: a stored credential the API rejected, or a Grok session whose refresh already failed, is not signed in. `detail` explains that when it applies. Only names are read.
+- `agents` are exeat's own: Claude Code (the default, `default: true`), Grok Build, Codex, and Antigravity. `installed` is whether the image is on this Mac (left out with no container backend, or when the engine is too busy to say). `outdated: true` means that image was built from an older recipe than this exeat ships, so parts of it (such as the MCP relay) may be missing; `POST /v1/addons/{name}/update` rebuilds it. It is left out otherwise. `version` is what the tool in the image says its version is and `updated_at` when that image was built, both left out until exeat knows; add-ons have them too. `signed_in` is whether a usable key or sign-in is on this Mac: a stored credential the API rejected, or a Grok session whose refresh already failed, is not signed in. `detail` explains that when it applies. Only names are read.
 - `models` on an agent are the ones the person's plan offers with it: `[{"id": "claude-opus-5-6", "default": true}, {"id": "gpt-6.2-sol", "name": "GPT-6.2-Sol"}]`. `default` marks what the tool runs when nobody picks one. The list comes from the tool itself, so a new model shows up once the installed tool can run it: Claude Code's `initialize` answer, `codex debug models`, `grok models`, `agy models`. exeat asks in a sandbox of its own, with the person's sign-in, in the background: again after 12 hours, and right away when the image changed. No message goes to a model, nothing is asked of the person, and the sandbox isn't in `GET /v1/sessions`. `models` is left out until the tool has answered, when it can't, and when there is no plan. A family member gets the list of their own plan. (#82)
 - `addons` are recipes: the ones exeat ships (`checked: true`) and any installed one. `signed_in` lists the recipe's providers with a usable key on this Mac. `active` is true when the daemon's loaded policy is the add-on's.
 - `build` appears while an image builds (`building`), after (`ready`), or when it failed (`failed`, with the last lines of the build's output in `error`).
@@ -773,7 +793,13 @@ The image build itself runs outside the sandbox, with network access, like `dock
 
 ### `POST /v1/addons/{name}/update`
 
-Rebuilds the image from fresh packages (`--pull --no-cache`), which is how an agent picks up a new release. `202`.
+Rebuilds the image from fresh packages (`--pull --no-cache`), for a new release right now. `202`.
+
+### `PUT /v1/addons/automatic-updates`
+
+`{"on": false}` stops automatic updates and `{"on": true}` starts them again; `automatic_updates` in `GET /v1/addons` says which it is. They are on unless turned off, and only the Mac's owner can change it.
+
+While they are on, exeat looks up the newest release of each tool on this Mac about once a day, at npm, or in Google's public changelog for Antigravity, and rebuilds the image in the background when there is a newer one. A run that is going keeps the version it started with; the next one starts on the new image. Each image runs its tool once while it builds, so a release that can't start fails the build (`build.state` is `failed`) and the image that works stays. The image that was replaced is removed. An add-on from a recipe exeat hasn't checked is never rebuilt by itself. (shipyard-media/kip#304)
 
 ### `DELETE /v1/addons/{name}`
 
@@ -1029,7 +1055,7 @@ Status:
 
 `state` is `not_set_up` (this build has no GitHub App yet), `not_connected`, `signing_in`, `connected`, or `needs_sign_in` (GitHub refused the refresh token). `error` says why the last sign-in ended without a token.
 
-Which app: `EXEAT_GITHUB_CLIENT_ID` and `EXEAT_GITHUB_APP_SLUG`, else `~/.exeat/github-app.json` (`{"client_id": "Iv23…", "slug": "…"}`), else placeholders. The device flow and the refresh need no client secret, so none ships.
+Which app: `EXEAT_GITHUB_CLIENT_ID` and `EXEAT_GITHUB_APP_SLUG`, else `~/.exeat/github-app.json` (`{"client_id": "Iv23…", "slug": "…"}`), else what those two variables were when exeat was compiled, else placeholders ([GITHUB_APP.md](GITHUB_APP.md)). The device flow and the refresh need no client secret, so none ships.
 
 What a sandbox may do once connected: fetch and read; push (asks, with the push card; a force push or a branch deletion is refused); open a pull request or comment (asks, with the pull request on the card); nothing else that changes GitHub. A repository not in `repositories` is refused when the token would be sent.
 

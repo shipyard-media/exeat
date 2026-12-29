@@ -543,8 +543,12 @@ fn other_provider_hosts(agent: &str) -> &'static [&'static str] {
     }
 }
 
+/// Where the GitHub connection's sign-in goes, in a subscription run too.
+const GITHUB_HOSTS: &[&str] = &["github.com", "api.github.com"];
+
 /// Overlay subscription egress onto a hosted policy. `default: deny` stays.
-/// Every API-key secret binding is stripped. Other providers' model hosts
+/// Every API-key secret binding is stripped. Only the GitHub connection keeps
+/// its own, on GitHub's hosts. Other providers' model hosts
 /// are denied. Unknown agents fail closed.
 pub fn subscription_policy(base: &Policy, agent: &str) -> Result<Policy, String> {
     if !supports_subscription(agent) {
@@ -553,7 +557,22 @@ pub fn subscription_policy(base: &Policy, agent: &str) -> Result<Policy, String>
         ));
     }
     let mut policy = base.clone();
+    // The connected GitHub is no provider's key: a job on a plan reads the repository it works
+    // on like any other run, and its rules (a push asks, merging is refused) stay with it (#100).
+    let github: Vec<String> = base
+        .secrets
+        .iter()
+        .filter(|secret| secret.credential_kind() == "github-app")
+        .map(|secret| secret.id.clone())
+        .collect();
     for rule in &mut policy.hosts {
+        let mut ids = rule.secrets.iter().chain(&rule.secret).peekable();
+        if GITHUB_HOSTS.contains(&rule.host.as_str())
+            && ids.peek().is_some()
+            && ids.all(|id| github.contains(id))
+        {
+            continue;
+        }
         let had_secret = rule.secret.is_some() || !rule.secrets.is_empty();
         strip_credentials(rule);
         if had_secret {

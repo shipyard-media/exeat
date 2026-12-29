@@ -184,6 +184,7 @@ fn take_state(args: &mut Vec<String>) -> PathBuf {
 fn cmd_mcp(state: PathBuf, args: &[String]) -> Result<()> {
     let mut project = None;
     let mut profile = "tools".to_string();
+    let mut job = false;
     let mut index = 0;
     while index < args.len() {
         let value = || {
@@ -204,10 +205,15 @@ fn cmd_mcp(state: PathBuf, args: &[String]) -> Result<()> {
                 profile = value()?;
                 index += 2;
             }
+            // A coding job's: the sandbox starts with more memory.
+            "--job" => {
+                job = true;
+                index += 1;
+            }
             other => return Err(anyhow!("unknown mcp option '{other}'")),
         }
     }
-    let sandbox = mcp::DaemonSandbox::new(state, profile, project.clone());
+    let sandbox = mcp::DaemonSandbox::new(state, profile, project.clone(), job);
     let mut tools = mcp::Tools::new(sandbox, project);
     let stdin = std::io::stdin();
     mcp::serve(&mut tools, stdin.lock(), std::io::stdout())
@@ -263,7 +269,19 @@ fn policy_check_warnings(paths: &[PathBuf]) -> Result<Vec<String>> {
         [one] => exeat_core::load_policy_file(one)?,
         many => exeat_core::load_policy_files(many)?,
     };
-    Ok(exeat_core::policy::cost_cap_warnings(&policy))
+    let mut warnings = exeat_core::policy::cost_cap_warnings(&policy);
+    if !policy.filled_in.is_empty() {
+        warnings.push(format!(
+            "from before the GitHub connection; the daemon adds {}",
+            policy.filled_in.join(", ")
+        ));
+    }
+    if let Some(why) = exeat_core::policy_github::no_sign_in(&policy) {
+        warnings.push(format!(
+            "github.com is open without the GitHub connection's sign-in: {why}"
+        ));
+    }
+    Ok(warnings)
 }
 
 fn cmd_egress(state: &std::path::Path, args: &[String]) -> Result<()> {
@@ -1536,7 +1554,7 @@ mod tests {
         let other = dir.join("agy.yaml");
         fs::write(
             &other,
-            "version: 1\ndefault: deny\nhosts:\n  - host: github.com\n    action: allow\n    mitm: true\n    inspect: github-git\n",
+            "version: 1\ndefault: deny\nhosts:\n  - host: github.com\n    action: deny\n",
         )
         .unwrap();
         assert!(policy_check_warnings(&[plain.clone(), same.clone()]).is_ok());

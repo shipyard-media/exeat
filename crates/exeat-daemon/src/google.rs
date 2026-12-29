@@ -31,8 +31,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-/// Used until a Google OAuth client is registered. With it, Google
-/// reports as not set up and nothing is sent to Google.
+/// Stands for "no client registered". With it, Google reports as not set up
+/// and nothing is sent to Google.
 pub const CLIENT_ID_PLACEHOLDER: &str = "exeat-placeholder.apps.googleusercontent.com";
 const CLIENT_ID_SUFFIX: &str = ".apps.googleusercontent.com";
 
@@ -54,7 +54,9 @@ const REFRESH_MARGIN_SECS: i64 = 5 * 60;
 
 /// The OAuth client registered with Google. `EXEAT_GOOGLE_CLIENT_ID` wins, then
 /// `<state>/google-oauth.json` (`{"client_id": "....apps.googleusercontent.com"}`),
-/// then the built-in value.
+/// then what `EXEAT_GOOGLE_CLIENT_ID` was when exeat was compiled. An "iOS"
+/// client: not a secret, but whoever ships exeat uses their own, so none is in
+/// the source.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct OAuthConfig {
     pub client_id: String,
@@ -62,8 +64,14 @@ pub struct OAuthConfig {
 
 impl OAuthConfig {
     pub fn built_in() -> Self {
+        Self::from_build(option_env!("EXEAT_GOOGLE_CLIENT_ID"))
+    }
+
+    /// A build without the value, or with an empty one, isn't set up.
+    fn from_build(client_id: Option<&str>) -> Self {
+        let client_id = client_id.map(str::trim).filter(|id| !id.is_empty());
         Self {
-            client_id: CLIENT_ID_PLACEHOLDER.into(),
+            client_id: client_id.unwrap_or(CLIENT_ID_PLACEHOLDER).into(),
         }
     }
 
@@ -1054,10 +1062,23 @@ mod tests {
     }
 
     #[test]
+    fn the_client_comes_from_the_build() {
+        let config = OAuthConfig::from_build(Some(" 1234-abc.apps.googleusercontent.com\n"));
+        assert!(config.configured());
+        assert_eq!(
+            config.redirect_uri(),
+            "com.googleusercontent.apps.1234-abc:/oauth2redirect"
+        );
+        for none in [None, Some(""), Some("  ")] {
+            assert!(!OAuthConfig::from_build(none).configured());
+        }
+    }
+
+    #[test]
     fn placeholder_is_not_set_up() {
         let dir = temp();
-        let google =
-            GoogleConnection::with_config(&dir, OAuthConfig::built_in(), Arc::new(Fake::default()));
+        let placeholder = OAuthConfig::from_build(None);
+        let google = GoogleConnection::with_config(&dir, placeholder, Arc::new(Fake::default()));
         assert_eq!(google.status()["state"], "not_set_up");
         assert!(google.start_sign_in().is_err());
         for bad in [

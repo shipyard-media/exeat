@@ -133,7 +133,8 @@ pub fn kind(name: &str) -> Option<&'static Kind> {
 /// the paths that find what was installed. System folders come before the
 /// toolbox on `PATH`, so nothing installed can stand in for a system
 /// command; the Python environment comes first, so `python3` and `pip` are
-/// the ones that see its packages.
+/// the ones that see its packages, and so does a Rust other than the image's
+/// own, which the person allowed.
 pub fn environment() -> Vec<(String, String)> {
     let t = TOOLBOX;
     let triples = ["x86_64-linux-gnu", "aarch64-linux-gnu"];
@@ -180,7 +181,7 @@ pub fn environment() -> Vec<(String, String)> {
         (
             "PATH",
             format!(
-                "{t}/python/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:{t}/bin:{t}/npm/bin:{t}/cargo/bin:{t}/go/bin:{t}/gopath/bin:{t}/root/usr/bin:{t}/root/bin:{t}/root/usr/sbin:{t}/root/sbin:{t}/root/usr/games"
+                "{t}/python/bin:{t}/rust/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:{t}/bin:{t}/npm/bin:{t}/cargo/bin:{t}/go/bin:{t}/gopath/bin:{t}/root/usr/bin:{t}/root/bin:{t}/root/usr/sbin:{t}/root/sbin:{t}/root/usr/games"
             ),
         ),
         ("NPM_CONFIG_PREFIX", format!("{t}/npm")),
@@ -1104,7 +1105,7 @@ mod tests {
     fn the_environment_points_every_tool_at_the_toolbox_after_the_system() {
         let env: std::collections::BTreeMap<_, _> = environment().into_iter().collect();
         let path = &env["PATH"];
-        assert!(path.starts_with("/toolbox/python/bin:/usr/local/sbin"));
+        assert!(path.starts_with("/toolbox/python/bin:/toolbox/rust/bin:/usr/local/sbin"));
         let system = path.find("/usr/bin").unwrap();
         assert!(path.find("/toolbox/npm/bin").unwrap() > system);
         assert!(path.find("/toolbox/root/usr/bin").unwrap() > system);

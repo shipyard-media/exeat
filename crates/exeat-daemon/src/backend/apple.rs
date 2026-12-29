@@ -136,6 +136,54 @@ impl Backend for AppleBackend {
         false
     }
 
+    fn has_disks(&self) -> bool {
+        true
+    }
+
+    fn disk_exists(&self, name: &str) -> bool {
+        self.checked(&volume_args("inspect", &[name])).is_ok()
+    }
+
+    fn make_disk(&self, name: &str, size: &str, image: &str, network: &str) -> Result<()> {
+        if !self.disk_exists(name) {
+            self.checked(&volume_args(
+                "create",
+                &["-s", size, "--label", "com.exeat.role=build-disk", name],
+            ))?;
+        }
+        // On exeat's own network, so it never brings up another one first:
+        // the firewall names the interface that comes up with the first.
+        let args = [
+            "container",
+            "run",
+            "--rm",
+            "--network",
+            network,
+            "--user",
+            "0:0",
+            "--cap-drop",
+            "ALL",
+            "--read-only",
+            "-v",
+            &format!("{name}:{}", crate::room::DISK),
+            image,
+            "chmod",
+            "1777",
+            crate::room::DISK,
+        ];
+        self.checked(&args.map(String::from))?;
+        Ok(())
+    }
+
+    fn remove_disk(&self, name: &str) -> Result<()> {
+        self.checked(&volume_args("delete", &[name])).map(drop)
+    }
+
+    fn oom_count(&self) -> &'static str {
+        // Each sandbox is a machine of its own here.
+        crate::room::OOM_COUNT
+    }
+
     /// Reuse the exeat network when it already holds the sandbox subnet,
     /// and create it otherwise. Only one network can hold 192.168.220.0/24
     /// (1.7.1 refuses an overlapping subnet), so a second, per-session
@@ -727,6 +775,14 @@ pub fn create_network(backend: &AppleBackend, name: &str) -> Result<()> {
     }
 }
 
+fn volume_args(what: &str, rest: &[&str]) -> Vec<String> {
+    ["container", "volume", what]
+        .iter()
+        .chain(rest)
+        .map(|s| s.to_string())
+        .collect()
+}
+
 pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
     let mut args = vec!["container".into(), "run".into(), "--detach".into()];
     if spec.interactive {
@@ -750,6 +806,13 @@ pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
         "--workdir".into(),
         "/work".into(),
     ]);
+    if let Some(room) = &spec.room {
+        // Without these it gets 1 GB and 4 processors.
+        args.push("--memory".into());
+        args.push(format!("{}M", room.memory_mb));
+        args.push("--cpus".into());
+        args.push(room.cpus.to_string());
+    }
     if !spec.work_is_mounted() {
         args.push("--tmpfs".into());
         args.push("/work".into());
@@ -1662,9 +1725,15 @@ mod tests {
             command: vec!["sh".into(), "/demo/inside.sh".into()],
             forbidden_substrings: vec!["demo-real-key".into()],
             interactive: false,
+            room: Some(crate::room::Room {
+                memory_mb: 4096,
+                cpus: 6,
+                at_once: 4,
+            }),
         };
         let joined = run_args(&spec).join(" ");
         assert!(joined.contains("container run"));
+        assert!(joined.contains("--memory 4096M --cpus 6"));
         assert!(joined.contains("--detach"));
         assert!(joined.contains("--cap-drop ALL"));
         assert!(joined.contains("--read-only"));
@@ -1761,6 +1830,7 @@ mod tests {
             command: vec!["true".into()],
             forbidden_substrings: vec![],
             interactive: false,
+            room: None,
         };
         assert_eq!(retry_busy(|| backend.run(&spec)).unwrap(), "exeat-sbx");
         let warnings = backend.take_warnings();

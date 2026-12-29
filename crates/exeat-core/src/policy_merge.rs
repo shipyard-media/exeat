@@ -168,6 +168,11 @@ fn merge_into(into: &mut Policy, from: Policy) -> Result<()> {
     merge_hosts(&mut into.hosts, from.hosts, &left, &right)?;
     merge_commands(&mut into.commands, from.commands, &left, &right)?;
     merge_clients(&mut into.clients, from.clients, &left, &right)?;
+    for note in from.filled_in {
+        if !into.filled_in.contains(&note) {
+            into.filled_in.push(note);
+        }
+    }
     Ok(())
 }
 
@@ -326,6 +331,27 @@ mod tests {
         dir
     }
 
+    /// A file from before the GitHub connection and a current one beside it: both load, and
+    /// github.com has its sign-in (#99).
+    #[test]
+    fn a_file_from_before_github_loads_beside_a_current_one() {
+        let dir = temp_dir("before-github");
+        let old = "version: 1\ndefault: deny\nhosts:\n  - host: github.com\n    action: allow\n    mitm: true\n    routes:\n      - suffix: /git-receive-pack\n        action: ask\n        label: git push\n";
+        write(&dir, "claude.yaml", old);
+        write(
+            &dir,
+            "codex.yaml",
+            include_str!("../../../policies/codex.yaml"),
+        );
+        let paths = [dir.join("claude.yaml"), dir.join("codex.yaml")];
+        let (merged, left_out) = load_policy_files_leaving_out_conflicts(&paths).unwrap();
+        assert_eq!(left_out, []);
+        assert!(merged.secret("github").is_some());
+        assert_eq!(merged.filled_in.len(), 4, "{:?}", merged.filled_in);
+        assert_eq!(fs::read_to_string(&paths[0]).unwrap(), old, "not rewritten");
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn identical_agents_and_secrets_dedupe() {
         let a = r#"
@@ -407,7 +433,7 @@ hosts:
         write(
             &dir,
             "agy.yaml",
-            "version: 1\nhosts:\n  - host: github.com\n    action: allow\n    mitm: true\n    inspect: github-git\n  - host: example.com\n    action: allow\n",
+            "version: 1\nhosts:\n  - host: github.com\n    action: ask\n  - host: example.com\n    action: allow\n",
         );
         write(&dir, "broken.yaml", "version: [\n");
         let paths: Vec<PathBuf> = ["main.yaml", "agy.yaml", "claude.yaml", "broken.yaml"]

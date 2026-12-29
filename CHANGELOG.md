@@ -2,16 +2,58 @@
 
 ## Unreleased
 
+### Room to build
+
+- A sandbox for `exeat mcp` had the container engine's usual 1 GB of memory, and a build crawled or died in it. It now has 1 or 2 GB, and with `exeat mcp --job` (`"job": true` on `POST /v1/sessions`) a quarter of the computer's memory, between 2 and 8 GB, and less while macOS says memory is short. When a command is stopped for lack of memory, the exec reply has `out_of_memory`, and `exeat mcp` starts a new sandbox with twice as much, up to half of the computer's and never over 16 GB, and tells the agent to run it again. All of it goes back when the sandbox stops. (#101)
+- On Apple's container engine each project has a disk of its own at `/build` for what builds and downloads leave behind: Cargo's target folder and registry, the npm, pip and Go caches, and temporary files. It is kept from run to run, in one sandbox at a time; the three newest are kept, and one whose project is gone goes. Where it can't be made, everything goes where it went before. (#101)
+- The tools image has the newest stable Rust with cargo, clippy and rustfmt, and the C compiler and linker it needs. It grows by about 850 MB. Installing `rust` in it says it is there; another version still goes into the toolbox. (#102)
+
+### The coding agent builds too
+
+- A coding job's own agent had the container engine's 1 GB, no Rust and no linker, so it ran out of memory again and again while it tried what it wrote. With `"job": true` it gets the memory and the build disk that the commands' sandbox has, which makes way for it and comes back with the next command. Its record says `ran_out` when something in it was stopped for lack of memory, so that whoever started it can start a larger one with `more_than`. (#103)
+- The images of the coding agents have the newest stable Rust, the C compiler and a linker, and grow by about 850 MB each. An image from an older recipe is built again by itself, a minute after exeat starts; runs use the old one until then. (#103)
+- The output of a command that failed, when it is too long for one answer of `exeat mcp`, keeps its end and the lines that name a failure, not only its start. (#103)
+
+### GitHub in the workspace
+
+- With GitHub connected, a sandbox of an `exec: true` profile gets the connection's placeholder, so `git` and `gh` in it can fetch private repositories. It still gets no other credential, and a push still asks. `gh` is in the tools image; an image from before has to be built again. (#98)
+- A rules file from before the GitHub connection gets GitHub's rules when it is loaded: the sign-in for `github.com`, `api.github.com`, and the rules for `git push`. Only a file that opens `github.com` and doesn't know the connection; a rule that denies or asks stays as written, and so does the file. The daemon's log and `exeat policy check` say what was added. (#99)
+- A run on a subscription reads private repositories too. It got the placeholder in `GH_TOKEN`, but its rules lost the GitHub sign-in with every provider's key, so `github.com` was a plain tunnel or refused. Now GitHub's rules stay as the policy has them, for `github.com` and `api.github.com` only: a push asks, merging and deleting are refused, and no API key reaches the run. A rules file whose `github.com` rule already has `inspect: github-git` but no credential gets the sign-in as well, and the daemon's log and `exeat policy check` say so when a file opens `github.com` without it. (#100)
+
+### An agent that is up before its message
+
+- `"waits": true` on `POST /v1/sessions` starts Claude Code before there is a message for it. It connects its tools and asks no model anything. `POST /v1/sessions/{id}/message` gives it its one message, and it works on it and exits as usual. Without one it ends after 10 minutes. `/v1/health` says `waiting_sessions` when this exeat can. (shipyard-media/kip#310)
+
+### Agents start without waiting for input
+
+- Only a sign-in has a standard input in its sandbox. Every other command gets an empty one, so Claude Code doesn't wait 3 seconds for it where the runtime leaves it open (shipyard-media/kip#310).
+
+### Ordering food
+
+- `/v1/egress/mcp/kip_food` reaches Square's ordering server, for menus and pickup baskets. The address is exeat's own: it needs no token, isn't listed, and nobody can point the name somewhere else. (shipyard-media/kip#270)
+
+### Coding tools update themselves
+
+- Once a day exeat looks up the newest release of each coding tool on this Mac and rebuilds its image in the background when there is one. A run that is going keeps the version it started with, and a release that can't start is not used. `GET /v1/addons` has `version`, `updated_at` and `automatic_updates`, and `PUT /v1/addons/automatic-updates` turns it off. (shipyard-media/kip#304)
+- An Antigravity image from an older recipe is updated when somebody starts its Google sign-in, which says so. An image from before subscription runs left `modelProvider: gemini` in the sign-in's home, and with that agy refuses a Google account; it is now taken out there too. With the setting gone, agy 1.6.1 showed its page on a Mac; nobody has signed in with it yet. (#66)
+- A subscription sign-in that ends before it shows a page says why in `account.error`: a reason in plain words when it is known, or the tool's own last sentence. A line that could hold a link, a code, a key or an account is never shown. (#66)
+- Removing a tool and adding it again installs its newest release, not the one left in the build cache.
+
 ### Seeing a page, and handing it to the person
 
 - `browser_see` gives the model a picture of the window its browser shows, with private boxes gray. `browser_click_at` clicks a spot on it, and `browser_key` presses one key. A spot goes through the same checks as a ref: nothing that orders, pays or signs in, no check for a person, no password box. `browser_read` takes `part` for the rest of a long page and `whole` for its text alone. (#95)
 - The browser runs in a sandbox of its own, apart from the one the agent's commands run in, and is driven over a pipe, with no control port. Commands can't see its pages, its sign-ins or what somebody types into it. (#95)
 - A person can take the page for a sign-in or a check: `hold` and `release` on `POST /v1/sessions/{id}/browser`, `GET …/browser/live` for pictures as the page changes, `POST …/browser/input` and `POST …/browser/type` for what they do. Typed text is sealed on their device. The agent sees and does nothing meanwhile, and never reads what was typed. (shipyard-media/kip#293)
+- A page that is stuck no longer leaves the person with nothing. The connection speaks every second whatever the page does, `page` says when the site hasn't answered (`loading`) or the tab crashed (`crashed`), a crashed tab is opened again once, a picture is taken where none comes by itself, and a link that opens another tab shows that one. Giving the page back always goes through. (shipyard-media/kip#307)
 - On a site the person signed in to, a press that sends, books, changes or deletes something waits for their yes to that one press. The browser and its sign-ins end with the job.
 
 ### Installs
 
 - Software kept for every sandbox is downloaded once. The shared copy is made first, and the sandbox that asked is filled from it, where it used to download everything twice. A sandbox that already ran something gets it that way too. An install approval says how much is downloaded for large software (`install.download_mb`), from exeat's own list. (shipyard-media/kip#295)
+
+### GitHub and Google sign-in come with the build
+
+- `EXEAT_GITHUB_CLIENT_ID`, `EXEAT_GITHUB_APP_SLUG` and `EXEAT_GOOGLE_CLIENT_ID` are read while exeat compiles too, so a build can come with the apps that its maker registered. The files in the state directory and the daemon's own environment still win. No ID is in the source, and a build without them reports `not_set_up` as before. (#97, shipyard-media/kip#70)
 
 ### Watching the browser
 

@@ -66,7 +66,8 @@ pub fn start_with_timeout(
     secrets_env: &str,
     timeout: Duration,
 ) -> Result<Harness> {
-    start_full(policy_yaml, secrets_env, timeout, None, None)
+    let policy = exeat_core::load_policy_str(policy_yaml)?;
+    start_full(policy, secrets_env, timeout, None, None)
 }
 
 /// A harness whose host API can start sandboxes on `backend`. The network
@@ -78,7 +79,7 @@ pub fn start_with_backend(
     backend: Arc<dyn Backend>,
 ) -> Result<Harness> {
     start_full(
-        policy_yaml,
+        exeat_core::load_policy_str(policy_yaml)?,
         secrets_env,
         Duration::from_secs(20),
         Some(backend),
@@ -97,7 +98,7 @@ pub fn start_with_backend_in(
 ) -> Result<Harness> {
     std::fs::create_dir_all(dir)?;
     start_full(
-        policy_yaml,
+        exeat_core::load_policy_str(policy_yaml)?,
         secrets_env,
         Duration::from_secs(20),
         Some(backend),
@@ -111,7 +112,7 @@ pub fn start_with_backend_in(
 pub fn start_in(dir: &Path, policy_yaml: &str, secrets_env: &str) -> Result<Harness> {
     std::fs::create_dir_all(dir)?;
     start_full(
-        policy_yaml,
+        exeat_core::load_policy_str(policy_yaml)?,
         secrets_env,
         Duration::from_secs(20),
         None,
@@ -119,15 +120,34 @@ pub fn start_in(dir: &Path, policy_yaml: &str, secrets_env: &str) -> Result<Harn
     )
 }
 
+/// Like [`start_with_backend_in`], with the rules read from files as the daemon reads them.
+#[cfg(feature = "test-harness")]
+pub fn start_with_policy_files(
+    dir: &Path,
+    policies: &[PathBuf],
+    secrets_env: &str,
+    backend: Arc<dyn Backend>,
+) -> Result<Harness> {
+    std::fs::create_dir_all(dir)?;
+    let (mut policy, _) = exeat_core::load_policy_files_leaving_out_conflicts(policies)?;
+    exeat_core::egress::bind_service_keys(&mut policy);
+    start_full(
+        policy,
+        secrets_env,
+        Duration::from_secs(20),
+        Some(backend),
+        Some(dir.to_path_buf()),
+    )
+}
+
 #[cfg(feature = "test-harness")]
 fn start_full(
-    policy_yaml: &str,
+    policy: Policy,
     secrets_env: &str,
     timeout: Duration,
     backend: Option<Arc<dyn Backend>>,
     state_dir: Option<PathBuf>,
 ) -> Result<Harness> {
-    let policy = exeat_core::load_policy_str(policy_yaml)?;
     let dir = match state_dir {
         Some(dir) => dir,
         None => std::env::temp_dir().join(format!(
@@ -316,6 +336,8 @@ pub fn assemble(
         approval_timeout: timeout,
         events: Events::new(),
         sandboxes: Mutex::new(BTreeMap::new()),
+        build_disks: crate::room::Disks::default(),
+        ran_out: Mutex::new(BTreeMap::new()),
         network: Mutex::new(None),
         state_dir: state.clone(),
         session_allows: Mutex::new(BTreeSet::new()),
@@ -330,6 +352,7 @@ pub fn assemble(
         run_egress: Mutex::new(BTreeMap::new()),
         run_person: Mutex::new(BTreeMap::new()),
         questions: Mutex::new(BTreeSet::new()),
+        waiting: Mutex::new(BTreeMap::new()),
         sandbox_ips: Mutex::new(BTreeMap::new()),
         daemon_ports: Mutex::new(BTreeSet::new()),
         host_api_port: Mutex::new(None),

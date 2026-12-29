@@ -429,6 +429,10 @@ pub struct Policy {
     pub allowed_sites: BTreeSet<String>,
     #[serde(skip)]
     pub source: Option<String>,
+    /// What the file didn't have and was added when it was loaded
+    /// ([`crate::policy_github`]). The file itself stays as it is.
+    #[serde(skip)]
+    pub filled_in: Vec<String>,
 }
 
 fn default_approval_timeout() -> u64 {

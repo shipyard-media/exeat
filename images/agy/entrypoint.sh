@@ -10,6 +10,15 @@ settings="$HOME/.gemini/antigravity-cli/settings.json"
 if [ "${EXEAT_AGY_AUTH:-}" = "subscription" ]; then
   if [ ! -f "$settings" ]; then
     cp /etc/exeat/agy-settings-subscription.json "$settings"
+  elif grep -q '"modelProvider"' "$settings"; then
+    # An image from before subscription runs left the API-key settings in this
+    # home, and with them agy wants a key and refuses the Google account.
+    # Written in place: the rest of the person's settings stays.
+    if kept=$(jq 'del(.modelProvider)' "$settings" 2>/dev/null); then
+      printf '%s\n' "$kept" > "$settings"
+    else
+      cat /etc/exeat/agy-settings-subscription.json > "$settings"
+    fi
   fi
 else
   if [ ! -f "$settings" ] || [ "${EXEAT_AGY_AUTH:-}" = "api-key" ]; then

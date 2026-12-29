@@ -3,18 +3,20 @@
 FROM node:22-bookworm-slim
 COPY images/base-packages.sh /tmp/base-packages.sh
 RUN sh /tmp/base-packages.sh && rm /tmp/base-packages.sh
+COPY images/rust.sh /tmp/rust.sh
+RUN sh /tmp/rust.sh && rm /tmp/rust.sh
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates git curl gcc libc6-dev \
+  && apt-get install -y --no-install-recommends ca-certificates git curl \
   && rm -rf /var/lib/apt/lists/*
 # The newest Claude Code, and never one older than Opus 5.6 and Sonnet 5.6
 # need: https://code.claude.com/docs/en/model-config
-RUN npm install -g "@anthropic-ai/claude-code@>=2.1.354"
+# exeat names the version when it updates the image; a version that can't
+# start fails the build, so the image that works stays.
+ARG AGENT_VERSION=">=2.1.354"
+RUN npm install -g "@anthropic-ai/claude-code@${AGENT_VERSION}" && claude --version
 COPY images/exeat-mcp-relay.c /tmp/exeat-mcp-relay.c
 RUN gcc -O2 -s -o /usr/local/bin/exeat-mcp-relay /tmp/exeat-mcp-relay.c \
-  && rm /tmp/exeat-mcp-relay.c \
-  && apt-get purge -y gcc libc6-dev \
-  && apt-get autoremove -y \
-  && rm -rf /var/lib/apt/lists/*
+  && rm /tmp/exeat-mcp-relay.c
 COPY demo/entrypoint.sh /entrypoint.sh
 RUN chmod 755 /entrypoint.sh /usr/local/bin/exeat-mcp-relay
 ENTRYPOINT ["/entrypoint.sh"]

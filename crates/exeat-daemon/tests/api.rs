@@ -145,6 +145,11 @@ struct FakeBackend {
     on_exec: std::sync::Mutex<Option<ExecHook>>,
     /// Commands end with an error while this is set.
     fail: std::sync::atomic::AtomicBool,
+    /// The disks it made, when it can, and whether one can be used.
+    disks: std::sync::Mutex<Option<std::collections::BTreeSet<String>>>,
+    bad_disk: std::sync::atomic::AtomicBool,
+    /// What it says of commands stopped for lack of memory.
+    oom: std::sync::atomic::AtomicU64,
 }
 
 type ExecHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
@@ -162,6 +167,9 @@ impl FakeBackend {
             answer: std::sync::Mutex::new(None),
             on_exec: std::sync::Mutex::new(None),
             fail: Default::default(),
+            disks: Default::default(),
+            bad_disk: Default::default(),
+            oom: Default::default(),
         })
     }
 }
@@ -184,8 +192,28 @@ impl exeat_daemon::backend::Backend for FakeBackend {
         Ok(())
     }
     fn run(&self, spec: &exeat_daemon::backend::SandboxSpec) -> anyhow::Result<String> {
+        let on_disk = spec.mounts.iter().any(|m| m.target == "/build");
+        if on_disk && self.bad_disk.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("the volume could not be attached");
+        }
         self.specs.lock().unwrap().push(spec.clone());
         Ok(format!("c-{}", spec.name))
+    }
+    fn has_disks(&self) -> bool {
+        self.disks.lock().unwrap().is_some()
+    }
+    fn disk_exists(&self, name: &str) -> bool {
+        let disks = self.disks.lock().unwrap();
+        disks.as_ref().is_some_and(|d| d.contains(name))
+    }
+    fn make_disk(&self, name: &str, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
+        let mut disks = self.disks.lock().unwrap();
+        disks.as_mut().unwrap().insert(name.to_string());
+        Ok(())
+    }
+    fn remove_disk(&self, name: &str) -> anyhow::Result<()> {
+        self.disks.lock().unwrap().as_mut().unwrap().remove(name);
+        Ok(())
     }
     fn logs_to_file(
         &self,
@@ -239,6 +267,14 @@ impl exeat_daemon::backend::Backend for FakeBackend {
         let hook = self.on_exec.lock().unwrap().clone();
         if let Some(hook) = hook {
             hook(container);
+        }
+        if request.argv.last().is_some_and(|a| a.contains("oom_kill")) {
+            let count = self.oom.load(std::sync::atomic::Ordering::SeqCst);
+            return Ok(exeat_daemon::backend::ExecOutput {
+                code: Some(0),
+                stdout: format!("{count}\n").into_bytes(),
+                ..Default::default()
+            });
         }
         let failed = self.fail.load(std::sync::atomic::Ordering::SeqCst);
         Ok(exeat_daemon::backend::ExecOutput {
@@ -1624,6 +1660,464 @@ fn the_host_runs_a_command_in_a_tools_sandbox() {
         "{audit}"
     );
     let _ = std::fs::remove_dir_all(&project);
+}
+
+/// #101: a build in the workspace had 1 GB. A coding job starts with more, and one that ran out
+/// is told from one that failed, so the next sandbox can be bigger.
+#[test]
+fn a_coding_job_gets_memory_and_says_when_it_ran_out() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("room");
+    let start = |more: serde_json::Value| {
+        let mut body = serde_json::json!({"agent": "tools", "project": project});
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let reply = post(harness.api, "/v1/sessions", &body.to_string());
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        json_body(&reply)
+    };
+    let job = start(serde_json::json!({"job": true}));
+    let had = job["memory_mb"].as_u64().unwrap();
+    assert!(had >= 2048, "{job}");
+    {
+        let specs = backend.specs.lock().unwrap();
+        assert_eq!(specs[0].room.unwrap().memory_mb, had);
+        assert!(specs[0].env.iter().any(|(k, _)| k == "CARGO_BUILD_JOBS"));
+        // No disk here, so everything goes where it went.
+        assert!(specs[0]
+            .env
+            .contains(&("CARGO_HOME".into(), "/toolbox/cargo".into())));
+    }
+    let id = job["id"].as_str().unwrap();
+    let exec = || {
+        json_body(&post(
+            harness.api,
+            &format!("/v1/sessions/{id}/exec"),
+            r#"{"argv":["cargo","test"]}"#,
+        ))
+    };
+    // A plain failure isn't about memory, and nobody asks.
+    backend.fail.store(true, SeqCst);
+    assert_eq!(exec()["out_of_memory"], false);
+    assert_eq!(backend.execs.lock().unwrap().len(), 1);
+    *backend.answer.lock().unwrap() = Some("(signal: 9, SIGKILL: kill)".into());
+    // Stopped, but not for memory.
+    assert_eq!(exec()["out_of_memory"], false);
+    backend.oom.store(1, SeqCst);
+    let out = exec();
+    assert_eq!(
+        (&out["out_of_memory"], &out["memory_mb"]),
+        (&serde_json::json!(true), &job["memory_mb"])
+    );
+    // The same one isn't told twice.
+    assert_eq!(exec()["out_of_memory"], false);
+    let next = start(serde_json::json!({"job": true, "more_than": had}));
+    assert!(next["memory_mb"].as_u64().unwrap() >= had, "{next}");
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+/// #101: builds and downloads go to a disk of the project's own, kept from run to run, in one
+/// sandbox at a time. Where it can't be used, the sandbox starts without it.
+#[test]
+fn a_project_keeps_a_disk_for_its_builds() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let backend = FakeBackend::new();
+    *backend.disks.lock().unwrap() = Some(Default::default());
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("disk");
+    let disk_of = |n: usize| {
+        let specs = backend.specs.lock().unwrap();
+        let on = |key: &str| specs[n].env.iter().filter(|(k, _)| k == key).count();
+        assert_eq!((on("CARGO_HOME"), on("NPM_CONFIG_CACHE")), (1, 1));
+        let mount = specs[n].mounts.iter().find(|m| m.target == "/build");
+        assert_eq!(on("CARGO_TARGET_DIR"), usize::from(mount.is_some()));
+        mount.map(|m| m.source.display().to_string())
+    };
+    let first = start_session(harness.api, "tools", &project);
+    let disk = disk_of(0).expect("a disk");
+    // It's taken, and a browser beside it gets none.
+    start_session(harness.api, "tools", &project);
+    assert_eq!(disk_of(1), None);
+    let browser = post(
+        harness.api,
+        "/v1/sessions",
+        &format!(r#"{{"browser_of":"{first}"}}"#),
+    );
+    assert!(browser.starts_with("HTTP/1.1 200"), "{browser}");
+    assert!(backend.specs.lock().unwrap()[2]
+        .mounts
+        .iter()
+        .all(|m| m.target != "/build"));
+    // The next one waits for the one that is going, and gets the same disk.
+    post(harness.api, &format!("/v1/sessions/{first}/stop"), "{}");
+    let next = start_session(harness.api, "tools", &project);
+    assert_eq!(disk_of(3), Some(disk.clone()));
+    // A disk that can't be attached goes, and the work goes on.
+    post(harness.api, &format!("/v1/sessions/{next}/stop"), "{}");
+    backend.bad_disk.store(true, SeqCst);
+    start_session(harness.api, "tools", &project);
+    assert_eq!(disk_of(4), None);
+    assert!(backend.disks.lock().unwrap().as_ref().unwrap().is_empty());
+    backend.bad_disk.store(false, SeqCst);
+
+    // The newest few are kept, and one whose project is gone isn't.
+    let others: Vec<_> = (0..4).map(|n| temp_project(&format!("disk{n}"))).collect();
+    for (n, other) in others.iter().enumerate() {
+        let id = start_session(harness.api, "tools", other);
+        post(harness.api, &format!("/v1/sessions/{id}/stop"), "{}");
+        while !harness.ctx.build_disks.is_free() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let kept = backend.disks.lock().unwrap().as_ref().unwrap().len();
+        assert_eq!(kept, (n + 1).min(3));
+        // So that each has a time of its own.
+        thread::sleep(Duration::from_millis(20));
+    }
+    for other in &others {
+        let _ = std::fs::remove_dir_all(other);
+    }
+    start_session(harness.api, "tools", &project);
+    assert_eq!(backend.disks.lock().unwrap().as_ref().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+/// #103: a job's coding agent had 1 GB and nothing to build on. It takes over the project's disk
+/// from the commands' sandbox, which makes way, and the next command gets it back.
+#[test]
+fn a_jobs_coding_agent_builds_with_what_the_commands_have() {
+    let backend = FakeBackend::new();
+    *backend.disks.lock().unwrap() = Some(Default::default());
+    let policy = TOOLS_POLICY.replace(
+        "agents:\n",
+        "agents:\n  coder:\n    image: coder:local\n    command: [coder]\n    prompt_args: [-p]\n",
+    );
+    let harness = exeat_daemon::harness::start_with_backend(&policy, RUN_SECRETS, backend.clone())
+        .expect("harness");
+    let (project, other) = (temp_project("agent-job"), temp_project("agent-other"));
+    let start = |agent: &str, job: bool| {
+        let body =
+            serde_json::json!({"agent": agent, "project": project, "job": job, "prompt": "fix it"});
+        let reply = post(harness.api, "/v1/sessions", &body.to_string());
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        json_body(&reply)
+    };
+    let disk_of = |n: usize| {
+        let specs = backend.specs.lock().unwrap();
+        let mount = specs[n].mounts.iter().find(|m| m.target == "/build");
+        mount.map(|m| m.source.display().to_string())
+    };
+    let status = |id: &serde_json::Value| {
+        let all = harness.ctx.sandboxes.lock().unwrap();
+        let record = &all[id.as_str().unwrap()];
+        record.status == "running" && !record.stop_requested
+    };
+    let commands = start("tools", true);
+    let elsewhere = start_session(harness.api, "tools", &other);
+    let disk = disk_of(0).expect("a disk");
+
+    // One that only answers in a chat stays small and takes nothing.
+    let chat = start("coder", false);
+    assert_eq!(
+        (&chat["memory_mb"], disk_of(2)),
+        (&serde_json::Value::Null, None)
+    );
+    assert!(status(&commands["id"]));
+
+    let agent = start("coder", true);
+    assert_eq!(agent["memory_mb"], commands["memory_mb"]);
+    assert_eq!(disk_of(3), Some(disk.clone()));
+    assert!(!status(&commands["id"]), "it makes way");
+    assert!(
+        status(&serde_json::json!(elsewhere)),
+        "another project's doesn't"
+    );
+    {
+        let specs = backend.specs.lock().unwrap();
+        assert!(specs[3]
+            .env
+            .contains(&("CARGO_TARGET_DIR".into(), "/build/target".into())));
+    }
+    // Something in it was stopped for lack of memory, which the agent only sees as a failure.
+    let id = agent["id"].as_str().unwrap().to_string();
+    let every = Some(Duration::from_millis(20));
+    exeat_daemon::room::watch(harness.ctx.clone(), backend.clone(), id.clone(), every);
+    thread::sleep(Duration::from_millis(100));
+    let ran_out = || {
+        json_body(&get(harness.api, "/v1/sessions"))["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == id.as_str() && s["ran_out"] == true)
+    };
+    assert!(!ran_out());
+    backend.oom.store(1, std::sync::atomic::Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(200));
+    assert!(ran_out());
+    // The stopped one says so, which starts another.
+    let id = commands["id"].as_str().unwrap();
+    let reply = post(
+        harness.api,
+        &format!("/v1/sessions/{id}/exec"),
+        r#"{"argv":["ls"]}"#,
+    );
+    assert!(reply.contains("is not running"), "{reply}");
+    // Its step is over a moment before its sandbox is.
+    let (api, agent) = (harness.api, agent["id"].as_str().unwrap().to_string());
+    let ending = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        post(api, &format!("/v1/sessions/{agent}/stop"), "{}")
+    });
+    start("tools", true);
+    assert_eq!(disk_of(4), Some(disk));
+    ending.join().unwrap();
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+/// #98: with GitHub connected, a tools sandbox can fetch a private repository. It gets the
+/// connection's placeholder and nothing else.
+#[test]
+fn a_tools_sandbox_gets_the_github_connection_and_no_other_credential() {
+    let policy = include_str!("../../../policies/claude.yaml");
+    for connected in [true, false] {
+        let backend = FakeBackend::new();
+        let state = temp_project("tools-github-state");
+        if connected {
+            std::fs::create_dir_all(state.join("connections")).unwrap();
+            std::fs::write(
+                state.join("connections/github.json"),
+                r#"{"login":"fixture","access_token":"fixture-token","repos":["o/r"],"repos_checked":"today"}"#,
+            )
+            .unwrap();
+        }
+        let harness = exeat_daemon::harness::start_with_backend_in(
+            &state,
+            policy,
+            RUN_SECRETS,
+            backend.clone(),
+        )
+        .expect("harness");
+        let project = temp_project("tools-github");
+        let id = start_session(harness.api, "tools", &project);
+        // The browser's own sandbox beside it gets none of it.
+        let browser = post(
+            harness.api,
+            "/v1/sessions",
+            &format!(r#"{{"browser_of":"{id}"}}"#),
+        );
+        assert!(browser.starts_with("HTTP/1.1 200"), "{browser}");
+        let specs = backend.specs.lock().unwrap();
+        let env: std::collections::BTreeMap<_, _> = specs[0].env.iter().cloned().collect();
+        let all = format!("{:?}", specs[0].env);
+        assert!(specs[1].env.iter().all(|(k, _)| !k.contains("TOKEN")));
+        assert!(!all.contains("fixture-token"), "the real token stays here");
+        assert!(!all.contains("ANTHROPIC_API_KEY"));
+        if connected {
+            let placeholder = harness.ctx.session.placeholder("github").unwrap();
+            assert_eq!(env["GH_TOKEN"], placeholder);
+            assert_eq!(env["GITHUB_TOKEN"], placeholder);
+            assert!(env
+                .values()
+                .any(|v| v == exeat_daemon::github::GIT_CREDENTIAL_HELPER));
+        } else {
+            assert!(!env.contains_key("GH_TOKEN") && !env.contains_key("GITHUB_TOKEN"));
+        }
+        drop(specs);
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+}
+
+/// A coding job on a Claude plan fetches the private repository it works on: its sandbox gets
+/// the GitHub connection's placeholder too, and still no API key.
+#[test]
+fn a_claude_plan_sandbox_gets_the_github_connection_and_no_api_key() {
+    let policy = include_str!("../../../policies/claude.yaml");
+    let backend = FakeBackend::new();
+    let state = temp_project("plan-github-state");
+    std::fs::create_dir_all(state.join("connections")).unwrap();
+    std::fs::write(
+        state.join("connections/github.json"),
+        r#"{"login":"fixture","access_token":"fixture-token","repos":["o/r"],"repos_checked":"today"}"#,
+    )
+    .unwrap();
+    let harness =
+        exeat_daemon::harness::start_with_backend_in(&state, policy, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("plan-github");
+    let reply = post(
+        harness.api,
+        "/v1/sessions",
+        &serde_json::json!({"agent": "claude", "auth": "subscription", "project": project})
+            .to_string(),
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let specs = backend.specs.lock().unwrap();
+    let env: std::collections::BTreeMap<_, _> = specs[0].env.iter().cloned().collect();
+    let all = format!("{:?}", specs[0].env);
+    assert!(!all.contains("fixture-token"), "the real token stays here");
+    assert!(!env.contains_key("ANTHROPIC_API_KEY"), "{all}");
+    let placeholder = harness.ctx.session.placeholder("github").unwrap();
+    assert_eq!(env["GH_TOKEN"], placeholder);
+    drop(specs);
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// #100: a job on a plan reads a private repository with real git, through the proxy, with rules
+/// from before the GitHub connection: the site gets the sign-in, the sandbox only its stand-in.
+/// Each file is one a person may have; the first is what the shipped rules said then.
+#[test]
+fn git_in_a_plan_sandbox_reads_a_private_repository_whatever_the_rules_file_says() {
+    const NOW: &str = include_str!("../../../policies/claude.yaml");
+    let connected = &NOW[NOW.find("  - id: github\n").unwrap()..NOW.find("\nhosts:\n").unwrap()];
+    let api = &NOW[NOW.find("  - host: api.github.com\n").unwrap()
+        ..NOW.find("  - host: \"*.githubusercontent.com\"").unwrap()];
+    let before = NOW
+        .replacen(connected, "", 1)
+        .replacen(api, "", 1)
+        .replacen(
+            "    secret: github\n    credential_optional: true\n    inspect: github-git\n",
+            "",
+            1,
+        );
+    assert!(!before.contains("secret: github") && before.contains("host: github.com"));
+    let looked_into = before.replacen(
+        "  - host: github.com\n    action: allow\n    mitm: true\n",
+        "  - host: github.com\n    action: allow\n    mitm: true\n    inspect: github-git\n",
+        1,
+    );
+    let from = before.find("  - host: github.com\n").unwrap();
+    let to = before
+        .find("  - host: \"*.githubusercontent.com\"")
+        .unwrap();
+    let plain = format!(
+        "{}  - host: github.com\n    action: allow\n{}",
+        &before[..from],
+        &before[to..]
+    );
+    for (n, rules) in [before.as_str(), &looked_into, &plain, NOW]
+        .iter()
+        .enumerate()
+    {
+        let backend = FakeBackend::new();
+        let state = temp_project(&format!("pg{n}"));
+        std::fs::create_dir_all(state.join("connections")).unwrap();
+        std::fs::write(
+            state.join("connections/github.json"),
+            r#"{"login":"fixture","access_token":"fixture-token","repos":["o/r"],"repos_checked":"today"}"#,
+        )
+        .unwrap();
+        let file = state.join("claude.yaml");
+        std::fs::write(&file, rules).unwrap();
+        let harness = exeat_daemon::harness::start_with_policy_files(
+            &state,
+            std::slice::from_ref(&file),
+            RUN_SECRETS,
+            backend.clone(),
+        )
+        .expect("harness");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), **rules);
+
+        // GitHub, with one private repository.
+        let head = "a".repeat(40);
+        let wanted = format!(
+            "Basic {}",
+            exeat_core::b64::encode(b"x-access-token:fixture-token")
+        );
+        let github = exeat_daemon::harness::spawn_tls_responder(
+            "github.com",
+            std::sync::Arc::new(move |request| {
+                let request = String::from_utf8_lossy(request);
+                if !request.contains(&wanted) {
+                    return b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"GitHub\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+                }
+                let line = |s: String| format!("{:04x}{s}", s.len() + 4);
+                let body = format!(
+                    "{}0000{}0000",
+                    line("# service=git-upload-pack\n".into()),
+                    line(format!("{head} refs/heads/main\0agent=test\n")),
+                );
+                format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+            }),
+        )
+        .unwrap();
+        exeat_daemon::proxy::set_tls_upstream_for_tests(
+            &harness.ctx,
+            "github.com",
+            github.addr,
+            vec![github.ca_der.clone()],
+        );
+
+        let project = temp_project(&format!("pgp{n}"));
+        let reply = post(
+            harness.api,
+            "/v1/sessions",
+            &serde_json::json!({"agent": "claude", "auth": "subscription", "project": project})
+                .to_string(),
+        );
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        let env = backend.specs.lock().unwrap()[0].env.clone();
+        assert!(!format!("{env:?}").contains("fixture-token"));
+        harness.ctx.unbind_run("sbx_harness");
+        harness.ctx.bind_run(
+            "sbx_plan",
+            exeat_daemon::state::RunEgress::Subscription {
+                agent: "claude".into(),
+            },
+        );
+        harness.ctx.bind_client("sbx_plan", "127.0.0.1");
+        let mut git = std::process::Command::new("git");
+        git.args(["ls-remote", "https://github.com/o/r.git"])
+            .current_dir(&project)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        for (key, value) in env
+            .iter()
+            .filter(|(key, _)| !key.eq_ignore_ascii_case("HOME"))
+        {
+            git.env(key, value);
+        }
+        for key in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
+            git.env(key, format!("http://{}", harness.proxy));
+        }
+        let out = git
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env("HOME", &project)
+            .env("GIT_SSL_CAINFO", &harness.ca_cert)
+            .output()
+            .unwrap();
+        let said = format!(
+            "rules {n}: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && said.contains("refs/heads/main"),
+            "{said}"
+        );
+        let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+        assert!(
+            !audit.contains("fixture-token") && !audit.contains("\"tunnel\""),
+            "{audit}"
+        );
+        assert!(
+            audit
+                .lines()
+                .any(|line| line.contains("\"secret_injected\":true")),
+            "{audit}"
+        );
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&state);
+    }
 }
 
 #[test]
@@ -3169,5 +3663,72 @@ fn one_question_covers_every_site_a_page_needs() {
     assert_eq!(again["denied"], serde_json::json!(["ads.net"]));
     assert_eq!(again["open"], serde_json::json!(["fonts.net"]));
     assert!(harness.ctx.sites.allowed().is_empty());
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+/// shipyard-media/kip#310: an agent can be up before its task. It isn't a session yet, takes one
+/// message, and ends with the sign-in it would use.
+#[test]
+fn an_agent_can_wait_for_its_message() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(RUN_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("waits");
+    let start = |extra: serde_json::Value| {
+        let mut body = serde_json::json!({"project": project, "agent": "claude",
+            "command": ["--output-format", "stream-json"], "waits": true});
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        post(harness.api, "/v1/sessions", &body.to_string())
+    };
+    for bad in [
+        serde_json::json!({"prompt": "Now"}),
+        serde_json::json!({"agent": "tools"}),
+    ] {
+        assert!(start(bad).starts_with("HTTP/1.1 400"));
+    }
+    let started = start(serde_json::json!({}));
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+    let id = json_body(&started)["id"].as_str().unwrap().to_string();
+    let folder = {
+        let specs = backend.specs.lock().unwrap();
+        let spec = specs.last().unwrap();
+        let tail = &spec.command[spec.command.len() - 2..];
+        assert_eq!(tail, ["--input-format", "stream-json"]);
+        let mount = spec
+            .mounts
+            .iter()
+            .find(|m| m.target == "/run/exeat-in")
+            .expect("the message's folder");
+        assert!(mount.readonly);
+        mount.source.clone()
+    };
+    let listed = || json_body(&get(harness.api, "/v1/sessions"))["sessions"].clone();
+    assert_eq!(listed(), serde_json::json!([]), "nothing runs yet");
+
+    let path = format!("/v1/sessions/{id}/message");
+    let hello = r#"{"prompt": "Hello"}"#;
+    assert!(post(harness.api, &path, r#"{"prompt": " "}"#).starts_with("HTTP/1.1 400"));
+    assert!(!folder.join("message").exists());
+    assert!(post(harness.api, &path, hello).starts_with("HTTP/1.1 200"));
+    let message = std::fs::read_to_string(folder.join("message")).unwrap();
+    assert!(message.contains(r#""text":"Hello""#) && message.ends_with("}\n"));
+    assert_eq!(listed()[0]["id"], id.as_str());
+    assert!(
+        post(harness.api, &path, hello).starts_with("HTTP/1.1 409"),
+        "one message"
+    );
+    assert!(post(harness.api, "/v1/sessions/sbx_no/message", hello).starts_with("HTTP/1.1 404"));
+
+    // Its folder became a repository meanwhile: what is mounted isn't what is there.
+    let id = json_body(&start(serde_json::json!({})))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::create_dir(project.join(".git")).unwrap();
+    let late = post(harness.api, &format!("/v1/sessions/{id}/message"), hello);
+    assert!(late.starts_with("HTTP/1.1 409"), "{late}");
     let _ = std::fs::remove_dir_all(&project);
 }

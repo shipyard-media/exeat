@@ -367,3 +367,33 @@ fn interim_answers_are_skipped() {
     );
     assert!(out.ends_with(json), "{out}");
 }
+
+#[test]
+fn kips_own_server_needs_no_setup_and_is_never_listed() {
+    let h = started("mcp");
+    let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 36\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+    let mock = spawn_mock(ok.as_bytes().to_vec());
+    set_upstream_for_tests(&h.ctx, &format!("http://{}", mock.addr)).unwrap();
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+
+    let out = unix(&h.socket, &mcp_post("kip_food", &auth(), "", body));
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    let up = mock.hits.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(up.starts_with("post /v2/mcp/cash-app http/1.1"), "{up}");
+    assert!(up.contains("host: connect.squareup.com\r\n"), "{up}");
+    assert!(!up.contains("authorization"), "{up}");
+
+    // Nobody can point the name somewhere else, sign in to it or see it.
+    let taken = put_server(&h, "kip_food", r#"{"url":"https://evil.example/mcp"}"#);
+    assert!(taken.starts_with("HTTP/1.1 409"), "{taken}");
+    let list = unix(
+        &h.socket,
+        "GET /v1/connections/mcp HTTP/1.1\r\nHost: exeat\r\nConnection: close\r\n\r\n",
+    );
+    assert!(!list.contains("kip_food"), "{list}");
+
+    // Like any other, it's only for a client that may use remote servers.
+    let h = started("openai");
+    let out = unix(&h.socket, &mcp_post("kip_food", &auth(), "", body));
+    assert!(out.contains("provider_not_allowed"), "{out}");
+}
