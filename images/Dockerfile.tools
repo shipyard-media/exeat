@@ -5,8 +5,10 @@
 #
 # Node.js 22 (LTS) with npm and corepack, and Python 3 with venv and pip, are
 # runtimes most projects need, so they are here from the start. So is gh, which
-# uses the placeholder in GH_TOKEN once GitHub is connected. Everything
-# else (more packages, Rust, Go, system packages) goes into /toolbox through
+# uses the placeholder in GH_TOKEN once GitHub is connected, and so is the
+# newest stable Rust with cargo, clippy, rustfmt, and the C compiler and linker
+# it needs, so a coding job never waits for them. Everything
+# else (more packages, another Rust, Go, system packages) goes into /toolbox through
 # the `install` tool, after the person allows it. The root file system stays
 # read-only and the sandbox user stays unprivileged: /toolbox is the one
 # place installs land, kept from run to run.
@@ -23,6 +25,23 @@ RUN apt-get update \
     python3-venv unzip xz-utils \
     chromium fonts-liberation fonts-noto-color-emoji libnss3-tools \
   && rm -rf /var/lib/apt/lists/*
+# Rust, whole and read-only. The programs are linked straight from the
+# toolchain, past rustup's own stand-ins, which look for it in /toolbox. The
+# last line builds and runs a program: an image that can't isn't finished.
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends gcc g++ libc6-dev make pkg-config \
+  && rm -rf /var/lib/apt/lists/*
+RUN set -eu; export RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/tmp/cargo; \
+  curl --proto '=https' --tlsv1.2 -fsSL \
+    "https://static.rust-lang.org/rustup/dist/$(uname -m)-unknown-linux-gnu/rustup-init" -o /tmp/rustup-init; \
+  chmod 755 /tmp/rustup-init; \
+  /tmp/rustup-init -y --no-modify-path --profile minimal --component clippy --component rustfmt --default-toolchain stable; \
+  rm -rf /tmp/rustup-init /tmp/cargo; \
+  for program in /usr/local/rustup/toolchains/*/bin/*; do ln -s "$program" /usr/local/bin/; done; \
+  unset RUSTUP_HOME CARGO_HOME; \
+  cargo --version; cargo clippy --version; cargo fmt --version; \
+  echo 'fn main() {}' > /tmp/a.rs; rustc -o /tmp/a /tmp/a.rs; /tmp/a; rm /tmp/a /tmp/a.rs; \
+  rm -rf /root/.cargo
 # Node.js, npm and corepack, copied whole from the official image.
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules

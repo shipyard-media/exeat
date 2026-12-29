@@ -50,7 +50,7 @@ export NPM_CONFIG_PREFIX NPM_CONFIG_CACHE COREPACK_HOME PIP_CACHE_DIR \
 export COREPACK_ENABLE_DOWNLOAD_PROMPT=0 NPM_CONFIG_UPDATE_NOTIFIER=false
 case ":$PATH:" in
     *":$T/bin:"*) ;;
-    *) PATH="$T/python/bin:$PATH:$T/bin:$T/npm/bin:$T/cargo/bin:$T/go/bin:$T/gopath/bin:$T/root/usr/bin:$T/root/bin" ;;
+    *) PATH="$T/python/bin:$T/rust/bin:$PATH:$T/bin:$T/npm/bin:$T/cargo/bin:$T/go/bin:$T/gopath/bin:$T/root/usr/bin:$T/root/bin" ;;
 esac
 export PATH
 
@@ -297,6 +297,17 @@ apt)
     ;;
 rust)
     toolchain=${1:-stable}
+    # The image has the newest stable one. Another goes into the toolbox, and
+    # stands ahead of it on PATH from then on.
+    if [ "$toolchain" = stable ] && [ -x /usr/local/bin/cargo ] && command -v cc >/dev/null 2>&1; then
+        rm -rf "$T/rust"
+        echo "Rust is already here."
+        rustc --version
+        cargo --version
+        exit 0
+    fi
+    CARGO_HOME=$T/cargo
+    PATH="$CARGO_HOME/bin:$PATH"
     rustup_init="$T/cache/rustup-init"
     if ! command -v rustup >/dev/null 2>&1; then
         curl --proto '=https' --tlsv1.2 -fsSL \
@@ -308,6 +319,14 @@ rust)
         rustup toolchain install --profile minimal "$toolchain"
         rustup default "$toolchain"
     fi
+    mkdir -p "$T/rust/bin"
+    for program in "$CARGO_HOME/bin/"*; do
+        case "${program##*/}" in
+        cargo | cargo-clippy | cargo-fmt | clippy-driver | rustc | rustdoc | rustfmt | rustup)
+            ln -sf "$program" "$T/rust/bin/"
+            ;;
+        esac
+    done
     # Rust links with the system's C compiler.
     if ! command -v cc >/dev/null 2>&1; then
         if ! (apt_install gcc libc6-dev); then

@@ -488,6 +488,12 @@ mod tests {
             tools.contains(" gh git "),
             "gh, for a connected GitHub (#98)"
         );
+        for part in [
+            " gcc g++ libc6-dev make pkg-config ",
+            "--component clippy --component rustfmt --default-toolchain stable",
+        ] {
+            assert!(tools.contains(part), "Rust and its linker (#102): {part}");
+        }
         let base = std::fs::read_to_string(repo.join("images/base-packages.sh")).unwrap();
         for package in [
             "python3-pip",
