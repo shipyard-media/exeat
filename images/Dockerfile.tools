@@ -4,7 +4,8 @@
 # lets it trust exeat's proxy certificate.
 #
 # Node.js 22 (LTS) with npm and corepack, and Python 3 with venv and pip, are
-# runtimes most projects need, so they are here from the start. Everything
+# runtimes most projects need, so they are here from the start. So is gh, which
+# uses the placeholder in GH_TOKEN once GitHub is connected. Everything
 # else (more packages, Rust, Go, system packages) goes into /toolbox through
 # the `install` tool, after the person allows it. The root file system stays
 # read-only and the sandbox user stays unprivileged: /toolbox is the one
@@ -18,7 +19,7 @@ FROM debian:bookworm-slim
 COPY images/base-packages.sh /tmp/base-packages.sh
 RUN sh /tmp/base-packages.sh && rm /tmp/base-packages.sh
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates curl git python3 \
+  && apt-get install -y --no-install-recommends ca-certificates curl gh git python3 \
     python3-venv unzip xz-utils \
     chromium fonts-liberation fonts-noto-color-emoji libnss3-tools \
   && rm -rf /var/lib/apt/lists/*

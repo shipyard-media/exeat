@@ -484,6 +484,10 @@ mod tests {
         }
         let tools = std::fs::read_to_string(repo.join("images/Dockerfile.tools")).unwrap();
         assert!(tools.contains("RUN sh /tmp/base-packages.sh"));
+        assert!(
+            tools.contains(" gh git "),
+            "gh, for a connected GitHub (#98)"
+        );
         let base = std::fs::read_to_string(repo.join("images/base-packages.sh")).unwrap();
         for package in [
             "python3-pip",

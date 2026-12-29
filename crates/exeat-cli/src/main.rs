@@ -263,7 +263,14 @@ fn policy_check_warnings(paths: &[PathBuf]) -> Result<Vec<String>> {
         [one] => exeat_core::load_policy_file(one)?,
         many => exeat_core::load_policy_files(many)?,
     };
-    Ok(exeat_core::policy::cost_cap_warnings(&policy))
+    let mut warnings = exeat_core::policy::cost_cap_warnings(&policy);
+    if !policy.filled_in.is_empty() {
+        warnings.push(format!(
+            "from before the GitHub connection; the daemon adds {}",
+            policy.filled_in.join(", ")
+        ));
+    }
+    Ok(warnings)
 }
 
 fn cmd_egress(state: &std::path::Path, args: &[String]) -> Result<()> {

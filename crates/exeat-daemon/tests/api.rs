@@ -1626,6 +1626,60 @@ fn the_host_runs_a_command_in_a_tools_sandbox() {
     let _ = std::fs::remove_dir_all(&project);
 }
 
+/// #98: with GitHub connected, a tools sandbox can fetch a private repository. It gets the
+/// connection's placeholder and nothing else.
+#[test]
+fn a_tools_sandbox_gets_the_github_connection_and_no_other_credential() {
+    let policy = include_str!("../../../policies/claude.yaml");
+    for connected in [true, false] {
+        let backend = FakeBackend::new();
+        let state = temp_project("tools-github-state");
+        if connected {
+            std::fs::create_dir_all(state.join("connections")).unwrap();
+            std::fs::write(
+                state.join("connections/github.json"),
+                r#"{"login":"fixture","access_token":"fixture-token","repos":["o/r"],"repos_checked":"today"}"#,
+            )
+            .unwrap();
+        }
+        let harness = exeat_daemon::harness::start_with_backend_in(
+            &state,
+            policy,
+            RUN_SECRETS,
+            backend.clone(),
+        )
+        .expect("harness");
+        let project = temp_project("tools-github");
+        let id = start_session(harness.api, "tools", &project);
+        // The browser's own sandbox beside it gets none of it.
+        let browser = post(
+            harness.api,
+            "/v1/sessions",
+            &format!(r#"{{"browser_of":"{id}"}}"#),
+        );
+        assert!(browser.starts_with("HTTP/1.1 200"), "{browser}");
+        let specs = backend.specs.lock().unwrap();
+        let env: std::collections::BTreeMap<_, _> = specs[0].env.iter().cloned().collect();
+        let all = format!("{:?}", specs[0].env);
+        assert!(specs[1].env.iter().all(|(k, _)| !k.contains("TOKEN")));
+        assert!(!all.contains("fixture-token"), "the real token stays here");
+        assert!(!all.contains("ANTHROPIC_API_KEY"));
+        if connected {
+            let placeholder = harness.ctx.session.placeholder("github").unwrap();
+            assert_eq!(env["GH_TOKEN"], placeholder);
+            assert_eq!(env["GITHUB_TOKEN"], placeholder);
+            assert!(env
+                .values()
+                .any(|v| v == exeat_daemon::github::GIT_CREDENTIAL_HELPER));
+        } else {
+            assert!(!env.contains_key("GH_TOKEN") && !env.contains_key("GITHUB_TOKEN"));
+        }
+        drop(specs);
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+}
+
 #[test]
 fn a_person_watches_the_browser_and_nothing_is_written_down() {
     let backend = FakeBackend::new();

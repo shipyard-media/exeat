@@ -66,6 +66,13 @@ pub fn serve(config: ServeConfig) -> Result<()> {
     restrict_private_logs(&config.state_dir);
     let ctx = assemble(policy, secrets, config.state_dir.clone(), approval_timeout)?;
     note_policies_left_out(&ctx, &left_out);
+    if !ctx.policy.filled_in.is_empty() {
+        // Not a warning: nothing is wrong and nobody has to do anything (#99).
+        eprintln!(
+            "{NAME}: the rules file is from before the GitHub connection, so these are added while it runs: {}",
+            ctx.policy.filled_in.join(", ")
+        );
+    }
     ctx.mlx.set_state_dir(&config.state_dir);
     crate::mlx::reap_stale(&ctx);
     let shutdown = Arc::new(AtomicBool::new(false));

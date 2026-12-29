@@ -22,6 +22,7 @@ pub mod error;
 pub mod github;
 pub mod guest;
 pub mod policy;
+pub mod policy_github;
 pub mod policy_merge;
 pub mod recipe;
 pub mod redact;
@@ -63,5 +64,6 @@ pub fn load_policy_file(path: &Path) -> Result<Policy> {
         .map_err(|e| Error::new(format!("read {}: {e}", path.display())))?;
     let mut policy = load_policy_str(&text)?;
     policy.source = Some(path.display().to_string());
+    policy.filled_in = policy_github::fill_in_github(&mut policy)?;
     Ok(policy)
 }

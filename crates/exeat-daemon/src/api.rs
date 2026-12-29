@@ -2779,7 +2779,10 @@ fn launch(
     // No placeholder for a credential the host does not have, nor for an
     // agent credential this run did not select.
     // Nor does a sandbox that only runs commands for `exeat mcp`: a tool
-    // call could otherwise spend a hosted credential.
+    // call could otherwise spend a hosted credential. The GitHub connection
+    // is the one exception (#98): it's what fetching a private repository
+    // takes, it costs nothing, and on GitHub's hosts a push asks and
+    // merging, deleting and settings are refused, here as in an agent's own.
     let exec_only = !body.agent.is_empty()
         && ctx
             .policy
@@ -2792,7 +2795,7 @@ fn launch(
         // A local-model run gets no credential placeholder at all.
         .filter(|secret| {
             local.is_some()
-                || exec_only
+                || (exec_only && secret.credential_kind() != "github-app")
                 || crate::subscription::wants_subscription(&body.auth)
                 || match body.person.as_deref() {
                     None => !ctx.secrets.has(&secret.id),
