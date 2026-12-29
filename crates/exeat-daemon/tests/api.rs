@@ -1680,6 +1680,42 @@ fn a_tools_sandbox_gets_the_github_connection_and_no_other_credential() {
     }
 }
 
+/// A coding job on a Claude plan fetches the private repository it works on: its sandbox gets
+/// the GitHub connection's placeholder too, and still no API key.
+#[test]
+fn a_claude_plan_sandbox_gets_the_github_connection_and_no_api_key() {
+    let policy = include_str!("../../../policies/claude.yaml");
+    let backend = FakeBackend::new();
+    let state = temp_project("plan-github-state");
+    std::fs::create_dir_all(state.join("connections")).unwrap();
+    std::fs::write(
+        state.join("connections/github.json"),
+        r#"{"login":"fixture","access_token":"fixture-token","repos":["o/r"],"repos_checked":"today"}"#,
+    )
+    .unwrap();
+    let harness =
+        exeat_daemon::harness::start_with_backend_in(&state, policy, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("plan-github");
+    let reply = post(
+        harness.api,
+        "/v1/sessions",
+        &serde_json::json!({"agent": "claude", "auth": "subscription", "project": project})
+            .to_string(),
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let specs = backend.specs.lock().unwrap();
+    let env: std::collections::BTreeMap<_, _> = specs[0].env.iter().cloned().collect();
+    let all = format!("{:?}", specs[0].env);
+    assert!(!all.contains("fixture-token"), "the real token stays here");
+    assert!(!env.contains_key("ANTHROPIC_API_KEY"), "{all}");
+    let placeholder = harness.ctx.session.placeholder("github").unwrap();
+    assert_eq!(env["GH_TOKEN"], placeholder);
+    drop(specs);
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
 #[test]
 fn a_person_watches_the_browser_and_nothing_is_written_down() {
     let backend = FakeBackend::new();

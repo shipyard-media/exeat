@@ -2828,7 +2828,11 @@ fn launch(
         .filter(|secret| {
             local.is_some()
                 || (exec_only && secret.credential_kind() != "github-app")
-                || crate::subscription::wants_subscription(&body.auth)
+                // A Claude plan's agent gets no API key, but it does get the GitHub connection,
+                // for the same reason as `exec_only` above: a coding job on the plan has to
+                // fetch the private repository it works on.
+                || (crate::subscription::wants_subscription(&body.auth)
+                    && secret.credential_kind() != "github-app")
                 || match body.person.as_deref() {
                     None => !ctx.secrets.has(&secret.id),
                     person => !crate::people::usable(ctx, person, &secret.id),
