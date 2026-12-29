@@ -304,6 +304,11 @@ impl Backend for DockerBackend {
 }
 
 pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
+    let (memory, tmp) = match &spec.room {
+        // What is in /tmp counts as memory.
+        Some(room) => (format!("{}m", room.memory_mb), room.memory_mb / 4),
+        None => ("512m".to_string(), 64),
+    };
     let mut args = vec!["run".into(), "-d".into()];
     if spec.interactive {
         args.push("-i".into());
@@ -319,12 +324,12 @@ pub fn run_args(spec: &SandboxSpec) -> Vec<String> {
         "--security-opt".into(),
         "no-new-privileges:true".into(),
         "--pids-limit".into(),
-        "256".into(),
+        if spec.room.is_some() { "1024" } else { "256" }.into(),
         "--memory".into(),
-        "512m".into(),
+        memory,
         "--read-only".into(),
         "--tmpfs".into(),
-        "/tmp:rw,nosuid,mode=1777,size=64m".into(),
+        format!("/tmp:rw,nosuid,mode=1777,size={tmp}m"),
         "--user".into(),
         "65534:65534".into(),
         "-w".into(),
@@ -454,6 +459,7 @@ mod tests {
             command: vec!["true".into()],
             forbidden_substrings: vec!["demo-real-key-not-in-sandbox".into()],
             interactive: false,
+            room: None,
         };
         assert!(validate_spec(&spec).is_err());
         let args = run_args(&SandboxSpec {
@@ -479,6 +485,7 @@ mod tests {
             command: vec!["true".into()],
             forbidden_substrings: vec![],
             interactive: false,
+            room: None,
         };
         assert!(run_args(&spec).join(" ").contains("--tmpfs /work:"));
         let mounted = SandboxSpec {
@@ -520,6 +527,7 @@ mod tests {
             command: vec!["true".into()],
             forbidden_substrings: vec![],
             interactive: false,
+            room: None,
         };
         assert!(validate_spec(&spec).is_ok());
         let volumes = |args: Vec<String>| -> Vec<String> {

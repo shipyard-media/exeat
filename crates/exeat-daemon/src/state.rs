@@ -51,6 +51,9 @@ pub struct SandboxRecord {
     /// Local model name, for an Ollama run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The most memory it can use, in megabytes, when exeat chose it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u64>,
     /// Container engine that runs it (`apple` or `docker`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
@@ -203,6 +206,10 @@ pub struct Shared {
     pub approval_timeout: Duration,
     pub events: Events,
     pub sandboxes: Mutex<BTreeMap<String, SandboxRecord>>,
+    /// Which sandbox has which project's disk for builds.
+    pub build_disks: crate::room::Disks,
+    /// How often each sandbox was seen to stop something for lack of memory.
+    pub ran_out: Mutex<BTreeMap<String, u64>>,
     pub network: Mutex<Option<LiveNetwork>>,
     pub state_dir: PathBuf,
     /// Hosts the human marked "always allow" for this daemon process.

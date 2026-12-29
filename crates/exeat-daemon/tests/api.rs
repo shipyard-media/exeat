@@ -145,6 +145,11 @@ struct FakeBackend {
     on_exec: std::sync::Mutex<Option<ExecHook>>,
     /// Commands end with an error while this is set.
     fail: std::sync::atomic::AtomicBool,
+    /// The disks it made, when it can, and whether one can be used.
+    disks: std::sync::Mutex<Option<std::collections::BTreeSet<String>>>,
+    bad_disk: std::sync::atomic::AtomicBool,
+    /// What it says of commands stopped for lack of memory.
+    oom: std::sync::atomic::AtomicU64,
 }
 
 type ExecHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
@@ -162,6 +167,9 @@ impl FakeBackend {
             answer: std::sync::Mutex::new(None),
             on_exec: std::sync::Mutex::new(None),
             fail: Default::default(),
+            disks: Default::default(),
+            bad_disk: Default::default(),
+            oom: Default::default(),
         })
     }
 }
@@ -184,8 +192,28 @@ impl exeat_daemon::backend::Backend for FakeBackend {
         Ok(())
     }
     fn run(&self, spec: &exeat_daemon::backend::SandboxSpec) -> anyhow::Result<String> {
+        let on_disk = spec.mounts.iter().any(|m| m.target == "/build");
+        if on_disk && self.bad_disk.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("the volume could not be attached");
+        }
         self.specs.lock().unwrap().push(spec.clone());
         Ok(format!("c-{}", spec.name))
+    }
+    fn has_disks(&self) -> bool {
+        self.disks.lock().unwrap().is_some()
+    }
+    fn disk_exists(&self, name: &str) -> bool {
+        let disks = self.disks.lock().unwrap();
+        disks.as_ref().is_some_and(|d| d.contains(name))
+    }
+    fn make_disk(&self, name: &str, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
+        let mut disks = self.disks.lock().unwrap();
+        disks.as_mut().unwrap().insert(name.to_string());
+        Ok(())
+    }
+    fn remove_disk(&self, name: &str) -> anyhow::Result<()> {
+        self.disks.lock().unwrap().as_mut().unwrap().remove(name);
+        Ok(())
     }
     fn logs_to_file(
         &self,
@@ -239,6 +267,14 @@ impl exeat_daemon::backend::Backend for FakeBackend {
         let hook = self.on_exec.lock().unwrap().clone();
         if let Some(hook) = hook {
             hook(container);
+        }
+        if request.argv.last().is_some_and(|a| a.contains("oom_kill")) {
+            let count = self.oom.load(std::sync::atomic::Ordering::SeqCst);
+            return Ok(exeat_daemon::backend::ExecOutput {
+                code: Some(0),
+                stdout: format!("{count}\n").into_bytes(),
+                ..Default::default()
+            });
         }
         let failed = self.fail.load(std::sync::atomic::Ordering::SeqCst);
         Ok(exeat_daemon::backend::ExecOutput {
@@ -1623,6 +1659,132 @@ fn the_host_runs_a_command_in_a_tools_sandbox() {
             .any(|l| l.contains("\"exec cat -- /work/a.txt (exit 0)\"") && l.contains(&id)),
         "{audit}"
     );
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+/// #101: a build in the workspace had 1 GB. A coding job starts with more, and one that ran out
+/// is told from one that failed, so the next sandbox can be bigger.
+#[test]
+fn a_coding_job_gets_memory_and_says_when_it_ran_out() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("room");
+    let start = |more: serde_json::Value| {
+        let mut body = serde_json::json!({"agent": "tools", "project": project});
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let reply = post(harness.api, "/v1/sessions", &body.to_string());
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        json_body(&reply)
+    };
+    let job = start(serde_json::json!({"job": true}));
+    let had = job["memory_mb"].as_u64().unwrap();
+    assert!(had >= 2048, "{job}");
+    {
+        let specs = backend.specs.lock().unwrap();
+        assert_eq!(specs[0].room.unwrap().memory_mb, had);
+        assert!(specs[0].env.iter().any(|(k, _)| k == "CARGO_BUILD_JOBS"));
+        // No disk here, so everything goes where it went.
+        assert!(specs[0]
+            .env
+            .contains(&("CARGO_HOME".into(), "/toolbox/cargo".into())));
+    }
+    let id = job["id"].as_str().unwrap();
+    let exec = || {
+        json_body(&post(
+            harness.api,
+            &format!("/v1/sessions/{id}/exec"),
+            r#"{"argv":["cargo","test"]}"#,
+        ))
+    };
+    // A plain failure isn't about memory, and nobody asks.
+    backend.fail.store(true, SeqCst);
+    assert_eq!(exec()["out_of_memory"], false);
+    assert_eq!(backend.execs.lock().unwrap().len(), 1);
+    *backend.answer.lock().unwrap() = Some("(signal: 9, SIGKILL: kill)".into());
+    // Stopped, but not for memory.
+    assert_eq!(exec()["out_of_memory"], false);
+    backend.oom.store(1, SeqCst);
+    let out = exec();
+    assert_eq!(
+        (&out["out_of_memory"], &out["memory_mb"]),
+        (&serde_json::json!(true), &job["memory_mb"])
+    );
+    // The same one isn't told twice.
+    assert_eq!(exec()["out_of_memory"], false);
+    let next = start(serde_json::json!({"job": true, "more_than": had}));
+    assert!(next["memory_mb"].as_u64().unwrap() >= had, "{next}");
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+/// #101: builds and downloads go to a disk of the project's own, kept from run to run, in one
+/// sandbox at a time. Where it can't be used, the sandbox starts without it.
+#[test]
+fn a_project_keeps_a_disk_for_its_builds() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let backend = FakeBackend::new();
+    *backend.disks.lock().unwrap() = Some(Default::default());
+    let harness =
+        exeat_daemon::harness::start_with_backend(TOOLS_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("disk");
+    let disk_of = |n: usize| {
+        let specs = backend.specs.lock().unwrap();
+        let on = |key: &str| specs[n].env.iter().filter(|(k, _)| k == key).count();
+        assert_eq!((on("CARGO_HOME"), on("NPM_CONFIG_CACHE")), (1, 1));
+        let mount = specs[n].mounts.iter().find(|m| m.target == "/build");
+        assert_eq!(on("CARGO_TARGET_DIR"), usize::from(mount.is_some()));
+        mount.map(|m| m.source.display().to_string())
+    };
+    let first = start_session(harness.api, "tools", &project);
+    let disk = disk_of(0).expect("a disk");
+    // It's taken, and a browser beside it gets none.
+    start_session(harness.api, "tools", &project);
+    assert_eq!(disk_of(1), None);
+    let browser = post(
+        harness.api,
+        "/v1/sessions",
+        &format!(r#"{{"browser_of":"{first}"}}"#),
+    );
+    assert!(browser.starts_with("HTTP/1.1 200"), "{browser}");
+    assert!(backend.specs.lock().unwrap()[2]
+        .mounts
+        .iter()
+        .all(|m| m.target != "/build"));
+    // The next one waits for the one that is going, and gets the same disk.
+    post(harness.api, &format!("/v1/sessions/{first}/stop"), "{}");
+    let next = start_session(harness.api, "tools", &project);
+    assert_eq!(disk_of(3), Some(disk.clone()));
+    // A disk that can't be attached goes, and the work goes on.
+    post(harness.api, &format!("/v1/sessions/{next}/stop"), "{}");
+    backend.bad_disk.store(true, SeqCst);
+    start_session(harness.api, "tools", &project);
+    assert_eq!(disk_of(4), None);
+    assert!(backend.disks.lock().unwrap().as_ref().unwrap().is_empty());
+    backend.bad_disk.store(false, SeqCst);
+
+    // The newest few are kept, and one whose project is gone isn't.
+    let others: Vec<_> = (0..4).map(|n| temp_project(&format!("disk{n}"))).collect();
+    for (n, other) in others.iter().enumerate() {
+        let id = start_session(harness.api, "tools", other);
+        post(harness.api, &format!("/v1/sessions/{id}/stop"), "{}");
+        while !harness.ctx.build_disks.is_free() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let kept = backend.disks.lock().unwrap().as_ref().unwrap().len();
+        assert_eq!(kept, (n + 1).min(3));
+        // So that each has a time of its own.
+        thread::sleep(Duration::from_millis(20));
+    }
+    for other in &others {
+        let _ = std::fs::remove_dir_all(other);
+    }
+    start_session(harness.api, "tools", &project);
+    assert_eq!(backend.disks.lock().unwrap().as_ref().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&project);
 }
 

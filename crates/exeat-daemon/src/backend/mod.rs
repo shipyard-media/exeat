@@ -250,6 +250,8 @@ pub struct SandboxSpec {
     /// false so tools that read stdin see EOF, and so does a login on a
     /// backend with [`Backend::login_by_exec`].
     pub interactive: bool,
+    /// How much of the computer it gets. None leaves it to the engine.
+    pub room: Option<crate::room::Room>,
 }
 
 impl SandboxSpec {
@@ -298,6 +300,27 @@ pub trait Backend: Send + Sync {
         let mut cmd = Command::new(self.name());
         cmd.args(["attach", "--sig-proxy=false", container_id]);
         Ok(cmd)
+    }
+    /// Whether it can give a project a disk of its own ([`crate::room`]).
+    fn has_disks(&self) -> bool {
+        false
+    }
+    fn disk_exists(&self, _name: &str) -> bool {
+        false
+    }
+    /// Makes the disk, and lets the sandbox's own user write to it: a new
+    /// one belongs to root. That takes a moment in a container of `image`
+    /// on `network`, which has nothing but the disk.
+    fn make_disk(&self, _name: &str, _size: &str, _image: &str, _network: &str) -> Result<()> {
+        Err(anyhow::anyhow!("this backend has no disks"))
+    }
+    fn remove_disk(&self, _name: &str) -> Result<()> {
+        Err(anyhow::anyhow!("this backend has no disks"))
+    }
+    /// Prints how often something in the sandbox was stopped for lack of
+    /// memory. Only its own group knows, where the machine is shared.
+    fn oom_count(&self) -> &'static str {
+        crate::room::OOM_COUNT_OF_GROUP
     }
     /// Degraded protections noticed while starting containers.
     fn take_warnings(&self) -> Vec<String> {

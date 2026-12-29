@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Room to build
+
+- A sandbox for `exeat mcp` had the container engine's usual 1 GB of memory, and a build crawled or died in it. It now has 1 or 2 GB, and with `exeat mcp --job` (`"job": true` on `POST /v1/sessions`) a quarter of the computer's memory, between 2 and 8 GB, and less while macOS says memory is short. When a command is stopped for lack of memory, the exec reply has `out_of_memory`, and `exeat mcp` starts a new sandbox with twice as much, up to half of the computer's and never over 16 GB, and tells the agent to run it again. All of it goes back when the sandbox stops. (#101)
+- On Apple's container engine each project has a disk of its own at `/build` for what builds and downloads leave behind: Cargo's target folder and registry, the npm, pip and Go caches, and temporary files. It is kept from run to run, in one sandbox at a time; the three newest are kept, and one whose project is gone goes. Where it can't be made, everything goes where it went before. (#101)
+- The tools image has the newest stable Rust with cargo, clippy and rustfmt, and the C compiler and linker it needs. It grows by about 850 MB. Installing `rust` in it says it is there; another version still goes into the toolbox. (#102)
+
 ### GitHub in the workspace
 
 - With GitHub connected, a sandbox of an `exec: true` profile gets the connection's placeholder, so `git` and `gh` in it can fetch private repositories. It still gets no other credential, and a push still asks. `gh` is in the tools image; an image from before has to be built again. (#98)

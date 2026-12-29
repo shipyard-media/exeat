@@ -532,8 +532,10 @@ Runs one command in a running sandbox whose agent profile sets `exec: true` (the
 The command runs as the sandbox user, in `/work`, under `timeout` inside the sandbox. `timeout_secs` is 1 to 600 (default 60). Time the command spends waiting on an approval for its sandbox (a host the policy marks `ask`, or a `git push`) does not count toward `timeout_secs`. It may wait up to twice the approval window in all (at most 30 minutes) on top of its own time. When its own time runs out, the daemon stops it inside the sandbox and answers `"timed_out": true`. `stdin` is at most 8 MiB. An argv or stdin that holds a real secret from `secrets.env` is refused with `400`, and the error does not repeat it. Unknown fields are `400`.
 
 ```json
-{ "exit_code": 0, "stdout": "...", "stderr": "", "timed_out": false, "truncated": false }
+{ "exit_code": 0, "stdout": "...", "stderr": "", "timed_out": false, "truncated": false, "out_of_memory": false, "memory_mb": 4096 }
 ```
+
+`out_of_memory` is true when something in the sandbox was stopped for lack of memory while the command ran, and `memory_mb` is the most it can use. A running sandbox can't grow: start another with `"more_than": <memory_mb>` on `POST /v1/sessions`, which gives it twice as much, up to what the computer can spare, and stop this one. `"job": true` there says that the commands are a coding job's, so it starts with a quarter of the computer's memory (2 to 8 GB) in place of 1 or 2 GB. The project's own disk at `/build` (Apple's engine only) goes from one to the next.
 
 stdout and stderr are each cut at 4 MiB (`truncated`), read as UTF-8 with bad bytes replaced, and redacted of real secrets. `timed_out` is true when the time ran out; `exit_code` is then `124` or `137`, or null when the engine itself had to be stopped. Each call writes one audit line on the `exec` channel with the command (redacted, at most 200 characters) and how it ended. `403` when the session's profile lacks `exec: true`, `404` for an unknown session, `409` when it is not running.
 

@@ -336,6 +336,8 @@ pub fn assemble(
         approval_timeout: timeout,
         events: Events::new(),
         sandboxes: Mutex::new(BTreeMap::new()),
+        build_disks: crate::room::Disks::default(),
+        ran_out: Mutex::new(BTreeMap::new()),
         network: Mutex::new(None),
         state_dir: state.clone(),
         session_allows: Mutex::new(BTreeSet::new()),

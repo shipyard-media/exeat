@@ -79,6 +79,11 @@ pub trait Sandbox {
     fn browser_id(&self) -> Option<String> {
         self.id()
     }
+    /// What to tell the agent beside the answer to the command that just
+    /// ran, once.
+    fn take_note(&mut self) -> Option<String> {
+        None
+    }
     fn stop(&mut self) {}
 }
 
@@ -208,7 +213,7 @@ pub fn tool_specs() -> Value {
         },
         {
             "name": "install",
-            "description": "Install software the task needs, after the person allows it: Node packages (npm), Python packages (pip), Rust crates (cargo), Go packages (go), Debian system packages (apt), or the Rust (rust) or Go (golang) toolchain. With no packages, npm, pip, cargo and go install the dependencies of the project folder in path (its package.json, requirements.txt or pyproject.toml, Cargo.toml or go.mod). Node.js 22 with npm, and Python 3, are already there. Use this for every install: in exec only the project folder is writable and package registries are not open, so npm install -g, pip install, apt-get, curl | sh and the like fail there. The person sees what and why, and can say no; installed software stays for this project, and the person can choose to have it in every one.",
+            "description": "Install software the task needs, after the person allows it: Node packages (npm), Python packages (pip), Rust crates (cargo), Go packages (go), Debian system packages (apt), or the Rust (rust) or Go (golang) toolchain. With no packages, npm, pip, cargo and go install the dependencies of the project folder in path (its package.json, requirements.txt or pyproject.toml, Cargo.toml or go.mod). Node.js 22 with npm, Python 3, and the newest stable Rust with cargo, clippy, rustfmt and a C compiler are already there. Use this for every install: in exec only the project folder is writable and package registries are not open, so npm install -g, pip install, apt-get, curl | sh and the like fail there. The person sees what and why, and can say no; installed software stays for this project, and the person can choose to have it in every one.",
             "inputSchema": {"type": "object", "properties": {
                 "kind": {"type": "string", "enum": ["npm", "pip", "cargo", "go", "apt", "rust", "golang"], "description": "npm, pip, cargo, go: packages for those tools. apt: Debian system packages, such as ffmpeg or libssl-dev. rust: the Rust toolchain (rustc, cargo) with a C compiler to link with. golang: the Go toolchain."},
                 "packages": {"type": "array", "items": {"type": "string"}, "description": "Package names from the registry, with a version if needed (vite, three@0.170.0, requests==2.32.3, ripgrep, golang.org/x/tools/gopls@latest, ffmpeg). Leave empty to install a project's own dependencies. For rust or golang: nothing for the latest stable, or one version (1.83.0, nightly, 1.23.4)."},
@@ -801,6 +806,11 @@ impl<S: Sandbox> Tools<S> {
                 Some(code) => text.push_str(&format!("exit code {code}\n")),
                 None => text.push_str("no exit code\n"),
             }
+        }
+        // Ahead of the output, which may be cut.
+        if let Some(note) = self.sandbox.take_note() {
+            text.push_str(&note);
+            text.push('\n');
         }
         if !out.stdout.is_empty() {
             text.push_str(&out.stdout);
@@ -2430,7 +2440,7 @@ pub fn serve<S: Sandbox, R: BufRead, W: Write>(
     Ok(())
 }
 
-pub const INSTRUCTIONS: &str = "Tools that work in one exeat sandbox. The project folder is the working folder: use paths relative to it. Use glob to find real paths before reading or writing. Node.js 22 with npm, and Python 3, are there; install anything else a task needs, including a project's own dependencies, with the install tool, which asks the person first. Network access, from exec, web_fetch, web_screenshot and the browser, is limited to sites the person allows; to use a site the way a person does (search a store, pick a size, add to the cart), try shop_search and shop_cart first, which work through the store's own cart service when it has one, and otherwise use browser_open and then browser_click, browser_type and browser_select with the refs it gives; look at the page with browser_see only when its words aren't enough; when a site is not opened, tell the person plainly that you couldn't open it, with no technical details.";
+pub const INSTRUCTIONS: &str = "Tools that work in one exeat sandbox. The project folder is the working folder: use paths relative to it. Use glob to find real paths before reading or writing. Node.js 22 with npm, Python 3, and Rust with cargo and a C compiler are there; install anything else a task needs, including a project's own dependencies, with the install tool, which asks the person first. Network access, from exec, web_fetch, web_screenshot and the browser, is limited to sites the person allows; to use a site the way a person does (search a store, pick a size, add to the cart), try shop_search and shop_cart first, which work through the store's own cart service when it has one, and otherwise use browser_open and then browser_click, browser_type and browser_select with the refs it gives; look at the page with browser_see only when its words aren't enough; when a site is not opened, tell the person plainly that you couldn't open it, with no technical details.";
 
 pub fn handle<S: Sandbox>(tools: &mut Tools<S>, message: &Value) -> Option<Value> {
     let id = message.get("id").cloned();
@@ -2498,17 +2508,52 @@ pub struct DaemonSandbox {
     session: Option<String>,
     /// The browser's own sandbox, started with the first page.
     browser: Option<String>,
+    /// The commands are a coding job's, so it starts with more memory.
+    job: bool,
+    /// The megabytes of memory that were too few, for the next one.
+    more_than: Option<u64>,
+    /// The megabytes this one can use.
+    memory_mb: Option<u64>,
+    /// What to say beside the answer to the command that just ran.
+    note: Option<String>,
 }
 
 impl DaemonSandbox {
-    pub fn new(state: PathBuf, profile: String, project: Option<PathBuf>) -> Self {
+    pub fn new(state: PathBuf, profile: String, project: Option<PathBuf>, job: bool) -> Self {
         Self {
             state,
             profile,
             project,
             session: None,
             browser: None,
+            job,
+            more_than: None,
+            memory_mb: None,
+            note: None,
         }
+    }
+
+    /// When the command ran out of memory: a running sandbox can't grow, so
+    /// a new one with more takes its place. The project, what is installed
+    /// and what builds left are all outside it.
+    fn give_more(&mut self, id: &str, reply: &Value) {
+        if reply["out_of_memory"] != true || self.session.as_deref() != Some(id) {
+            return;
+        }
+        let Some(had) = reply["memory_mb"].as_u64() else {
+            return;
+        };
+        self.session = None;
+        self.more_than = Some(had);
+        let _ = request(
+            &self.state,
+            "POST",
+            &format!("/v1/sessions/{id}/stop"),
+            "{}",
+            Duration::from_secs(60),
+        );
+        let now = self.session().ok().and(self.memory_mb).unwrap_or(had);
+        self.note = Some(ran_out(had, now));
     }
 
     /// The browser's own sandbox: beside the one the agent's commands run in,
@@ -2561,14 +2606,19 @@ impl DaemonSandbox {
                 }
             }
         }
-        Ok(exec_of(&reply?))
+        let reply = reply?;
+        self.give_more(id, &reply);
+        Ok(exec_of(&reply))
     }
 
     fn session(&mut self) -> Result<String> {
         if let Some(id) = &self.session {
             return Ok(id.clone());
         }
-        let mut body = json!({"agent": self.profile});
+        let mut body = json!({"agent": self.profile, "job": self.job});
+        if let Some(had) = self.more_than {
+            body["more_than"] = json!(had);
+        }
         if let Some(project) = &self.project {
             body["project"] = json!(project);
         }
@@ -2585,7 +2635,23 @@ impl DaemonSandbox {
             .ok_or_else(|| anyhow!("the daemon started no session: {reply}"))?
             .to_string();
         self.session = Some(id.clone());
+        self.memory_mb = reply.get("memory_mb").and_then(Value::as_u64);
         Ok(id)
+    }
+}
+
+/// What the agent is told after its command ran out of memory. An app that
+/// shows the work knows it by how it begins.
+fn ran_out(had: u64, now: u64) -> String {
+    let gb = |mb: u64| match mb % 1024 {
+        0 => format!("{} GB", mb / 1024),
+        _ => format!("{:.1} GB", mb as f64 / 1024.0),
+    };
+    let lost = "The project folder and everything installed are as they were; /tmp and anything that was running are gone.";
+    if now > had {
+        format!("[The workspace ran out of memory while this ran. It now has {} instead of {}. {lost} Run the command again.]", gb(now), gb(had))
+    } else {
+        format!("[The workspace ran out of memory while this ran. It has {}, as much as this computer can spare now, and builds do one thing at a time from here on. {lost} Run the command again; if it still runs out, do the work in smaller steps.]", gb(had))
     }
 }
 
@@ -2653,6 +2719,10 @@ impl Sandbox for DaemonSandbox {
         self.browser.clone()
     }
 
+    fn take_note(&mut self) -> Option<String> {
+        self.note.take()
+    }
+
     fn secret(&mut self, body: &Value) -> Result<Value> {
         self.ask("POST", "secret", body)
     }
@@ -2662,7 +2732,9 @@ impl Sandbox for DaemonSandbox {
     }
 
     fn exec_with(&mut self, body: &Value) -> Result<Exec> {
+        let id = self.session()?;
         let reply = self.ask("POST", "exec", body)?;
+        self.give_more(&id, &reply);
         Ok(exec_of(&reply))
     }
 

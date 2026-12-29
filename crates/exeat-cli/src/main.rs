@@ -184,6 +184,7 @@ fn take_state(args: &mut Vec<String>) -> PathBuf {
 fn cmd_mcp(state: PathBuf, args: &[String]) -> Result<()> {
     let mut project = None;
     let mut profile = "tools".to_string();
+    let mut job = false;
     let mut index = 0;
     while index < args.len() {
         let value = || {
@@ -204,10 +205,15 @@ fn cmd_mcp(state: PathBuf, args: &[String]) -> Result<()> {
                 profile = value()?;
                 index += 2;
             }
+            // A coding job's: the sandbox starts with more memory.
+            "--job" => {
+                job = true;
+                index += 1;
+            }
             other => return Err(anyhow!("unknown mcp option '{other}'")),
         }
     }
-    let sandbox = mcp::DaemonSandbox::new(state, profile, project.clone());
+    let sandbox = mcp::DaemonSandbox::new(state, profile, project.clone(), job);
     let mut tools = mcp::Tools::new(sandbox, project);
     let stdin = std::io::stdin();
     mcp::serve(&mut tools, stdin.lock(), std::io::stdout())

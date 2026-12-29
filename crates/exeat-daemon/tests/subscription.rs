@@ -533,6 +533,7 @@ fn docker_and_apple_mount_args_include_auth_and_bridge() {
         command: vec!["agy".into()],
         forbidden_substrings: vec![],
         interactive: false,
+        room: None,
     };
     let docker = exeat_daemon::backend::docker::run_args(&spec).join(" ");
     let apple = exeat_daemon::backend::apple::run_args(&spec).join(" ");
@@ -732,6 +733,7 @@ fn interactive_flag_is_gated_on_login() {
         command: vec!["claude".into()],
         forbidden_substrings: vec![],
         interactive: true,
+        room: None,
     };
     let docker = exeat_daemon::backend::docker::run_args(&spec).join(" ");
     let apple = exeat_daemon::backend::apple::run_args(&spec).join(" ");

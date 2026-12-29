@@ -116,6 +116,7 @@ impl Test {
             backend: None,
             stop_requested: false,
             idle_stopped_after: None,
+            memory_mb: None,
             warnings: Vec::new(),
             person: person.map(str::to_string),
             credential: None,

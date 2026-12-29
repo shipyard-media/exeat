@@ -52,6 +52,7 @@ pub mod plan_models;
 pub mod proxy;
 pub mod pushinfo;
 pub mod relay;
+pub mod room;
 pub mod secrets;
 pub mod serve;
 pub mod setup;

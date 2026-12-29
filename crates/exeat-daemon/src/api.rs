@@ -855,6 +855,12 @@ struct SessionBody {
     /// sites, and no project folder, toolbox or key.
     #[serde(default)]
     browser_of: String,
+    /// The commands are a coding job's, which builds and tests.
+    #[serde(default)]
+    job: bool,
+    /// One with this many megabytes of memory was too small.
+    #[serde(default)]
+    more_than: Option<u64>,
     #[serde(default)]
     agent: String,
     #[serde(default)]
@@ -1634,7 +1640,12 @@ fn exec_session(
                 .any(|a| a.sandbox_id.as_deref() == Some(sandbox.as_str()))
         })),
     };
+    let started = Instant::now();
     let result = backend.exec(&record.container_id, &exec);
+    let ran_out = match &result {
+        Ok(out) => crate::room::ran_out(ctx, backend, &record, out, started.elapsed()),
+        Err(_) => false,
+    };
     let mut event = exeat_core::AuditEvent::new(
         &ctx.session.id,
         if result.is_ok() { "allow" } else { "error" },
@@ -1673,6 +1684,8 @@ fn exec_session(
                     "stderr": text(&out.stderr),
                     "timed_out": out.timed_out,
                     "truncated": out.truncated,
+                    "out_of_memory": ran_out,
+                    "memory_mb": record.memory_mb,
                 })
                 .to_string(),
             )
@@ -2974,6 +2987,20 @@ fn launch(
         exeat_core::policy::random_token(4).unwrap_or_else(|_| "demo".into())
     );
     let sandbox_name = format!("{NAME}-{id}");
+    // Commands for `exeat mcp` build and test, so they get more than the
+    // engine's usual, and a disk for what that leaves behind.
+    let runs_work = exec_only && beside.is_none() && body.toolbox.is_none();
+    let room = runs_work
+        .then(crate::room::Computer::this)
+        .flatten()
+        .map(|computer| computer.room(body.job, body.more_than));
+    if let Some(room) = &room {
+        crate::room::set(&mut env, crate::room::environment(room));
+    }
+    let disk = project
+        .as_deref()
+        .filter(|_| runs_work)
+        .and_then(|project| crate::room::disk(ctx, backend, project, &id, &image, &network.name));
     // Everything mounted from the host lives in a directory of its own. A
     // file mount can share its parent directory with the sandbox VM, and the
     // state directory also holds secrets.env and the CA key.
@@ -3203,6 +3230,7 @@ fn launch(
         command,
         forbidden_substrings: ctx.secrets.needles(),
         interactive: body.login && !login_by_exec,
+        room,
     };
     let egress = match &local {
         Some((_, _, endpoint)) => crate::state::RunEgress::Local {
@@ -3229,7 +3257,8 @@ fn launch(
         ctx.questions.lock().expect("questions").insert(id.clone());
     }
     ctx.bind_run(&id, egress);
-    let container_id = match backend.run(&spec) {
+    let (started, disk) = crate::room::run(ctx, backend, &spec, disk);
+    let container_id = match started {
         Ok(id) => id,
         Err(err) => {
             ctx.unbind_run(&id);
@@ -3289,6 +3318,7 @@ fn launch(
             None => (!body.model.is_empty()).then(|| body.model.clone()),
         },
         ollama: local.is_some(),
+        memory_mb: room.map(|room| room.memory_mb),
         backend: Some(ctx.backend_name.lock().expect("backend").clone()),
         stop_requested: false,
         idle_stopped_after: None,
@@ -3364,6 +3394,8 @@ fn launch(
             &run_dir.dir,
             &run_dir.status,
         );
+        // Only now can the next sandbox have it.
+        drop(disk);
     });
     Ok(record)
 }
@@ -4179,6 +4211,7 @@ mod tests {
             backend: None,
             stop_requested: false,
             idle_stopped_after: None,
+            memory_mb: None,
             warnings: Vec::new(),
             credential: None,
             auth: None,
@@ -4766,6 +4799,7 @@ mod tests {
                 backend: None,
                 stop_requested: false,
                 idle_stopped_after: None,
+                memory_mb: None,
                 warnings: Vec::new(),
                 credential: None,
                 auth: None,
@@ -4887,6 +4921,7 @@ mod tests {
                 backend: Some("apple".into()),
                 stop_requested: false,
                 idle_stopped_after: None,
+                memory_mb: None,
                 warnings: Vec::new(),
                 credential: None,
                 auth: None,
