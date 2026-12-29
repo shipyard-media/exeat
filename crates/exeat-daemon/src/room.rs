@@ -12,6 +12,9 @@
 //! 16 GB. The engine takes memory from the Mac only as the sandbox uses it,
 //! and gives all of it back when the sandbox stops.
 //!
+//! The coding agent of a job gets the same as the commands do (#103): it
+//! runs the project's tests while it works.
+//!
 //! **Disk.** On Apple's engine, a project gets a disk of its own at
 //! [`DISK`], for what builds and downloads leave behind. It is only a cache:
 //! work is in the project folder and software in the toolbox. The disk is
@@ -219,6 +222,29 @@ pub fn ran_out(
     count > before
 }
 
+/// How often [`watch`] looks.
+const LOOK_EVERY: Duration = Duration::from_secs(15);
+
+/// Says so on the record when something in a coding agent's sandbox was
+/// stopped for lack of memory. The agent goes on as if a test had failed, so
+/// whoever started it has to give it a larger one (`more_than`).
+pub fn watch(ctx: Arc<Shared>, backend: Arc<dyn Backend>, id: String, every: Option<Duration>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(every.unwrap_or(LOOK_EVERY));
+        let record = match ctx.sandboxes.lock().expect("sandboxes").get(&id) {
+            Some(r) if r.status == "running" && !r.stop_requested => r.clone(),
+            _ => return,
+        };
+        let nothing = crate::backend::ExecOutput::default();
+        if ran_out(&ctx, &backend, &record, &nothing, LOOK_EVERY) {
+            if let Some(r) = ctx.sandboxes.lock().expect("sandboxes").get_mut(&id) {
+                r.ran_out = true;
+            }
+            return;
+        }
+    });
+}
+
 /// Whether a command that ended like this is worth asking about. One that
 /// took a while is, because a build says little about why a part of it died.
 pub fn may_be_out_of_memory(code: Option<i32>, output: &[&[u8]], took: Duration) -> bool {
@@ -302,7 +328,16 @@ fn claim(ctx: &Arc<Shared>, name: &str, sandbox: &str) -> Option<Held> {
             }
         };
         let going = match ctx.sandboxes.lock().expect("sandboxes").get(&holder) {
-            Some(record) => record.stop_requested || record.status != "running",
+            // A coding agent's is over once its step is, so that is worth a short wait too.
+            Some(record) => {
+                record.stop_requested
+                    || record.status != "running"
+                    || !record
+                        .agent
+                        .as_deref()
+                        .and_then(|agent| ctx.policy.agent(agent))
+                        .is_some_and(|profile| profile.exec)
+            }
             None => false,
         };
         if !going || started.elapsed() > HANDOVER {

@@ -143,6 +143,37 @@ fn clip(text: String) -> String {
     format!("{cut}\n[cut at {MAX_RESULT_CHARS} characters]")
 }
 
+/// The same for a command that failed: what went wrong is seldom at the
+/// start. Keeps the start, the end, and the lines between that name a failure.
+fn clip_failed(text: String) -> String {
+    let count = text.chars().count();
+    if count <= MAX_RESULT_CHARS {
+        return text;
+    }
+    let (start, end) = (MAX_RESULT_CHARS / 4, MAX_RESULT_CHARS * 5 / 8);
+    let at = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+    let (a, b) = (at(start), at(count - end));
+    let says = |line: &&str| {
+        line.trim_end().ends_with("... FAILED")
+            || ["FAILED ", "--- FAIL:", "not ok ", "error"]
+                .iter()
+                .any(|sign| line.starts_with(sign))
+    };
+    let mut named = String::new();
+    for line in text[a..b].lines().filter(says) {
+        if named.len() + line.len() > MAX_RESULT_CHARS / 16 {
+            break;
+        }
+        named.push_str(line);
+        named.push('\n');
+    }
+    format!(
+        "{}\n[the middle was cut]\n{named}[...]\n{}",
+        &text[..a],
+        &text[b..]
+    )
+}
+
 pub fn tool_specs() -> Value {
     let read_only = json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false});
     let writes = json!({"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false});
@@ -826,7 +857,7 @@ impl<S: Sandbox> Tools<S> {
             text.push_str("\n[output was cut]");
         }
         if out.timed_out || out.code != Some(0) {
-            Err(fail(text))
+            Err(fail(clip_failed(text)))
         } else {
             Ok(ok(text))
         }
@@ -2704,10 +2735,39 @@ impl DaemonSandbox {
     }
 }
 
+impl DaemonSandbox {
+    fn install_once(&mut self, body: &Value) -> Result<Value> {
+        let id = self.session()?;
+        let reply = request(
+            &self.state,
+            "POST",
+            &format!("/v1/sessions/{id}/install"),
+            &body.to_string(),
+            // Waiting on the person, then up to the longest command.
+            Duration::from_secs(600 + 30)
+                + exeat_core::approval::EXEC_WAIT_CAP * 2
+                + Duration::from_secs(body["wait_secs"].as_u64().unwrap_or(0).min(24 * 3600)),
+        );
+        if let Err(err) = &reply {
+            if format!("{err:#}").contains("not running") {
+                self.session = None;
+            }
+        }
+        reply
+    }
+}
+
 impl Sandbox for DaemonSandbox {
     fn exec(&mut self, argv: &[String], stdin: &str, timeout_secs: u64) -> Result<Exec> {
         let id = self.session()?;
-        self.exec_in(&id, argv, stdin, timeout_secs)
+        let done = self.exec_in(&id, argv, stdin, timeout_secs);
+        // It had been stopped, for lack of work or for a coding agent's turn
+        // in the project, so this command never began: a new one runs it.
+        if done.is_err() && self.session.is_none() {
+            let id = self.session()?;
+            return self.exec_in(&id, argv, stdin, timeout_secs);
+        }
+        done
     }
 
     fn browser_exec(&mut self, argv: &[String], stdin: &str, timeout_secs: u64) -> Result<Exec> {
@@ -2732,30 +2792,24 @@ impl Sandbox for DaemonSandbox {
     }
 
     fn exec_with(&mut self, body: &Value) -> Result<Exec> {
+        self.session()?;
+        let mut reply = self.ask("POST", "exec", body);
+        if reply.is_err() && self.session.is_none() {
+            reply = self.ask("POST", "exec", body);
+        }
+        let reply = reply?;
         let id = self.session()?;
-        let reply = self.ask("POST", "exec", body)?;
         self.give_more(&id, &reply);
         Ok(exec_of(&reply))
     }
 
     fn install(&mut self, body: &Value) -> Result<Value> {
-        let id = self.session()?;
-        let reply = request(
-            &self.state,
-            "POST",
-            &format!("/v1/sessions/{id}/install"),
-            &body.to_string(),
-            // Waiting on the person, then up to the longest command.
-            Duration::from_secs(600 + 30)
-                + exeat_core::approval::EXEC_WAIT_CAP * 2
-                + Duration::from_secs(body["wait_secs"].as_u64().unwrap_or(0).min(24 * 3600)),
-        );
-        if let Err(err) = &reply {
-            if format!("{err:#}").contains("not running") {
-                self.session = None;
-            }
+        self.session()?;
+        let done = self.install_once(body);
+        if done.is_err() && self.session.is_none() {
+            return self.install_once(body);
         }
-        reply
+        done
     }
 
     fn ask_sites(&mut self, sites: &[String], page: &str) -> Result<Value> {
@@ -2894,6 +2948,20 @@ mod tests {
 
     fn call(tools: &mut Tools<&Folder>, name: &str, args: Value) -> Outcome {
         tools.call(name, &args)
+    }
+
+    /// #103: a long test run failed, and all that was left of it was what passed.
+    #[test]
+    fn a_failed_command_keeps_what_failed() {
+        let passed = "test some::module::name ... ok\n".repeat(3000);
+        let text =
+            format!("exit code 101\n{passed}test a::é ... FAILED\n{passed}failures:\n    a::é\n");
+        let kept = super::clip_failed(text);
+        assert!(kept.chars().count() <= super::MAX_RESULT_CHARS);
+        assert!(kept.starts_with("exit code 101\n"));
+        assert!(kept.contains("\ntest a::é ... FAILED\n[...]"));
+        assert!(kept.ends_with("failures:\n    a::é\n"));
+        assert_eq!(super::clip_failed("short".into()), "short");
     }
 
     #[test]

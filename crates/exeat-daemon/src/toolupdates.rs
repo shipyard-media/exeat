@@ -42,6 +42,10 @@ pub const FILE_NAME: &str = "automatic-updates.json";
 /// has settled.
 const FIRST_LOOK: Duration = Duration::from_secs(10 * 60);
 
+/// An image that an older exeat made is built again sooner: it lacks what
+/// this one counts on (#103).
+const RENEW: Duration = Duration::from_secs(60);
+
 /// How often it checks whether a tool is due.
 const TICK: Duration = Duration::from_secs(60 * 60);
 
@@ -482,13 +486,58 @@ fn fetch(host: &str, path: &str) -> Result<Vec<u8>> {
 /// Looks for updates once a day until `shutdown`.
 pub fn update_loop(ctx: Arc<Shared>, backend: Arc<dyn Backend>, shutdown: Arc<AtomicBool>) {
     let mut next = Instant::now() + FIRST_LOOK;
+    let mut renew = Some(Instant::now() + RENEW);
     while !shutdown.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(500));
+        if renew.is_some_and(|at| Instant::now() >= at) {
+            // With no network, or no engine yet, again in an hour.
+            let done = renew_old(&ctx, &backend, &shutdown);
+            renew = (!done).then(|| Instant::now() + TICK);
+        }
         if Instant::now() >= next {
             look(&ctx, &backend, &shutdown);
             next = Instant::now() + TICK;
         }
     }
+}
+
+/// Builds each agent's image again that came from an older recipe. A run
+/// uses the old one until the new one is there. `false` when one is left.
+/// Someone who turned updates off gets the same version in the new image.
+fn renew_old(ctx: &Shared, backend: &Arc<dyn Backend>, shutdown: &AtomicBool) -> bool {
+    let images: Vec<String> = AGENTS.iter().map(|agent| agent.image.to_string()).collect();
+    let checks = crate::setup::check_images(backend.as_ref(), &images);
+    let engine = backend.name();
+    let mut all = true;
+    for (agent, check) in AGENTS.iter().zip(checks) {
+        if shutdown.load(Ordering::Relaxed) {
+            return true;
+        }
+        let old = match check {
+            ImageCheck::Present(text) => agent.outdated(&ctx.state_dir, engine, &text),
+            ImageCheck::Unknown => {
+                all = false;
+                false
+            }
+            _ => false,
+        };
+        if !old {
+            continue;
+        }
+        eprintln!(
+            "{}: making {}'s workspace again, with what this version adds",
+            exeat_core::NAME,
+            agent.title
+        );
+        let same = (!automatic(&ctx.state_dir))
+            .then(|| kept(&ctx.state_dir, engine, agent.name).version)
+            .flatten();
+        let made = same
+            .or_else(|| latest_agent(agent).ok())
+            .is_some_and(|v| crate::toolimages::update_to(&ctx.state_dir, engine, agent, &v));
+        all &= made;
+    }
+    all
 }
 
 fn look(ctx: &Shared, backend: &Arc<dyn Backend>, shutdown: &AtomicBool) {

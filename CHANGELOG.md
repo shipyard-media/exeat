@@ -8,6 +8,12 @@
 - On Apple's container engine each project has a disk of its own at `/build` for what builds and downloads leave behind: Cargo's target folder and registry, the npm, pip and Go caches, and temporary files. It is kept from run to run, in one sandbox at a time; the three newest are kept, and one whose project is gone goes. Where it can't be made, everything goes where it went before. (#101)
 - The tools image has the newest stable Rust with cargo, clippy and rustfmt, and the C compiler and linker it needs. It grows by about 850 MB. Installing `rust` in it says it is there; another version still goes into the toolbox. (#102)
 
+### The coding agent builds too
+
+- A coding job's own agent had the container engine's 1 GB, no Rust and no linker, so it ran out of memory again and again while it tried what it wrote. With `"job": true` it gets the memory and the build disk that the commands' sandbox has, which makes way for it and comes back with the next command. Its record says `ran_out` when something in it was stopped for lack of memory, so that whoever started it can start a larger one with `more_than`. (#103)
+- The images of the coding agents have the newest stable Rust, the C compiler and a linker, and grow by about 850 MB each. An image from an older recipe is built again by itself, a minute after exeat starts; runs use the old one until then. (#103)
+- The output of a command that failed, when it is too long for one answer of `exeat mcp`, keeps its end and the lines that name a failure, not only its start. (#103)
+
 ### GitHub in the workspace
 
 - With GitHub connected, a sandbox of an `exec: true` profile gets the connection's placeholder, so `git` and `gh` in it can fetch private repositories. It still gets no other credential, and a push still asks. `gh` is in the tools image; an image from before has to be built again. (#98)

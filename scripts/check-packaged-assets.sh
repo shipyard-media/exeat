@@ -28,6 +28,7 @@ check policies/grok.yaml crates/exeat-cli/assets/policies/grok.yaml
 check policies/agy.yaml crates/exeat-cli/assets/policies/agy.yaml
 
 check images/Dockerfile.claude crates/exeat-daemon/assets/agent-images/images/Dockerfile.claude
+check images/rust.sh crates/exeat-daemon/assets/agent-images/images/rust.sh
 check images/Dockerfile.codex crates/exeat-daemon/assets/agent-images/images/Dockerfile.codex
 check images/Dockerfile.grok crates/exeat-daemon/assets/agent-images/images/Dockerfile.grok
 check images/Dockerfile.agy crates/exeat-daemon/assets/agent-images/images/Dockerfile.agy

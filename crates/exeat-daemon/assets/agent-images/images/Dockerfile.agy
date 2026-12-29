@@ -9,8 +9,10 @@
 FROM debian:bookworm-slim
 COPY images/base-packages.sh /tmp/base-packages.sh
 RUN sh /tmp/base-packages.sh && rm /tmp/base-packages.sh
+COPY images/rust.sh /tmp/rust.sh
+RUN sh /tmp/rust.sh && rm /tmp/rust.sh
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates git curl gcc libc6-dev \
+  && apt-get install -y --no-install-recommends ca-certificates git curl \
   && rm -rf /var/lib/apt/lists/*
 # https://antigravity.google/docs/cli/install
 # exeat names a version only so that a new one isn't answered from the build
@@ -22,10 +24,7 @@ RUN echo "agy ${AGENT_VERSION}" \
   && /usr/local/bin/agy --version
 COPY images/exeat-mcp-relay.c /tmp/exeat-mcp-relay.c
 RUN gcc -O2 -s -o /usr/local/bin/exeat-mcp-relay /tmp/exeat-mcp-relay.c \
-  && rm /tmp/exeat-mcp-relay.c \
-  && apt-get purge -y gcc libc6-dev \
-  && apt-get autoremove -y \
-  && rm -rf /var/lib/apt/lists/*
+  && rm /tmp/exeat-mcp-relay.c
 COPY demo/entrypoint.sh /entrypoint.sh
 COPY images/agy/settings.json /etc/exeat/agy-settings.json
 COPY images/agy/settings-subscription.json /etc/exeat/agy-settings-subscription.json

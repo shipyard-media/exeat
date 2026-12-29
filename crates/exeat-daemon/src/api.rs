@@ -1274,6 +1274,59 @@ fn finish_stop(
     Ok(ctx.sandboxes.lock().expect("sandboxes").get(id).cloned())
 }
 
+/// Before a coding job's agent starts: stops the sandboxes that ran commands
+/// on the same project and have nothing to do now. The agent takes over the
+/// project's disk with what is built on it, and the Mac doesn't give memory
+/// to two that take turns. `exeat mcp` starts a new one at its next command.
+fn hand_over(
+    ctx: &Shared,
+    backend: &Arc<dyn Backend>,
+    project: &std::path::Path,
+    person: Option<&str>,
+) {
+    let with_a_browser: BTreeSet<String> = ctx.browser.pairs().into_iter().map(|p| p.1).collect();
+    let resting: Vec<(String, String)> = {
+        // The same order of locks as `claim_idle`, for the same reason.
+        let activity = ctx.exec_activity.lock().expect("exec activity");
+        let mut sandboxes = ctx.sandboxes.lock().expect("sandboxes");
+        let ids: Vec<String> = sandboxes
+            .values()
+            .filter(|record| {
+                record.status == "running"
+                    && !record.stop_requested
+                    && !record.browser
+                    && record.person.as_deref() == person
+                    && record.project.as_deref().map(std::path::Path::new) == Some(project)
+                    && record
+                        .agent
+                        .as_deref()
+                        .and_then(|agent| ctx.policy.agent(agent))
+                        .is_some_and(|profile| profile.exec)
+                    && activity.get(&record.id).is_none_or(|a| a.running == 0)
+                    && !with_a_browser.contains(&record.id)
+            })
+            .map(|record| record.id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| Some((id.clone(), claim_stop(&mut sandboxes, &id, None).ok()?)))
+            .collect()
+    };
+    for (id, container) in resting {
+        let done = finish_stop(ctx, &id, &container, backend);
+        let mut event = exeat_core::AuditEvent::new(
+            &ctx.session.id,
+            if done.is_ok() { "allow" } else { "error" },
+            match &done {
+                Ok(_) => "stopped: the coding agent works in the project now".to_string(),
+                Err(err) => format!("couldn't stop for the coding agent: {err}"),
+            },
+            "exec",
+        );
+        event.sandbox = Some(id);
+        ctx.publish_audit(&event);
+    }
+}
+
 /// How often the idle reaper looks, at most.
 const REAP_EVERY: Duration = Duration::from_secs(15);
 
@@ -2988,8 +3041,14 @@ fn launch(
     );
     let sandbox_name = format!("{NAME}-{id}");
     // Commands for `exeat mcp` build and test, so they get more than the
-    // engine's usual, and a disk for what that leaves behind.
-    let runs_work = exec_only && beside.is_none() && body.toolbox.is_none();
+    // engine's usual, and a disk for what that leaves behind. So does the
+    // coding agent of a job, which tries what it writes (#103).
+    let agents_job =
+        body.job && !exec_only && !body.login && !body.question && !body.waits && project.is_some();
+    let runs_work = (exec_only && beside.is_none() && body.toolbox.is_none()) || agents_job;
+    if let Some(project) = project.as_deref().filter(|_| agents_job) {
+        hand_over(ctx, backend, project, body.person.as_deref());
+    }
     let room = runs_work
         .then(crate::room::Computer::this)
         .flatten()
@@ -3319,6 +3378,7 @@ fn launch(
         },
         ollama: local.is_some(),
         memory_mb: room.map(|room| room.memory_mb),
+        ran_out: false,
         backend: Some(ctx.backend_name.lock().expect("backend").clone()),
         stop_requested: false,
         idle_stopped_after: None,
@@ -3378,6 +3438,9 @@ fn launch(
     }
     if let Some(guard) = guard {
         spawn_guard(ctx, &record, guard);
+    }
+    if agents_job {
+        crate::room::watch(Arc::clone(ctx), Arc::clone(backend), id.clone(), None);
     }
     let wait_ctx = Arc::clone(ctx);
     let wait_backend = Arc::clone(backend);
@@ -4212,6 +4275,7 @@ mod tests {
             stop_requested: false,
             idle_stopped_after: None,
             memory_mb: None,
+            ran_out: false,
             warnings: Vec::new(),
             credential: None,
             auth: None,
@@ -4800,6 +4864,7 @@ mod tests {
                 stop_requested: false,
                 idle_stopped_after: None,
                 memory_mb: None,
+                ran_out: false,
                 warnings: Vec::new(),
                 credential: None,
                 auth: None,
@@ -4922,6 +4987,7 @@ mod tests {
                 stop_requested: false,
                 idle_stopped_after: None,
                 memory_mb: None,
+                ran_out: false,
                 warnings: Vec::new(),
                 credential: None,
                 auth: None,

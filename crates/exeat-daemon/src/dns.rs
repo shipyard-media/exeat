@@ -233,6 +233,7 @@ mod tests {
                 stop_requested: false,
                 idle_stopped_after: None,
                 memory_mb: None,
+                ran_out: false,
                 warnings: Vec::new(),
                 credential: None,
                 auth: None,

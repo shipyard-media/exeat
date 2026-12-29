@@ -1788,6 +1788,99 @@ fn a_project_keeps_a_disk_for_its_builds() {
     let _ = std::fs::remove_dir_all(&project);
 }
 
+/// #103: a job's coding agent had 1 GB and nothing to build on. It takes over the project's disk
+/// from the commands' sandbox, which makes way, and the next command gets it back.
+#[test]
+fn a_jobs_coding_agent_builds_with_what_the_commands_have() {
+    let backend = FakeBackend::new();
+    *backend.disks.lock().unwrap() = Some(Default::default());
+    let policy = TOOLS_POLICY.replace(
+        "agents:\n",
+        "agents:\n  coder:\n    image: coder:local\n    command: [coder]\n    prompt_args: [-p]\n",
+    );
+    let harness = exeat_daemon::harness::start_with_backend(&policy, RUN_SECRETS, backend.clone())
+        .expect("harness");
+    let (project, other) = (temp_project("agent-job"), temp_project("agent-other"));
+    let start = |agent: &str, job: bool| {
+        let body =
+            serde_json::json!({"agent": agent, "project": project, "job": job, "prompt": "fix it"});
+        let reply = post(harness.api, "/v1/sessions", &body.to_string());
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        json_body(&reply)
+    };
+    let disk_of = |n: usize| {
+        let specs = backend.specs.lock().unwrap();
+        let mount = specs[n].mounts.iter().find(|m| m.target == "/build");
+        mount.map(|m| m.source.display().to_string())
+    };
+    let status = |id: &serde_json::Value| {
+        let all = harness.ctx.sandboxes.lock().unwrap();
+        let record = &all[id.as_str().unwrap()];
+        record.status == "running" && !record.stop_requested
+    };
+    let commands = start("tools", true);
+    let elsewhere = start_session(harness.api, "tools", &other);
+    let disk = disk_of(0).expect("a disk");
+
+    // One that only answers in a chat stays small and takes nothing.
+    let chat = start("coder", false);
+    assert_eq!(
+        (&chat["memory_mb"], disk_of(2)),
+        (&serde_json::Value::Null, None)
+    );
+    assert!(status(&commands["id"]));
+
+    let agent = start("coder", true);
+    assert_eq!(agent["memory_mb"], commands["memory_mb"]);
+    assert_eq!(disk_of(3), Some(disk.clone()));
+    assert!(!status(&commands["id"]), "it makes way");
+    assert!(
+        status(&serde_json::json!(elsewhere)),
+        "another project's doesn't"
+    );
+    {
+        let specs = backend.specs.lock().unwrap();
+        assert!(specs[3]
+            .env
+            .contains(&("CARGO_TARGET_DIR".into(), "/build/target".into())));
+    }
+    // Something in it was stopped for lack of memory, which the agent only sees as a failure.
+    let id = agent["id"].as_str().unwrap().to_string();
+    let every = Some(Duration::from_millis(20));
+    exeat_daemon::room::watch(harness.ctx.clone(), backend.clone(), id.clone(), every);
+    thread::sleep(Duration::from_millis(100));
+    let ran_out = || {
+        json_body(&get(harness.api, "/v1/sessions"))["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == id.as_str() && s["ran_out"] == true)
+    };
+    assert!(!ran_out());
+    backend.oom.store(1, std::sync::atomic::Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(200));
+    assert!(ran_out());
+    // The stopped one says so, which starts another.
+    let id = commands["id"].as_str().unwrap();
+    let reply = post(
+        harness.api,
+        &format!("/v1/sessions/{id}/exec"),
+        r#"{"argv":["ls"]}"#,
+    );
+    assert!(reply.contains("is not running"), "{reply}");
+    // Its step is over a moment before its sandbox is.
+    let (api, agent) = (harness.api, agent["id"].as_str().unwrap().to_string());
+    let ending = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        post(api, &format!("/v1/sessions/{agent}/stop"), "{}")
+    });
+    start("tools", true);
+    assert_eq!(disk_of(4), Some(disk));
+    ending.join().unwrap();
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
 /// #98: with GitHub connected, a tools sandbox can fetch a private repository. It gets the
 /// connection's placeholder and nothing else.
 #[test]

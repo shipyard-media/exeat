@@ -54,6 +54,10 @@ pub struct SandboxRecord {
     /// The most memory it can use, in megabytes, when exeat chose it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<u64>,
+    /// Something in it was stopped for lack of memory. Only said of a coding
+    /// job's agent; a command's reply says it for a command.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ran_out: bool,
     /// Container engine that runs it (`apple` or `docker`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,

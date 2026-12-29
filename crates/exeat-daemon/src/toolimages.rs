@@ -99,6 +99,12 @@ const BASE_PACKAGES: (&str, &str) = (
     include_str!("../assets/agent-images/images/base-packages.sh"),
 );
 
+/// Rust and a C compiler: a coding agent builds and tests what it changes.
+const RUST: (&str, &str) = (
+    "images/rust.sh",
+    include_str!("../assets/agent-images/images/rust.sh"),
+);
+
 /// Claude Code first: it is the default coding agent.
 /// Grok Build is the first fallback.
 pub const AGENTS: &[AgentImage] = &[
@@ -116,6 +122,7 @@ pub const AGENTS: &[AgentImage] = &[
             ),
             ENTRYPOINT,
             BASE_PACKAGES,
+            RUST,
             (
                 "images/exeat-mcp-relay.c",
                 include_str!("../assets/agent-images/images/exeat-mcp-relay.c"),
@@ -136,6 +143,7 @@ pub const AGENTS: &[AgentImage] = &[
             ),
             ENTRYPOINT,
             BASE_PACKAGES,
+            RUST,
             (
                 "images/grok/entrypoint.sh",
                 include_str!("../assets/agent-images/images/grok/entrypoint.sh"),
@@ -160,6 +168,7 @@ pub const AGENTS: &[AgentImage] = &[
             ),
             ENTRYPOINT,
             BASE_PACKAGES,
+            RUST,
         ],
     },
     AgentImage {
@@ -176,6 +185,7 @@ pub const AGENTS: &[AgentImage] = &[
             ),
             ENTRYPOINT,
             BASE_PACKAGES,
+            RUST,
             (
                 "images/agy/entrypoint.sh",
                 include_str!("../assets/agent-images/images/agy/entrypoint.sh"),
