@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Agents start without waiting for input
+
+- Only a sign-in has a standard input in its sandbox. Every other command gets an empty one, so Claude Code doesn't wait 3 seconds for it where the runtime leaves it open (shipyard-media/kip#310).
+
 ### Ordering food
 
 - `/v1/egress/mcp/kip_food` reaches Square's ordering server, for menus and pickup baskets. The address is exeat's own: it needs no token, isn't listed, and nobody can point the name somewhere else. (shipyard-media/kip#270)
