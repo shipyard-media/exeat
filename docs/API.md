@@ -493,6 +493,20 @@ Without `prompt`, the run still starts (a terminal user may pass their own argum
 
 Errors carry `command` too. An agent the loaded policy does not define is `404`, and the error names the policy under `~/.exeat/policies` that does, for example `exeat daemon --policy ~/.exeat/policies/codex.yaml`. No container backend or no network is `503`.
 
+## `POST /v1/sessions/{id}/message`
+
+Starting a sandbox and Claude Code in it takes seconds. With `"waits": true`, `POST /v1/sessions` does that before there is a message, and this gives it the message: `{"prompt": "Fix the failing test"}`.
+
+- Only for `"agent": "claude"`, with an API key or a plan, and without `prompt`. Anything else is a 400.
+- Claude Code runs with `-p --input-format stream-json`, its own way of taking a message from a program. It connects its MCP servers and asks no model anything until the message is there. It gets one message, works on it as with `prompt`, and exits.
+- Until then `GET /v1/sessions` leaves it out: nobody asked it anything yet. After that it is a sandbox like any other. `POST /v1/sessions/{id}/stop` works at any time.
+- What a run is checked for at its start (the project's `.git`) is recorded when the message comes, so somebody's own work in the folder meanwhile isn't taken for the agent's.
+- It ends by itself after 10 minutes without a message, when its tool is removed, and when the person signs out of the plan it uses.
+
+The answer is the sandbox, as from `POST /v1/sessions`. 400: no `prompt`. 404: no such sandbox. 409: it isn't waiting (any more), or the project's `.git` was replaced since; start a new one with the message.
+
+`/v1/health` lists `waiting_sessions` under `capabilities` when this exeat can do it.
+
 ## `GET /v1/sessions/{id}/log`
 
 Host surface only. The sandbox's log file as `text/plain; charset=utf-8`. This is the sandbox's own output: treat it as untrusted text. Known real keys the daemon holds are replaced with `[redacted]`. ANSI sequences are left in the body.

@@ -330,6 +330,7 @@ pub fn assemble(
         run_egress: Mutex::new(BTreeMap::new()),
         run_person: Mutex::new(BTreeMap::new()),
         questions: Mutex::new(BTreeSet::new()),
+        waiting: Mutex::new(BTreeMap::new()),
         sandbox_ips: Mutex::new(BTreeMap::new()),
         daemon_ports: Mutex::new(BTreeSet::new()),
         host_api_port: Mutex::new(None),

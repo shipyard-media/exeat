@@ -3225,3 +3225,70 @@ fn one_question_covers_every_site_a_page_needs() {
     assert!(harness.ctx.sites.allowed().is_empty());
     let _ = std::fs::remove_dir_all(&project);
 }
+
+/// shipyard-media/kip#310: an agent can be up before its task. It isn't a session yet, takes one
+/// message, and ends with the sign-in it would use.
+#[test]
+fn an_agent_can_wait_for_its_message() {
+    let backend = FakeBackend::new();
+    let harness =
+        exeat_daemon::harness::start_with_backend(RUN_POLICY, RUN_SECRETS, backend.clone())
+            .expect("harness");
+    let project = temp_project("waits");
+    let start = |extra: serde_json::Value| {
+        let mut body = serde_json::json!({"project": project, "agent": "claude",
+            "command": ["--output-format", "stream-json"], "waits": true});
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        post(harness.api, "/v1/sessions", &body.to_string())
+    };
+    for bad in [
+        serde_json::json!({"prompt": "Now"}),
+        serde_json::json!({"agent": "tools"}),
+    ] {
+        assert!(start(bad).starts_with("HTTP/1.1 400"));
+    }
+    let started = start(serde_json::json!({}));
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+    let id = json_body(&started)["id"].as_str().unwrap().to_string();
+    let folder = {
+        let specs = backend.specs.lock().unwrap();
+        let spec = specs.last().unwrap();
+        let tail = &spec.command[spec.command.len() - 2..];
+        assert_eq!(tail, ["--input-format", "stream-json"]);
+        let mount = spec
+            .mounts
+            .iter()
+            .find(|m| m.target == "/run/exeat-in")
+            .expect("the message's folder");
+        assert!(mount.readonly);
+        mount.source.clone()
+    };
+    let listed = || json_body(&get(harness.api, "/v1/sessions"))["sessions"].clone();
+    assert_eq!(listed(), serde_json::json!([]), "nothing runs yet");
+
+    let path = format!("/v1/sessions/{id}/message");
+    let hello = r#"{"prompt": "Hello"}"#;
+    assert!(post(harness.api, &path, r#"{"prompt": " "}"#).starts_with("HTTP/1.1 400"));
+    assert!(!folder.join("message").exists());
+    assert!(post(harness.api, &path, hello).starts_with("HTTP/1.1 200"));
+    let message = std::fs::read_to_string(folder.join("message")).unwrap();
+    assert!(message.contains(r#""text":"Hello""#) && message.ends_with("}\n"));
+    assert_eq!(listed()[0]["id"], id.as_str());
+    assert!(
+        post(harness.api, &path, hello).starts_with("HTTP/1.1 409"),
+        "one message"
+    );
+    assert!(post(harness.api, "/v1/sessions/sbx_no/message", hello).starts_with("HTTP/1.1 404"));
+
+    // Its folder became a repository meanwhile: what is mounted isn't what is there.
+    let id = json_body(&start(serde_json::json!({})))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::create_dir(project.join(".git")).unwrap();
+    let late = post(harness.api, &format!("/v1/sessions/{id}/message"), hello);
+    assert!(late.starts_with("HTTP/1.1 409"), "{late}");
+    let _ = std::fs::remove_dir_all(&project);
+}

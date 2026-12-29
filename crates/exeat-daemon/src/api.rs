@@ -273,6 +273,11 @@ fn route(
             stop_session(ctx, path, backend)
         }
         ("POST", path, Surface::Host)
+            if path.starts_with("/v1/sessions/") && path.ends_with("/message") =>
+        {
+            crate::waiting::message_response(ctx, request, path)
+        }
+        ("POST", path, Surface::Host)
             if path.starts_with("/v1/sessions/") && path.ends_with("/exec") =>
         {
             exec_session(ctx, request, path, backend)
@@ -525,7 +530,7 @@ fn health(ctx: &Shared) -> crate::httpx::HttpResponse {
             "net_mode": ctx.net_mode.lock().expect("mode").clone(),
             "backend": ctx.backend_name.lock().expect("backend").clone(),
             "warnings": ctx.warnings.lock().expect("warnings").clone(),
-            "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress", "person_sign_in", "access", "vault"],
+            "capabilities": ["egress.v1", "mcp_bridge", "github_egress", "search_egress", "subscription_login", "google_egress", "mcp_egress", "person_sign_in", "access", "vault", "waiting_sessions"],
             "egress": {
                 "providers": crate::egress::configured_providers(ctx),
                 "clients": crate::access::client_providers(ctx),
@@ -705,13 +710,20 @@ fn session_json(record: &SandboxRecord, secrets: &[String]) -> serde_json::Value
 /// `person`: a family member sees only their own sandboxes.
 fn list_sessions(ctx: &Shared, person: Option<String>) -> crate::httpx::HttpResponse {
     let questions = ctx.questions.lock().expect("questions").clone();
+    let waiting: BTreeSet<String> = ctx
+        .waiting
+        .lock()
+        .expect("waiting")
+        .keys()
+        .cloned()
+        .collect();
     let records: Vec<SandboxRecord> = ctx
         .sandboxes
         .lock()
         .expect("sandboxes")
         .values()
         .filter(|record| person.is_none() || record.person == person)
-        .filter(|record| !questions.contains(&record.id))
+        .filter(|record| !questions.contains(&record.id) && !waiting.contains(&record.id))
         .cloned()
         .collect();
     let secrets = ctx.secrets.needles();
@@ -899,6 +911,10 @@ struct SessionBody {
     /// a coding turn. Only exeat itself does.
     #[serde(skip)]
     question: bool,
+    /// Start the agent now and give it its task later, once, with
+    /// `POST /v1/sessions/{id}/message` (`crate::waiting`).
+    #[serde(default)]
+    waits: bool,
 }
 
 /// Where the project folder appears inside the sandbox. It is also the
@@ -2406,6 +2422,19 @@ fn launch(
     if body.login && !body.mcp_bridge_socket.trim().is_empty() {
         return Err((400, "login does not take mcp_bridge_socket".into()));
     }
+    if body.waits
+        && (body.agent != "claude"
+            || body.login
+            || !body.prompt.is_empty()
+            || !body.ollama_model.trim().is_empty()
+            || !body.local_server.trim().is_empty())
+    {
+        return Err((
+            400,
+            "only claude can wait for its message, without a prompt, a sign-in or a local model"
+                .into(),
+        ));
+    }
     let project = if body.project.is_empty() {
         None
     } else {
@@ -2687,6 +2716,9 @@ fn launch(
                 // One argv element each; nothing goes through a shell.
                 command.extend(agent.effective_prompt_args(&body.agent));
                 command.push(prompt.clone());
+            } else if body.waits {
+                command.extend(agent.effective_prompt_args(&body.agent));
+                command.extend(crate::waiting::ARGS.map(str::to_string));
             }
             command
         };
@@ -2968,7 +3000,21 @@ fn launch(
             command.insert(1, "--mcp-config".into());
         }
     }
-    let command = wrap_command(&command, GUEST_STATUS_PATH, body.login);
+    let input = if body.waits {
+        match crate::waiting::prepare(&run_dir.dir) {
+            Ok(mount) => mounts.push(mount),
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&run_dir.dir);
+                return Err((500, format!("prepare the message folder: {err}")));
+            }
+        }
+        Input::Message
+    } else if body.login {
+        Input::Open
+    } else {
+        Input::Empty
+    };
+    let command = wrap_command(&command, GUEST_STATUS_PATH, input);
     for mount in body.mounts {
         if crate::people::holds_sign_ins(&ctx.state_dir, std::path::Path::new(&mount.source)) {
             let _ = std::fs::remove_dir_all(&run_dir.dir);
@@ -3112,16 +3158,22 @@ fn launch(
         mounts.extend(git.mounts);
         warnings.extend(git.warning);
         // Snapshot before the sandbox starts. Without it there is no
-        // protection, so the start is refused.
-        guard = match crate::gitguard::GitGuard::new(
-            project,
-            &ctx.state_dir.join("guard").join(&id),
-            &ctx.state_dir.join("quarantine").join(&id),
-        ) {
-            Ok(guard) => Some(guard),
-            Err(err) => {
-                let _ = std::fs::remove_dir_all(&run_dir.dir);
-                return Err((500, format!("snapshot the project's .git: {err}")));
+        // protection, so the start is refused. An agent that waits does
+        // nothing yet, and the person may work in the folder meanwhile: its
+        // snapshot is taken with its message.
+        guard = if body.waits {
+            None
+        } else {
+            match crate::gitguard::GitGuard::new(
+                project,
+                &ctx.state_dir.join("guard").join(&id),
+                &ctx.state_dir.join("quarantine").join(&id),
+            ) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&run_dir.dir);
+                    return Err((500, format!("snapshot the project's .git: {err}")));
+                }
             }
         };
     }
@@ -3256,7 +3308,13 @@ fn launch(
         .lock()
         .expect("sandboxes")
         .insert(id.clone(), record.clone());
-    if !for_nobody && beside.is_none() {
+    if body.waits {
+        let waiting = crate::waiting::Waiting::new(project.as_deref(), &run_dir.dir);
+        ctx.waiting
+            .lock()
+            .expect("waiting")
+            .insert(id.clone(), waiting);
+    } else if !for_nobody && beside.is_none() {
         *ctx.active_sandbox.lock().expect("sandbox") = Some(id.clone());
     }
     if let Some((_, _, endpoint)) = &local {
@@ -3266,6 +3324,8 @@ fn launch(
         format!("asked {} which models it has", subject(&record))
     } else if for_nobody {
         "preparing the software for every sandbox".to_string()
+    } else if body.waits {
+        format!("{} is up and waits for a message", subject(&record))
     } else {
         start_reason(&record)
     };
@@ -3283,31 +3343,7 @@ fn launch(
         );
     }
     if let Some(guard) = guard {
-        let report_ctx = Arc::clone(ctx);
-        let report_record = record.clone();
-        let report: crate::gitguard::Reporter = Arc::new(move |events| {
-            for event in events {
-                audit_guard(&report_ctx, &report_record, event, "tamper");
-                if event.kind == crate::gitguard::TamperKind::Lost {
-                    report_ctx.warn(format!("sandbox {}: {}", report_record.id, event.reason));
-                    if let Some(record) = report_ctx
-                        .sandboxes
-                        .lock()
-                        .expect("sandboxes")
-                        .get_mut(&report_record.id)
-                    {
-                        if !record.warnings.contains(&event.reason) {
-                            record.warnings.push(event.reason.clone());
-                        }
-                    }
-                }
-            }
-        });
-        let handle = crate::gitguard::spawn(guard, GUARD_INTERVAL, report);
-        ctx.git_guards
-            .lock()
-            .expect("guards")
-            .insert(id.clone(), handle);
+        spawn_guard(ctx, &record, guard);
     }
     let wait_ctx = Arc::clone(ctx);
     let wait_backend = Arc::clone(backend);
@@ -3326,6 +3362,39 @@ fn launch(
         );
     });
     Ok(record)
+}
+
+/// Watches the project's `.git` while the sandbox runs, and says what it put back.
+pub(crate) fn spawn_guard(
+    ctx: &Arc<Shared>,
+    record: &SandboxRecord,
+    guard: crate::gitguard::GitGuard,
+) {
+    let report_ctx = Arc::clone(ctx);
+    let report_record = record.clone();
+    let report: crate::gitguard::Reporter = Arc::new(move |events| {
+        for event in events {
+            audit_guard(&report_ctx, &report_record, event, "tamper");
+            if event.kind == crate::gitguard::TamperKind::Lost {
+                report_ctx.warn(format!("sandbox {}: {}", report_record.id, event.reason));
+                if let Some(record) = report_ctx
+                    .sandboxes
+                    .lock()
+                    .expect("sandboxes")
+                    .get_mut(&report_record.id)
+                {
+                    if !record.warnings.contains(&event.reason) {
+                        record.warnings.push(event.reason.clone());
+                    }
+                }
+            }
+        }
+    });
+    let handle = crate::gitguard::spawn(guard, GUARD_INTERVAL, report);
+    ctx.git_guards
+        .lock()
+        .expect("guards")
+        .insert(record.id.clone(), handle);
 }
 
 /// Stop every running sandbox that works for a family member.
@@ -3435,7 +3504,7 @@ fn folder_name(record: &SandboxRecord) -> Option<String> {
         .map(|name| name.to_string_lossy().into_owned())
 }
 
-fn start_reason(record: &SandboxRecord) -> String {
+pub(crate) fn start_reason(record: &SandboxRecord) -> String {
     let mut what = subject(record);
     if record.ollama {
         if let Some(model) = &record.model {
@@ -3486,7 +3555,7 @@ fn audit_guard(
 
 /// One `session` channel line: `start` when a sandbox starts, `exit` when
 /// it stops. `command` is the agent.
-fn audit_session(ctx: &Shared, record: &SandboxRecord, decision: &str, reason: String) {
+pub(crate) fn audit_session(ctx: &Shared, record: &SandboxRecord, decision: &str, reason: String) {
     let mut event = exeat_core::AuditEvent::new(&ctx.session.id, decision, reason, "session");
     event.sandbox = Some(record.id.clone());
     event.command = record.agent.clone();
@@ -3723,6 +3792,17 @@ fn write_ready(ready: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// What a sandbox's command finds on its standard input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    /// Nothing, at once.
+    Empty,
+    /// What the runtime gives it: a sign-in's terminal.
+    Open,
+    /// Its one message, once it's there (`crate::waiting`).
+    Message,
+}
+
 /// Run `command` under `sh` and record the result in `status_path`:
 /// `ipv6=off|on` first, then `exit=<code>` when the command returns. A signal
 /// death is `128+n`, as `$?` reports it. Apple container 1.7.1 does not put
@@ -3737,11 +3817,22 @@ fn write_ready(ready: &std::path::Path) -> Result<(), String> {
 /// and Apple container both report the address after the container exists,
 /// which is why the wait is in the guest rather than before `run`.
 ///
-/// Only a sign-in `keeps_input`. Nobody types anything for the others, and an agent that finds its
+/// Only a sign-in has an `Open` input. Nobody types anything for the others, and an agent that finds its
 /// standard input open but silent waits for it first: Claude Code does so for 3 seconds of every
 /// answer (shipyard-media/kip#310). What the runtime leaves there differs, so it's closed here.
-pub fn wrap_command(command: &[String], status_path: &str, keeps_input: bool) -> Vec<String> {
-    let input = if keeps_input { "" } else { " </dev/null" };
+///
+/// An agent that waits for its message gets it through a pipe, from a file the host writes later.
+/// The pipe is held open by a loop beside the agent, so the agent's own exit code still counts.
+pub fn wrap_command(command: &[String], status_path: &str, input: Input) -> Vec<String> {
+    let (before, input, after) = match input {
+        Input::Open => (String::new(), "", ""),
+        Input::Empty => (String::new(), " </dev/null", ""),
+        Input::Message => (
+            crate::waiting::feeder(crate::waiting::GUEST_DIR),
+            " <\"$fifo\"",
+            "kill \"$feeder\" 2>/dev/null; ",
+        ),
+    };
     let ready = std::path::Path::new(status_path)
         .parent()
         .map(|dir| dir.join("ready"))
@@ -3752,7 +3843,7 @@ pub fn wrap_command(command: &[String], status_path: &str, keeps_input: bool) ->
 v6=off; for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do [ -r \"$f\" ] || continue; case \"$f\" in */lo/*) continue;; esac; [ \"$(cat \"$f\")\" = 1 ] || v6=on; done; \
 [ \"$v6\" = on ] && echo 'exeat: warning: IPv6 is enabled inside this sandbox' >&2; \
 printf 'ipv6=%s\\n' \"$v6\" > '{status_path}' 2>/dev/null; \
-code=0; \"$@\"{input} || code=$?; \
+{before}code=0; \"$@\"{input} || code=$?; {after}\
 printf 'ipv6=%s\\nexit=%s\\n' \"$v6\" \"$code\" > '{status_path}' 2>/dev/null; \
 exit \"$code\""
     );
@@ -4013,6 +4104,7 @@ pub(crate) fn finish_session(
 
 pub fn mark_exited(ctx: &Shared, id: &str, code: Option<i32>) {
     ctx.stop_signals.lock().expect("stop signals").remove(id);
+    ctx.waiting.lock().expect("waiting").remove(id);
     crate::browser::let_go(ctx, id);
     ctx.browser.ended(id);
     ctx.sites.forget_run(id);
@@ -4430,7 +4522,7 @@ mod tests {
         let status = dir.join("status");
         std::fs::write(dir.join("ready"), b"ready\n").unwrap();
         let owned: Vec<String> = command.iter().map(|part| part.to_string()).collect();
-        let wrapped = wrap_command(&owned, status.to_str().unwrap(), false);
+        let wrapped = wrap_command(&owned, status.to_str().unwrap(), Input::Empty);
         let out = std::process::Command::new(&wrapped[0])
             .args(&wrapped[1..])
             .output()
@@ -4471,8 +4563,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let status = dir.join("status");
         std::fs::write(dir.join("ready"), b"ready\n").unwrap();
-        for (keeps, ends) in [(false, true), (true, false)] {
-            let wrapped = wrap_command(&["cat".into()], status.to_str().unwrap(), keeps);
+        for (input, ends) in [(Input::Empty, true), (Input::Open, false)] {
+            let wrapped = wrap_command(&["cat".into()], status.to_str().unwrap(), input);
             let mut child = std::process::Command::new(&wrapped[0])
                 .args(&wrapped[1..])
                 .stdin(std::process::Stdio::piped())
@@ -4480,7 +4572,7 @@ mod tests {
                 .unwrap();
             let open = child.stdin.take();
             thread::sleep(Duration::from_millis(500));
-            assert_eq!(child.try_wait().unwrap().is_some(), ends, "keeps {keeps}");
+            assert_eq!(child.try_wait().unwrap().is_some(), ends, "{input:?}");
             drop(open);
             assert!(child.wait().unwrap().success());
         }
@@ -4500,7 +4592,7 @@ mod tests {
         let marker = dir.join("marker");
         let ready = dir.join("ready");
         let owned = vec!["touch".into(), marker.display().to_string()];
-        let wrapped = wrap_command(&owned, status.to_str().unwrap(), false);
+        let wrapped = wrap_command(&owned, status.to_str().unwrap(), Input::Empty);
         let mut child = std::process::Command::new(&wrapped[0])
             .args(&wrapped[1..])
             .spawn()
@@ -4529,7 +4621,7 @@ mod tests {
         let status = dir.join("status");
         let marker = dir.join("marker");
         let owned = vec!["touch".into(), marker.display().to_string()];
-        let wrapped = wrap_command(&owned, status.to_str().unwrap(), false);
+        let wrapped = wrap_command(&owned, status.to_str().unwrap(), Input::Empty);
         let out = std::process::Command::new(&wrapped[0])
             .args(&wrapped[1..])
             .output()

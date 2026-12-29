@@ -229,6 +229,9 @@ pub struct Shared {
     /// Sandboxes exeat started to ask a tool something (`plan_models`). They
     /// never raise an approval and aren't listed as sessions.
     pub questions: Mutex<BTreeSet<String>>,
+    /// Sandboxes whose agent is up and waits for its one message (`crate::waiting`). They aren't
+    /// listed as sessions until it has come.
+    pub waiting: Mutex<BTreeMap<String, crate::waiting::Waiting>>,
     /// Source address to sandbox id. An address claimed by two runs is dropped.
     pub sandbox_ips: Mutex<BTreeMap<String, String>>,
     /// Ports this daemon is listening on. A local model server must not use one.

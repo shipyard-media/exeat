@@ -315,6 +315,7 @@ pub fn member_route(method: &str, path: &str) -> MemberRoute {
                 | (
                     "POST",
                     "stop"
+                        | "message"
                         | "exec"
                         | "browser"
                         | "browser/input"

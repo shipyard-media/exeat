@@ -482,6 +482,7 @@ pub fn cancel(
         session.lock().expect("login session").cancel();
     }
     if sign_out {
+        crate::waiting::stop_all(ctx, agent, person);
         crate::people::prepare_state_dir(&ctx.state_dir, person)
             .and_then(|own| crate::subscription::clear_auth_home(&own, agent))
             .map_err(|_| (500, "the sign-in couldn't be removed".into()))?;

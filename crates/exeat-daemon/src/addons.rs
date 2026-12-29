@@ -673,6 +673,15 @@ pub fn remove_response(
             .any(|s| s.status == "running" && s.agent.as_deref() == Some(agent))
     };
     if let Some(agent) = crate::toolimages::agent(name) {
+        // One that only waits for a message does nothing yet, for nobody.
+        if crate::waiting::stop_all_of(ctx, agent.name) {
+            for _ in 0..50 {
+                if !running(agent.name) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
         if running(agent.name) {
             return json_response(
                 409,
