@@ -433,7 +433,7 @@ hosts:
         write(
             &dir,
             "agy.yaml",
-            "version: 1\nhosts:\n  - host: github.com\n    action: allow\n    mitm: true\n    inspect: github-git\n  - host: example.com\n    action: allow\n",
+            "version: 1\nhosts:\n  - host: github.com\n    action: ask\n  - host: example.com\n    action: allow\n",
         );
         write(&dir, "broken.yaml", "version: [\n");
         let paths: Vec<PathBuf> = ["main.yaml", "agy.yaml", "claude.yaml", "broken.yaml"]

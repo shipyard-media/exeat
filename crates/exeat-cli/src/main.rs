@@ -270,6 +270,11 @@ fn policy_check_warnings(paths: &[PathBuf]) -> Result<Vec<String>> {
             policy.filled_in.join(", ")
         ));
     }
+    if let Some(why) = exeat_core::policy_github::no_sign_in(&policy) {
+        warnings.push(format!(
+            "github.com is open without the GitHub connection's sign-in: {why}"
+        ));
+    }
     Ok(warnings)
 }
 
@@ -1543,7 +1548,7 @@ mod tests {
         let other = dir.join("agy.yaml");
         fs::write(
             &other,
-            "version: 1\ndefault: deny\nhosts:\n  - host: github.com\n    action: allow\n    mitm: true\n    inspect: github-git\n",
+            "version: 1\ndefault: deny\nhosts:\n  - host: github.com\n    action: deny\n",
         )
         .unwrap();
         assert!(policy_check_warnings(&[plain.clone(), same.clone()]).is_ok());

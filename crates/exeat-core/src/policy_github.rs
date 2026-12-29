@@ -9,6 +9,7 @@
 //! open `github.com`, and any rule that denies or asks stay as written. Everything added is what
 //! the inspectors look at too: a push asks, and merging, deleting and force pushing are refused.
 
+use crate::decide::best_host_rule;
 use crate::error::Result;
 use crate::policy::{host_matches, load_policy_str, Action, HostRule, Policy};
 
@@ -55,12 +56,13 @@ commands:
 "#;
 
 /// Whether the connection's sign-in can be added to this rule without opening anything: it lets
-/// GitHub through already, with nobody's credential.
-fn is_open(rule: &HostRule) -> bool {
+/// GitHub through already, with nobody's credential. One that already looks at each request the
+/// way the shipped rule does is no less open for it (#100).
+fn is_open(rule: &HostRule, shipped: &HostRule) -> bool {
     rule.action == Action::Allow
         && rule.secrets.is_empty()
         && rule.secret.is_none()
-        && rule.inspect.is_empty()
+        && (rule.inspect.is_empty() || rule.inspect == shipped.inspect)
         && rule.upstream.is_none()
         && !rule.allow_private
 }
@@ -98,14 +100,14 @@ pub fn fill_in_github(policy: &mut Policy) -> Result<Vec<String>> {
     let Some(own) = policy.hosts.iter_mut().find(|h| h.host == git.host) else {
         return Ok(Vec::new());
     };
-    if taken || !is_open(own) {
+    if taken || !is_open(own, git) {
         return Ok(Vec::new());
     }
     let mut added = vec!["the GitHub sign-in for github.com".to_string()];
     sign_in(own, git);
     let mut hosts = vec![git.host.clone()];
     if let Some(own) = policy.hosts.iter_mut().find(|h| h.host == api.host) {
-        if is_open(own) {
+        if is_open(own, api) {
             sign_in(own, api);
             hosts.push(api.host.clone());
             added.push("the GitHub sign-in for api.github.com".into());
@@ -114,7 +116,7 @@ pub fn fill_in_github(policy: &mut Policy) -> Result<Vec<String>> {
         .hosts
         .iter()
         .filter(|h| host_matches(&h.host, &api.host))
-        .all(is_open)
+        .all(|h| is_open(h, api))
     {
         policy.hosts.push(api.clone());
         hosts.push(api.host.clone());
@@ -135,6 +137,29 @@ pub fn fill_in_github(policy: &mut Policy) -> Result<Vec<String>> {
     }
     policy.normalize_and_validate()?;
     Ok(added)
+}
+
+/// Why a loaded policy that lets a sandbox reach `github.com` doesn't give it the connection's
+/// sign-in there, in words for a log. None when it does, or when GitHub isn't open at all.
+pub fn no_sign_in(policy: &Policy) -> Option<String> {
+    let rule = best_host_rule(policy, "github.com").filter(|r| r.action == Action::Allow)?;
+    let ours = |id: &String| {
+        policy
+            .secret(id)
+            .is_some_and(|s| s.credential_kind() == "github-app")
+    };
+    if rule.secrets.iter().chain(&rule.secret).any(ours) {
+        return None;
+    }
+    Some(if rule.host != "github.com" {
+        format!("the rule for {} covers it", rule.host)
+    } else if !rule.secrets.is_empty() || rule.secret.is_some() {
+        "its rule names another credential".into()
+    } else if !rule.inspect.is_empty() || rule.upstream.is_some() || rule.allow_private {
+        "its rule has a setting of its own".into()
+    } else {
+        "another secret in the file is named or set like the connection's".into()
+    })
 }
 
 #[cfg(test)]
@@ -206,8 +231,33 @@ commands:
         ] {
             let before = load_policy_str(&text).unwrap();
             let (after, added) = filled(&text);
+            assert_eq!(
+                no_sign_in(&after).is_some(),
+                text.contains("id: mine"),
+                "{text}"
+            );
             assert!(added.is_empty(), "{added:?}\n{text}");
             assert_eq!(after, before);
+        }
+    }
+
+    /// One edited by hand: plain, or with the look inside each request and no credential (#100).
+    #[test]
+    fn a_rule_somebody_shortened_or_already_inspects_gets_the_sign_in() {
+        let now = load_policy_str(include_str!("../../../policies/claude.yaml")).unwrap();
+        let own = "    action: allow\n    mitm: true\n    routes:\n      - suffix: /git-receive-pack\n        action: ask\n        label: git push\n";
+        for rule in [
+            "    action: allow\n".to_string(),
+            format!("{own}    inspect: github-git\n"),
+        ] {
+            let text = BEFORE.replacen(own, &rule, 1);
+            assert_ne!(text, BEFORE);
+            let (policy, added) = filled(&text);
+            assert_eq!(added.len(), 3, "{added:?}");
+            for host in ["github.com", "api.github.com"] {
+                let of = |p: &Policy| p.hosts.iter().find(|h| h.host == host).cloned();
+                assert_eq!(of(&policy), of(&now), "{host}");
+            }
         }
     }
 

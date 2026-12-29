@@ -6,6 +6,7 @@
 
 - With GitHub connected, a sandbox of an `exec: true` profile gets the connection's placeholder, so `git` and `gh` in it can fetch private repositories. It still gets no other credential, and a push still asks. `gh` is in the tools image; an image from before has to be built again. (#98)
 - A rules file from before the GitHub connection gets GitHub's rules when it is loaded: the sign-in for `github.com`, `api.github.com`, and the rules for `git push`. Only a file that opens `github.com` and doesn't know the connection; a rule that denies or asks stays as written, and so does the file. The daemon's log and `exeat policy check` say what was added. (#99)
+- A run on a subscription reads private repositories too. It got the placeholder in `GH_TOKEN`, but its rules lost the GitHub sign-in with every provider's key, so `github.com` was a plain tunnel or refused. Now GitHub's rules stay as the policy has them, for `github.com` and `api.github.com` only: a push asks, merging and deleting are refused, and no API key reaches the run. A rules file whose `github.com` rule already has `inspect: github-git` but no credential gets the sign-in as well, and the daemon's log and `exeat policy check` say so when a file opens `github.com` without it. (#100)
 
 ### An agent that is up before its message
 

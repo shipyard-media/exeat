@@ -1716,6 +1716,155 @@ fn a_claude_plan_sandbox_gets_the_github_connection_and_no_api_key() {
     let _ = std::fs::remove_dir_all(&state);
 }
 
+/// #100: a job on a plan reads a private repository with real git, through the proxy, with rules
+/// from before the GitHub connection: the site gets the sign-in, the sandbox only its stand-in.
+/// Each file is one a person may have; the first is what the shipped rules said then.
+#[test]
+fn git_in_a_plan_sandbox_reads_a_private_repository_whatever_the_rules_file_says() {
+    const NOW: &str = include_str!("../../../policies/claude.yaml");
+    let connected = &NOW[NOW.find("  - id: github\n").unwrap()..NOW.find("\nhosts:\n").unwrap()];
+    let api = &NOW[NOW.find("  - host: api.github.com\n").unwrap()
+        ..NOW.find("  - host: \"*.githubusercontent.com\"").unwrap()];
+    let before = NOW
+        .replacen(connected, "", 1)
+        .replacen(api, "", 1)
+        .replacen(
+            "    secret: github\n    credential_optional: true\n    inspect: github-git\n",
+            "",
+            1,
+        );
+    assert!(!before.contains("secret: github") && before.contains("host: github.com"));
+    let looked_into = before.replacen(
+        "  - host: github.com\n    action: allow\n    mitm: true\n",
+        "  - host: github.com\n    action: allow\n    mitm: true\n    inspect: github-git\n",
+        1,
+    );
+    let from = before.find("  - host: github.com\n").unwrap();
+    let to = before
+        .find("  - host: \"*.githubusercontent.com\"")
+        .unwrap();
+    let plain = format!(
+        "{}  - host: github.com\n    action: allow\n{}",
+        &before[..from],
+        &before[to..]
+    );
+    for (n, rules) in [before.as_str(), &looked_into, &plain, NOW]
+        .iter()
+        .enumerate()
+    {
+        let backend = FakeBackend::new();
+        let state = temp_project(&format!("pg{n}"));
+        std::fs::create_dir_all(state.join("connections")).unwrap();
+        std::fs::write(
+            state.join("connections/github.json"),
+            r#"{"login":"fixture","access_token":"fixture-token","repos":["o/r"],"repos_checked":"today"}"#,
+        )
+        .unwrap();
+        let file = state.join("claude.yaml");
+        std::fs::write(&file, rules).unwrap();
+        let harness = exeat_daemon::harness::start_with_policy_files(
+            &state,
+            std::slice::from_ref(&file),
+            RUN_SECRETS,
+            backend.clone(),
+        )
+        .expect("harness");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), **rules);
+
+        // GitHub, with one private repository.
+        let head = "a".repeat(40);
+        let wanted = format!(
+            "Basic {}",
+            exeat_core::b64::encode(b"x-access-token:fixture-token")
+        );
+        let github = exeat_daemon::harness::spawn_tls_responder(
+            "github.com",
+            std::sync::Arc::new(move |request| {
+                let request = String::from_utf8_lossy(request);
+                if !request.contains(&wanted) {
+                    return b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"GitHub\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+                }
+                let line = |s: String| format!("{:04x}{s}", s.len() + 4);
+                let body = format!(
+                    "{}0000{}0000",
+                    line("# service=git-upload-pack\n".into()),
+                    line(format!("{head} refs/heads/main\0agent=test\n")),
+                );
+                format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+            }),
+        )
+        .unwrap();
+        exeat_daemon::proxy::set_tls_upstream_for_tests(
+            &harness.ctx,
+            "github.com",
+            github.addr,
+            vec![github.ca_der.clone()],
+        );
+
+        let project = temp_project(&format!("pgp{n}"));
+        let reply = post(
+            harness.api,
+            "/v1/sessions",
+            &serde_json::json!({"agent": "claude", "auth": "subscription", "project": project})
+                .to_string(),
+        );
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        let env = backend.specs.lock().unwrap()[0].env.clone();
+        assert!(!format!("{env:?}").contains("fixture-token"));
+        harness.ctx.unbind_run("sbx_harness");
+        harness.ctx.bind_run(
+            "sbx_plan",
+            exeat_daemon::state::RunEgress::Subscription {
+                agent: "claude".into(),
+            },
+        );
+        harness.ctx.bind_client("sbx_plan", "127.0.0.1");
+        let mut git = std::process::Command::new("git");
+        git.args(["ls-remote", "https://github.com/o/r.git"])
+            .current_dir(&project)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        for (key, value) in env
+            .iter()
+            .filter(|(key, _)| !key.eq_ignore_ascii_case("HOME"))
+        {
+            git.env(key, value);
+        }
+        for key in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
+            git.env(key, format!("http://{}", harness.proxy));
+        }
+        let out = git
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env("HOME", &project)
+            .env("GIT_SSL_CAINFO", &harness.ca_cert)
+            .output()
+            .unwrap();
+        let said = format!(
+            "rules {n}: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && said.contains("refs/heads/main"),
+            "{said}"
+        );
+        let audit = std::fs::read_to_string(&harness.audit_path).unwrap();
+        assert!(
+            !audit.contains("fixture-token") && !audit.contains("\"tunnel\""),
+            "{audit}"
+        );
+        assert!(
+            audit
+                .lines()
+                .any(|line| line.contains("\"secret_injected\":true")),
+            "{audit}"
+        );
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+}
+
 #[test]
 fn a_person_watches_the_browser_and_nothing_is_written_down() {
     let backend = FakeBackend::new();

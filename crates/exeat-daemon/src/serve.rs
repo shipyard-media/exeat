@@ -73,6 +73,11 @@ pub fn serve(config: ServeConfig) -> Result<()> {
             ctx.policy.filled_in.join(", ")
         );
     }
+    if let Some(why) = exeat_core::policy_github::no_sign_in(&ctx.policy) {
+        eprintln!(
+            "{NAME}: github.com is open without the GitHub connection's sign-in, so a private repository can't be read: {why}"
+        );
+    }
     ctx.mlx.set_state_dir(&config.state_dir);
     crate::mlx::reap_stale(&ctx);
     let shutdown = Arc::new(AtomicBool::new(false));
